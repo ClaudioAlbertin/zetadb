@@ -611,7 +611,7 @@ impl Client {
     /// [`encode_number`]), keeping the sum within `[min, max]`; a missing
     /// record counts as zero (R-API-7). Returns the record's new version and
     /// value.
-    pub async fn add(
+    pub async fn increment(
         &self,
         keyspace: &str,
         pk: Tuple,

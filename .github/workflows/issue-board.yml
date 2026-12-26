@@ -1,0 +1,80 @@
+name: Issue board
+
+# The issue board starts agents, and says when one needs the owner (E-0274,
+# E-0276):
+# - the owner moves an issue to In progress: it gets the label `agent`, which
+#   starts the cloud task that works on it;
+# - an agent has a question: it adds `needs-you`, and the issue goes to Todo;
+# - an agent's pull request is ready: it adds `needs-review`, and the issue
+#   goes to In review.
+# Only what the owner's account does counts: the repository is public. Agents
+# act through that account, so GitHub would not notify the owner of what they
+# do. A comment from this workflow does. Agents in the cloud cannot set a status
+# (they have no access to GitHub's GraphQL API), so this workflow does that too.
+
+on:
+  issues:
+    types: [status_changed, labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  OWNER: ${{ github.repository_owner }}
+  NUMBER: ${{ github.event.issue.number }}
+  ISSUE_ID: ${{ github.event.issue.node_id }}
+
+jobs:
+  start:
+    name: Start an agent
+    if: >-
+      github.event.action == 'status_changed' &&
+      github.event.status.name == 'In progress' &&
+      github.event.issue.state == 'open' &&
+      github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start an agent
+        run: |
+          # Removed first: adding a label an issue already has starts nothing.
+          gh issue edit "$NUMBER" --remove-label needs-you --remove-label needs-review --remove-label agent
+          gh issue edit "$NUMBER" --add-label agent
+
+  hand-over:
+    name: Hand over to the owner
+    if: >-
+      github.event.action == 'labeled' &&
+      (github.event.label.name == 'needs-you' || github.event.label.name == 'needs-review') &&
+      github.event.issue.state == 'open' &&
+      github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LABEL: ${{ github.event.label.name }}
+    steps:
+      - name: Set the status and notify the owner
+        run: |
+          if [[ $LABEL == needs-you ]]; then
+            name="Todo"
+            text="the agent has a question, in its last comment. Answer here, then move the issue to In progress."
+          else
+            name="In review"
+            text="the pull request is ready for your review. To have it changed, say so here or there, then move the issue to In progress."
+          fi
+          # First, so that the owner hears of it even if the status fails.
+          gh issue comment "$NUMBER" --body "@$OWNER $text"
+          status=$(gh api graphql -f owner="$OWNER" -f name="${GH_REPO#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                planningStatuses(first: 20) { nodes { id name } }
+              }
+            }' | jq -r --arg name "$name" \
+            '.data.repository.planningStatuses.nodes[] | select(.name == $name) | .id')
+          gh api graphql -f issue="$ISSUE_ID" -f status="$status" -f query='
+            mutation($issue: ID!, $status: ID!) {
+              setIssueStatus(input: {issueId: $issue, statusId: $status}) { issue { number } }
+            }' --silent

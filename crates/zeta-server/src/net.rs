@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc as smpsc};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use protobuf::Message as _;
+use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -257,13 +257,7 @@ fn clock_jump(ahead: u64) {
 fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
     use ipb::replica_message::Kind;
     let (range, kind) = match m {
-        PeerMsg::Raft(r, m) => (
-            r,
-            Kind::Raft(Bytes::from(
-                m.write_to_bytes()
-                    .expect("encoding a raft message into memory cannot fail"),
-            )),
-        ),
+        PeerMsg::Raft(r, m) => (r, Kind::Raft(Bytes::from(m.encode_to_vec()))),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
     };
@@ -440,7 +434,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                 }
                 use ipb::replica_message::Kind;
                 let input = match m.kind {
-                    Some(Kind::Raft(b)) => RaftMessage::parse_from_bytes(&b)
+                    Some(Kind::Raft(b)) => RaftMessage::decode(&b[..])
                         .map(|m| Input::Raft(range, m))
                         .ok(),
                     Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),

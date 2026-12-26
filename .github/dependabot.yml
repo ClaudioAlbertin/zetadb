@@ -1,5 +1,5 @@
-# Updates arrive as pull requests and are auto-merged once CI passes (see
-# workflows/dependabot-automerge.yml). Monthly, to spare CI minutes on the
+# Updates arrive as pull requests and are auto-merged once the required checks pass (see
+# workflows/dependency-updates.yml). Monthly, to spare CI minutes on the
 # free GitHub plan; security updates are opened immediately regardless.
 # Minor and patch bumps share one pull request. Each major bump is its own, so
 # a failing one does not block the others.
@@ -12,6 +12,10 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # raft-rs's tests rely on the hash function of version 1 (E-0289).
+      - dependency-name: rustc-hash
+        update-types: [version-update:semver-major]
   - package-ecosystem: gomod
     directory: /clients/go
     schedule:

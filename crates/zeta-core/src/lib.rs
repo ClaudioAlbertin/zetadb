@@ -19,6 +19,7 @@ pub mod lsm;
 pub mod model;
 pub mod record;
 pub mod rng;
+pub mod serialize;
 pub mod session;
 pub mod simdisk;
 pub mod tuple;

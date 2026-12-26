@@ -1,4 +1,4 @@
-//! Snapshots of a range (R-REPL-5): sending one in chunks, and receiving
+//! Snapshots of a range (R-REPL-3): sending one in chunks, and receiving
 //! one into runs of its own until it is installed.
 
 use std::ops::Bound;

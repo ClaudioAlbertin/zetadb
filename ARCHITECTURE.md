@@ -213,14 +213,16 @@ On the server side, three rules say where a request goes (`leads.rs`,
 
 ## 2. Crates
 
-Zeta is a Cargo workspace of seven crates. One rule decides where code
+Zeta is a Cargo workspace of seven crates, and the four of raft-rs
+(`third_party/`). One rule decides where code
 goes: code that must be deterministic stays apart from code that talks to
 the network and the disk. The deterministic crates run unchanged inside
 the simulator (§6).
 
 What applications import lives in `clients/`, one folder per language:
 `zeta-client` is `clients/rust`, and `clients/go` a Go module (§2.1). What runs as a program, and the
-libraries behind it, lives in `crates/` (E-0220).
+libraries behind it, lives in `crates/` (E-0220). `third_party/` holds the source of others that
+we build from our own copy: raft-rs, with its tests (E-0289).
 
 ```mermaid
 flowchart BT
@@ -251,7 +253,7 @@ Arrows point from a crate to what it depends on.
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, protobuf 2 |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
@@ -629,7 +631,8 @@ The numbered points below give the details.
    API tracks what is durable. Messages that acknowledge a write (a
    follower's append responses, votes) wait until it is (with
    `--ack memory`, until it is queued; a vote always waits for the
-   fsync). Committed
+   fsync). So does all that a range's only voter sends in a term it has
+   just begun (R-REPL-5). Committed
    entries are applied as soon as raft-rs's commit index covers them, even
    before this node's own copy is durable (Raft thesis §10.2.1), so a
    leader with a slow disk still answers. The state machine never freezes
@@ -1171,12 +1174,16 @@ limit.
 
 #### Raft settings
 
-- raft-rs 0.7, with check-quorum and pre-vote on and `Safe` read-only
+- raft-rs, from our copy of its master branch in `third_party/raft-rs`
+  (E-0289; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
+- A leader's messages leave before its log write, except while its own term
+  and vote are not durable: then they wait for it. Only a range's sole voter
+  is ever in that state (R-REPL-5, E-0290).
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
 - Election timeouts are drawn from Zeta's seeded generator, not raft-rs's
-  `thread_rng`.
+  thread-local one.
 - A leader that applies its own removal steps down (E-0186): it can be
   elected with the removal in its log before it learns it committed, and
   raft-rs would keep it leader.
@@ -1613,9 +1620,9 @@ per request, and its in-memory stamps change only after the batch commits.
   the outcome is reported unknown, as `Error::UnknownOutcome`, which only
   the client makes.
 
-### 3.9 Atomic add (R-API-7)
+### 3.9 Atomic increment (R-API-7)
 
-`add` treats a record's value as a signed 64-bit integer, eight bytes
+`increment` treats a record's value as a signed 64-bit integer, eight bytes
 little-endian (`types::encode_number`, `decode_number`), for that one
 operation; nothing else in the engine reads values.
 
@@ -1626,13 +1633,13 @@ operation; nothing else in the engine reads values.
   version and the same keys.
 - The reference model has its own version, which decodes the bytes by
   hand and adds in 128-bit integers, so a shared bug cannot hide.
-- `add` runs in the same apply step as every other write, so it is atomic
-  with the change feed (which notes an add that creates a record as a new
+- `increment` runs in the same apply step as every other write, so it is atomic
+  with the change feed (which notes an increment that creates a record as a new
   record) and with cross-range transactions.
-- On the wire, `AddRequest` carries `delta`, `min` and `max`. The sum comes
+- On the wire, `IncrementRequest` carries `delta`, `min` and `max`. The sum comes
   back in `WriteResult.value`, and the value found in `Error.value` for
   `OUT_OF_RANGE`.
-- A transfer is a transaction of two adds on two records, which aborts as
+- A transfer is a transaction of two increments on two records, which aborts as
   a whole if the debit would overdraw.
 
 ### 3.10 Change feeds
@@ -1898,7 +1905,7 @@ a varint takes 8 or 9 bytes.
 | `get`, `get_by`, `scan` | 16–18 | may carry a `ReadMode`: `session` timestamp, `bounded_ms` or `as_of`; none is strong (R-CONS-3) |
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
-| `add` | 21 | `delta`, `min`, `max` (§3.9) |
+| `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
 | `cross` | 23 | between nodes only: a step of a cross-range transaction |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
@@ -1985,11 +1992,13 @@ flowchart LR
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
+| raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
+| Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
@@ -2006,6 +2015,13 @@ flowchart LR
   reads (each read checked against a window of log indexes),
   convergence, and linearizability of the clients' own history, checked
   black-box. It includes the isolated-leader lease regression (E-0036).
+- Read modes: in seeds of their own, whose timestamps follow the nodes'
+  clocks, clients also read in the `session`, `bounded` and `as_of`
+  modes from random replicas. Each read must be the model's state at its
+  snapshot's log index, that index as recent as the mode promises, and the
+  linearizability checker has it as called when the oldest state it may
+  return was current (E-0283). A read that the replica would send to the
+  leader is left out; the server's own choice is tested end to end.
 - One seed in four runs `Ack::Memory`, with a writer that acknowledges
   jobs as they are queued. A node forgets on a crash only while every
   other node and voter is up, out of recovery and not cut off;
@@ -2016,6 +2032,9 @@ flowchart LR
   Scenario tests crash a follower before it writes an acknowledged
   entry and either keep or cut off the leader, and elect a voter whose
   removal is in its log (E-0186).
+- A smaller simulation has one voter and one learner (E-0290). The voter's
+  disk is slow and it crashes often, mostly just after electing itself; both
+  must apply the same entries (R-REPL-5).
 - `REGRESSIONS` lists seeds that once found a bug; they run at every
   scale.
 
@@ -2042,6 +2061,12 @@ flowchart LR
   ranges, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
   cross-range transfers adding up (R-VER-7, E-0142).
+- One order across ranges (R-CONS-1, `ranges_sim/cells.rs`), in a test of
+  its own: clients read, write and run cross-range transactions with
+  conditions on a few cells in each range, and read all of them in one
+  snapshot, on three nodes and on five. Messages carry the sender's clock
+  here, as the server's do (R-TXN-7). The serializability checker finds one
+  order for all they saw, but for the R-CONS-7 anomaly (E-0287).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
   or with replicas that move: one more client per range sends batches and range
   deletes, each again until it is answered. Some answers are lost after the
@@ -2064,6 +2089,11 @@ flowchart LR
   against the clock (`current_read`), so it holds them only to the log's
   time: a record is gone from some point on and never back. End-to-end
   tests cover the check.
+
+**The serializability checker** needs no search: versions rise and every
+value names its writer, so what clients saw fixes which access comes
+before which, and an order exists unless these form a cycle. A transaction
+whose coordinator died is settled by asking its ranges, as a recovery does.
 
 **The linearizability checker** reads only client-side records, so it can
 check real clusters too. Its search places known outcomes first and
@@ -2091,18 +2121,23 @@ request only, `scripts/test-extended.sh`, which reruns the randomized
 tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
 
+**CI** (E-0286): `.github/workflows/checks.yml` splits the two tiers into
+checks that `main` requires: Code quality (`scripts/lint.sh`), Tests
+(`scripts/test.sh`), three of the scaled tests (`scripts/test-scaled.sh`
+with a group), and Security & licenses (cargo-deny). A check that a pull
+request cannot affect is skipped.
+
 ## 7. Build and run
 
 - Toolchain pinned in `rust-toolchain.toml`.
-- raft-rs's build needs `scripts/protoc-compat` (set in
-  `.cargo/config.toml`, E-0035).
+- `zeta-proto` and `raft-proto` need `protoc` on the PATH, 3.15 or newer.
 - One node: `cargo run -p zeta-server --release -- --listen 127.0.0.1:7400 --data zeta-data`
 - A cluster: add `--id N --peers 1=host1:7400,2=host2:7400,3=host3:7400` to
   each node.
 - Kubernetes: the image is `deploy/Dockerfile` (`docker build -f
   deploy/Dockerfile -t zeta:dev .`), distroless (glibc and libgcc, no
   shell), the chart `deploy/helm/zeta`. CI publishes both to ghcr.io
-  (`.github/workflows/image.yml`). The
+  (`.github/workflows/release-image.yml`). The
   chart has one StatefulSet in parallel pod management, a headless Service
   that publishes pods before they are ready (for peers), a client Service,
   and a PodDisruptionBudget of one. Each pod derives its id and peers from

@@ -1,0 +1,20 @@
+[package]
+name = "raft-proto"
+version = "0.7.0"
+authors = ["The TiKV Project Developers"]
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+keywords = ["raft", "distributed-systems", "ha"]
+repository = "https://github.com/pingcap/raft-rs"
+documentation = "https://docs.rs/raft-proto"
+description = "Protocol definitions for the rust language implementation of the Raft algorithm."
+categories = ["algorithms", "database-implementations"]
+build = "build.rs"
+
+[build-dependencies]
+prost-build = "0.14"
+
+[dependencies]
+bytes = "1"
+prost = "0.14"

@@ -26,16 +26,25 @@
 //! - **Convergence.** After faults stop, all replicas hold the model's state.
 //!
 //! And, from what the clients saw (call and return times and results):
+//! - **Read modes** (R-CONS-3..6), in the runs that have them. Any replica
+//!   serves reads in the `session`, `bounded` and `as_of` modes, as the
+//!   server's do, from a snapshot it has resolved. Each is exactly the
+//!   state at one log index: for `session`, one that includes all the
+//!   client was told of before; for `bounded`, every write acknowledged
+//!   longer ago than the bound, give or take the clocks' skew; for `as_of`,
+//!   the one its timestamp was given out at.
 //! - **Linearizability** (R-VER-3). Some order of every client operation
 //!   respects real time and gives each client exactly its result under
 //!   the reference model. The checker itself sees only the clients'
 //!   history, so it can check real clusters too. Here, the outcomes
 //!   clients never learned are first settled from the agreed log, as an
-//!   idempotent retry would settle them.
+//!   idempotent retry would settle them. A read that need not be strong is
+//!   in the history as called when the state it may return begins.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message as _;
 use zeta_core::linearize;
@@ -152,7 +161,8 @@ fn acks_memory(seed: u64) -> bool {
     seed % 4 == 1
 }
 
-fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
+fn config(id: u64, seed: u64, ack: zeta_replica::Ack, wall: &Arc<AtomicU64>) -> ReplicaConfig {
+    let wall = wall.clone();
     ReplicaConfig {
         id,
         // A wiped node joins with no configuration of its own.
@@ -173,7 +183,9 @@ fn config(id: u64, seed: u64, ack: zeta_replica::Ack) -> ReplicaConfig {
         tuning: tuning(),
         seed,
         record_applied: true,
-        hlc: Arc::new(zeta_core::hlc::Hlc::logical()),
+        hlc: Arc::new(hlc::Hlc::new(Arc::new(move || {
+            wall.load(Ordering::Relaxed)
+        }))),
         ack,
     }
 }
@@ -279,13 +291,14 @@ fn open_replica(
     vfs: &SimVfs,
     log_vfs: &SimVfs,
     forgetful: bool,
+    wall: &Arc<AtomicU64>,
 ) -> (Replica, Option<Arc<QueueWriter>>) {
     let ack = if acks_memory(seed) {
         zeta_replica::Ack::Memory { forgetful }
     } else {
         zeta_replica::Ack::Disk
     };
-    let cfg = config(id, cfg_seed, ack);
+    let cfg = config(id, cfg_seed, ack, wall);
     if !log_vfs.same(vfs) {
         apart(seed, vfs, log_vfs);
     }
@@ -354,10 +367,14 @@ struct Node {
     /// read gate follow it.
     phase: u64,
     rate_ppm: i64,
+    /// That clock as its timestamps see it, in ms. It stays at 0 unless the
+    /// run has reads in every mode ([`Sim::modes`]): timestamps then only
+    /// count.
+    wall: Arc<AtomicU64>,
 }
 
 /// How fast or slow a node's clock may run against simulated time: the
-/// bounded drift that the lease margin assumes (R-HA-2, R-HA-2a).
+/// bound that the lease margin assumes (R-HA-2b).
 const MAX_DRIFT_PPM: i64 = 10_000;
 
 impl Node {
@@ -407,6 +424,46 @@ struct Client {
     invoked: u64,
     /// The node this client believes leads.
     guess: u64,
+    /// The latest state it was told of, which its `session` reads must
+    /// include (R-CONS-6).
+    session: Snapshot,
+    /// When the last called of its operations that have returned was
+    /// called: its `session` reads see at least what had returned by then.
+    returned_call: u64,
+}
+
+/// A state of the range: its commit timestamp, and the last log index in it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Snapshot {
+    ts: u64,
+    index: u64,
+}
+
+impl Snapshot {
+    /// What replica `r` holds now.
+    fn latest(r: &Replica) -> Snapshot {
+        Snapshot {
+            ts: r.db().commit_ts(),
+            index: r.applied(),
+        }
+    }
+}
+
+/// A timestamp an operation's response reported, and when that operation was
+/// called and returned: the state at it is one the range had in between.
+struct Reported {
+    at: Snapshot,
+    call: u64,
+    ret: u64,
+}
+
+/// A read in a mode other than strong (R-CONS-3) that a replica served.
+struct ModeRead {
+    pk: Tuple,
+    /// The log index whose state it must have returned.
+    index: u64,
+    version: Option<u64>,
+    mode: &'static str,
 }
 
 /// Client `c`'s session id.
@@ -549,7 +606,6 @@ impl linearize::Model for Spec {
     }
 }
 
-/// A strong read the cluster answered.
 /// A strong read through a node's read gate, opened and read at once
 /// and confirmed at `due`.
 struct GateRead {
@@ -559,9 +615,12 @@ struct GateRead {
     ticket: u64,
     pk: Tuple,
     rec: Option<zeta_core::types::Record>,
+    /// The state it was read from.
+    from: Snapshot,
     due: u64,
 }
 
+/// A strong read the cluster answered.
 struct Read {
     invoked: u64,
     pk: Tuple,
@@ -594,6 +653,14 @@ struct Sim {
     gate_reads: Vec<GateRead>,
     /// Draws for gate reads only, apart from `rng`.
     gate_rng: SimRng,
+    /// Whether clients also read in the modes other than strong, from any
+    /// replica, and nodes' timestamps follow their clocks.
+    modes: bool,
+    /// Draws for those reads only, apart from `rng`.
+    mode_rng: SimRng,
+    /// Timestamps for `as_of` reads.
+    reported: Vec<Reported>,
+    mode_reads: Vec<ModeRead>,
     /// Attempts answered `NotLeader`.
     rejected: Vec<Token>,
     /// Every client operation as its client saw it.
@@ -649,6 +716,15 @@ struct Stats {
     /// opened for but whose lease did not hold to the end.
     gate_reads: u64,
     gate_refused: u64,
+    /// Reads in each other mode served by a replica, those of them that a
+    /// follower served, and reads left to the leader.
+    session_reads: u64,
+    bounded_reads: u64,
+    as_of_reads: u64,
+    follower_reads: u64,
+    /// Those whose snapshot was behind the latest state applied anywhere.
+    old_reads: u64,
+    to_leader: u64,
     not_leader: u64,
     timeouts: u64,
     snapshots: u64,
@@ -690,7 +766,8 @@ impl Sim {
                 } else {
                     vfs.clone()
                 };
-                let (replica, writer) = open_replica(id, seed, seed, &vfs, &log_vfs, false);
+                let wall = Arc::new(AtomicU64::new(0));
+                let (replica, writer) = open_replica(id, seed, seed, &vfs, &log_vfs, false, &wall);
                 Node {
                     id,
                     vfs,
@@ -709,6 +786,7 @@ impl Sim {
                     deferred_reads: Vec::new(),
                     phase: clocks.range(0, TICK_MS),
                     rate_ppm: clocks.range(0, 2 * MAX_DRIFT_PPM as u64 + 1) as i64 - MAX_DRIFT_PPM,
+                    wall,
                 }
             })
             .collect();
@@ -729,6 +807,8 @@ impl Sim {
                     next_seq: 0,
                     invoked: 0,
                     guess: 1,
+                    session: Snapshot::default(),
+                    returned_call: 0,
                 })
                 .collect(),
             next_token: 1,
@@ -740,6 +820,10 @@ impl Sim {
             ticked: false,
             gate_reads: Vec::new(),
             gate_rng: SimRng::new(seed ^ 0x9e37_79b9_7f4a_7c15),
+            modes: false,
+            mode_rng: SimRng::new(seed ^ 0x4d0d_e5ea),
+            reported: Vec::new(),
+            mode_reads: Vec::new(),
             rejected: Vec::new(),
             history: Vec::new(),
             txn_acks: Vec::new(),
@@ -774,6 +858,13 @@ impl Sim {
     fn step(&mut self) {
         self.now += 1;
         self.ticked = false;
+        // The clocks stop with the clients, or an idle range's leader would
+        // go on proposing entries that move time, up to the last step.
+        if self.modes && self.clients_on {
+            for n in &self.nodes {
+                n.wall.store(n.local(self.now), Ordering::Relaxed);
+            }
+        }
         if self.faults {
             self.inject_faults();
         }
@@ -855,6 +946,9 @@ impl Sim {
         }
         self.finish_gate_reads();
         self.drive_clients();
+        if self.modes {
+            self.mode_read();
+        }
         for id in 1..=NODES {
             let now = self.now;
             let n = &mut self.nodes[(id - 1) as usize];
@@ -1282,6 +1376,7 @@ impl Sim {
                     &n.vfs,
                     &n.log_vfs,
                     n.forgetful,
+                    &n.wall,
                 );
                 n.replica = Some(r);
                 n.writer = w;
@@ -1353,6 +1448,7 @@ impl Sim {
         out.replies = replies;
         let db = r.db().clone();
         let applied_here = r.applied();
+        let latest = Snapshot::latest(r);
         let ahead = r.applied_ahead();
         let installs = r.snapshots_installed();
         let forgotten = r.forgotten();
@@ -1457,6 +1553,8 @@ impl Sim {
                         self.retried.push(std::mem::take(&mut client.attempts));
                     }
                     client.attempts.clear();
+                    self.told(c, latest);
+                    let client = &mut self.clients[c];
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -1475,6 +1573,8 @@ impl Sim {
                         self.retried.push(std::mem::take(&mut client.attempts));
                     }
                     client.attempts.clear();
+                    self.told(c, latest);
+                    let client = &mut self.clients[c];
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -1508,6 +1608,8 @@ impl Sim {
                         self.retried.push(std::mem::take(&mut client.attempts));
                     }
                     client.attempts.clear();
+                    self.told(c, latest);
+                    let client = &mut self.clients[c];
                     client.state = ClientState::Idle {
                         at: self.now + self.rng.range(0, 20),
                     };
@@ -1525,7 +1627,7 @@ impl Sim {
                         panic!("a read permit for a client not reading");
                     };
                     let rec = db.get(KS, &pk).expect("strong read");
-                    self.served_read(c, pk, rec);
+                    self.served_read(c, pk, rec, latest);
                 }
                 Err(_) => {
                     self.stats.not_leader += 1;
@@ -1563,7 +1665,7 @@ impl Sim {
             if r.read_gate().held(g.ticket, local) {
                 self.stats.gate_reads += 1;
                 self.clients[g.client].req = None;
-                self.served_read(g.client, g.pk, g.rec);
+                self.served_read(g.client, g.pk, g.rec, g.from);
                 continue;
             }
             self.stats.gate_refused += 1;
@@ -1578,7 +1680,14 @@ impl Sim {
     }
 
     /// Record a strong read client `c` was served, and let it go on.
-    fn served_read(&mut self, c: usize, pk: Tuple, rec: Option<zeta_core::types::Record>) {
+    fn served_read(
+        &mut self,
+        c: usize,
+        pk: Tuple,
+        rec: Option<zeta_core::types::Record>,
+        from: Snapshot,
+    ) {
+        self.told(c, from);
         let client = &mut self.clients[c];
         self.stats.reads_ok += 1;
         self.history.push(linearize::Op {
@@ -1598,6 +1707,154 @@ impl Sim {
         client.state = ClientState::Idle {
             at: self.now + self.rng.range(0, 20),
         };
+    }
+
+    /// Client `c`'s request was answered, and the response reported the
+    /// timestamp of `at` (R-CONS-4).
+    fn told(&mut self, c: usize, at: Snapshot) {
+        let client = &mut self.clients[c];
+        if at.ts > client.session.ts {
+            client.session = at;
+        }
+        client.returned_call = client.returned_call.max(client.invoked);
+        if self.modes {
+            self.reported.push(Reported {
+                at,
+                call: client.invoked,
+                ret: self.now,
+            });
+        }
+    }
+
+    /// Now and then, a client reads a key in a mode other than strong from a
+    /// replica picked at random, whatever else the client waits for: its
+    /// session is shared by all its handles. The replica serves it as the
+    /// server's `fresh` decides, from its own state alone, even while its
+    /// thread stalls or it is cut off. A read it cannot serve would go to
+    /// the leader, as a strong one or to wait, and is left out.
+    fn mode_read(&mut self) {
+        if !self.clients_on || !self.mode_rng.chance(1, 12) {
+            return;
+        }
+        let rng = &mut self.mode_rng;
+        let c = rng.below(CLIENTS);
+        let pk = Tuple(vec![Component::U64(rng.range(0, 5))]);
+        let id = rng.range(1, NODES + 1);
+        let what = rng.below(3);
+        let bound = rng.range(1, 1_500);
+        let back = rng.below(200);
+        let n = &self.nodes[(id - 1) as usize];
+        let local = n.local(self.now);
+        let Some(r) = n.replica.as_ref() else {
+            return;
+        };
+        let ctx = format!("seed {} at {} ms: node {id}", self.seed, self.now);
+        let resolved = r.db().resolved_ts().unwrap();
+        let session = self.clients[c].session;
+        // The snapshot, if the replica may serve it, and the time from which
+        // on the range had it: as early as the mode lets it be.
+        let (mode, at, call, ret) = match what {
+            0 => {
+                let at = (resolved >= session.ts).then(|| Snapshot::latest(r));
+                ("session", at, self.clients[c].returned_call, self.now)
+            }
+            1 => {
+                let fresh = resolved >= hlc::from_millis(local.saturating_sub(bound));
+                // Two clocks differ by at most their drifts and phases, and
+                // the counter within a millisecond may run into the next.
+                let skew = 2 * self.now * MAX_DRIFT_PPM as u64 / 1_000_000 + TICK_MS + 2;
+                let call = self.now.saturating_sub(bound + skew);
+                (
+                    "bounded",
+                    fresh.then(|| Snapshot::latest(r)),
+                    call,
+                    self.now,
+                )
+            }
+            _ => {
+                // One of the latest timestamps any client was told.
+                let n = self.reported.len();
+                let Some(t) = n.checked_sub(back + 1).map(|i| &self.reported[i]) else {
+                    return;
+                };
+                (
+                    "as_of",
+                    (resolved >= t.at.ts).then_some(t.at),
+                    t.call,
+                    t.ret,
+                )
+            }
+        };
+        let read = at.map(|at| (at, r.db().at(at.ts)));
+        let (at, rec) = match read {
+            Some((at, Ok(snapshot))) => match snapshot.get(KS, &pk) {
+                Ok(rec) => (at, rec),
+                // Not applied its creation yet: the server looks elsewhere
+                // or waits. No client was told of a state without it, so
+                // only a read that asks for none in particular meets this.
+                Err(Error::KeyspaceNotFound(_)) => {
+                    assert!(
+                        mode != "as_of" && (mode != "session" || session.ts == 0),
+                        "{ctx}: {mode} read at {at:?} found no keyspace"
+                    );
+                    self.stats.to_leader += 1;
+                    return;
+                }
+                Err(e) => panic!("{ctx}: {mode} read: {e}"),
+            },
+            // Too far behind, or without the history since it installed a
+            // snapshot.
+            None | Some((_, Err(Error::NotResolved { .. } | Error::SnapshotExpired))) => {
+                self.stats.to_leader += 1;
+                return;
+            }
+            Some((_, Err(e))) => panic!("{ctx}: {mode} read: {e}"),
+        };
+        if !r.is_leader() {
+            self.stats.follower_reads += 1;
+        }
+        if at.index < self.max_applied {
+            self.stats.old_reads += 1;
+        }
+        match mode {
+            "session" => {
+                self.stats.session_reads += 1;
+                // Read-your-writes and monotonic reads: timestamps order
+                // states as the log does. An entry without a command moves
+                // the index alone.
+                assert!(
+                    at.index >= session.index || at.ts == session.ts,
+                    "{ctx}: client {c} was told of {session:?}, and reads from {at:?}"
+                );
+            }
+            "bounded" => {
+                self.stats.bounded_reads += 1;
+                let due = self.acks.iter().rev().filter(|a| a.at < call);
+                if let Some(due) = due.map(|a| a.index).max() {
+                    assert!(
+                        at.index >= due,
+                        "{ctx}: a read bounded by {bound} ms from {at:?} misses the write at {due}"
+                    );
+                }
+            }
+            _ => self.stats.as_of_reads += 1,
+        }
+        // Any response moves the session on, whatever the read's mode.
+        if at.ts > session.ts {
+            self.clients[c].session = at;
+        }
+        self.mode_reads.push(ModeRead {
+            pk: pk.clone(),
+            index: at.index,
+            version: rec.as_ref().map(|r| r.version),
+            mode,
+        });
+        self.history.push(linearize::Op {
+            call,
+            ret: Some(ret),
+            input: Req::Read(pk),
+            output: Some(Seen::Read(rec.map(|r| (r.version, r.value)))),
+        });
     }
 
     fn new_request(&mut self) -> Req {
@@ -1872,6 +2129,7 @@ impl Sim {
                         let gate = r.read_gate();
                         if let Some(ticket) = gate.open(local) {
                             let rec = r.db().get(KS, &pk).expect("strong read");
+                            let from = Snapshot::latest(r);
                             let due = self.now + self.gate_rng.range(0, 3 * TICK_MS);
                             if due > self.now {
                                 self.gate_reads.push(GateRead {
@@ -1881,6 +2139,7 @@ impl Sim {
                                     ticket,
                                     pk,
                                     rec,
+                                    from,
                                     due,
                                 });
                                 continue;
@@ -1888,7 +2147,7 @@ impl Sim {
                             if gate.held(ticket, local) {
                                 self.stats.gate_reads += 1;
                                 self.clients[c].req = None;
-                                self.served_read(c, pk, rec);
+                                self.served_read(c, pk, rec, from);
                                 continue;
                             }
                             self.stats.gate_refused += 1;
@@ -2134,8 +2393,10 @@ fn same(a: &Result<Reply, Error>, b: &Result<WriteOutcome, Error>) -> bool {
     }
 }
 
-fn run(seed: u64, ms: u64) -> Stats {
+/// `modes`: with reads in every mode (R-CONS-3), not only strong ones.
+fn run(seed: u64, ms: u64, modes: bool) -> Stats {
     let mut sim = Sim::new(seed);
+    sim.modes = modes;
     sim.membership = seed % 2 == 1;
     sim.removes = seed % 6 == 1;
     sim.create_schema();
@@ -2231,6 +2492,19 @@ fn run(seed: u64, ms: u64) -> Stats {
             r.pk, r.version, r.hi
         );
     }
+    // Whichever replica served it, a read in another mode is the state at
+    // its snapshot's log index, exactly.
+    for r in &sim.mode_reads {
+        let h = history.get(&r.pk).map(|v| v.as_slice()).unwrap_or(&[]);
+        assert_eq!(
+            r.version,
+            version_at(h, r.index),
+            "{ctx}: {} read of {:?} at index {} (history {h:?})",
+            r.mode,
+            r.pk,
+            r.index
+        );
+    }
     // Linearizability, from the clients' view alone (R-VER-3).
     let mut init = Model::new();
     init.create_keyspace(KS, &[IndexDef::new(UNIQ, true)])
@@ -2304,7 +2578,7 @@ fn run(seed: u64, ms: u64) -> Stats {
 fn replicated_group_is_consistent_under_faults() {
     let mut total = Stats::default();
     for seed in seeds(16) {
-        let s = run(seed, 20_000);
+        let s = run(seed, 20_000, false);
         total.crashes += s.crashes;
         total.wipes += s.wipes;
         total.conf_changes += s.conf_changes;
@@ -2380,6 +2654,38 @@ fn replicated_group_is_consistent_under_faults() {
             total.forgetful_crashes
         );
     }
+}
+
+/// The same with clients that also read in the other modes, from any replica,
+/// while every node's timestamps follow its own drifting clock.
+// spec: R-VER-2, R-VER-3, R-CONS-3, R-CONS-4, R-CONS-5, R-CONS-6
+#[test]
+fn reads_in_every_mode_are_consistent_under_faults() {
+    let mut total = Stats::default();
+    for seed in seeds(8) {
+        let s = run(seed, 20_000, true);
+        total.session_reads += s.session_reads;
+        total.bounded_reads += s.bounded_reads;
+        total.as_of_reads += s.as_of_reads;
+        total.follower_reads += s.follower_reads;
+        total.old_reads += s.old_reads;
+        total.to_leader += s.to_leader;
+        total.snapshot_installs += s.snapshot_installs;
+        total.undecided += s.undecided;
+    }
+    eprintln!("read modes: {total:?}");
+    assert_eq!(
+        total.undecided, 0,
+        "the linearizability checker ran out of budget"
+    );
+    assert!(
+        total.session_reads > 0 && total.bounded_reads > 0 && total.as_of_reads > 0,
+        "every mode should be served"
+    );
+    assert!(
+        total.follower_reads > 0 && total.old_reads > 0 && total.to_leader > 0,
+        "followers should serve reads, some of an older state, and be too far behind for others"
+    );
 }
 
 /// Regression (E-0036): a partitioned leader must not serve a strong read
@@ -2999,4 +3305,154 @@ fn the_read_gate_closes_before_a_transfer() {
             "seed {seed}: reopened in the transfer's term"
         );
     }
+}
+
+/// A group of one voter and one learner, as a range has while a second
+/// replica is added to its only one. The voter's own vote elects it, before
+/// its new term is durable. If it sends entries of that term and then
+/// crashes, it leads the same term again, puts other entries at the same
+/// indexes, and the learner keeps the first ones: nothing in Raft notices
+/// (raft-rs issue 613). Here the voter's disk is slow and it crashes often,
+/// most of all just after an election; both must apply the same entries.
+///
+/// Only with [`zeta_replica::Ack::Disk`]: with `Ack::Memory`, a lone voter
+/// that stops uncleanly may lose what it committed.
+// spec: R-REPL-5, R-VER-6
+#[test]
+fn a_lone_voter_and_its_learner_apply_the_same_entries() {
+    let (mut forgot, mut caught_up) = (0, 0);
+    for seed in seeds(40) {
+        let (f, c) = lone_voter_run(seed);
+        forgot += f;
+        caught_up += c;
+    }
+    eprintln!("{forgot} terms forgotten in crashes, {caught_up} entries applied by the learner");
+    if std::env::var("ZETA_SEED").is_err() {
+        assert!(forgot > 0, "no voter ever forgot a term it led");
+        assert!(caught_up > 0, "the learner never applied anything");
+    }
+}
+
+/// How often the voter crashed as leader of a term that its log did not
+/// hold afterwards, and how many entries the learner applied.
+fn lone_voter_run(seed: u64) -> (u64, u64) {
+    const STEPS: u64 = 6_000;
+    let mut rng = SimRng::new(seed);
+    let mut disks = [SimVfs::new(), SimVfs::new()];
+    // Nothing here depends on the time of day.
+    let wall = Arc::new(AtomicU64::new(0));
+    let open = |i: usize, disk: &SimVfs, seed: u64| {
+        let mut cfg = config(i as u64 + 1, seed, zeta_replica::Ack::Disk, &wall);
+        cfg.members = Members {
+            voters: vec![1],
+            learners: vec![2],
+        };
+        let w = Arc::new(QueueWriter::default());
+        let vfs = Arc::new(disk.clone());
+        let r = Replica::open_with_writer(cfg, vfs.clone(), vfs, w.clone())
+            .unwrap_or_else(|e| panic!("seed {seed}: open failed: {e}"));
+        (r, w)
+    };
+    let mut nodes = [open(0, &disks[0], seed), open(1, &disks[1], seed)];
+    let mut net: Vec<(u64, NetMsg)> = Vec::new();
+    // What either applied at each index.
+    let mut log: std::collections::BTreeMap<u64, (u64, Vec<u8>)> = Default::default();
+    let (mut forgot, mut learned, mut token) = (0, 0, 0u64);
+    let mut led_since = None;
+    for now in 0..2 * STEPS {
+        // The second half has no faults, so that both can catch up.
+        let faults = now < STEPS;
+        for i in 0..2 {
+            // Mostly the voter, and mostly within a few steps of its
+            // election, while the new term is still being written.
+            let fresh = led_since.is_some_and(|t| now < t + 100);
+            let crash = faults
+                && match i {
+                    0 if fresh => rng.chance(1, 60),
+                    0 => rng.chance(1, 2_000),
+                    _ => rng.chance(1, 1_000),
+                };
+            if crash {
+                let led = nodes[i].0.is_leader().then(|| nodes[i].0.term());
+                nodes[i].1.crash(&mut rng);
+                disks[i] = disks[i].crash(&mut rng);
+                nodes[i] = open(i, &disks[i], seed + now);
+                forgot += u64::from(led.is_some_and(|t| nodes[i].0.term() < t));
+                if i == 0 {
+                    led_since = None;
+                }
+            }
+            let (r, w) = &mut nodes[i];
+            if now % TICK_MS == 0 {
+                r.tick();
+            }
+            // The voter's disk is the slow one: the learner's answers must
+            // reach it before its term is durable, or it has nothing to send.
+            if !faults || i == 1 || rng.chance(1, 100) {
+                w.run_one();
+            }
+            let due = |m: &(u64, NetMsg)| m.0 <= now && m.1.to() == i as u64 + 1;
+            for (_, m) in net.extract_if(.., |m| due(m)) {
+                match m {
+                    NetMsg::Raft(m) => r.step(m),
+                    NetMsg::Peer(m) => r.step_peer(m),
+                }
+            }
+            if i == 0 && r.is_leader() && faults && rng.chance(1, 3) {
+                token += 1;
+                if token == 1 || r.db().catalog_version() == 0 {
+                    r.propose(Proposal::CreateKeyspace(token, KS.into(), vec![], true, 1));
+                } else {
+                    // No two writes are the same.
+                    let op = BatchOp::Write(WriteOp::Put {
+                        keyspace: KS.into(),
+                        pk: Tuple(vec![Component::U64(token % 5)]),
+                        value: token.to_le_bytes().to_vec(),
+                        keys: None,
+                        cond: None,
+                        ttl_ms: None,
+                    });
+                    r.propose(Proposal::Write(vec![(token, Prepared::new(op, None))]));
+                }
+            }
+            let mut early = Vec::new();
+            r.handle_ready_with(Some(&mut |m| early.extend(m)), None)
+                .unwrap_or_else(|e| panic!("seed {seed}: storage error: {e}"));
+            let out = r.take_output();
+            for e in out.applied {
+                learned += i as u64;
+                let entry = (e.term, e.data);
+                let first = log.entry(e.index).or_insert_with(|| entry.clone());
+                assert_eq!(
+                    *first,
+                    entry,
+                    "seed {seed}: node {} applied another entry at {}",
+                    i + 1,
+                    e.index
+                );
+            }
+            let raft = early.into_iter().chain(out.messages).map(NetMsg::Raft);
+            for m in raft.chain(out.peer_messages.into_iter().map(NetMsg::Peer)) {
+                if !faults || !rng.chance(1, 100) {
+                    net.push((now + rng.range(1, 4), m));
+                }
+            }
+            if i == 0 && r.is_leader() {
+                led_since.get_or_insert(now);
+            }
+        }
+    }
+    let [(voter, _), (learner, _)] = &nodes;
+    assert!(voter.is_leader(), "seed {seed}: no leader at the end");
+    assert_eq!(
+        voter.applied(),
+        learner.applied(),
+        "seed {seed}: the learner did not catch up"
+    );
+    for k in 0..5 {
+        let pk = Tuple(vec![Component::U64(k)]);
+        let value = |r: &Replica| r.db().get(KS, &pk).ok().flatten().map(|r| r.value);
+        assert_eq!(value(voter), value(learner), "seed {seed}: key {k} differs");
+    }
+    (forgot, learned)
 }

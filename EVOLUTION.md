@@ -8,6 +8,10 @@
 
 ## How to write entries
 
+- Write one only for something that matters beyond its change and is recorded
+  nowhere else: how a decision in the spec was reached, a benchmark or
+  experiment result, an insight or dead end, or a reversal. Many changes don't
+  need one.
 - Entries are **append-only** and newest last. Never rewrite history. If an
   entry turns out to be wrong, add a new entry that says so and links back.
   The one exception: the owner may ask for an entry to be rewritten or
@@ -8481,3 +8485,247 @@ may still run after a later attempt was answered (#120).
 - **Behind a load balancer** a strong scan is as good as elsewhere while the leader
   stays, since it serves every page. One in another mode loses only the hold: past the history
   window, a node that has not served it before answers `SnapshotExpired`.
+
+## E-0283 · 2026-12-24 · Decision · How the linearizability checker sees reads that may be stale
+
+Affects: R-VER-2, R-VER-3, R-CONS-3..6, `zeta-replica/tests/sim.rs`.
+
+A read in the `session`, `bounded` or `as_of` mode may return an old state, so
+its own call and return times would make a correct history look wrong. The
+checker needs no change, only other times: the read is called when the oldest
+state it may return was current.
+
+- **`session`:** when the last called of the client's operations that have
+  returned was called. Not when it returned: a write by another client can
+  commit after this one's and be acknowledged before it.
+- **`bounded`:** the bound before the read, and the most that two nodes' clocks
+  can differ by. The bound is measured by the serving node's clock, against
+  timestamps from the leader's, so skew does shift it by that much.
+- **`as_of`:** the call and the return of the operation whose response reported
+  the timestamp. The state at it is one the range had in between.
+
+These times are looser than what the modes promise, so the simulator also
+compares each read with the model's state at its snapshot's log index, and that
+index with what the client was told before.
+
+The reads run in seeds of their own. They need timestamps that follow the clock,
+and those bring entries that move only time (E-0130), which would have changed
+what every seed in the other test's regression list does.
+
+## E-0284 · 2026-12-24 · Fix · A test of expired records reads as of their expiry
+
+Affects: `scans_and_range_deletes_pass_over_expired_records`.
+
+The test wrote 5000 records, let them expire and expected a strong scan to meet
+a page of nothing but expired ones. On a busy machine it failed now and then:
+the leader deletes a thousand per entry, and may be done before the scan. That
+expectation was the test's own; R-API-9 does not say how long expired records
+stay stored, so the spec is unchanged.
+
+A scan as of the moment the records expire does not depend on timing. One
+transaction writes them, so they expire together, and with nothing else to
+write the range has no entry until a second after it (R-TXN-10). With a shorter
+time to live, no entry can have deleted any by then, and the history kept for
+reads at a timestamp shows them even once they are deleted.
+
+A range delete reads the latest state, so that it meets such a page cannot be
+guaranteed here. The test runs it right after the records expire, which makes
+it likely, and checks only what it deleted.
+
+## E-0285 · 2026-12-25 · Decision · `add` is `increment` in the protocol too
+
+E-0230 renamed `Add` to `Increment` in the client APIs, as beside `Insert` it
+sounds like adding a record, and left the protocol alone. The owner asked for
+the protocol to follow: `IncrementRequest`, the `increment` fields of
+`Request`, `TxnOp` and the log's operation, `WriteResult.incremented`, and the
+server's `op="increment"` metric label. Affects R-API-7.
+
+- **Field numbers are unchanged**, so the bytes on the wire and in the log are
+  the same. Only generated names and the metric label differ.
+- **The engine keeps `WriteOp::Add`** and `WriteOutcome::Added`: they are not
+  part of the protocol.
+
+## E-0286 · 2026-12-25 · Decision · One Checks workflow, and merging requires it
+
+Affects: `.github/`, `scripts/`. Changes E-0053 and E-0281.
+
+The ruleset for `main` had a rule for required checks that named none, so
+Dependabot's pull requests merged seconds after they opened, before CI ran
+(#131). And the names in a pull request said little.
+
+- **One workflow, Checks,** holds what a pull request must pass: Code quality,
+  Tests, Crash recovery, Transaction simulation, Cluster simulation and
+  Security & licenses. `main` requires each, and the repository allows
+  auto-merge, so Dependabot's merge waits for them.
+- **No summary check.** Requiring each job needs no extra one; the price is
+  that renaming or adding a job means changing the ruleset.
+- **Jobs are skipped, not workflows.** A skipped job passes; a workflow left
+  out by a path filter leaves its required check pending for ever.
+- **Run side by side,** lints no longer delay the tests, nor one group of
+  scaled tests another. The repository is public, so runners cost nothing:
+  E-0053 kept CI small for the free plan's minutes.
+- **Skipped as before or more:** scaled tests unless the engine, replication or
+  protocol changes; code checks on documents alone; the audit unless
+  dependencies change. All of them run weekly.
+
+## E-0287 · 2026-12-24 · Discovery · What the check across ranges found
+
+Affects: R-CONS-1, R-CONS-7, R-TXN-7, R-VER-3, R-HA-2b.
+
+The range simulator now checks R-CONS-1 across ranges. Records carry
+versions, and every value names the transaction that wrote it, so what clients saw gives
+the order directly, as in Elle, and no search is needed. Real time counts
+between accesses that share a range, which permits exactly the anomaly of
+R-CONS-7. With clocks up to 250 ms apart, 60 of 512 runs had that anomaly
+and none had a violation.
+
+**Clocks must travel with messages.** The simulator's messages carried no
+clock, though the server's do (R-TXN-7). Without it the new check failed on
+seeds 7 and 9: a write after an acknowledged cross-range transaction, to
+another record of one of its ranges, committed below it, and a snapshot had
+the write without the transaction. The load on cells now stamps messages.
+The other tests do not, so that their seeds replay unchanged.
+
+**The code still allows that order (#117).** A participant learns the
+commit timestamp when it resolves its part, after the acknowledgement. What
+hides it is that nodes pull each other's clocks forward all the time. A lost
+or late message leaves a gap. Strong reads cannot see it, as they meet the
+locks, and a condition on a record of the first transaction orders the two.
+Ways out: widen R-CONS-7, or have the coordinator tell the ranges whose
+clocks are behind the commit timestamp before it acknowledges.
+
+**A strong `get_many` over several requests can be stale (#116).** Found by
+reading the code, and reproduced on one `Db`: transaction T prepared x at
+105, and commits at 200 in another range. A first request that does not ask
+for x reads at 110. The second waits for T's lock, then reads x as of 110:
+the value before T, though T was acknowledged before the read began. Neither
+simulator runs such reads.
+
+**Planted bugs.** Snapshots at a different timestamp in each range, and
+strong reads served by any replica, both fail within two seeds. Strong reads by
+whoever thinks it leads, without a lease, passed 16 seeds: an old leader is
+too rare here, and `sim.rs` tests that case.
+
+**The drift bound.** SPEC now states the 1% that E-0156 suggested and the
+simulator tests. Nothing detects a clock beyond it, so the fallback that
+R-HA-2 asks for then does not exist (#118).
+
+## E-0288 · 2026-12-25 · Experiment · A Raft of our own would not make Zeta faster
+
+Affects: R-IMPL-5, which stands. Details: `research/building-our-own-consensus.md` §9.
+
+The owner asked how much performance a custom Raft could bring, as raft-rs is
+hardly maintained. R-IMPL-5 allows one if a profile shows the library causing
+real problems. None had been made of the library itself.
+
+**Measured** on a RAM disk, where syncs cost almost nothing and the library's
+share is the highest it can be. In three nodes under W2 and W3, raft-rs and the
+protobuf encoding of its messages take 0.5-7% of the replica threads' work, and
+under 5% where such a thread is near its limit. That is the most a core that costs
+nothing could give back. Applying takes 52-85%. A commit costs the library 2-4 us
+over all three replicas, shared by all the writes in its entry, against
+0.75-2.7 ms for a log sync.
+
+**Dead ends.**
+- raft-rs's master branch costs the same as 0.7.0.
+- Halving the messages per commit (`skip_bcast_commit`) gained nothing at 64
+  requests in flight and lost 7-14% at 512.
+
+**What stays true** is that raft-rs is a risk to correctness: fixes do not land,
+and one of its open bugs reaches Zeta. A range's only voter sends entries in a term
+that it could forget in a crash, so a learner beside it can come to hold different
+data (#132). That argues for a vendored copy with fixes (#61), not for a new
+implementation.
+
+## E-0289 · 2026-12-25 · Decision · Zeta builds raft-rs from its own copy
+
+Affects: R-IMPL-5 (the choice of library stands), `third_party/raft-rs`.
+
+The owner chose this after E-0288. A fix that raft-rs does not merge, or merges
+and does not release, can now reach Zeta. The last release, 0.7.0, is of 2023.
+
+**The base is master** at `b7a2521`, not 0.7.0: it holds three years of fixes,
+costs the same (E-0288), and new fixes are written against it. Zeta needed no
+change to build on it. The first commit holds the files as they were upstream, so
+the history of the directory is the list of our changes.
+
+**Its tests came along** and are part of the workspace, so the quick tier runs
+them, a few seconds in all. Benchmarks and examples did not.
+
+**Kept: the rust-protobuf codec, and `protobuf-build` 0.14** where master asks for
+0.16. From 0.15 on, that crate compiles protoc from C++ source
+(`protobuf-src`), used or not, which adds minutes to a clean build. We have a
+protoc already (E-0035). The `prost-codec` feature does not build this way, and
+nothing uses it. Moving to it would drop rust-protobuf 2 and its advisory (E-0041).
+
+**Only what Zeta can reach is fixed.** Of the bugs known to be open upstream:
+
+| raft-rs issue | In Zeta |
+|---|---|
+| 613: a lone voter sends entries of a term it could forget | reachable |
+| 611: a leader applies its own removal | handled in `Replica` (E-0186) |
+| 615: a late snapshot removes acknowledged entries | `Replica` drops such snapshots; no test yet |
+| 616: a snapshot asked for at an uncommitted index | asks only from an index it applied |
+| 610: an election between persisting and applying a snapshot | both happen in one step |
+| 609: a removed node is told to campaign | only a server started alone does so |
+| 595: a ReadIndex message without entries | no node sends one |
+
+**The cost:** advisories name crates by where they come from, so `cargo deny` may
+no longer report one against `raft` itself. Watch upstream's issues instead (#61).
+
+**`fxhash` became `rustc-hash`:** the audit reports unmaintained crates only where
+our workspace depends on them directly, which it does now (RUSTSEC-2025-0057). It is
+version 1, which has the same hash function. raft-rs lists members in the order of its
+hash maps, and with version 2 its own tests fail on another order. Zeta does not
+depend on it.
+
+## E-0290 · 2026-12-25 · Fix · A range's only voter sends nothing of a term it could forget
+
+Affects: R-REPL-5 (new), `third_party/raft-rs/src/raw_node.rs`. raft-rs issue 613, #132.
+
+A leader's messages leave before its own log write, which is safe because its
+term and vote are durable: it wrote them before it asked for votes. A range's
+only voter asks nobody. It wins in the step that starts the election, so its
+entries could reach a learner first. After a crash it led the same term again and
+put other entries at the same indexes. The learner kept the old ones, and
+Raft compares only index and term, so nothing noticed. It takes a replication
+factor of 1, and a replica being added or moved.
+
+**The fix is in our copy of raft-rs**, not in `Replica`: only the library knows
+which ready first carries a new term or vote. Until that one is
+persisted, a leader's messages wait for the log like a follower's. Leaders that
+others elected never wait, so ranges of two voters or more send as before.
+
+**The simulator could not see it:** every simulated range had three voters or
+more. A simulation of one voter and a learner does now. It found nothing until
+only the voter's disk was slow: with both slow, the learner's answers came too late
+for the voter to have anything to send in time. Without the fix, 6 of 40 seeds fail.
+
+## E-0291 · 2026-12-25 · Decision · raft-rs's messages are encoded with prost
+
+Affects: `third_party/raft-rs`, the Raft log's records, R-IMPL-4. Ends E-0035 and
+the first advisory of E-0041.
+
+The owner chose this. raft-rs used rust-protobuf 2, which is no longer maintained
+and can recurse without bound on a crafted message, on the path that parses what
+peers send. `prost` stops at 100 levels, and Zeta's own protocol uses it already.
+rust-protobuf, `protobuf-build` and `scripts/protoc-compat` are gone, and so is
+the other codec: one is enough for a copy that only Zeta uses.
+
+**Not raft-rs's own prost feature as it is:**
+- It makes `bytes` fields `Vec<u8>`, so each clone of an entry, into the log,
+  a message and the apply, would copy its data. They stay `Bytes`.
+- Its accessors panic on an enum value they do not know, so one bad frame from a
+  peer would stop the node. They read the default, as rust-protobuf's did: for a
+  message's type, one that Raft refuses.
+- Its build compiles protoc from C++ source (E-0289). Ours calls `prost-build`.
+
+**The log's records are the same byte for byte.** That took `packed = false` on the
+lists of a configuration's members, which prost would pack. Messages between nodes hold
+the same bytes in another order, which either side reads. A test compares both with
+what rust-protobuf wrote.
+
+**Speed**, in memory, one append: encoding takes 107 -> 82 ns and decoding
+140 -> 101 ns with an entry of 128 bytes, 798 -> 711 and 1572 -> 1280 ns with 16
+of 1 KiB, and the same as before with 256 KiB. Too little to see in a benchmark of Zeta
+(E-0288).
