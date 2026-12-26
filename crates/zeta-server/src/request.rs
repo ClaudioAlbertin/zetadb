@@ -512,7 +512,7 @@ impl Call<'_> {
                     .items
                     .into_iter()
                     .map(|i| pb::ScanItem {
-                        key: Some(wire::tuple_to_pb(&i.key)),
+                        key: Some(wire::tuple_into_pb(i.key)),
                         record: Some(wire::record_to_pb(i.record)),
                     })
                     .collect();

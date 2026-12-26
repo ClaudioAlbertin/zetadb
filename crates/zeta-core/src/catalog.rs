@@ -196,8 +196,8 @@ pub(crate) struct Reader<'a> {
     pub pos: usize,
 }
 
-impl Reader<'_> {
-    pub fn take(&mut self, n: usize) -> Result<&[u8]> {
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let s = self
             .b
             .get(self.pos..self.pos + n)
@@ -228,7 +228,7 @@ impl Reader<'_> {
         String::from_utf8(self.take(n)?.to_vec())
             .map_err(|_| Error::Corruption("invalid utf-8".into()))
     }
-    pub fn rest(&mut self) -> &[u8] {
+    pub fn rest(&mut self) -> &'a [u8] {
         let s = &self.b[self.pos..];
         self.pos = self.b.len();
         s

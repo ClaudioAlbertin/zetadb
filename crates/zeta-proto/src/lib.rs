@@ -144,22 +144,27 @@ fn bad(msg: &str) -> Error {
 }
 
 pub fn tuple_to_pb(t: &Tuple) -> pb::Tuple {
+    tuple_into_pb(t.clone())
+}
+
+/// As [`tuple_to_pb`], without copying what the tuple holds.
+pub fn tuple_into_pb(t: Tuple) -> pb::Tuple {
     use pb::component::Kind;
     pb::Tuple {
         components: t
             .0
-            .iter()
+            .into_iter()
             .map(|c| pb::Component {
                 kind: Some(match c {
                     Component::Null => Kind::Null(pb::Empty {}),
-                    Component::Bytes(b) => Kind::Bytes(Bytes::copy_from_slice(b)),
-                    Component::String(s) => Kind::String(s.clone()),
-                    Component::I64(v) => Kind::I64(*v),
-                    Component::U64(v) => Kind::U64(*v),
-                    Component::F64(v) => Kind::F64(*v),
-                    Component::Bool(v) => Kind::Bool(*v),
-                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(u)),
-                    Component::Timestamp(v) => Kind::Timestamp(*v),
+                    Component::Bytes(b) => Kind::Bytes(Bytes::from(b)),
+                    Component::String(s) => Kind::String(s),
+                    Component::I64(v) => Kind::I64(v),
+                    Component::U64(v) => Kind::U64(v),
+                    Component::F64(v) => Kind::F64(v),
+                    Component::Bool(v) => Kind::Bool(v),
+                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(&u)),
+                    Component::Timestamp(v) => Kind::Timestamp(v),
                 }),
             })
             .collect(),
@@ -358,10 +363,17 @@ pub fn changes_page_from_pb(p: pb::ChangesResponse) -> Result<zeta_core::Changes
 
 pub fn record_to_pb(r: Record) -> pb::Record {
     pb::Record {
-        pk: Some(tuple_to_pb(&r.pk)),
+        pk: Some(tuple_into_pb(r.pk)),
         value: Bytes::from(r.value),
         version: r.version,
-        keys: keys_to_pb(&r.keys),
+        keys: r
+            .keys
+            .into_iter()
+            .map(|k| pb::IndexKey {
+                index: k.index,
+                key: Some(tuple_into_pb(k.key)),
+            })
+            .collect(),
         expires_at_ms: r.expires_at_ms,
     }
 }

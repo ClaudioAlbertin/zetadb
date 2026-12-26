@@ -1,6 +1,8 @@
 //! What one operation does to records, their versions and their index
 //! entries.
 
+use std::borrow::Cow;
+
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
@@ -241,7 +243,7 @@ pub(super) fn apply(
     let (new_keys, value, new_expiry) = match op {
         WriteOp::Put { value, ttl_ms, .. } => (
             request_keys.unwrap_or_else(|| old_keys.clone()),
-            value.clone(),
+            Cow::Borrowed(&value[..]),
             expiry(ttl_ms),
         ),
         WriteOp::Add {
@@ -308,7 +310,7 @@ pub(super) fn apply(
             merged.sort();
             merged.dedup();
             check_keys_fit(ks, &pk_enc, &merged)?;
-            (merged, cur.value, old_expiry)
+            (merged, Cow::Owned(cur.value), old_expiry)
         }
         WriteOp::Delete { .. } => {
             let (Some(current), Some(current_ts)) = (current, current_ts) else {
@@ -332,8 +334,8 @@ pub(super) fn apply(
         &rkey,
         &StoredRecord {
             version: n.version,
-            keys: new_keys,
-            value,
+            keys: new_keys.iter().map(|(id, k)| (*id, &k[..])).collect(),
+            value: &value[..],
             expires_at_ms: new_expiry,
         }
         .encode(),

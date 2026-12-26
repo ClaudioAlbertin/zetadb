@@ -438,7 +438,7 @@ impl Db {
         let mut bytes = 0usize;
         // Expired records passed over, not yet deleted (R-API-9).
         let mut passed = 0u32;
-        let mut full = false;
+        // Where the scan stopped, if it did before its end.
         let mut last_key: Option<Vec<u8>> = None;
         let limit = req.limit as usize;
         view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
@@ -449,7 +449,7 @@ impl Db {
                     let pk = Tuple::decode(pk_enc)?;
                     ScanItem {
                         key: pk.clone(),
-                        record: to_record(ks, pk, StoredRecord::decode(v)?)?,
+                        record: to_record(ks, pk, v)?,
                     }
                 }
                 Some(i) => {
@@ -470,18 +470,16 @@ impl Db {
             } else {
                 items.push(item);
             }
-            full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
-            last_key = Some(k.to_vec());
+            let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
+            if full {
+                last_key = Some(k.to_vec());
+            }
             Ok(!full)
         })?;
         Ok(ScanPage {
             items,
             ts,
-            cursor: if full {
-                last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
-            } else {
-                None
-            },
+            cursor: last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat()),
         })
     }
 }
@@ -563,34 +561,32 @@ pub(crate) fn read_record(
     ks: &KeyspaceDef,
     pk_enc: &[u8],
 ) -> Result<Option<Record>> {
-    // Decoded in place, so the stored bytes are copied once, not twice.
-    let stored = view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
-        b.map(StoredRecord::decode).transpose()
-    })??;
-    match stored {
-        None => Ok(None),
-        Some(s) => Ok(Some(to_record(ks, Tuple::decode(pk_enc)?, s)?)),
-    }
+    view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
+        b.map(|b| to_record(ks, Tuple::decode(pk_enc)?, b))
+            .transpose()
+    })?
 }
 
-fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
+/// The record whose stored form is `b`, which is copied only into it.
+fn to_record(ks: &KeyspaceDef, pk: Tuple, b: &[u8]) -> Result<Record> {
+    let s = StoredRecord::decode_in_place(b)?;
     let mut keys = Vec::with_capacity(s.keys.len());
-    for (id, k) in &s.keys {
-        keys.push((ks.index_by_id(*id)?.name.clone(), k));
+    for (id, k) in s.keys {
+        keys.push((&ks.index_by_id(id)?.name, k));
     }
     keys.sort();
     let keys = keys
         .into_iter()
         .map(|(index, k)| {
             Ok(IndexKey {
-                index,
+                index: index.clone(),
                 key: Tuple::decode(k)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Record {
         pk,
-        value: s.value,
+        value: s.value.to_vec(),
         version: s.version,
         keys,
         expires_at_ms: s.expires_at_ms,
