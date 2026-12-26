@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::types::{HeldLock, Holder};
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Every error the API can return. Expected failures are values, never panics
@@ -55,14 +57,9 @@ pub enum Error {
     OutOfRange {
         value: i64,
     },
-    /// A key is locked by cross-range transaction `id`, whose record is at
-    /// range `anchor` and which began at `age` (R-TXN-6). Never reaches a
+    /// A key is locked by a cross-range transaction (R-TXN-6). Never reaches a
     /// client: the node waits for the lock, or recovers the transaction.
-    Locked {
-        anchor: u32,
-        id: u128,
-        age: u64,
-    },
+    Locked(HeldLock),
     /// A cross-range transaction met another one and gave way to it, so it
     /// did nothing; retrying is safe (R-TXN-6).
     Conflict,
@@ -112,7 +109,8 @@ impl fmt::Display for Error {
             Error::OutOfRange { value } => {
                 write!(f, "add out of range: the value is {value}")
             }
-            Error::Locked { anchor, id, age } => {
+            Error::Locked(l) => {
+                let Holder { age, id, anchor } = l.holder;
                 write!(
                     f,
                     "locked by transaction {id:032x} (anchor {anchor}, age {age})"

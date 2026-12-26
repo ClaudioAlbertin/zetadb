@@ -82,7 +82,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -159,15 +159,16 @@ pub struct LogJob {
     pub file: VfsFile,
     pub offset: u64,
     pub data: Vec<u8>,
-    /// Zero bytes to write after `data`: the segment's runway (E-0116).
-    pub zeros: u64,
+    /// Where to write zeros, somewhere after `data`: more of the segment's
+    /// runway (E-0116).
+    pub zeros: Range<u64>,
 }
 
 /// How far ahead of the records a segment is zero-filled (E-0116). An
 /// fdatasync that must also record a larger file, or newly allocated
 /// blocks, costs two to three times one into space already written:
 /// 1.7 ms against 0.7 ms for 16 KiB on ext4 and btrfs alike. The runway
-/// is extended by this much once less than half of it is left, so one
+/// is extended to this length once less than half of it is left, so one
 /// sync in about every half MiB of records pays for the metadata.
 pub const RUNWAY: u64 = 1 << 20;
 
@@ -178,10 +179,14 @@ impl LogJob {
     /// durable.
     pub fn write(&self) -> io::Result<()> {
         self.file.write(self.offset, &self.data)?;
-        let mut at = self.offset + self.data.len() as u64;
-        let end = at + self.zeros;
-        while at < end {
-            let n = (end - at).min(ZEROS.len() as u64);
+        self.write_zeros()
+    }
+
+    /// Write only the zeros.
+    pub fn write_zeros(&self) -> io::Result<()> {
+        let mut at = self.zeros.start;
+        while at < self.zeros.end {
+            let n = (self.zeros.end - at).min(ZEROS.len() as u64);
             self.file.write(at, &ZEROS[..n as usize])?;
             at += n;
         }
@@ -576,10 +581,12 @@ impl LogStore {
         // Small segments (the simulator's) get a runway to scale.
         let runway = RUNWAY.min(self.segment_bytes / 4).max(1);
         let zeros = if end + runway / 2 > self.zeroed_to {
+            // Only what is not zero yet.
+            let from = end.max(self.zeroed_to);
             self.zeroed_to = end + runway;
-            runway
+            from..self.zeroed_to
         } else {
-            0
+            end..end
         };
         self.writer.submit(LogJob {
             number: self.submitted,
@@ -2029,6 +2036,40 @@ mod tests {
         fn completed(&self) -> io::Result<u64> {
             Ok(self.done.load(Ordering::Acquire))
         }
+    }
+
+    /// The runway is zeroed ahead of the records, each byte once: also after a
+    /// record longer than what was left of it.
+    // spec: R-STOR-3 (E-0116)
+    #[test]
+    fn the_runway_is_zeroed_once() {
+        let vfs = SimVfs::new();
+        let writer = Arc::new(LateWriter::default());
+        let segment = 1 << 20;
+        let mut log =
+            RaftLog::open_with(Arc::new(vfs.clone()), conf(), segment, writer.clone()).unwrap();
+        // What opening it zeroed.
+        let mut zeroed = vfs.open(&segment_name(1)).unwrap().len().unwrap();
+        for i in 1..400 {
+            let len = if i == 200 { 200 << 10 } else { 1000 };
+            log.append(&[ent(1, i, &vec![b'a'; len])]).unwrap();
+            log.flush().unwrap();
+        }
+        let mut jumps = 0;
+        for job in writer.jobs.lock().unwrap().iter() {
+            let end = job.offset + job.data.len() as u64;
+            if !job.zeros.is_empty() {
+                assert_eq!(job.zeros.start, end.max(zeroed));
+                jumps += u64::from(end > zeroed);
+                zeroed = job.zeros.end;
+            }
+            assert!(
+                zeroed >= end + segment / 8,
+                "records at the end of the runway"
+            );
+        }
+        assert_eq!(jumps, 1, "the long record");
+        assert!(zeroed < segment, "all in one segment");
     }
 
     /// Flushes with nothing to write still delete what a compaction freed, once

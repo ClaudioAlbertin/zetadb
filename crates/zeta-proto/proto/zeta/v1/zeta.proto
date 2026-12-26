@@ -328,6 +328,9 @@ message CrossRequest {
     CrossRecover recover = 5;
     CrossForget forget = 6;
   }
+  // Only wait, for a while, until the prepare would meet no lock, and do not
+  // run it. The transaction holds nothing yet, so it may wait for any other.
+  bool only_wait = 7;
 }
 
 // Check the range's part and lock every key it reads or writes. The anchor

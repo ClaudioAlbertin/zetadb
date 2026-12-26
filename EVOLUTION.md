@@ -8902,3 +8902,222 @@ crash test now queues them.
 
 **Not done:** a busy range still drops all it has checkpointed once the node is
 past the limit, not only what the oldest segment holds (#160).
+
+## E-0297 · 2026-12-26 · Decision · Large values may fill the cache's free room
+
+Affects: R-LAT-1. Changes the limit on cached values of E-0172 and E-0175.
+
+Values could take at most an eighth of the block cache, and only from their
+second miss on, also while the rest of the cache was empty. A node whose data
+fitted in its cache therefore read most values from their files, forever.
+
+Now a value is cached at once while its shard has room. When the shard is full,
+values beyond their eighth go first, before any run block, so with data far
+beyond the cache nothing changes. A single value larger than that eighth
+(512 KiB with the default cache) is still never cached.
+
+Measured on a Mac with a RAM disk, one node, records of 1 KiB, the builds in turn:
+
+| Load | Before | After |
+|---|---|---|
+| W4 (100 records through an index), 100 k records, 256 MiB cache | 18.3-19.2 k/s, 366-380 µs of CPU | 27.3-27.7 k/s, 201-207 µs |
+| W4, 200 k records, 32 MiB cache | 12.0-12.6 k/s | the same |
+| W1 (point reads), 100 k records, 256 MiB cache | | 5-10% less CPU |
+
+E-0175 found no difference between ways to read large values because its data was
+beyond the caches. A cache has to be measured with data that fits it, too.
+
+**Tried in the same session and dropped,** as each gained about 2%:
+
+- **Gathering the log records of several ranges into one write.** With 12 ranges it
+  made a sixth of the log's writes (134 k to 21 k), for 2% more overwrites per
+  second on three nodes, and p99.9 was no better.
+- **Letting messages to another node wait one turn of the scheduler,** so that they
+  share a write to the socket, as answers to clients now do. It gave 2% under a
+  heavy load and cost 2% of the median under a light one: the replica
+  threads, which send them, do not run on that scheduler.
+- **Letting large answers wait for others too.** Index scans, whose answers have
+  110 KB, lost 17% of their throughput. So only a connection with less than
+  16 KiB to send waits. The first measurements missed this, as they looked at
+  small answers only.
+- **The same for requests in the Rust client.** Point reads fell from 280-299 k/s to
+  251 k/s, though their p99 fell from 1.3 to 0.9 ms.
+
+## E-0298 · 2026-12-26 · Decision · A node coordinates 512 transactions across ranges at once
+
+Affects: R-TXN-6, R-LAT-2 (#162).
+
+With thousands of transactions across ranges in flight, throughput collapsed and
+requests failed. The counters showed why: about 50,000 transfers had taken
+700,000 attempts and 1.4 million recoveries. The more transactions hold locks at
+once, the more meet an older one, give way and start again, each time with new
+log entries in every range. That makes all of them slower, so locks are held longer.
+
+Now a transaction waits for one of 512 turns before it locks anything, for at most
+half of the time it has left. On a Mac
+with a RAM disk, 100 k records, closed loop:
+
+| Load | No limit | 256 | 512 | 1024 |
+|---|---|---|---|---|
+| W7, one node, 6 ranges, 8192 in flight | 5.6-6.8 k/s, 6-7 k errors | 33.5 k/s | 35.6 k/s | 35.0 k/s |
+| W8, the same | 0.3 k/s, 8 k errors | 6.5 k/s | 6.0 k/s | 5.0 k/s |
+| W7, three nodes, 12 ranges, 3072 in flight | 25.4 k/s, p99 402 ms | 21.2 k/s, 222 ms | 24.5 k/s, 198 ms |  |
+| W8, the same | 0.9 k/s, 2 k errors | 2.5 k/s | 2.3 k/s |  |
+
+No run with one of these limits had an error; with 2048, W8 failed
+again. W7 with 64 in flight is as fast as before.
+
+- **512, not 256.** W8, where orders compete for a few items, prefers fewer. But a
+  limit must not hold back transactions that do not compete: with 512 a node can
+  still finish 50 k/s if each takes 10 ms, more than it has the CPU for.
+- **Dead end: waiting longer before recovering a transaction.** A request
+  recovers, and so may abort, a transaction whose lock it met for 200 ms, which under
+  this load may well be alive. With 2 s it got worse (2.3-2.6 k/s): these recoveries
+  are few. Nearly all come from attempts that give way.
+- **Found by the review.** Transactions that waited for a range without a leader
+  kept all turns, and stopped those between healthy ranges for as long. So one
+  whose step gets no proper answer now gives its turn back. One sent to a
+  node that falls silent without closing the connection still keeps it until
+  its deadline (#189). And with the whole deadline to wait, those that got a turn in a long
+  overload would have had no time left to use it.
+- **Not measured:** an open load above capacity (#189). All runs were closed loops.
+
+## E-0299 · 2026-12-26 · Decision · A transaction that gave way waits in line for the lock
+
+Affects: R-TXN-6.
+
+A transaction across ranges that met an older one's lock undid its attempt,
+paused for 1 to 50 ms and tried everything again, whether or not the lock was
+gone. Under load, an order took about five tries. Now it waits at the leader of
+the range where it gave way, holding nothing. First in line are those that may
+hold locks elsewhere, then the oldest. On a Mac with a RAM disk, medians of 2 or 3 runs:
+
+| Load | Pauses | In line |
+|---|---|---|
+| One node, 6 ranges: W7z (hot accounts), 128 in flight | 8.1 k/s, p99 432 ms | 11.6 k/s, 73 ms |
+| W8, 64 in flight | 4.2 k/s, p99 313 ms | 5.3 k/s, 51 ms |
+| W8, 8192 in flight | 7.2 k/s, 2.4 ms of CPU each | 9.1 k/s, 1.0 ms |
+| W7, 128 in flight | 32.7 k/s, p99 8.8 ms | 31.7 k/s, 8.4 ms |
+| Three nodes, 12 ranges: W7z, 128 in flight | 3.6 k/s, p99 760 ms | 4.4 k/s, 190 ms |
+| W8, 64 in flight | 2.0 k/s, p99 506 ms | 2.2 k/s, 130 ms |
+| W7, 128 in flight | 21.6 k/s, p99 17 ms | 20.8 k/s, 20 ms |
+
+- **Transactions that rarely meet pay 3 to 4%** (W7), about 3% of it CPU. Looking for
+  locks only while somebody waits did not win that back, and cost W7z 12%.
+- **Passing the lock on early is what makes it faster.** With the line alone, p99
+  fell as much, but throughput fell too, by about 10% with hot keys: a lock
+  changed hands only once its release was applied. Now who is next goes on when the release is
+  queued for the log, and its prepare lands right behind it.
+- **Newcomers must join the line** during that handover, if anyone waits. Without this,
+  they found the key free and met the lock in the log, for nearly twice the CPU under
+  overload. Once the release is applied, one can still slip in. It costs a try.
+- **Whoever may hold locks elsewhere goes first, the youngest before older ones.** With
+  the oldest first, younger ones that hold locks waited for older ones, which wait-die
+  forbids, and circles lasted until the 100 ms in line were over.
+- **The next attempt waits until the last one's locks are gone.** Else it met
+  those, gave way to itself, and went on like that.
+- **Dead end: pausing after the wait in line rather than before.** It needs no
+  pause if the line made it wait, but whoever is next then sleeps while the others wait:
+  W7z fell from 11.6 k/s to 7.2 k/s.
+- **Dead end: asking the range where it gave way first, alone, and the others once
+  that has prepared.** It needs no line, as an attempt that holds nothing elsewhere may
+  wait for anyone. But it holds the contended lock for two log writes rather than
+  one: W7z fell to 4.5-5.7 k/s and W8 to 2.2-3.0 k/s. Locking the ranges in a fixed
+  order, which would do away with giving way, has the same cost.
+- **The line decides nothing.** Each prepare still checks the locks as it is applied,
+  so a line that is wrong costs a try, never correctness.
+- **The limit of 512 (E-0298) stays.** Without it, W8 still fails.
+
+## E-0300 · 2026-12-26 · Decision · Reads and single-range writes wait in the same line
+
+Affects: R-TXN-6.
+
+After E-0299, single-range writes and reads that met a lock still looked again after
+1 to 8 ms. On a key that transactions across ranges always want, the lock changes
+hands within one write to the log, so they had to be lucky to find a gap. Now
+everything waits in one line. A record that some clients transfer from, with
+readers and writers that pause for 5 ms between requests, on one node on a Mac with a RAM
+disk, p99 of runs of 3 s:
+
+| | Pauses for all | Line for transactions only | One line |
+|---|---|---|---|
+| 8 transfers, 4 readers, 4 writers: read | 694 ms | 303 ms | 6 ms |
+| the same: write | 163 ms | 87 ms | 8 ms |
+| 64 transfers, 4 readers, 4 writers: read | 363 ms | 270 ms | 28 ms |
+| the same: write | 218 ms | 98 ms | 30 ms |
+| 1 transfer, 1 reader: read | not measured | 188 to 256 ms | 0.8 ms |
+
+- **A read holds up the line until the release is applied,** as it does not go through
+  the log. In these runs, up to 16% fewer transfers got through, but 2 to 13 times
+  as many reads. Loads without such reads (W7, W7z, W8, on one and three nodes) stayed level.
+- **A lone read keeps its turn.** At first, a line ended when nobody else waited. The next
+  transaction of a busy client then went ahead of the read again and again (p99 5 ms).
+- **A node that no longer leads does not hear of releases.** Its waiting requests look
+  every 100 ms whether it still does, and else go to who leads.
+- **Not solved: a scan waits for every lock in its keyspace** (as before), one line
+  after the other, so on a busy keyspace it may still wait for long.
+
+## E-0301 · 2026-12-26 · Decision · A read waits only for the locks from before it
+
+Affects: R-TXN-6, R-TXN-7. Replaces what E-0300 says about reads.
+
+A read has to wait for a lock because its transaction may already be acknowledged,
+with its release still on the way. That goes only for transactions that had prepared when
+the read began. Any later one overlaps with the read, which may be ordered before
+it, as R-TXN-7 always had it. So a read that meets a lock now goes on as of that moment,
+waits only for the locks from before it, and leaves the line. Same loads
+as in E-0300, p99:
+
+| | Reads in the line | Reads as of a moment |
+|---|---|---|
+| 8 transfers, 4 readers, 4 writers: read | 4 to 5 ms | 1 ms |
+| the same on three nodes: read | 15 ms | 1.2 ms |
+| 64 transfers, 4 readers, 4 writers: read | 28 ms | 0.9 ms |
+| 8 transfers from any of 1000 records, 4 clients that scan: scan | 99 to 111 ms | 11 to 12 ms |
+| 64 transfers, the same: scan | 0.8 to 1.3 s | 43 to 44 ms |
+
+- **What held locks at the moment matters as a whole, not only the lock that was met.** While a
+  read of several keys waits for one transaction, another of those from before may
+  commit and let go, at a timestamp above the moment. It may have been acknowledged before the
+  read began, so the read must have it. This is why the moment names them
+  all. Without that, the simulation finds a contradiction in its first seed; and in its
+  second or third, if the read passes over newer locks but reads the latest state.
+- **The timestamp must be that of the state read.** With the range's latest one, a session
+  or the next page of a scan could skip the transaction that was passed over.
+- **A read moves its moment at most once,** when a record expired while it waited
+  (R-API-9). Else records that keep expiring would keep it waiting. So a read that began
+  before an expiry may return the record after another found it gone.
+- **Transfers got back what the reads in line took:** with 8 of them, 11 to 18% more on one node
+  and 27% on three. Where clients scan all the time, they get fewer
+  (37 to 32 k/s with 64), as over 14 times as many scans compete for the CPU. Loads
+  without locked reads (W1, W5, W7, W7z, W8) stayed level.
+
+## E-0302 · 2026-12-26 · Decision · A node coordinates 1024 transactions across ranges at once
+
+Affects: R-TXN-6, R-LAT-2. Replaces the number in E-0298.
+
+The limit of 512 (E-0298) dates from when a transaction that gave way tried again and
+again. Since they wait in line (E-0299), more of them at once do less harm. On a Mac,
+closed loop with 8192 in flight, one or two runs of 2 s each, three for W7 on the SSD
+(the slowest with 1024 ran partly beside another benchmark):
+
+| Load | 256 | 512 | 1024 | 2048 | No limit |
+|---|---|---|---|---|---|
+| W7, SSD, one node | 21.4 k/s | 24.2-25.2 k/s | 25.9-29.4 k/s | 26.8-31.1 k/s |  |
+| W7z, SSD, one node |  | 3.4 k/s | 4.4 k/s | 6.0 k/s |  |
+| W8, SSD, one node | 1.6 k/s | 2.1-2.2 k/s | 2.7-2.8 k/s | 3.7 k/s |  |
+| W7, RAM disk, one node | 36.0 k/s | 29.0-34.5 k/s | 32.8-34.5 k/s | 32.0-34.9 k/s | 28.2 k/s |
+| W8, RAM disk, one node | 9.4 k/s, p99 1.7 s | 8.7-9.3 k/s, 1.9-2.1 s | 8.3-8.8 k/s, 2.4-2.6 s | 8.2-8.7 k/s, 3.4-3.5 s | 6.6 k/s, 6.2 s |
+| W7, RAM disk, three nodes | 25.4 k/s | 24.1-25.7 k/s | 24.7-25.1 k/s | 22.7 k/s | 15.2 k/s |
+| W8, RAM disk, three nodes | 6.1 k/s, p99 4.3 s | 6.1 k/s, 4.7-4.8 s | 6.3-6.4 k/s, 5.4-5.5 s | 6.2 k/s, 6.8 s | 4.0 k/s, 2.2 k errors |
+
+- **A limit is still needed,** but it matters less where it is. Without one, W8 on one node
+  no longer fails, but on three nodes it does, and the slowest requests take many times as long.
+- **How slow a commit is decides which is best.** Where it is fast, even 64 is enough for one node.
+  On the SSD each turn lasts longer, and 64 allow only 11.2 k/s of W7. A real cluster is more like the
+  SSD, as a commit also crosses the network.
+- **1024, not 2048.** On the SSD, loads that compete gain from still more, but with a fast
+  commit the slowest requests take longer, for more CPU and no more throughput.
+- **On the SSD, W7z and W8 refuse a part of the requests with any of these limits,** as this load is several
+  times what they can do. With 1024 there are fewer than with 512.
+- **Not measured:** real networks, and nodes with more cores (#25).

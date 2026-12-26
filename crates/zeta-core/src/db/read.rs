@@ -4,6 +4,8 @@
 use std::ops::Bound;
 
 use crate::catalog::{IndexMeta, KeyspaceDef};
+use crate::coord::op_record;
+use crate::cross::Fate;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
@@ -11,53 +13,90 @@ use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES
 use crate::lsm::ReadView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
-use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
+use crate::types::{CrossOp, HeldLock, IndexKey, Record, ScanItem, ScanPage, ScanRequest, Target};
 
 use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
 use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
 
 impl Db {
-    /// `Locked` if a cross-range transaction holds the lock on storage key
-    /// `key` (R-TXN-6), read in `view`.
-    fn check_lock(&self, view: &ReadView, key: &[u8]) -> Result<()> {
-        match view.get(&layout::lock_key(self.sys, key))? {
-            None => Ok(()),
-            Some(l) => {
-                let (anchor, id, age) = crate::cross::decode_lock(&l)?;
-                Err(Error::Locked { anchor, id, age })
-            }
+    /// The lock on storage key `key` in `view`, if a cross-range transaction
+    /// holds it (R-TXN-6).
+    fn lock_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<HeldLock>> {
+        let lock = view.get(&layout::lock_key(self.sys, key))?;
+        let holder = lock.map(|l| crate::cross::decode_lock(&l)).transpose()?;
+        Ok(holder.map(|holder| HeldLock {
+            key: key.to_vec(),
+            holder,
+        }))
+    }
+
+    /// Whether a read at `ts` has to wait for `lock`, held in `view`: its
+    /// transaction may commit at or below `ts`. One that prepared above it
+    /// commits above it.
+    fn in_the_way(&self, view: &ReadView, lock: &HeldLock, ts: u64) -> Result<bool> {
+        let intent = layout::xtxn_key(self.sys, layout::INTENT_INDEX, lock.holder.id);
+        let prepared = view.get_with(&intent, |i| i.map(crate::cross::intent_ts))?;
+        let prepared = prepared.transpose()?;
+        // Invariant: an intent and its locks come and go in one commit.
+        Ok(prepared.ok_or_else(|| Error::Corruption("lock without an intent".into()))? <= ts)
+    }
+
+    /// `Locked` if a lock on storage key `key` is in the way of a read at
+    /// `ts` (R-TXN-6).
+    fn check_lock(&self, view: &ReadView, ts: u64, key: &[u8]) -> Result<()> {
+        match self.lock_in(view, key)? {
+            Some(l) if self.in_the_way(view, &l, ts)? => Err(Error::Locked(l)),
+            _ => Ok(()),
         }
     }
 
-    /// The record stored at `pk_enc`, expired or not, or `Locked`
-    /// (R-TXN-6) if `locks`.
+    /// The lock on storage key `key` now, if a transaction across ranges
+    /// holds it (R-TXN-6).
+    pub fn lock_on(&self, key: &[u8]) -> Result<Option<HeldLock>> {
+        let (view, locks) = self.locks.read(&self.store);
+        if !locks {
+            return Ok(None);
+        }
+        self.lock_in(&view, key)
+    }
+
+    /// The record stored at `pk_enc` in `view`, the state at `ts`, expired
+    /// or not; `Locked` if a lock in `locks` is in the way (R-TXN-6).
     fn read_unlocked(
         &self,
         view: &ReadView,
-        locks: bool,
+        locks: Option<&ReadView>,
+        ts: u64,
         ks: &KeyspaceDef,
         pk_enc: &[u8],
     ) -> Result<Option<Record>> {
-        if locks {
-            self.check_lock(view, &layout::record_key(ks.id, pk_enc))?;
+        if let Some(locks) = locks {
+            self.check_lock(locks, ts, &layout::record_key(ks.id, pk_enc))?;
         }
         read_record(view, ks, pk_enc)
     }
 
-    /// `Locked` if a cross-range transaction holds any key of keyspace
-    /// `ks` (R-TXN-6): a scan waits for all of them.
-    fn check_keyspace_locks(&self, view: &ReadView, ks: u32) -> Result<()> {
+    /// `Locked` if a lock on any key of keyspace `ks` is in the way of a
+    /// read at `ts` (R-TXN-6): a scan waits for all of them.
+    fn check_keyspace_locks(&self, view: &ReadView, ts: u64, ks: u32) -> Result<()> {
         let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
         let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
         let mut found = None;
-        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |_, v| {
-            found = Some(crate::cross::decode_lock(v)?);
-            Ok(false)
+        let prefix = layout::lock_key(self.sys, &[]).len();
+        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |k, v| {
+            let lock = HeldLock {
+                key: k[prefix..].to_vec(),
+                holder: crate::cross::decode_lock(v)?,
+            };
+            if self.in_the_way(view, &lock, ts)? {
+                found = Some(lock);
+            }
+            Ok(found.is_none())
         })?;
         match found {
             None => Ok(()),
-            Some((anchor, id, age)) => Err(Error::Locked { anchor, id, age }),
+            Some(l) => Err(Error::Locked(l)),
         }
     }
 
@@ -107,12 +146,53 @@ impl Db {
         Ok(split_cursor(cursor)?.0)
     }
 
+    /// A lock that a prepare would meet, without a log entry to find that
+    /// out (R-TXN-6): on a record that its part names, held by another
+    /// transaction. `None` proves nothing: a lock may be on an index key, or
+    /// on its way through the log. With it comes whom to wait for, which
+    /// `ahead` says: the holder or somebody else. A lock for which that is
+    /// nobody does not count.
+    pub fn blocked<T>(
+        &self,
+        op: &CrossOp,
+        ahead: impl Fn(&HeldLock) -> Option<T>,
+    ) -> Result<Option<(HeldLock, T)>> {
+        let CrossOp::Prepare { id: own, part, .. } = op else {
+            return Ok(None);
+        };
+        let (view, locks) = self.locks.read(&self.store);
+        if !locks {
+            return Ok(None);
+        }
+        let cat = self.catalog();
+        let conditions = part.conditions.iter().filter_map(|c| match &c.target {
+            Target::Pk(pk) => Some((c.keyspace.as_str(), pk)),
+            Target::Unique { .. } => None,
+        });
+        for (keyspace, pk) in conditions.chain(part.ops.iter().map(op_record)) {
+            let Ok(ks) = cat.get(keyspace) else {
+                continue; // The prepare itself says so.
+            };
+            let key = layout::record_key(ks.id, &pk.encode());
+            if let Some(lock) = self.lock_in(&view, &key)?
+                && lock.holder.id != *own
+                && let Some(first) = ahead(&lock)
+            {
+                return Ok(Some((lock, first)));
+            }
+        }
+        Ok(None)
+    }
+
     /// [`Db::get`], with the commit timestamp of the state read
     /// (R-CONS-4).
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let ts = self.latest_ts(&view)?;
-        Ok((self.get_in(&view, locks, ts, keyspace, pk)?, ts))
+        Ok((
+            self.get_in(&view, locks.then_some(&view), ts, keyspace, pk)?,
+            ts,
+        ))
     }
 
     /// Many records of one keyspace, all from one state, with its commit
@@ -127,7 +207,7 @@ impl Db {
     ) -> Result<(Vec<Option<Record>>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let ts = self.latest_ts(&view)?;
-        let r = self.get_many_in(&view, locks, ts, keyspace, pks, max_bytes)?;
+        let r = self.get_many_in(&view, locks.then_some(&view), ts, keyspace, pks, max_bytes)?;
         Ok((r, ts))
     }
 
@@ -141,7 +221,10 @@ impl Db {
     ) -> Result<(Option<Record>, u64)> {
         let (view, locks) = self.locks.read(&self.store);
         let ts = self.latest_ts(&view)?;
-        Ok((self.get_by_in(&view, locks, ts, keyspace, index, key)?, ts))
+        Ok((
+            self.get_by_in(&view, locks.then_some(&view), ts, keyspace, index, key)?,
+            ts,
+        ))
     }
 
     /// A page of a scan. Every page reads the state of the first one
@@ -152,12 +235,12 @@ impl Db {
             None => {
                 let (view, locks) = self.locks.read(&self.store);
                 let ts = self.latest_ts(&view)?;
-                self.scan_in(&view, locks, ts, None, req)
+                self.scan_in(&view, locks.then_some(&view), ts, None, req)
             }
             Some(c) => {
                 let (ts, key) = split_cursor(c)?;
                 let at = self.at(ts)?;
-                self.scan_in(&at.view, false, ts, Some(key), req)
+                self.scan_in(&at.view, None, ts, Some(key), req)
             }
         }
     }
@@ -181,10 +264,9 @@ impl Db {
             // way: wait for its transaction, as for a lock.
             if let Some(intent) = holder
                 && ts <= self.commit_ts_in(&now)?
-                && let Some((anchor, id, age)) =
-                    crate::cross::intent_holder(&now, self.sys, &intent)?
+                && let Some(lock) = crate::cross::intent_lock(&now, self.sys, &intent)?
             {
-                return Err(Error::Locked { anchor, id, age });
+                return Err(Error::Locked(lock));
             }
             return Err(Error::NotResolved { resolved });
         }
@@ -195,6 +277,52 @@ impl Db {
             db: self,
             view: now.at(ts),
             ts,
+            locks: None,
+        })
+    }
+
+    /// Now, for a read that met a lock and begins again as of this moment
+    /// ([`Db::since`]).
+    pub fn moment(&self) -> Result<Moment> {
+        let view = self.store.read();
+        let mut unfinished = Vec::new();
+        let (lo, hi) = layout::prefix_range(&layout::prefix(self.sys, layout::INTENT_INDEX));
+        view.scan(as_ref(&lo), as_ref(&hi), false, |k, _| {
+            unfinished.push(intent_id(k)?);
+            Ok(true)
+        })?;
+        Ok(Moment {
+            ts: self.latest_ts(&view)?,
+            unfinished,
+        })
+    }
+
+    /// The state that a strong read reads which began at `moment` and had to
+    /// wait for a lock (R-TXN-6). It has every write acknowledged by then.
+    /// That of a transaction across ranges may still have been on its way
+    /// here, as one of the unfinished ones: the state is late enough to have
+    /// those that committed since. Those that still hold locks stop its
+    /// reads. Transactions that prepared later do not, nor do they change
+    /// what is read, so no number of them keeps a read waiting.
+    pub fn since(&self, moment: &Moment) -> Result<At<'_>> {
+        let now = self.store.read();
+        let latest = self.latest_ts(&now)?;
+        let mut ts = moment.ts;
+        for id in &moment.unfinished {
+            ts = match crate::cross::outcome(&now, self.sys, *id)? {
+                Fate::Committed(at) => ts.max(at),
+                Fate::Open | Fate::Aborted => ts,
+                Fate::Forgotten => latest,
+            };
+        }
+        if ts < self.floor_in(&now)? {
+            ts = latest;
+        }
+        Ok(At {
+            db: self,
+            view: now.at(ts),
+            ts,
+            locks: Some(now),
         })
     }
 
@@ -228,17 +356,11 @@ impl Db {
                 return Ok(false);
             }
             seen += 1;
-            let id = k
-                .len()
-                .checked_sub(16)
-                .and_then(|at| k[at..].try_into().ok())
-                .map(u128::from_be_bytes)
-                .ok_or_else(|| Error::Corruption("intent key".into()))?;
-            last = Some(id);
-            if let Some((anchor, holder, age)) = crate::cross::intent_holder(&view, self.sys, v)?
-                && age < older_than
+            last = Some(intent_id(k)?);
+            if let Some(HeldLock { holder, .. }) = crate::cross::intent_lock(&view, self.sys, v)?
+                && holder.age < older_than
             {
-                stale.push((anchor, holder));
+                stale.push((holder.anchor, holder.id));
             }
             Ok(true)
         })?;
@@ -326,13 +448,13 @@ impl Db {
     pub(super) fn get_in(
         &self,
         view: &ReadView,
-        locks: bool,
+        locks: Option<&ReadView>,
         ts: u64,
         keyspace: &str,
         pk: &Tuple,
     ) -> Result<Option<Record>> {
         let cat = self.catalog();
-        let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
+        let r = self.read_unlocked(view, locks, ts, cat.get(keyspace)?, &encode_key(pk)?)?;
         Ok(r.filter(|r| !expired(r.expires_at_ms, ts)))
     }
 
@@ -341,7 +463,7 @@ impl Db {
     fn get_many_in(
         &self,
         view: &ReadView,
-        locks: bool,
+        locks: Option<&ReadView>,
         ts: u64,
         keyspace: &str,
         pks: &[Tuple],
@@ -354,7 +476,7 @@ impl Db {
             if bytes >= max_bytes {
                 break;
             }
-            let r = self.read_unlocked(view, locks, cat.get(keyspace)?, &encode_key(pk)?)?;
+            let r = self.read_unlocked(view, locks, ts, cat.get(keyspace)?, &encode_key(pk)?)?;
             bytes += r.as_ref().map_or(EMPTY_ENTRY_BYTES, Record::size);
             out.push(r.filter(|r| !expired(r.expires_at_ms, ts)));
         }
@@ -364,7 +486,7 @@ impl Db {
     fn get_by_in(
         &self,
         view: &ReadView,
-        locks: bool,
+        locks: Option<&ReadView>,
         ts: u64,
         keyspace: &str,
         index: &str,
@@ -383,12 +505,12 @@ impl Db {
             return Err(Error::LimitExceeded("key size"));
         }
         let entry = layout::unique_entry_key(ks.id, idx.id, &key_enc);
-        if locks {
-            self.check_lock(view, &entry)?;
+        if let Some(locks) = locks {
+            self.check_lock(locks, ts, &entry)?;
         }
         match view.get(&entry)? {
             None => Ok(None),
-            Some(pk_enc) => match self.read_unlocked(view, locks, ks, &pk_enc)? {
+            Some(pk_enc) => match self.read_unlocked(view, locks, ts, ks, &pk_enc)? {
                 Some(r) => Ok(Some(r).filter(|r| !expired(r.expires_at_ms, ts))),
                 None => Err(Error::Corruption(format!(
                     "index {index} points to a missing record"
@@ -404,7 +526,7 @@ impl Db {
     pub(super) fn scan_in(
         &self,
         view: &ReadView,
-        locks: bool,
+        locks: Option<&ReadView>,
         ts: u64,
         cursor: Option<&[u8]>,
         req: &ScanRequest,
@@ -431,14 +553,14 @@ impl Db {
                 lo = Bound::Excluded(c.to_vec());
             }
         }
-        if locks {
-            self.check_keyspace_locks(view, ks.id)?;
+        if let Some(locks) = locks {
+            self.check_keyspace_locks(locks, ts, ks.id)?;
         }
         let mut items = Vec::new();
         let mut bytes = 0usize;
         // Expired records passed over, not yet deleted (R-API-9).
         let mut passed = 0u32;
-        let mut full = false;
+        // Where the scan stopped, if it did before its end.
         let mut last_key: Option<Vec<u8>> = None;
         let limit = req.limit as usize;
         view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
@@ -449,7 +571,7 @@ impl Db {
                     let pk = Tuple::decode(pk_enc)?;
                     ScanItem {
                         key: pk.clone(),
-                        record: to_record(ks, pk, StoredRecord::decode(v)?)?,
+                        record: to_record(ks, pk, v)?,
                     }
                 }
                 Some(i) => {
@@ -470,18 +592,16 @@ impl Db {
             } else {
                 items.push(item);
             }
-            full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
-            last_key = Some(k.to_vec());
+            let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
+            if full {
+                last_key = Some(k.to_vec());
+            }
             Ok(!full)
         })?;
         Ok(ScanPage {
             items,
             ts,
-            cursor: if full {
-                last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat())
-            } else {
-                None
-            },
+            cursor: last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat()),
         })
     }
 }
@@ -490,11 +610,28 @@ impl Db {
 /// transaction, and the id to resume after.
 pub type StaleTransactions = (Vec<(u32, u128)>, Option<u128>);
 
-/// The range's state at one commit timestamp ([`Db::at`]).
+/// A moment in a range ([`Db::moment`]).
+#[derive(Clone, Debug)]
+pub struct Moment {
+    /// The range's last commit.
+    ts: u64,
+    /// The transactions across ranges that held locks here.
+    unfinished: Vec<u128>,
+}
+
+/// The transaction whose intent is at storage key `k`.
+fn intent_id(k: &[u8]) -> Result<u128> {
+    let id = k.last_chunk().copied().map(u128::from_be_bytes);
+    id.ok_or_else(|| Error::Corruption("intent key".into()))
+}
+
+/// The range's state at one commit timestamp ([`Db::at`], [`Db::since`]).
 pub struct At<'a> {
     db: &'a Db,
     pub(crate) view: ReadView,
     ts: u64,
+    /// The latest state, if locks held there may be in the way.
+    locks: Option<ReadView>,
 }
 
 impl At<'_> {
@@ -504,7 +641,8 @@ impl At<'_> {
     }
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        self.db.get_in(&self.view, false, self.ts, keyspace, pk)
+        self.db
+            .get_in(&self.view, self.locks.as_ref(), self.ts, keyspace, pk)
     }
 
     /// When the first of the records there are at this timestamp expires;
@@ -520,14 +658,26 @@ impl At<'_> {
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<Vec<Option<Record>>> {
-        self.db
-            .get_many_in(&self.view, false, self.ts, keyspace, pks, max_bytes)
+        self.db.get_many_in(
+            &self.view,
+            self.locks.as_ref(),
+            self.ts,
+            keyspace,
+            pks,
+            max_bytes,
+        )
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
-        self.db
-            .get_by_in(&self.view, false, self.ts, keyspace, index, key)
+        self.db.get_by_in(
+            &self.view,
+            self.locks.as_ref(),
+            self.ts,
+            keyspace,
+            index,
+            key,
+        )
     }
 
     /// A page of a scan at this timestamp; a cursor must come from a
@@ -544,7 +694,8 @@ impl At<'_> {
                 }
             },
         };
-        self.db.scan_in(&self.view, false, self.ts, key, req)
+        self.db
+            .scan_in(&self.view, self.locks.as_ref(), self.ts, key, req)
     }
 }
 
@@ -563,34 +714,32 @@ pub(crate) fn read_record(
     ks: &KeyspaceDef,
     pk_enc: &[u8],
 ) -> Result<Option<Record>> {
-    // Decoded in place, so the stored bytes are copied once, not twice.
-    let stored = view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
-        b.map(StoredRecord::decode).transpose()
-    })??;
-    match stored {
-        None => Ok(None),
-        Some(s) => Ok(Some(to_record(ks, Tuple::decode(pk_enc)?, s)?)),
-    }
+    view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
+        b.map(|b| to_record(ks, Tuple::decode(pk_enc)?, b))
+            .transpose()
+    })?
 }
 
-fn to_record(ks: &KeyspaceDef, pk: Tuple, s: StoredRecord) -> Result<Record> {
+/// The record whose stored form is `b`, which is copied only into it.
+fn to_record(ks: &KeyspaceDef, pk: Tuple, b: &[u8]) -> Result<Record> {
+    let s = StoredRecord::decode_in_place(b)?;
     let mut keys = Vec::with_capacity(s.keys.len());
-    for (id, k) in &s.keys {
-        keys.push((ks.index_by_id(*id)?.name.clone(), k));
+    for (id, k) in s.keys {
+        keys.push((&ks.index_by_id(id)?.name, k));
     }
     keys.sort();
     let keys = keys
         .into_iter()
         .map(|(index, k)| {
             Ok(IndexKey {
-                index,
+                index: index.clone(),
                 key: Tuple::decode(k)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Record {
         pk,
-        value: s.value,
+        value: s.value.to_vec(),
         version: s.version,
         keys,
         expires_at_ms: s.expires_at_ms,

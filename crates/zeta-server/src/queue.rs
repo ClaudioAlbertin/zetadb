@@ -162,7 +162,7 @@ impl Answer {
 /// The task's end of a request to a replica thread. It is made before the
 /// request is queued, so that its wait counts from then: the thread can take
 /// the request before the task runs again.
-struct Waiting {
+pub(crate) struct Waiting {
     rx: oneshot::Receiver<Answer>,
     queued: Instant,
 }
@@ -424,6 +424,20 @@ pub(crate) async fn write(
     bytes: usize,
     deadline: Instant,
 ) -> Result<Reply, Error> {
+    let queued = enqueue(ctx, range, op, origin, bytes, deadline).await?;
+    outcome(ctx, queued, deadline).await
+}
+
+/// The first half of [`write`]: whatever is queued for `range` after this
+/// lands behind it in the log. The second is [`outcome`].
+pub(crate) async fn enqueue(
+    ctx: &Ctx,
+    range: u32,
+    op: BatchOp,
+    origin: Option<zeta_core::Origin>,
+    bytes: usize,
+    deadline: Instant,
+) -> Result<Waiting, Error> {
     let held = Reserved::new(&ctx.admission, bytes)
         .ok_or_else(|| ctx.gauges.refuse(Refused::WaitingBytes, None))?;
     if is_paced(&op) {
@@ -440,7 +454,7 @@ pub(crate) async fn write(
         reply,
     };
     submit_reserved(ctx, write, held)?;
-    outcome(ctx, waiting, deadline).await
+    Ok(waiting)
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -458,7 +472,11 @@ pub(crate) async fn ask(
 /// was queued it may be proposed and applied at any time, so giving up on
 /// it means its outcome is unknown (R-API-5): never `DeadlineExceeded`,
 /// which promises it was not executed.
-async fn outcome(ctx: &Ctx, waiting: Waiting, deadline: Instant) -> Result<Reply, Error> {
+pub(crate) async fn outcome(
+    ctx: &Ctx,
+    waiting: Waiting,
+    deadline: Instant,
+) -> Result<Reply, Error> {
     let answer = waiting.answer(deadline).await;
     let result = answer.ok_or_else(unknown_outcome)?;
     match result {

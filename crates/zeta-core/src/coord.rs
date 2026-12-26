@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
+use crate::tuple::Tuple;
 use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, TxnPart, WriteOp, WriteOutcome};
 
 /// One range's share of a transaction, and where its conditions and
@@ -35,13 +36,18 @@ pub struct Part {
 
 /// The keyspace a write operation names.
 pub fn op_keyspace(op: &WriteOp) -> &str {
+    op_record(op).0
+}
+
+/// The keyspace and the primary key a write operation names.
+pub(crate) fn op_record(op: &WriteOp) -> (&str, &Tuple) {
     match op {
-        WriteOp::Put { keyspace, .. }
-        | WriteOp::Delete { keyspace, .. }
-        | WriteOp::AddKeys { keyspace, .. }
-        | WriteOp::RemoveKeys { keyspace, .. }
-        | WriteOp::Add { keyspace, .. }
-        | WriteOp::SetTtl { keyspace, .. } => keyspace,
+        WriteOp::Put { keyspace, pk, .. }
+        | WriteOp::Delete { keyspace, pk, .. }
+        | WriteOp::AddKeys { keyspace, pk, .. }
+        | WriteOp::RemoveKeys { keyspace, pk, .. }
+        | WriteOp::Add { keyspace, pk, .. }
+        | WriteOp::SetTtl { keyspace, pk, .. } => (keyspace, pk),
     }
 }
 
