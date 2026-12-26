@@ -1619,6 +1619,9 @@ per request, and its in-memory stamps change only after the batch commits.
   only if no earlier attempt may have run. Otherwise, as at the deadline,
   the outcome is reported unknown, as `Error::UnknownOutcome`, which only
   the client makes.
+  Before it registers, it looks up the range again if it does not know
+  it: a node that has just started may not have known the keyspace, and
+  the client then registered in the meta range.
 
 ### 3.9 Atomic increment (R-API-7)
 

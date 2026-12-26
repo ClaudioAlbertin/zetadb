@@ -184,6 +184,50 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 	}
 }
 
+// A node that has just started may not know a keyspace yet, which sends the
+// client to the meta range. If the keyspace is known by the time the write
+// arrives, its range knows no session registered there: the client looks the
+// keyspace up again, instead of registering in the meta range until the
+// deadline.
+// spec: R-API-6, R-PART-6
+func TestExpiredSessionHasTheKeyspaceLookedUpAgain(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		var lookups atomic.Int32
+		addr, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
+			r := wrote(1)
+			if lookups.Load() < 2 {
+				r = refused(pb.ErrorCode_SESSION_EXPIRED)
+			}
+			if req.GetBatch() != nil {
+				return batch(r)
+			}
+			return r
+		}, func(top *pb.TopologyResponse) bool {
+			for _, p := range top.Placements {
+				if lookups.Add(1) == 1 {
+					p.Range = nil
+				}
+			}
+			return true
+		})
+		c := connect(t, addr)
+		var err error
+		if batched {
+			err = c.Batch(t.Context(), DeleteOp("far", Key(1)))[0].Err
+		} else {
+			_, err = c.Delete(t.Context(), "far", Key(1))
+		}
+		if err != nil || lookups.Load() != 2 {
+			t.Fatalf("batched: %v, %v after %d lookups", batched, err, lookups.Load())
+		}
+		c.shared.mu.Lock()
+		if len(c.shared.sessions) != 1 || c.shared.sessions[1] == nil {
+			t.Errorf("batched: %v, sessions %v", batched, c.shared.sessions)
+		}
+		c.shared.mu.Unlock()
+	}
+}
+
 // A batch that is refused as a whole when part of it is sent again keeps
 // the answers it already has.
 // spec: R-API-6, R-API-8

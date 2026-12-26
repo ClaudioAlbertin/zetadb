@@ -203,7 +203,12 @@ func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Req
 		if maybeExecuted {
 			return nil, expiredUnanswered()
 		}
-		// Never executed: send it again in a new session.
+		// Never executed: send it again in a new session. Its range may have
+		// been unknown when it was looked up, and the session registered in
+		// the wrong one.
+		if rng, err = c.rangeOf(ctx, deadline, keyspace); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -217,14 +222,20 @@ type batchedWrite struct {
 	maybeExecuted bool
 }
 
-// writeBatchIn sends writes, all of range rng, as batches in its session,
-// and puts each one's result in out. Each batch takes as many sequence
-// numbers as are free and writes as fit in a request, at least one, so
-// concurrent batches never wait on each other's (R-API-6, R-API-8). Each
+// writeBatchIn sends writes, all of the range that holds keyspace, as batches
+// in its session, and puts each one's result in out. Each batch takes as many
+// sequence numbers as are free and writes as fit in a request, at least one,
+// so concurrent batches never wait on each other's (R-API-6, R-API-8). Each
 // write is retried, and fails, as one sent alone would be. After an error,
 // the writes without a result in out never ran.
-func (c *Client) writeBatchIn(ctx context.Context, rng uint32, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
+func (c *Client) writeBatchIn(ctx context.Context, keyspace string, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
 	for len(rest) > 0 {
+		// Again for writes whose session had expired, as for a single write:
+		// it may have been registered in the wrong range.
+		rng, err := c.rangeOf(ctx, deadline, keyspace)
+		if err != nil {
+			return err
+		}
 		h, err := c.takeSeq(ctx, rng, deadline)
 		if err != nil {
 			return err

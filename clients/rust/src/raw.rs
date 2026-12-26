@@ -489,10 +489,7 @@ impl Client {
         let (places, ops): (Vec<_>, Vec<_>) = ops.into_iter().unzip();
         let ops: Vec<_> = ops.into_iter().enumerate().collect();
         let mut out = vec![None; ops.len()];
-        let r = match self.range(&ops[0].1, deadline).await {
-            Ok(range) => self.batch_in(range, &ops, &mut out, deadline).await,
-            Err(e) => Err(e),
-        };
+        let r = self.batch_in(&ops, &mut out, deadline).await;
         // Invariant: `batch_in` answers every operation it was given,
         // or fails. The writes answered before that keep their answers.
         let missing = || Err(r.clone().expect_err("every write answered"));
@@ -999,6 +996,65 @@ pub(crate) mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(5));
         patient.abort();
+    }
+
+    /// A node that has just started may not know a keyspace yet, which sends
+    /// the client to the meta range. If the keyspace is known by the time the
+    /// write arrives, its range knows no session registered there: the client
+    /// looks the keyspace up again, instead of registering in the meta range
+    /// until the deadline.
+    // spec: R-API-6, R-PART-6
+    #[tokio::test]
+    async fn an_expired_session_has_the_keyspace_looked_up_again() {
+        for batched in [false, true] {
+            let lookups = Arc::new(AtomicU32::new(0));
+            let (asked, seen) = (lookups.clone(), lookups.clone());
+            let addr = fake_node(
+                move |op| {
+                    let r = match seen.load(Ordering::Relaxed) {
+                        0 | 1 => {
+                            pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired))
+                        }
+                        _ => written(),
+                    };
+                    Some(match op {
+                        pb::request::Op::Batch(_) => {
+                            pb::response::Result::Batch(pb::BatchResponse {
+                                results: vec![pb::Response {
+                                    result: Some(r),
+                                    ..Default::default()
+                                }],
+                            })
+                        }
+                        _ => r,
+                    })
+                },
+                move |t| {
+                    for p in &mut t.placements {
+                        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                            p.range = None;
+                        }
+                    }
+                    true
+                },
+            )
+            .await;
+            let c = Client::connect(addr).await.unwrap();
+            let op = WriteOp::Delete {
+                keyspace: "far".into(),
+                pk: tuple![1u64],
+                cond: None,
+            };
+            let r = if batched {
+                c.batch(&[op]).await.remove(0)
+            } else {
+                c.write(&op).await
+            };
+            assert!(r.is_ok(), "batched: {batched}, {r:?}");
+            assert_eq!(lookups.load(Ordering::Relaxed), 2);
+            let sessions = c.shared.sessions.lock().unwrap();
+            assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
+        }
     }
 
     /// Each write of a batch ends as one sent alone would: one refused

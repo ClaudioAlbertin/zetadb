@@ -17,7 +17,7 @@ impl Client {
     pub(super) async fn call_in_session(
         &self,
         op: pb::request::Op,
-        range: u32,
+        mut range: u32,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
         loop {
@@ -46,7 +46,10 @@ impl Client {
                     if maybe_executed {
                         return Err(expired_unanswered());
                     }
-                    // Never executed: send it again in a new session.
+                    // Never executed: send it again in a new session. Its
+                    // range may have been unknown when it was looked up, and
+                    // the session registered in the wrong one.
+                    range = self.range(&op, deadline).await?;
                 }
                 r => return r,
             }
@@ -61,7 +64,7 @@ impl Client {
         s.take_seq().map(|seq| (s.id, seq))
     }
 
-    /// Send `ops`, all of range `range`, as batches in its session: each
+    /// Send `ops`, all of one range, as batches in its session: each
     /// batch takes as many sequence numbers as are free, at least one, so
     /// concurrent batches never wait on each other's (R-API-6, R-API-8),
     /// and about [`BATCH_BYTES`] at most. A write too large for any request
@@ -71,7 +74,6 @@ impl Client {
     /// result in `out` never ran.
     pub(super) async fn batch_in(
         &self,
-        range: u32,
         ops: &[(usize, pb::request::Op)],
         out: &mut [Option<Result<WriteOutcome, Error>>],
         deadline: Instant,
@@ -80,6 +82,9 @@ impl Client {
         let size = |op: &(usize, pb::request::Op)| op.1.encoded_len() + 128;
         let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
         while !rest.is_empty() {
+            // Again for writes whose session had expired, as for a single
+            // write: it may have been registered in the wrong range.
+            let range = self.range(&rest[0].1, deadline).await?;
             let mut held = vec![self.take_seq(range, deadline).await?];
             let mut bytes = size(rest[0]);
             while let Some(next) = rest.get(held.len())
