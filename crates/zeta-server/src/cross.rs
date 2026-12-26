@@ -19,7 +19,7 @@ use crate::logs::Limiter;
 use crate::metrics::Refused;
 use crate::queue::{WRITE_COST, enqueue, outcome};
 use crate::trace::{self, Finished, Stage};
-use crate::{unavailable, unknown_outcome};
+use crate::unavailable;
 
 /// How long a request waits on one transaction's locks before it
 /// recovers that transaction, whose coordinator may be gone. A recovery
@@ -761,7 +761,7 @@ pub(crate) async fn coordinate(
                     drop(send_in_background(&ctx2, a.resolves(now_ms())));
                 }
             });
-            return Err(unknown_outcome());
+            return Err(zeta_replica::intake::unknown_outcome());
         };
         let resolved = send_in_background(ctx, a.resolves(now_ms()));
         let reply = reply.map(|o| (o, a.commit_ts().unwrap_or(0)));
