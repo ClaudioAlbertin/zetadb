@@ -8900,5 +8900,22 @@ What speaks against it:
 - **Inserts still share** the crate's counters of length and of heights, and each
   briefly counts a reference on the node after its own.
 
-**Not measured.** Nothing has shown yet that the lock matters (#25), so this is
-worth merging only if a benchmark on many cores says so.
+**Measured: faster only when several threads commit at once, and no faster
+through a server.** On a shared cloud machine with 4 cores, five interleaved
+rounds, medians, so only the comparison counts:
+
+| The memtable alone, 100-byte values | B-tree | Skiplist | Change |
+|---|---|---|---|
+| Insert, one thread, 1.5 M hashed keys | 1,127 k/s | 579 k/s | -49% |
+| Point read | 1,143 k/s | 497 k/s | -57% |
+| Scan of 100 keys | 45.8 k/s | 29.2 k/s | -36% |
+| The same backwards | 42.9 k/s | 13.6 k/s | -68% |
+| Keys committed by 2 threads | 514 k/s | 1,109 k/s | +116% |
+| Keys committed by 4 threads | 501 k/s | 935 k/s | +86% |
+| Keys committed by 2 threads, with 2 reading | 223 k/s | 1,087 k/s | +388% |
+
+With the B-tree, two threads commit less than half of what one does alone: the
+lock does limit the memtable. But a server on two cores did not get there. With
+one range and with six, no workload of W1, W2, W3, W4 and W7 was clearly faster,
+and W1 over six ranges was 7% slower. Whether a node with many cores reaches
+that limit is still open (#25).
