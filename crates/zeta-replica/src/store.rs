@@ -11,18 +11,19 @@
 //! of them is durable (E-0048), so its state must never become durable
 //! ahead of its log, or recovery would find the state ahead of the log.
 //! With one range, `Db` freezes only up to the log's durable index. With
-//! many sharing a memtable, the store freezes only when every range's
-//! applied entries are durable in the log, and records each range's
-//! applied index with the freeze. Once that freeze is flushed, each range
-//! may compact its log up to the index recorded for it.
+//! many sharing a memtable, the store freezes whatever the ranges applied,
+//! and the flush waits for the log: it installs only once every log write
+//! handed over before the freeze is durable. The store records each
+//! range's applied index with the freeze. Once that freeze is flushed, each
+//! range may compact its log up to the index recorded for it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zeta_core::Placement;
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
+use zeta_core::{Error, Placement};
 
 use crate::log::{LogStore, LogWriter, SharedLog};
 use crate::membership::{Members, preferred_leader};
@@ -47,14 +48,10 @@ struct Freezes {
 /// A range, its replica's id, and the index it had applied.
 type Applied = (u32, u64, u64);
 
-/// Tell each range's replica what became durable.
-fn set_durable(replicas: &mut BTreeMap<u32, Guard<'_>>, applied: Vec<Applied>) {
-    for (r, id, a) in applied {
-        if let Some(x) = replicas.get_mut(&r)
-            && x.id() == id
-        {
-            x.set_durable(a);
-        }
+/// Tell a range's replica what became durable, unless another took its place.
+fn set_durable(x: &mut Replica, (_, id, applied): Applied) {
+    if x.id() == id {
+        x.set_durable(applied);
     }
 }
 
@@ -67,6 +64,7 @@ fn lock(m: &Mutex<Replica>) -> Guard<'_> {
 
 pub struct Store {
     engine: Arc<Lsm>,
+    log: SharedLog,
     writer: Arc<dyn LogWriter>,
     /// Every range of the node, each behind a lock: each is driven by one
     /// thread, and the thread that maintains locks them all to freeze.
@@ -111,6 +109,7 @@ impl Store {
                 queue: VecDeque::new(),
             })),
             engine,
+            log,
             own: ranges.iter().map(|(r, _)| *r).collect(),
             replicas: Arc::new(replicas),
         })
@@ -123,6 +122,7 @@ impl Store {
         (0..parts)
             .map(|i| Store {
                 engine: self.engine.clone(),
+                log: self.log.clone(),
                 writer: self.writer.clone(),
                 replicas: self.replicas.clone(),
                 own: self
@@ -191,76 +191,53 @@ impl Store {
         self.engine.background_work().map_err(io_err)
     }
 
-    /// Whether [`Store::maintain`] may have something to do. Locks one range
-    /// at a time, while maintaining stops them all.
-    fn needs_maintenance(&self) -> bool {
+    /// Tell each range what flushes made durable for it. Locks one range at
+    /// a time.
+    fn note_flushed(&self) {
         let durable = self.engine.durable_tag();
-        let freezes = self.freezes.lock().expect("freeze lock poisoned");
-        let flushed = freezes.queue.front().is_some_and(|(t, _)| *t <= durable);
-        drop(freezes);
-        flushed
-            || self.engine.active_bytes() >= self.engine.memtable_bytes()
-            || self.replicas.values().any(|m| {
+        let mut freezes = self.freezes.lock().expect("freeze lock poisoned");
+        while freezes.queue.front().is_some_and(|(t, _)| *t <= durable) {
+            let (_, applied) = freezes.queue.pop_front().expect("checked above");
+            for a in applied {
+                if let Some(m) = self.replicas.get(&a.0) {
+                    set_durable(&mut lock(m), a);
+                }
+            }
+        }
+    }
+
+    /// Whether something calls for a freeze. Locks one range at a time.
+    fn wants_freeze(&self) -> bool {
+        if self.engine.active_bytes() >= self.engine.memtable_bytes() {
+            // Also while an earlier one waits for its flush; writers'
+            // `make_room` bounds how many do.
+            return true;
+        }
+        // A checkpoint's freeze would only add a small memtable while one is
+        // being flushed: let that finish, as `Db::checkpoint` does.
+        self.engine.frozen() == 0
+            && self.replicas.values().any(|m| {
                 let x = lock(m);
                 x.wants_checkpoint() || x.needs_flush()
             })
     }
 
-    /// Freeze the engine when the rule allows and something calls for it,
-    /// and tell each range what became durable. Call after every pass over
-    /// the ranges.
+    /// Freeze the engine when something calls for it, and tell each range
+    /// what became durable. Call after every pass over the ranges. It stops
+    /// every range only to freeze, and waits for no disk once it has.
     pub fn maintain(&mut self) -> io::Result<()> {
-        if !self.needs_maintenance() {
+        self.note_flushed();
+        if !self.wants_freeze() {
             return Ok(());
         }
         // Every range is locked, so that none applies while the memtable
         // freezes: the applied indexes recorded with a freeze must be
         // exactly what it holds, and `Lsm::write_disjoint` requires that
-        // no freeze runs while it builds.
+        // no freeze runs while it builds. Only this thread freezes, so a
+        // freeze is still called for.
         let mut freezes = self.freezes.lock().expect("freeze lock poisoned");
-        let freezes = &mut *freezes;
-        let mut replicas: BTreeMap<u32, Guard<'_>> =
+        let mut replicas: Vec<(u32, Guard<'_>)> =
             self.replicas.iter().map(|(r, m)| (*r, lock(m))).collect();
-        let durable = self.engine.durable_tag();
-        while freezes.queue.front().is_some_and(|(t, _)| *t <= durable) {
-            let (_, applied) = freezes.queue.pop_front().expect("checked above");
-            set_durable(&mut replicas, applied);
-        }
-        let full = self.engine.active_bytes() >= self.engine.memtable_bytes();
-        if self.engine.frozen() > 0 && !full {
-            // A checkpoint's freeze would only add a small memtable: let
-            // the flush finish, as `Db::checkpoint` does. A full memtable
-            // freezes anyway; writers' `make_room` bounds frozen ones.
-            return Ok(());
-        }
-        let wanted = full
-            || replicas
-                .values()
-                .any(|x| x.wants_checkpoint() || x.needs_flush());
-        if !wanted {
-            return Ok(());
-        }
-        if !replicas.values().all(|x| x.applied_is_logged()) {
-            // Some range applied entries its own log copy does not yet
-            // hold durably: leaders do, while their fsync runs (E-0048).
-            // With many ranges one nearly always is, so past twice its
-            // size the memtable waits for the log instead: once every log
-            // write is durable, nothing applied is ahead of it.
-            if self.engine.active_bytes() < 2 * self.engine.memtable_bytes() {
-                return Ok(());
-            }
-            self.writer.wait_all()?;
-            for x in replicas.values_mut() {
-                x.poll_log()?;
-            }
-            // Invariant: a ready's entries are handed to the log writer
-            // before any of them is applied, so once every write is
-            // durable no range is applied ahead of its log.
-            assert!(
-                replicas.values().all(|x| x.applied_is_logged()),
-                "applied entries the log writer never had"
-            );
-        }
         // The index the range's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
         // the log must not be compacted past what the state records.
@@ -269,25 +246,42 @@ impl Store {
             .filter(|(_, x)| x.active())
             .map(|(r, x)| (*r, x.id(), x.db().applied_index()))
             .collect();
-        for x in replicas.values_mut() {
+        for (_, x) in &mut replicas {
             x.note_frozen();
         }
         if self.engine.active_bytes() == 0 {
             // Nothing waits for a flush: everything applied is durable.
-            set_durable(&mut replicas, applied);
+            for (a, (_, x)) in applied
+                .into_iter()
+                .zip(replicas.iter_mut().filter(|(_, x)| x.active()))
+            {
+                set_durable(x, a);
+            }
             return Ok(());
         }
-        freezes.tag = freezes.tag.max(durable) + 1;
-        let before = self.engine.frozen();
-        self.engine.freeze(freezes.tag);
+        // Ranges may have applied entries that their own log does not hold
+        // durably yet: leaders do, while their fsync runs (E-0048), and with
+        // many ranges one nearly always is. The flush waits for them
+        // instead of every range. A ready's entries are handed to the log
+        // writer before any of them is applied, so the last job submitted
+        // covers all that was applied; no range submits another meanwhile.
+        let job = self.log.lock().expect("log lock poisoned").last_job();
+        let writer = self.writer.clone();
+        let logged = move || {
+            let e = |e: io::Error| Error::Storage(e.to_string());
+            writer.wait_for(job).map_err(e)
+        };
+        freezes.tag = freezes.tag.max(self.engine.durable_tag()) + 1;
+        let tag = freezes.tag;
+        self.engine.freeze_until(tag, Arc::new(logged));
         // Invariant: the memtable was not empty, so this froze it; else the
         // tag would never become durable and logs never compact again.
         assert_eq!(
-            self.engine.frozen(),
-            before + 1,
+            self.engine.active_bytes(),
+            0,
             "a non-empty memtable freezes"
         );
-        freezes.queue.push_back((freezes.tag, applied));
+        freezes.queue.push_back((tag, applied));
         Ok(())
     }
 }

@@ -1013,7 +1013,7 @@ Requirements, whatever the design:
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
   storage engine and one write-ahead log per node, with no per-partition files
   and no per-partition fsync.
-  - [PROPOSED] (E-0295) The log has one size limit per node, not one per
+  - [PROPOSED] (E-0296) The log has one size limit per node, not one per
     partition. Past it, a partition with few entries keeps them, for followers
     that are behind, and one with many gives them up: a follower that needs
     them gets a snapshot. While a partition sends a snapshot, the log may grow

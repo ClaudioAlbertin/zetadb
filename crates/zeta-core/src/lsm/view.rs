@@ -10,7 +10,7 @@ use bytes::Bytes;
 
 use super::merge::{LevelCursor, MemCursor, Merge, Source};
 use super::run::RunCursor;
-use super::{Version, memtable, run};
+use super::{Frozen, Version, memtable, run};
 
 /// A snapshot for reading.
 #[derive(Clone)]
@@ -58,7 +58,7 @@ impl ReadView {
         if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, &mut f) {
             return Ok(r);
         }
-        for (m, _) in &v.frozen {
+        for Frozen { mem: m, .. } in &v.frozen {
             if let Some(r) = m.get_with(key, h, self.seq, self.ts, &mut f) {
                 return Ok(r);
             }
@@ -111,7 +111,7 @@ impl ReadView {
             hi.clone(),
             reverse,
         )));
-        for (m, _) in &v.frozen {
+        for Frozen { mem: m, .. } in &v.frozen {
             sources.push(Source::Mem(MemCursor::new(
                 m,
                 (self.seq, self.ts),

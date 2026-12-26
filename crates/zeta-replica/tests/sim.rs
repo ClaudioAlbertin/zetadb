@@ -253,6 +253,10 @@ impl zeta_replica::log::LogWriter for QueueWriter {
         while self.run_one() {}
         Ok(())
     }
+    fn wait_for(&self, job: u64) -> std::io::Result<()> {
+        while self.completed()? < job && self.run_one() {}
+        Ok(())
+    }
 
     fn completed(&self) -> std::io::Result<u64> {
         Ok(self.done.load(std::sync::atomic::Ordering::Acquire))

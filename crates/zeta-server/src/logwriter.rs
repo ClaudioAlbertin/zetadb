@@ -153,6 +153,18 @@ impl ThreadWriter {
         }))
     }
 
+    /// Wait until the job that `job` names is durable.
+    fn wait_until(&self, job: impl Fn(&State) -> u64) -> io::Result<()> {
+        let mut st = self.lock();
+        while st.done < job(&st) && st.failed.is_none() {
+            st = self.shared.cv.wait(st).expect("log writer lock poisoned");
+        }
+        match &st.failed {
+            Some(e) => Err(io::Error::other(e.clone())),
+            None => Ok(()),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.shared.state.lock().expect("log writer lock poisoned")
     }
@@ -251,14 +263,11 @@ impl LogWriter for ThreadWriter {
     }
 
     fn wait_all(&self) -> io::Result<()> {
-        let mut st = self.lock();
-        while st.done < st.submitted && st.failed.is_none() {
-            st = self.shared.cv.wait(st).expect("log writer lock poisoned");
-        }
-        match &st.failed {
-            Some(e) => Err(io::Error::other(e.clone())),
-            None => Ok(()),
-        }
+        self.wait_until(|st| st.submitted)
+    }
+
+    fn wait_for(&self, job: u64) -> io::Result<()> {
+        self.wait_until(|_| job)
     }
 
     fn completed(&self) -> io::Result<u64> {
@@ -419,6 +428,28 @@ mod tests {
         }
     }
 
+    /// Waiting for one job ends although others keep coming.
+    #[test]
+    fn waiting_for_a_job_does_not_wait_for_later_ones() {
+        let vfs = SimVfs::new();
+        let file = vfs.open("log").unwrap();
+        // The writer stops after its first batch until told to go on.
+        let (go, held) = smpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let w = ThreadWriter::spawn(false, move |_| {
+            let _ = held.lock().unwrap().recv();
+        })
+        .unwrap();
+        w.submit(job(&file, 1, 0, b"x")).unwrap();
+        w.wait_for(1).unwrap();
+        w.submit(job(&file, 2, 1, b"x")).unwrap();
+        w.wait_for(1).unwrap();
+        assert_eq!(w.completed().unwrap(), 1);
+        drop(go);
+        w.wait_for(2).unwrap();
+        assert_eq!(w.completed().unwrap(), 2);
+    }
+
     #[test]
     fn a_failure_stops_everything_after_it() {
         let vfs = SimVfs::new();
@@ -435,6 +466,7 @@ mod tests {
         vfs.arm_failure(0);
         w.submit(job(&file, 2, 2, b"no")).unwrap();
         assert!(w.wait_all().is_err());
+        assert!(w.wait_for(2).is_err());
         assert!(w.completed().is_err());
         assert!(w.submit(job(&file, 3, 4, b"no")).is_err());
         drop(w);

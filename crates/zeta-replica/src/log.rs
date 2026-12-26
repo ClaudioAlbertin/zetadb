@@ -45,7 +45,7 @@
 //! appends durable together.
 //!
 //! A group with few entries need not give them up for an old segment to go:
-//! they are written again, at the log's end ([`RaftLog::carry`], E-0295). All
+//! they are written again, at the log's end ([`RaftLog::carry`], E-0296). All
 //! of them go into one ENTRIES record, which replaces every entry of the
 //! group before it. Split over two, a crash between them would leave only
 //! the first one's. A COMPACT record after it repeats the compaction point,
@@ -194,6 +194,10 @@ pub trait LogWriter: Send + Sync {
     fn submit(&self, job: LogJob) -> io::Result<()>;
     /// Return once every submitted job is durable.
     fn wait_all(&self) -> io::Result<()>;
+    /// Return once job `job`, and so every one before it, is durable. A
+    /// writer whose jobs come from other threads must not also wait for
+    /// those submitted meanwhile, which may never end.
+    fn wait_for(&self, job: u64) -> io::Result<()>;
     /// The number of the last durable job (all before it are durable too).
     /// An error means a job failed: the log is unusable.
     fn completed(&self) -> io::Result<u64>;
@@ -231,6 +235,10 @@ impl LogWriter for InlineWriter {
     }
 
     fn wait_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wait_for(&self, _: u64) -> io::Result<()> {
         Ok(())
     }
 
@@ -520,6 +528,11 @@ impl LogStore {
             group: self.groups.get_mut(&g).expect("the group exists"),
             summary: self.summaries.get(&g).expect("the group has a summary"),
         }
+    }
+
+    /// The number of the last job submitted.
+    pub fn last_job(&self) -> u64 {
+        self.submitted
     }
 
     /// Start making everything appended so far, by any group, durable.
@@ -2010,6 +2023,9 @@ mod tests {
             }
             Ok(())
         }
+        fn wait_for(&self, _: u64) -> io::Result<()> {
+            self.wait_all()
+        }
         fn completed(&self) -> io::Result<u64> {
             Ok(self.done.load(Ordering::Acquire))
         }
@@ -2378,6 +2394,10 @@ mod tests {
         }
         fn wait_all(&self) -> io::Result<()> {
             while self.run_one()? {}
+            Ok(())
+        }
+        fn wait_for(&self, job: u64) -> io::Result<()> {
+            while self.completed()? < job && self.run_one()? {}
             Ok(())
         }
         fn completed(&self) -> io::Result<u64> {
