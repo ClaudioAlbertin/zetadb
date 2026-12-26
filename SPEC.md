@@ -1376,16 +1376,19 @@ The system tolerates, with no data loss:
     waits for it, by wait-die: an older transaction (by its first attempt)
     waits; a younger one aborts with a retryable conflict and is retried,
     keeping its age. A read that meets an intent waits for its resolution.
-    A transaction that gave way tries again once the lock it met is
+    All that wait for an intent do so in one line, in the memory of the
+    range's leader. A transaction that gave way tries again once the lock it met is
     released, rather than after a guessed pause: it waits at the leader of
     that range, holding nothing, so it cannot cause a deadlock. After
     its second attempt it also pauses first, as the leader cannot foresee
-    every lock, such as one on an index key. Of the
-    transactions across ranges that wait for a lock, those that may hold
-    others go first, the youngest before older ones, so that wait-die still
-    holds; then those that hold none, the oldest first. The next one goes as
-    soon as the release is on its way to the log. This order only saves work. It is kept in the leader's
-    memory and may be wrong, as after a failover; the intents decide.
+    every lock, such as one on an index key. Of
+    those in line, transactions that may hold other locks go first, the
+    youngest before older ones, so that wait-die still holds; then whatever
+    holds none, single-range writes and reads included, the oldest first, so
+    that these get their turn on a key that is always wanted. The next one goes as
+    soon as the release is on its way to the log, or, if it is a read, once
+    that is applied. The line only saves work. It may be wrong, as after a
+    failover; the intents decide.
     A node coordinates a limited number of transactions at once, so that
     under overload they do not keep aborting each other. The others wait
     their turn before they lock anything, for at most half of the time they

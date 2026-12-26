@@ -469,10 +469,3 @@ fn update_index_entries(
     }
     Ok(())
 }
-
-pub(super) fn locked_error(l: crate::types::CrossOutcome) -> Error {
-    match l {
-        crate::types::CrossOutcome::Locked { anchor, id, age } => Error::Locked { anchor, id, age },
-        other => unreachable!("first_lock returns Locked, not {other:?}"),
-    }
-}

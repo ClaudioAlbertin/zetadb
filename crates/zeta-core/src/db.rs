@@ -658,7 +658,7 @@ mod tests {
         assert!(locks, "taken while a part held a key");
         assert!(matches!(
             db.get_in(&before, locks, 200, "k", &pk),
-            Err(Error::Locked { id: 5, .. })
+            Err(Error::Locked(l)) if l.holder.id == 5
         ));
         assert!(matches!(
             db.scan_in(
@@ -668,7 +668,7 @@ mod tests {
                 None,
                 &ScanRequest::prefix("k", None, crate::tuple![], 10)
             ),
-            Err(Error::Locked { id: 5, .. })
+            Err(Error::Locked(l)) if l.holder.id == 5
         ));
         // A view taken after has the part's write, and skips the lock table.
         let (after, locks) = db.locks.read(&db.store);

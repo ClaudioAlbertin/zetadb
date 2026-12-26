@@ -102,7 +102,7 @@ fn first_expiry_ms(db: &Db, read: &impl Expiring) -> Result<u64, Error> {
         Ok(at) => Ok(first.min(at.first_expiry_ms()?)),
         // A cross-range transaction is in the way of looking: take it that
         // there is one.
-        Err(Error::Locked { .. } | Error::NotResolved { .. }) => Ok(0),
+        Err(Error::Locked(_) | Error::NotResolved { .. }) => Ok(0),
         Err(e) => Err(e),
     }
 }
@@ -271,7 +271,7 @@ pub(crate) fn fresh<'a>(
         // leader serves it as a strong read, even when a pending
         // cross-range part holds its resolved timestamp below its history
         // (R-CONS-5).
-        Err(e @ (Error::NotResolved { .. } | Error::Locked { .. } | Error::SnapshotExpired)) => {
+        Err(e @ (Error::NotResolved { .. } | Error::Locked(_) | Error::SnapshotExpired)) => {
             stale(exact.is_some(), e)
         }
         Err(e) => Err(e),

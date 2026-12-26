@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
-use zeta_core::{At, BatchOp, Db, Error, Origin, Record, ScanRequest, coord, layout};
+use zeta_core::{At, BatchOp, Db, Error, Holder, Origin, Record, ScanRequest, coord, layout};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
-use crate::cross::{MAX_LOCK_PAUSE, coordinate, run_step, wait_for_lock};
+use crate::cross::{MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_turn};
 use crate::ctx::Ctx;
+use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
-use crate::queue::{Input, ReplyTx, WRITE_COST, ask, write};
+use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
 use crate::read::{
     Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit, redirect,
     strong_read,
@@ -92,17 +93,33 @@ async fn run_waiting(
             }
         }
     }
+    // The rest follow the release of a lock into the log.
+    let reads = {
+        use pb::request::Op::*;
+        matches!(
+            req.op,
+            Some(Get(_) | GetBy(_) | GetMany(_) | Scan(_) | Changes(_) | DeleteRange(_))
+        )
+    };
     let mut req = Some(req);
     let mut waiting = None;
+    let mut me = None;
+    let mut ahead = None;
     let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, no_forward, deadline).await {
-            Err(Error::Locked { anchor, id, age }) => {
-                wait_for_lock(ctx, &mut waiting, (anchor, id), Some(age), range, deadline).await?;
+        match run(ctx, req, no_forward, deadline, ahead.take()).await {
+            Err(Error::Locked(lock)) => {
+                let me = *me.get_or_insert_with(|| Holder {
+                    age: now_ms(),
+                    id: new_txn_id(ctx),
+                    anchor: range,
+                });
+                let turn = wait_turn(ctx, range, lock, me, reads, &mut waiting, deadline);
+                ahead = Some(turn.await?);
             }
             Err(Error::NotResolved { .. }) => {
                 let now = Instant::now();
@@ -244,11 +261,14 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
 }
 
 /// Run one request on this node, or forward it to the leader of its range.
+/// If it had to wait for a lock, those behind it in line are `ahead`'s to
+/// call: they go on once a write is queued, or a read has ended.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     no_forward: bool,
     deadline: Instant,
+    ahead: Option<Ahead<'_>>,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
@@ -264,6 +284,7 @@ pub(crate) async fn run(
     {
         let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
         if let Some(addr) = ctx.leader_addr(range) {
+            drop(ahead);
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
     }
@@ -302,6 +323,7 @@ pub(crate) async fn run(
         original,
         no_forward,
         deadline,
+        ahead,
     };
     match op {
         Op::Topology(t) => topology(ctx, t, deadline).await,
@@ -361,6 +383,8 @@ struct Call<'a> {
     original: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
+    /// Has who waits behind this request in line go on, when dropped.
+    ahead: Option<Ahead<'a>>,
 }
 
 impl Call<'_> {
@@ -543,7 +567,7 @@ impl Call<'_> {
             )),
             // Behind the cursor or the round's end: the leader waits for
             // it; any other replica sends it there.
-            Err(Error::NotResolved { .. } | Error::Locked { .. }) if !self.leads() => {
+            Err(Error::NotResolved { .. } | Error::Locked(_)) if !self.leads() => {
                 self.redirect().await
             }
             Err(e) => Err(e),
@@ -552,7 +576,7 @@ impl Call<'_> {
 
     /// Delete the first records of a range of keys, as many as fit in a
     /// batch, and say where the next step starts (R-API-8).
-    async fn delete_range(self, d: pb::DeleteRangeRequest) -> Result<pb::Response, Error> {
+    async fn delete_range(mut self, d: pb::DeleteRangeRequest) -> Result<pb::Response, Error> {
         use pb::response::Result as R;
         // The leader picks the records: a follower's state may lag.
         if !self.leads() {
@@ -571,6 +595,8 @@ impl Call<'_> {
         // every acknowledged write must not miss its records.
         let db = self.db;
         let page = strong_read(self.ctx, self.range, self.deadline, || db.scan(&req)).await?;
+        // Its deletes wait in line themselves.
+        self.ahead.take();
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -681,12 +707,16 @@ impl Call<'_> {
 
     /// Run a write of `bytes`, and answer with its result.
     async fn write(
-        self,
+        mut self,
         op: BatchOp,
         origin: Option<Origin>,
         bytes: usize,
     ) -> Result<pb::Response, Error> {
-        let r = write(self.ctx, self.range, op, origin, bytes, self.deadline).await?;
+        let (ctx, deadline) = (self.ctx, self.deadline);
+        let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
+        // They land behind it in the log, and it leaves no lock.
+        self.ahead.take();
+        let r = outcome(ctx, queued, deadline).await?;
         Ok(self.done(r))
     }
 

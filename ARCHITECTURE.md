@@ -925,7 +925,8 @@ bounds read in it:
   installed snapshot (meta key `history_floor`, written by the install).
   Below it the read fails with `SnapshotExpired`.
 - A read stopped by an unresolved part below the last commit fails with
-  `Locked` instead, naming the part's transaction. The server waits for
+  `Locked` instead, naming a key it has locked and
+  the part's transaction. The server waits for
   it as for any lock and recovers it if it stays.
 - Every commit stores its commit timestamp, with or without a log index.
 
@@ -1566,7 +1567,8 @@ A prepare can also answer `Aborted` or `Locked`; see below.
 - **Waiting in line** (`lines.rs`, E-0299). A prepare on its way to the log
   first looks for locks on the records it names (`Db::blocked`), so one that
   would meet a lock costs no log entry. If it may wait, it joins the line for that key
-  in the leader's memory. A younger one gives way instead, and once its
+  in the leader's memory. One younger than the transaction it
+  would wait for gives way instead, and once its
   attempt is undone, its coordinator joins the line for the next attempt,
   with a `CrossRequest` that has `only_wait` set. When the holder's resolve
   is queued for the log, the first in line goes on, and its prepare lands
@@ -1579,9 +1581,14 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   waited for with pauses: before its third attempt, a transaction pauses
   for 1 ms before it joins a line, then twice as long each time, up to 8 ms.
 - **Meeting a lock.** A single-range write, transaction or read that
-  touches a locked key stops with `Locked`, undone and never remembered.
-  The server re-runs it from its request bytes after a pause doubling
-  from 1 ms to 8 ms. After 200 ms on the same transaction, it recovers
+  touches a locked key stops with `Locked`, which names the key and the
+  holder, undone and never remembered. It waits in the same line
+  (`wait_turn`), among those that hold no locks, and is then re-run from its
+  request bytes. A write goes on when the holder's resolve is queued, and lets
+  the next one go once it is queued itself, as it leaves no lock. A read
+  goes on once the resolve is applied, and lets the next one go when it has
+  ended. A scan waits for every lock in its keyspace, one after the
+  other (#194). After 200 ms on the same transaction, a request recovers
   that transaction (`coord::Recovery`, at most 64 at once); at once, if
   the transaction began over 10 s ago (`STALE_AFTER`); its coordinator
   stops trying 8 s after it got its turn, whatever the deadline. A cross-range
@@ -2018,7 +2025,7 @@ refuses or delays work instead of running out of memory.
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-range transactions coordinated | 512 at once per node (`MAX_COORDINATED`, E-0298) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
-| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator hears of the lock, may recover its holder, and joins again |
+| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

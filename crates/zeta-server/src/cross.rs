@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio::sync::SemaphorePermit;
-use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, Holder, TxnOutcome, coord};
+use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, HeldLock, Holder, TxnOutcome, coord};
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 
 use crate::ctx::Ctx;
-use crate::lines::Place;
+use crate::lines::{Ahead, Place};
 use crate::logs::Limiter;
 use crate::metrics::Refused;
 use crate::queue::{WRITE_COST, enqueue, outcome};
@@ -95,12 +95,13 @@ pub(crate) async fn sweep_stale(ctx: Arc<Ctx>) {
     }
 }
 
-/// The longest pause between two tries of a request that meets a lock.
+/// The longest pause between two tries of a transaction that gave way or met
+/// a lock in the log, or of a read above the resolved timestamp.
 pub(crate) const MAX_LOCK_PAUSE: Duration = Duration::from_millis(8);
 
 /// A request's wait for locks: which transaction it waits on, since when,
-/// and its next pause, which doubles from 1 ms: a write that meets a lock
-/// costs a log entry each try.
+/// and the next pause of a prepare that met a lock in the log. It doubles from
+/// 1 ms, as each try costs a log entry.
 pub(crate) struct LockWait {
     holder: u128,
     since: Instant,
@@ -145,31 +146,69 @@ fn note_wait(
     }
 }
 
-/// Wait a little for a lock held by transaction `holder`, met at `range`.
-/// A request that met a lock did nothing, so a deadline reached here is a
-/// plain `DeadlineExceeded`.
-pub(crate) async fn wait_for_lock(
-    ctx: &Arc<Ctx>,
-    waiting: &mut Option<LockWait>,
-    holder: (u32, u128),
-    age: Option<u64>,
+/// Wait in line for `lock`, which a request met in `range` that holds no
+/// locks itself. Returns when it can go on: a write once the release is on its
+/// way to the log, as it lands behind that, and one that `reads` once that is
+/// applied. Those behind it wait until what is returned is dropped. A request
+/// that met a lock did nothing, so a deadline reached here is a plain
+/// `DeadlineExceeded`.
+pub(crate) async fn wait_turn<'a>(
+    ctx: &'a Arc<Ctx>,
     range: u32,
+    lock: HeldLock,
+    me: Holder,
+    reads: bool,
+    waiting: &mut Option<LockWait>,
     deadline: Instant,
-) -> Result<(), Error> {
-    let pause = note_wait(ctx, waiting, holder, age, range);
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(Error::DeadlineExceeded);
+) -> Result<Ahead<'a>, Error> {
+    let db = &ctx.dbs[range as usize];
+    let ahead = ctx.lines.ahead(range, me.id);
+    let blocked = || {
+        let lock = db.lock_on(&lock.key)?;
+        Ok(lock.and_then(|l| {
+            let first = ctx.lines.whom_to_wait_for(range, &l, me.id)?;
+            Some((l, first))
+        }))
+    };
+    let place = Place::Idle {
+        who: me,
+        passes: true,
+    };
+    let mut met = Some(lock.holder);
+    loop {
+        // Only the leader hears of releases. To run the request again tells
+        // where it has to go now (R-HA-3).
+        if !ctx.leads(range) {
+            return Ok(ahead);
+        }
+        if let Some(h) = met {
+            note_wait(ctx, waiting, (h.anchor, h.id), Some(h.age), range);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::DeadlineExceeded);
+        }
+        met = stand_in_line(ctx, range, place, deadline.min(now + LINE_UP), &blocked).await?;
+        if met.is_none() {
+            match db.lock_on(&lock.key)? {
+                Some(l) if reads => {
+                    let gone = ctx.lines.gone(range, l.holder.id);
+                    // Not for long: a release may be stuck in the log of a
+                    // node that no longer leads.
+                    let until = deadline.min(Instant::now() + LINE_UP);
+                    let gone = tokio::time::timeout_at(until.into(), gone);
+                    let _ = trace::wait(Stage::Lock, gone).await;
+                }
+                _ => return Ok(ahead),
+            }
+        }
     }
-    let pause = tokio::time::sleep(pause.min(deadline - now));
-    trace::wait(Stage::Lock, pause).await;
-    Ok(())
 }
 
 /// A fresh id for one attempt at a cross-range transaction: this node's
 /// replica id, then a counter that starts from the time the process
 /// started, so ids stay unique across restarts.
-fn new_txn_id(ctx: &Ctx) -> u128 {
+pub(crate) fn new_txn_id(ctx: &Ctx) -> u128 {
     static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let start = *START.get_or_init(|| {
@@ -378,7 +417,10 @@ async fn line_up(
         anchor: *anchor,
     };
     let place = if only_wait {
-        Place::Idle(me)
+        Place::Idle {
+            who: me,
+            passes: false,
+        }
     } else {
         Place::Holding(Reverse(me))
     };
@@ -386,22 +428,38 @@ async fn line_up(
         let db = &ctx.dbs[range as usize];
         db.blocked(op, |lock| ctx.lines.whom_to_wait_for(range, lock, me.id))
     };
-    let Some(mut met) = blocked()? else {
-        return Ok(None);
-    };
-    let start = Instant::now();
-    let until = deadline.min(start + LINE_UP);
-    let met = loop {
+    let until = deadline.min(Instant::now() + LINE_UP);
+    let met = stand_in_line(ctx, range, place, until, blocked).await?;
+    Ok(met.map(CrossOutcome::from))
+}
+
+/// Wait until nothing is `blocked` in `range` any more, but only `until`
+/// then. Returns the transaction that the request at `place` must give way to
+/// (wait-die), or that still holds the lock.
+async fn stand_in_line(
+    ctx: &Ctx,
+    range: u32,
+    place: Place,
+    until: Instant,
+    blocked: impl Fn() -> Result<Option<(HeldLock, Place)>, Error>,
+) -> Result<Option<Holder>, Error> {
+    let me = place.who();
+    let mut next = blocked()?;
+    while let Some(met) = next {
         let (lock, ahead) = &met;
-        if !only_wait && *ahead < me || Instant::now() >= until {
-            break Some(*ahead);
+        if place.gives_way_to(*ahead) {
+            return Ok(Some(ahead.who()));
+        }
+        if Instant::now() >= until {
+            return Ok(Some(lock.holder));
         }
         // It may be next in another line: who waits behind it goes on.
         ctx.lines.release(range, me.id);
         let mut waiter = ctx.lines.join(range, lock, place);
         match blocked()? {
             Some(still) if still == met => {
-                let _ = tokio::time::timeout_at(until.into(), waiter.turn()).await;
+                let turn = tokio::time::timeout_at(until.into(), waiter.turn());
+                let _ = trace::wait(Stage::Lock, turn).await;
             }
             // Gone since: nobody may be left to call those behind it.
             now if now.as_ref().is_none_or(|(l, _)| l.holder != lock.holder) => {
@@ -410,13 +468,9 @@ async fn line_up(
             _ => {}
         }
         drop(waiter);
-        match blocked()? {
-            Some(next) => met = next,
-            None => break None,
-        }
-    };
-    trace::spent(Stage::Lock, start, start.elapsed());
-    Ok(met.map(|Holder { age, id, anchor }| CrossOutcome::Locked { anchor, id, age }))
+        next = blocked()?;
+    }
+    Ok(None)
 }
 
 /// Wait in line in `range`, where the last attempt gave way, for prepare
@@ -781,6 +835,8 @@ async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use super::*;
     use zeta_client::raw::Client;
     use zeta_core::{Txn, WriteOp, tuple};
@@ -901,7 +957,7 @@ mod tests {
     /// Transactions that want the same records run one after another, each
     /// having given way at most once to who was there first, rather than
     /// trying again and again.
-    // spec: R-TXN-6
+    // spec: R-TXN-6, R-API-5, R-HA-3
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transaction_that_gave_way_waits_in_line() {
         let dir = std::env::temp_dir().join(format!("zeta-line-{}", std::process::id()));
@@ -974,17 +1030,87 @@ mod tests {
         let retries = ctx.gauges.cross_retries.load(Ordering::Relaxed);
         assert_eq!(retries, before + 1);
 
+        // Reads and writes of one range wait in the same line. The lock is
+        // handed on so fast that who only looked now and then could miss
+        // every gap.
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let busy: Vec<_> = (0..20)
+            .map(|_| {
+                let (c, txn, stopped) = (c.clone(), txn.clone(), stopped.clone());
+                tokio::spawn(async move {
+                    let mut n = 0;
+                    while !*stopped.borrow() {
+                        c.txn(&txn).await.unwrap();
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            c.get("a", &tuple![1u64]).await.unwrap().unwrap();
+            c.write(&add("a")).await.unwrap();
+        }
+        stop.send(true).unwrap();
+        let mut n = 0;
+        for b in busy {
+            n += b.await.unwrap();
+        }
+
         // Many at once.
         let all: Vec<_> = (0..100).map(|_| run()).collect();
         for t in all {
             let done = t.await.unwrap().unwrap();
             assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
         }
-        for (ks, n) in [("a", 102), ("b", 101)] {
+        for (ks, n) in [("a", n + 152), ("b", n + 101)] {
             let r = c.get(ks, &tuple![1u64]).await.unwrap().unwrap();
             assert_eq!(zeta_core::decode_number(&r.value), Some(n));
         }
         assert!(ctx.lines.is_empty(), "nobody is left in line");
+
+        // A node that no longer leads the range does not hear of the release:
+        // the request goes on, to be sent to who does (R-HA-3).
+        let id = new_txn_id(&ctx);
+        let holds = CrossOp::Prepare {
+            id,
+            anchor: range,
+            age: now_ms(),
+            part: Txn {
+                conditions: vec![],
+                ops: vec![add("a")],
+            },
+            participants: vec![range],
+        };
+        run_step(&ctx, range, holds, false, later).await.unwrap();
+        let read = ctx.dbs[range as usize].get("a", &tuple![1u64]);
+        let Err(Error::Locked(lock)) = read else {
+            panic!("{read:?}");
+        };
+        let me = Holder {
+            age: now_ms(),
+            id: new_txn_id(&ctx),
+            anchor: range,
+        };
+        let mut waiting = None;
+        let late = Instant::now() + Duration::from_secs(60);
+        let mut turn = pin!(wait_turn(&ctx, range, lock, me, true, &mut waiting, late));
+        let led = ctx.leaders[range as usize].load(Ordering::Acquire);
+        let deposed = async {
+            loop {
+                ctx.leaders[range as usize].store(0, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            r = &mut turn => drop(r.unwrap()),
+            _ = deposed => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("still in line"),
+        }
+        ctx.leaders[range as usize].store(led, Ordering::Release);
+        let still = ctx.dbs[range as usize].get("a", &tuple![1u64]);
+        assert!(matches!(still, Err(Error::Locked(_))), "not a release");
+        assert!(ctx.lines.is_empty());
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
     }

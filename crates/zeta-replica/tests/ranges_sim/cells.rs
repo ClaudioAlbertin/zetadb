@@ -301,11 +301,9 @@ impl Sim {
                 cells.gone.insert(id);
             }
             // It met a lock and did nothing.
-            Err(Error::Locked {
-                anchor, id: holder, ..
-            }) => {
+            Err(Error::Locked(l)) => {
                 let range = cells.access(id).writes[0].0.0;
-                let holder = (*anchor, *holder);
+                let holder = (l.holder.anchor, l.holder.id);
                 cells.gone.insert(id);
                 cells.idle(c, now);
                 self.waited(holder, range);
@@ -341,8 +339,8 @@ impl Sim {
         let pks: Vec<Tuple> = cell_pks().collect();
         let records = match db.get_many_ts(&acct_ks(range), &pks, usize::MAX) {
             Ok((records, _)) => records,
-            Err(Error::Locked { anchor, id, .. }) => {
-                self.waited((anchor, id), range);
+            Err(Error::Locked(l)) => {
+                self.waited((l.holder.anchor, l.holder.id), range);
                 return true;
             }
             Err(e) => panic!("seed {}: cells of range {range}: {e}", self.seed),

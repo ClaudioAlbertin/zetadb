@@ -12,9 +12,7 @@ use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES
 use crate::lsm::ReadView;
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
-use crate::types::{
-    CrossOp, HeldLock, Holder, IndexKey, Record, ScanItem, ScanPage, ScanRequest, Target,
-};
+use crate::types::{CrossOp, HeldLock, IndexKey, Record, ScanItem, ScanPage, ScanRequest, Target};
 
 use super::expiry::{expired, first_expiry};
 use super::ops::encode_key;
@@ -26,10 +24,24 @@ impl Db {
     fn check_lock(&self, view: &ReadView, key: &[u8]) -> Result<()> {
         match view.get(&layout::lock_key(self.sys, key))? {
             None => Ok(()),
-            Some(l) => {
-                let (anchor, id, age) = crate::cross::decode_lock(&l)?;
-                Err(Error::Locked { anchor, id, age })
-            }
+            Some(l) => Err(Error::Locked(HeldLock {
+                key: key.to_vec(),
+                holder: crate::cross::decode_lock(&l)?,
+            })),
+        }
+    }
+
+    /// The lock on storage key `key` now, if a transaction across ranges
+    /// holds it (R-TXN-6).
+    pub fn lock_on(&self, key: &[u8]) -> Result<Option<HeldLock>> {
+        let (view, locks) = self.locks.read(&self.store);
+        if !locks {
+            return Ok(None);
+        }
+        match self.check_lock(&view, key) {
+            Ok(()) => Ok(None),
+            Err(Error::Locked(l)) => Ok(Some(l)),
+            Err(e) => Err(e),
         }
     }
 
@@ -54,13 +66,17 @@ impl Db {
         let lo = layout::lock_key(self.sys, &ks.to_be_bytes());
         let hi = layout::lock_key(self.sys, &(ks + 1).to_be_bytes());
         let mut found = None;
-        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |_, v| {
-            found = Some(crate::cross::decode_lock(v)?);
+        let prefix = layout::lock_key(self.sys, &[]).len();
+        view.scan(Bound::Included(&lo), Bound::Excluded(&hi), false, |k, v| {
+            found = Some(HeldLock {
+                key: k[prefix..].to_vec(),
+                holder: crate::cross::decode_lock(v)?,
+            });
             Ok(false)
         })?;
         match found {
             None => Ok(()),
-            Some((anchor, id, age)) => Err(Error::Locked { anchor, id, age }),
+            Some(l) => Err(Error::Locked(l)),
         }
     }
 
@@ -116,11 +132,11 @@ impl Db {
     /// on its way through the log. With it comes whom to wait for, which
     /// `ahead` says: the holder or somebody else. A lock for which that is
     /// nobody does not count.
-    pub fn blocked(
+    pub fn blocked<T>(
         &self,
         op: &CrossOp,
-        ahead: impl Fn(&HeldLock) -> Option<Holder>,
-    ) -> Result<Option<(HeldLock, Holder)>> {
+        ahead: impl Fn(&HeldLock) -> Option<T>,
+    ) -> Result<Option<(HeldLock, T)>> {
         let CrossOp::Prepare { id: own, part, .. } = op else {
             return Ok(None);
         };
@@ -139,14 +155,12 @@ impl Db {
             };
             let key = layout::record_key(ks.id, &pk.encode());
             match self.check_lock(&view, &key) {
-                Err(Error::Locked { anchor, id, age }) if id != *own => {
-                    let holder = Holder { age, id, anchor };
-                    let lock = HeldLock { key, holder };
+                Err(Error::Locked(lock)) if lock.holder.id != *own => {
                     if let Some(first) = ahead(&lock) {
                         return Ok(Some((lock, first)));
                     }
                 }
-                Err(Error::Locked { .. }) => {}
+                Err(Error::Locked(_)) => {}
                 r => r?,
             }
         }
@@ -227,10 +241,9 @@ impl Db {
             // way: wait for its transaction, as for a lock.
             if let Some(intent) = holder
                 && ts <= self.commit_ts_in(&now)?
-                && let Some((anchor, id, age)) =
-                    crate::cross::intent_holder(&now, self.sys, &intent)?
+                && let Some(lock) = crate::cross::intent_lock(&now, self.sys, &intent)?
             {
-                return Err(Error::Locked { anchor, id, age });
+                return Err(Error::Locked(lock));
             }
             return Err(Error::NotResolved { resolved });
         }
@@ -281,10 +294,10 @@ impl Db {
                 .map(u128::from_be_bytes)
                 .ok_or_else(|| Error::Corruption("intent key".into()))?;
             last = Some(id);
-            if let Some((anchor, holder, age)) = crate::cross::intent_holder(&view, self.sys, v)?
-                && age < older_than
+            if let Some(HeldLock { holder, .. }) = crate::cross::intent_lock(&view, self.sys, v)?
+                && holder.age < older_than
             {
-                stale.push((anchor, holder));
+                stale.push((holder.anchor, holder.id));
             }
             Ok(true)
         })?;

@@ -1,37 +1,50 @@
 //! The lines that requests wait in at a range's leader, one for each key
 //! that a transaction across ranges holds locked (R-TXN-6). When it lets
-//! go, the first in line goes next, and the others wait behind that one.
+//! go, the first in line goes next, and the others wait behind that one:
+//! prepares, single-range writes and reads alike.
 //!
 //! A line only saves tries that would meet the lock. The lock itself is in
-//! the range's state, and each prepare checks it there, so a line may be
+//! the range's state, and each request checks it there, so a line may be
 //! wrong, as after a leader change or when a newcomer was faster. Nobody
 //! waits in one for long, and each place belongs to a request that the node
 //! has in hand.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use tokio::sync::oneshot;
 use zeta_core::{HeldLock, Holder};
 
-/// Where a transaction stands in line, the lesser first. One that holds locks
-/// elsewhere goes before those that hold none, as others may wait for it.
-/// Among these the youngest goes first, so each waits only for younger ones,
-/// and no two for each other (wait-die).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Where a request stands in line, the lesser first. A transaction that holds
+/// locks elsewhere goes before those that hold none, as others may wait for
+/// it. Among these the youngest goes first, so each waits only for younger
+/// ones, and no two for each other (wait-die).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Place {
-    /// It may hold locks elsewhere.
+    /// A transaction across ranges that may hold locks elsewhere, or the
+    /// holder of the lock itself.
     Holding(Reverse<Holder>),
-    /// It holds none: the oldest goes first.
-    Idle(Holder),
+    /// It holds none: the oldest goes first. One that `passes` takes none
+    /// either: a single-range write or a read.
+    Idle { who: Holder, passes: bool },
 }
 
 impl Place {
-    fn holder(self) -> Holder {
+    pub(crate) fn who(self) -> Holder {
         match self {
-            Place::Holding(Reverse(h)) | Place::Idle(h) => h,
+            Place::Holding(Reverse(who)) | Place::Idle { who, .. } => who,
         }
+    }
+
+    fn passes(self) -> bool {
+        matches!(self, Place::Idle { passes: true, .. })
+    }
+
+    /// Whether one that waits here has to give way to `ahead` instead: both
+    /// may hold what the other wants, and `ahead` is older.
+    pub(crate) fn gives_way_to(self, ahead: Place) -> bool {
+        matches!(self, Place::Holding(_)) && !ahead.passes() && ahead.who() < self.who()
     }
 }
 
@@ -43,19 +56,20 @@ pub(crate) struct Lines(Mutex<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// Never empty ones.
+    /// Without anyone waiting only while who is next `passes`.
     lines: HashMap<Key, Line>,
     /// The lines behind each transaction, by range.
     behind: HashMap<(u32, u128), Vec<Vec<u8>>>,
-    /// Transactions whose locks are about to go, by range.
-    going: HashSet<(u32, u128)>,
+    /// Transactions whose locks are about to go, by range, with those to call
+    /// once they are gone.
+    going: HashMap<(u32, u128), Vec<oneshot::Sender<()>>>,
     /// Tells waiters apart, as a request may come twice.
     tickets: u64,
 }
 
 struct Line {
     /// Whom it waits for: the lock's holder, or who is next.
-    ahead: Holder,
+    ahead: Place,
     waiting: BTreeMap<(Place, u64), oneshot::Sender<()>>,
 }
 
@@ -67,8 +81,8 @@ pub(crate) struct Waiter<'a> {
     turn: oneshot::Receiver<()>,
 }
 
-/// A transaction that others may come to wait for in a range. When dropped,
-/// it holds nothing there, and they go on.
+/// A request that others may come to wait for in a range. When dropped, it is
+/// in nobody's way there, and they go on.
 pub(crate) struct Ahead<'a>(&'a Lines, (u32, u128));
 
 /// While it exists, a transaction is about to let go of its locks.
@@ -93,28 +107,29 @@ impl Lines {
         let mut inner = self.lock();
         inner.tickets += 1;
         let place = (place, inner.tickets);
-        let going = inner.going.contains(&(range, lock.holder.id));
+        let going = inner.going.contains_key(&(range, lock.holder.id));
+        let holder = Place::Holding(Reverse(lock.holder));
         let line = inner.lines.entry(key.clone()).or_insert_with(|| Line {
-            ahead: lock.holder,
+            ahead: holder,
             waiting: BTreeMap::new(),
         });
         let new = line.waiting.is_empty();
         let before = line.ahead;
         // A newcomer may have taken the lock before who was next.
         if !going {
-            line.ahead = lock.holder;
+            line.ahead = holder;
         }
         let ahead = line.ahead;
         // Those that have to give way to it look again.
         while let Some(first) = line.waiting.first_entry()
-            && matches!(first.key().0, Place::Holding(Reverse(h)) if ahead < h)
+            && first.key().0.gives_way_to(ahead)
         {
             let _ = first.remove().send(());
         }
         line.waiting.insert(place, tx);
         if new || before != ahead {
-            inner.leave(range, before.id, &key.1);
-            inner.follow(range, ahead.id, key.1.clone());
+            inner.leave(range, before.who().id, &key.1);
+            inner.follow(range, ahead.who().id, key.1.clone());
         }
         drop(inner);
         Waiter {
@@ -127,13 +142,28 @@ impl Lines {
 
     /// Whom transaction `me` has to wait for because of `lock`. If its holder
     /// is about to let go, that is who is next, if anyone.
-    pub(crate) fn whom_to_wait_for(&self, range: u32, lock: &HeldLock, me: u128) -> Option<Holder> {
+    pub(crate) fn whom_to_wait_for(&self, range: u32, lock: &HeldLock, me: u128) -> Option<Place> {
         let inner = self.lock();
-        if !inner.going.contains(&(range, lock.holder.id)) {
-            return Some(lock.holder);
+        if !inner.going.contains_key(&(range, lock.holder.id)) {
+            return Some(Place::Holding(Reverse(lock.holder)));
         }
         let ahead = inner.lines.get(&(range, lock.key.clone()))?.ahead;
-        (ahead.id != me).then_some(ahead)
+        (ahead.who().id != me).then_some(ahead)
+    }
+
+    /// Wait until the locks of `id` in `range` are gone, if they are about to.
+    pub(crate) async fn gone(&self, range: u32, id: u128) {
+        let gone = {
+            let mut inner = self.lock();
+            let Some(call) = inner.going.get_mut(&(range, id)) else {
+                return;
+            };
+            let (tx, rx) = oneshot::channel();
+            call.push(tx);
+            rx
+        };
+        // An error, as the sender is only dropped.
+        let _ = gone.await;
     }
 
     /// Transaction `id` holds nothing in `range` any more: the first in each
@@ -142,8 +172,8 @@ impl Lines {
         self.lock().release(range, id);
     }
 
-    /// Have those behind transaction `id` in `range` go on when it has ended
-    /// there without a lock.
+    /// Have those behind request `id` in `range` go on once it is in nobody's
+    /// way there.
     pub(crate) fn ahead(&self, range: u32, id: u128) -> Ahead<'_> {
         Ahead(self, (range, id))
     }
@@ -152,7 +182,7 @@ impl Lines {
     /// the log, so whatever goes there after it does not meet them.
     pub(crate) fn go(&self, range: u32, id: u128) -> Going<'_> {
         let mut inner = self.lock();
-        inner.going.insert((range, id));
+        inner.going.insert((range, id), Vec::new());
         inner.release(range, id);
         Going(self, (range, id))
     }
@@ -188,14 +218,18 @@ impl Inner {
                 continue;
             };
             let Some(((next, _), turn)) = line.waiting.pop_first() else {
+                self.lines.remove(&key);
                 continue;
             };
             let _ = turn.send(());
-            line.ahead = next.holder();
-            if line.waiting.is_empty() {
+            line.ahead = next;
+            // Nobody else waits: whoever comes now need not know who is next.
+            // Except a read, which could be overtaken again and again before
+            // the lock is gone. One that passes is sure to give up its place.
+            if line.waiting.is_empty() && !next.passes() {
                 self.lines.remove(&key);
             } else {
-                self.follow(range, next.holder().id, key.1);
+                self.follow(range, next.who().id, key.1);
             }
         }
     }
@@ -226,9 +260,12 @@ impl Drop for Waiter<'_> {
         let Some(line) = inner.lines.get_mut(&self.key) else {
             return;
         };
-        line.waiting.remove(&self.place);
-        if line.waiting.is_empty() {
-            let ahead = line.ahead.id;
+        // Called already: the line is no longer its concern.
+        if line.waiting.remove(&self.place).is_none() {
+            return;
+        }
+        if line.waiting.is_empty() && !line.ahead.passes() {
+            let ahead = line.ahead.who().id;
             inner.lines.remove(&self.key);
             inner.leave(self.key.0, ahead, &self.key.1);
         }
@@ -260,7 +297,10 @@ mod tests {
     }
 
     fn idle(id: u128) -> Place {
-        Place::Idle(txn(id))
+        Place::Idle {
+            who: txn(id),
+            passes: false,
+        }
     }
 
     fn holding(id: u128) -> Place {
@@ -347,7 +387,7 @@ mod tests {
         let lines = Lines::default();
         let whom = |me| {
             let ahead = lines.whom_to_wait_for(1, &lock("k", 7), me);
-            ahead.map(|h| h.id)
+            ahead.map(|p| p.who().id)
         };
         assert_eq!(whom(1), Some(7));
         let mut w = lines.join(1, &lock("k", 7), idle(1));
@@ -370,6 +410,58 @@ mod tests {
         assert!(is_next(&mut late));
         assert_eq!(whom(1), Some(7));
         drop((w, late));
+        assert!(lines.is_empty());
+    }
+
+    /// A read that is next goes on once the lock is really gone, as it does
+    /// not go through the log.
+    // spec: R-TXN-6
+    #[tokio::test]
+    async fn a_read_waits_until_the_lock_is_gone() {
+        let lines = Lines::default();
+        lines.gone(1, 7).await;
+        let going = lines.go(1, 7);
+        let mut gone = std::pin::pin!(lines.gone(1, 7));
+        tokio::select! {
+            biased;
+            _ = &mut gone => panic!("the lock is still there"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(going);
+        gone.await;
+        assert!(lines.is_empty());
+    }
+
+    /// One that takes no locks keeps its turn until it is done, though nobody
+    /// else waits, and no transaction gives way to it.
+    // spec: R-TXN-6
+    #[test]
+    fn a_lone_read_is_not_overtaken() {
+        let lines = Lines::default();
+        let read = Place::Idle {
+            who: txn(3),
+            passes: true,
+        };
+        let mut r = lines.join(1, &lock("k", 7), read);
+        let ahead = lines.ahead(1, 3);
+        let going = lines.go(1, 7);
+        assert!(is_next(&mut r));
+        drop(r);
+        let next = lines.whom_to_wait_for(1, &lock("k", 7), 9).unwrap();
+        assert_eq!(next.who().id, 3);
+        assert!(!holding(9).gives_way_to(next));
+        assert!(holding(9).gives_way_to(idle(3)));
+        let mut newcomer = lines.join(1, &lock("k", 7), holding(9));
+        assert!(!is_next(&mut newcomer));
+        drop(ahead);
+        assert!(is_next(&mut newcomer));
+        drop((newcomer, going));
+        assert!(lines.is_empty());
+
+        // Also if nobody came.
+        let r = lines.join(1, &lock("k", 7), read);
+        let ahead = lines.ahead(1, 3);
+        drop((lines.go(1, 7), r, ahead));
         assert!(lines.is_empty());
     }
 }

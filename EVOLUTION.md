@@ -8985,3 +8985,32 @@ hold locks elsewhere, then the oldest. On a Mac with a RAM disk, medians of 2 or
 - **The line decides nothing.** Each prepare still checks the locks as it is applied,
   so a line that is wrong costs a try, never correctness.
 - **The limit of 512 (E-0298) stays.** Without it, W8 still fails.
+
+## E-0300 · 2026-12-26 · Decision · Reads and single-range writes wait in the same line
+
+Affects: R-TXN-6.
+
+After E-0299, single-range writes and reads that met a lock still looked again after
+1 to 8 ms. On a key that transactions across ranges always want, the lock changes
+hands within one write to the log, so they had to be lucky to find a gap. Now
+everything waits in one line. A record that some clients transfer from, with
+readers and writers that pause for 5 ms between requests, on one node on a Mac with a RAM
+disk, p99 of runs of 3 s:
+
+| | Pauses for all | Line for transactions only | One line |
+|---|---|---|---|
+| 8 transfers, 4 readers, 4 writers: read | 694 ms | 303 ms | 6 ms |
+| the same: write | 163 ms | 87 ms | 8 ms |
+| 64 transfers, 4 readers, 4 writers: read | 363 ms | 270 ms | 28 ms |
+| the same: write | 218 ms | 98 ms | 30 ms |
+| 1 transfer, 1 reader: read | not measured | 188 to 256 ms | 0.8 ms |
+
+- **A read holds up the line until the release is applied,** as it does not go through
+  the log. In these runs, up to 16% fewer transfers got through, but 2 to 13 times
+  as many reads. Loads without such reads (W7, W7z, W8, on one and three nodes) stayed level.
+- **A lone read keeps its turn.** At first, a line ended when nobody else waited. The next
+  transaction of a busy client then went ahead of the read again and again (p99 5 ms).
+- **A node that no longer leads does not hear of releases.** Its waiting requests look
+  every 100 ms whether it still does, and else go to who leads.
+- **Not solved: a scan waits for every lock in its keyspace** (as before), one line
+  after the other, so on a busy keyspace it may still wait for long.

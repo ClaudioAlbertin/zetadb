@@ -2575,8 +2575,8 @@ impl Sim {
                 held = true;
                 let mut holders = Vec::new();
                 for pk in (0..ACCOUNTS).map(|a| tuple![a]).chain(cells::cell_pks()) {
-                    if let Err(Error::Locked { anchor, id, .. }) = db.get(&acct_ks(r), &pk) {
-                        holders.push((anchor, id));
+                    if let Err(Error::Locked(l)) = db.get(&acct_ks(r), &pk) {
+                        holders.push((l.holder.anchor, l.holder.id));
                     }
                 }
                 for h in holders {

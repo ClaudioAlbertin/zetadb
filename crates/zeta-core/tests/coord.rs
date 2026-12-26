@@ -301,7 +301,7 @@ impl World {
                     return;
                 };
                 match r.db.write_txn_at(&p.txn, Some(r.at)).unwrap() {
-                    Err(Error::Locked { anchor, id, .. }) => Some((anchor, id)),
+                    Err(Error::Locked(l)) => Some((l.holder.anchor, l.holder.id)),
                     got => {
                         assert!(same_txn(&got, &r.model.apply_txn(&p.txn)));
                         None
@@ -317,7 +317,7 @@ impl World {
                     r.db.write_batch_at(std::slice::from_ref(&op), Some(r.at))
                         .unwrap();
                 match &got[0] {
-                    Err(Error::Locked { anchor, id, .. }) => Some((*anchor, *id)),
+                    Err(Error::Locked(l)) => Some((l.holder.anchor, l.holder.id)),
                     got => {
                         assert!(same(got, &r.model.apply(&op)));
                         None
@@ -328,7 +328,7 @@ impl World {
                 let (ks, pk) = (keyspace(&mut self.rng), pk(&mut self.rng));
                 let r = &self.ranges[range_of(&ks) as usize];
                 match r.db.get(&ks, &pk) {
-                    Err(Error::Locked { anchor, id, .. }) => Some((anchor, id)),
+                    Err(Error::Locked(l)) => Some((l.holder.anchor, l.holder.id)),
                     got => {
                         assert!(same(&got, &r.model.get(&ks, &pk)), "read {ks} {pk:?}");
                         None

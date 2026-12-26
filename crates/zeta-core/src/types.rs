@@ -111,8 +111,14 @@ pub struct Holder {
     pub anchor: u32,
 }
 
+impl From<Holder> for CrossOutcome {
+    fn from(Holder { age, id, anchor }: Holder) -> Self {
+        CrossOutcome::Locked { anchor, id, age }
+    }
+}
+
 /// A storage key that a transaction across ranges has locked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldLock {
     pub key: Vec<u8>,
     pub holder: Holder,

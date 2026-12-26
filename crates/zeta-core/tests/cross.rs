@@ -587,7 +587,7 @@ fn an_unresolved_part_holds_back_the_resolved_timestamp() {
     assert_eq!(db.resolved_ts().unwrap(), 199, "below the prepare");
     // Below the last commit, the read waits for the transaction holding
     // the part, as for a lock; above it, for the range to catch up.
-    assert!(matches!(db.at(250), Err(Error::Locked { id: 5, .. })));
+    assert!(matches!(db.at(250), Err(Error::Locked(l)) if l.holder.id == 5));
     assert!(matches!(
         db.at(301),
         Err(Error::NotResolved { resolved: 199 })
