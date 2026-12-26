@@ -82,7 +82,7 @@ Design proposals built on these notes live in
 | [consensus-paxos-family.md](consensus-paxos-family.md) | Multi-Paxos, Flexible Paxos, Mencius, Compartmentalized Paxos, VSR | 2026-12-17 |
 | [consensus-leaderless.md](consensus-leaderless.md) | EPaxos, Atlas, Tempo, Accord, Fast Paxos, CURP, Gryff | 2026-12-17 |
 | [chain-replication.md](chain-replication.md) | Chain replication, CRAQ, Hermes, primary-backup | 2026-12-16 |
-| [deterministic-databases.md](deterministic-databases.md) | Calvin, SLOG, Detock | 2026-12-17 |
+| [deterministic-databases.md](deterministic-databases.md) | Calvin, SLOG, Detock; ordering by agreed timestamps (Granola, Skeen) and what it would take in Zeta | 2026-12-26 |
 | [quorums-and-clocks.md](quorums-and-clocks.md) | Aurora quorums, erasure-coded Raft, witnesses, leases and clocks | 2026-12-17 |
 
 ## Databases and logs
