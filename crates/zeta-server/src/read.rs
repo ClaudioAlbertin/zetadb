@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::sync::oneshot;
-use zeta_core::{BatchOp, CrossOp, Db, Error, Record, ScanPage};
+use zeta_core::{BatchOp, CrossOp, Db, Error, Moment, Record, ScanPage};
 use zeta_proto::pb;
 
 use crate::cross::now_ms;
@@ -39,6 +39,14 @@ pub(crate) async fn strong_read<T>(
     }
     read_permit(ctx, range, deadline).await?;
     trace::time(Stage::Read, f)
+}
+
+/// The moment a strong read goes on as of, having met a lock (R-TXN-6).
+pub(crate) struct Began {
+    pub(crate) moment: Moment,
+    /// Whether the range's commit timestamp had been moved past the clock by
+    /// then, so that the state as of it has no expired record.
+    pub(crate) current: bool,
 }
 
 /// What a strong read returned, to see whether it is up to date with the
@@ -102,7 +110,7 @@ fn first_expiry_ms(db: &Db, read: &impl Expiring) -> Result<u64, Error> {
         Ok(at) => Ok(first.min(at.first_expiry_ms()?)),
         // A cross-range transaction is in the way of looking: take it that
         // there is one.
-        Err(Error::Locked { .. } | Error::NotResolved { .. }) => Ok(0),
+        Err(Error::Locked(_) | Error::NotResolved { .. }) => Ok(0),
         Err(e) => Err(e),
     }
 }
@@ -114,14 +122,23 @@ fn first_expiry_ms(db: &Db, read: &impl Expiring) -> Result<u64, Error> {
 /// timestamp past the clock, and `f` reads again. Answering from the clock
 /// alone would not do: a later leader's may be behind this one's, and would
 /// bring the record back.
+///
+/// `f` reads as of the moment it is given, or else the latest state. A read
+/// that waited for a lock has one in `began`. It moves on at most once, or
+/// records that expire while it waits could keep it waiting.
 pub(crate) async fn current_read<T: Expiring>(
     ctx: &Ctx,
     db: &Db,
     range: u32,
     deadline: Instant,
-    f: impl Fn() -> Result<T, Error>,
+    began: &mut Option<Began>,
+    f: impl Fn(Option<&Moment>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let r = strong_read(ctx, range, deadline, &f).await?;
+    let read = |began: &Option<Began>| f(began.as_ref().map(|b| &b.moment));
+    let r = strong_read(ctx, range, deadline, || read(began)).await?;
+    if began.as_ref().is_some_and(|b| b.current) {
+        return Ok(r);
+    }
     let first = first_expiry_ms(db, &r)?;
     // Most reads end here, without a look at the clock.
     if first == u64::MAX || first > zeta_core::hlc::millis(ctx.hlc.peek().max(ctx.hlc.wall())) {
@@ -136,7 +153,13 @@ pub(crate) async fn current_read<T: Expiring>(
         true => Error::DeadlineExceeded,
         false => e,
     })?;
-    strong_read(ctx, range, deadline, f).await
+    if began.is_some() {
+        *began = Some(Began {
+            moment: db.moment()?,
+            current: true,
+        });
+    }
+    strong_read(ctx, range, deadline, || read(began)).await
 }
 
 /// A place among the feed pages being read, given back when dropped. A
@@ -271,7 +294,7 @@ pub(crate) fn fresh<'a>(
         // leader serves it as a strong read, even when a pending
         // cross-range part holds its resolved timestamp below its history
         // (R-CONS-5).
-        Err(e @ (Error::NotResolved { .. } | Error::Locked { .. } | Error::SnapshotExpired)) => {
+        Err(e @ (Error::NotResolved { .. } | Error::Locked(_) | Error::SnapshotExpired)) => {
             stale(exact.is_some(), e)
         }
         Err(e) => Err(e),

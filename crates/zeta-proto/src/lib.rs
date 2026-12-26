@@ -7,8 +7,9 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    BatchOp, Component, Condition, CrossOp, CrossOutcome, Error, IndexDef, IndexKey, Origin,
-    Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, CrossOp, CrossOutcome, Error, HeldLock, Holder, IndexDef,
+    IndexKey, Origin, Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart,
+    WriteOp, WriteOutcome,
 };
 
 mod generated {
@@ -144,22 +145,27 @@ fn bad(msg: &str) -> Error {
 }
 
 pub fn tuple_to_pb(t: &Tuple) -> pb::Tuple {
+    tuple_into_pb(t.clone())
+}
+
+/// As [`tuple_to_pb`], without copying what the tuple holds.
+pub fn tuple_into_pb(t: Tuple) -> pb::Tuple {
     use pb::component::Kind;
     pb::Tuple {
         components: t
             .0
-            .iter()
+            .into_iter()
             .map(|c| pb::Component {
                 kind: Some(match c {
                     Component::Null => Kind::Null(pb::Empty {}),
-                    Component::Bytes(b) => Kind::Bytes(Bytes::copy_from_slice(b)),
-                    Component::String(s) => Kind::String(s.clone()),
-                    Component::I64(v) => Kind::I64(*v),
-                    Component::U64(v) => Kind::U64(*v),
-                    Component::F64(v) => Kind::F64(*v),
-                    Component::Bool(v) => Kind::Bool(*v),
-                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(u)),
-                    Component::Timestamp(v) => Kind::Timestamp(*v),
+                    Component::Bytes(b) => Kind::Bytes(Bytes::from(b)),
+                    Component::String(s) => Kind::String(s),
+                    Component::I64(v) => Kind::I64(v),
+                    Component::U64(v) => Kind::U64(v),
+                    Component::F64(v) => Kind::F64(v),
+                    Component::Bool(v) => Kind::Bool(v),
+                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(&u)),
+                    Component::Timestamp(v) => Kind::Timestamp(v),
                 }),
             })
             .collect(),
@@ -358,10 +364,17 @@ pub fn changes_page_from_pb(p: pb::ChangesResponse) -> Result<zeta_core::Changes
 
 pub fn record_to_pb(r: Record) -> pb::Record {
     pb::Record {
-        pk: Some(tuple_to_pb(&r.pk)),
+        pk: Some(tuple_into_pb(r.pk)),
         value: Bytes::from(r.value),
         version: r.version,
-        keys: keys_to_pb(&r.keys),
+        keys: r
+            .keys
+            .into_iter()
+            .map(|k| pb::IndexKey {
+                index: k.index,
+                key: Some(tuple_into_pb(k.key)),
+            })
+            .collect(),
         expires_at_ms: r.expires_at_ms,
     }
 }
@@ -574,6 +587,7 @@ pub fn cross_to_pb(op: &CrossOp, range: u32) -> pb::CrossRequest {
         ),
     };
     pb::CrossRequest {
+        only_wait: false,
         range,
         id: id_to_pb(id),
         step: Some(step),
@@ -1104,7 +1118,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::SessionExpired => (C::SessionExpired, None),
         Error::OutOfRange { .. } => (C::OutOfRange, None),
         Error::Conflict => (C::Conflict, None),
-        Error::Locked { .. } => (C::Locked, None),
+        Error::Locked(_) => (C::Locked, None),
         Error::SnapshotExpired => (C::SnapshotExpired, None),
         Error::CursorExpired => (C::CursorExpired, None),
         Error::NotResolved { .. } => (C::NotResolved, None),
@@ -1120,7 +1134,11 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         | Error::Storage(s)
         | Error::Corruption(s) => s.clone(),
         Error::NotLeader { leader } => leader.clone().unwrap_or_default(),
-        Error::Locked { anchor, id, age } => format!("{anchor} {id:032x} {age}"),
+        Error::Locked(HeldLock { key, holder }) => {
+            let Holder { age, id, anchor } = holder;
+            let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{anchor} {id:032x} {age} {key}")
+        }
         Error::NotResolved { resolved } => resolved.to_string(),
         _ => String::new(),
     };
@@ -1183,8 +1201,15 @@ pub fn error_from_pb(e: pb::Error) -> Error {
                 f.next().and_then(|a| a.parse().ok()),
                 f.next().and_then(|i| u128::from_str_radix(i, 16).ok()),
                 f.next().and_then(|a| a.parse().ok()),
+                f.next().and_then(|k| {
+                    let byte = |i| u8::from_str_radix(k.get(i..i + 2)?, 16).ok();
+                    (0..k.len()).step_by(2).map(byte).collect()
+                }),
             ) {
-                (Some(anchor), Some(id), Some(age)) => Error::Locked { anchor, id, age },
+                (Some(anchor), Some(id), Some(age), Some(key)) => Error::Locked(HeldLock {
+                    key,
+                    holder: Holder { age, id, anchor },
+                }),
                 _ => Error::Unavailable(format!("malformed LOCKED error: {m}")),
             }
         }
@@ -1381,11 +1406,14 @@ mod tests {
                 leader: Some("10.0.0.1:7400".into()),
             },
             Error::Conflict,
-            Error::Locked {
-                anchor: 7,
-                id: u128::MAX - 1,
-                age: 12,
-            },
+            Error::Locked(HeldLock {
+                key: vec![0, 1, 255],
+                holder: Holder {
+                    anchor: 7,
+                    id: u128::MAX - 1,
+                    age: 12,
+                },
+            }),
             Error::SnapshotExpired,
             Error::CursorExpired,
             Error::NotResolved { resolved: u64::MAX },

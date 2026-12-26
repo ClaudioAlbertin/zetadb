@@ -42,7 +42,7 @@ pub(crate) use ops::{Counters, txn_in};
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
-pub use read::{At, StaleTransactions};
+pub use read::{At, Moment, StaleTransactions};
 pub use snapshot::{SnapshotChunk, SnapshotStage};
 
 pub type DbOptions = LsmOptions;
@@ -558,13 +558,13 @@ impl Db {
 
 /// A `u64` meta value of range `sys` in `view`, 0 if unset.
 fn meta_u64_in(view: &ReadView, sys: u32, name: &str) -> Result<u64> {
-    match view.get(&layout::meta_key(sys, name))? {
+    view.get_with(&layout::meta_key(sys, name), |b| match b {
         Some(b) => Ok(u64::from_be_bytes(
             b.try_into()
                 .map_err(|_| Error::Corruption(format!("bad {name}")))?,
         )),
         None => Ok(0),
-    }
+    })?
 }
 
 /// Record the log index `at` a commit applies, with its commit timestamp
@@ -657,23 +657,26 @@ mod tests {
         assert_eq!(db.lock_count(), 0);
         assert!(locks, "taken while a part held a key");
         assert!(matches!(
-            db.get_in(&before, locks, 200, "k", &pk),
-            Err(Error::Locked { id: 5, .. })
+            db.get_in(&before, locks.then_some(&before), 200, "k", &pk),
+            Err(Error::Locked(l)) if l.holder.id == 5
         ));
         assert!(matches!(
             db.scan_in(
                 &before,
-                locks,
+                locks.then_some(&before),
                 200,
                 None,
                 &ScanRequest::prefix("k", None, crate::tuple![], 10)
             ),
-            Err(Error::Locked { id: 5, .. })
+            Err(Error::Locked(l)) if l.holder.id == 5
         ));
         // A view taken after has the part's write, and skips the lock table.
         let (after, locks) = db.locks.read(&db.store);
         assert!(!locks);
-        let got = db.get_in(&after, locks, 200, "k", &pk).unwrap().unwrap();
+        let got = db
+            .get_in(&after, locks.then_some(&after), 200, "k", &pk)
+            .unwrap()
+            .unwrap();
         assert_eq!(got.value, vec![2]);
     }
 

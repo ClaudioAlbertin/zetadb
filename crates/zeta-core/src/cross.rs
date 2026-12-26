@@ -21,7 +21,9 @@ use crate::limits::MAX_PART_BYTES;
 use crate::lsm::WriteView;
 use crate::record::StoredRecord;
 use crate::session::{self, Remembered};
-use crate::types::{CrossOp, CrossOutcome, Txn, TxnOutcome, TxnPart, WriteOutcome};
+use crate::types::{
+    CrossOp, CrossOutcome, HeldLock, Holder, Txn, TxnOutcome, TxnPart, WriteOutcome,
+};
 
 /// Apply one step of a cross-range transaction, in a log entry committed
 /// at `ts`. `n` counts on from the range's last assigned version; a prepare
@@ -133,7 +135,7 @@ fn prepare(
             // writes do, rather than refuse for good on a stale read.
             let read = reads.iter().filter(|k| is_user(sys, k));
             if let Some(l) = first_lock(w, sys, read.map(Vec::as_slice), Some(p.id))? {
-                return Ok(l);
+                return Ok(l.holder.into());
             }
             // Refused for good: a late copy of this prepare must not lock
             // anything, or a recovery could find every part prepared after
@@ -160,7 +162,7 @@ fn prepare(
         .collect();
     if let Some(l) = first_lock(w, sys, keys.iter().map(Vec::as_slice), Some(p.id))? {
         n.version = before;
-        return Ok(l);
+        return Ok(l.holder.into());
     }
     // What the part found must still be there when the transaction commits
     // (R-API-9): the first expiry among the records it read. The state is
@@ -323,12 +325,13 @@ pub(crate) fn first_lock<'k>(
     sys: u32,
     keys: impl IntoIterator<Item = &'k [u8]>,
     own: Option<u128>,
-) -> Result<Option<CrossOutcome>> {
+) -> Result<Option<HeldLock>> {
     for k in keys {
         if let Some(l) = w.get_untracked(&layout::lock_key(sys, k))? {
-            let (anchor, id, age) = decode_lock(&l)?;
-            if Some(id) != own {
-                return Ok(Some(CrossOutcome::Locked { anchor, id, age }));
+            let holder = decode_lock(&l)?;
+            if Some(holder.id) != own {
+                let key = k.to_vec();
+                return Ok(Some(HeldLock { key, holder }));
             }
         }
     }
@@ -348,13 +351,13 @@ pub(crate) fn encode_lock(anchor: u32, id: u128, age: u64) -> [u8; 28] {
     b
 }
 
-pub(crate) fn decode_lock(b: &[u8]) -> Result<(u32, u128, u64)> {
+pub(crate) fn decode_lock(b: &[u8]) -> Result<Holder> {
     let b: &[u8; 28] = b.try_into().map_err(|_| bad("lock"))?;
-    Ok((
-        u32::from_be_bytes(b[..4].try_into().expect("4 bytes")),
-        u128::from_be_bytes(b[4..20].try_into().expect("16 bytes")),
-        u64::from_be_bytes(b[20..].try_into().expect("8 bytes")),
-    ))
+    Ok(Holder {
+        anchor: u32::from_be_bytes(b[..4].try_into().expect("4 bytes")),
+        id: u128::from_be_bytes(b[4..20].try_into().expect("16 bytes")),
+        age: u64::from_be_bytes(b[20..].try_into().expect("8 bytes")),
+    })
 }
 
 fn bad(what: &str) -> Error {
@@ -395,26 +398,51 @@ fn decided(m: &[u8]) -> Result<CrossOutcome> {
     })
 }
 
+/// What became of a transaction that had prepared in this range.
+pub(crate) enum Fate {
+    /// It still holds its locks.
+    Open,
+    /// At this timestamp.
+    Committed(u64),
+    Aborted,
+    /// It ended, too long ago to tell how.
+    Forgotten,
+}
+
+/// What became of transaction `id`, which had prepared, by `view`.
+pub(crate) fn outcome(view: &crate::lsm::ReadView, sys: u32, id: u128) -> Result<Fate> {
+    if let Some(m) = view.get(&layout::xtxn_key(sys, DONE_INDEX, id))? {
+        return Ok(match decided(&m)? {
+            CrossOutcome::Decided {
+                committed: true,
+                ts,
+                ..
+            } => Fate::Committed(ts),
+            _ => Fate::Aborted,
+        });
+    }
+    let open = view.get_with(&layout::xtxn_key(sys, INTENT_INDEX, id), |i| i.is_some())?;
+    Ok(if open { Fate::Open } else { Fate::Forgotten })
+}
+
 /// The prepare's commit timestamp in a stored intent.
 pub(crate) fn intent_ts(b: &[u8]) -> Result<u64> {
     Reader(b).u64()
 }
 
-/// The transaction holding a stored intent's locks, as `Locked` reports it
-/// (anchor, id, age), read in `view`; `None` if it holds none.
-pub(crate) fn intent_holder(
+/// The first lock that a stored intent holds in `view`, if any.
+pub(crate) fn intent_lock(
     view: &crate::lsm::ReadView,
     sys: u32,
     intent: &[u8],
-) -> Result<Option<(u32, u128, u64)>> {
+) -> Result<Option<HeldLock>> {
     let i = Intent::decode(intent)?;
-    match i.locks.first() {
-        None => Ok(None),
-        Some(k) => view
-            .get(&layout::lock_key(sys, k))?
-            .map(|l| decode_lock(&l))
-            .transpose(),
-    }
+    let Some(key) = i.locks.into_iter().next() else {
+        return Ok(None);
+    };
+    let lock = view.get(&layout::lock_key(sys, &key))?;
+    let holder = lock.map(|l| decode_lock(&l)).transpose()?;
+    Ok(holder.map(|holder| HeldLock { key, holder }))
 }
 
 /// A prepared part, as stored until it is resolved: `ts` is the prepare's

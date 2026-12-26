@@ -51,13 +51,14 @@
 # and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through,
 # except ZETA_BIN, which works only locally.
 # Each database container may use all but 1 GB of its server's memory and
-# all its CPUs, except that TigerBeetle's get 3 GB, and TiKV shares its
-# server with its placement driver (1 CPU, 1 GB).
+# all its CPUs, except that TigerBeetle's get 3 GB, and TiKV (with
+# three stores, the first) shares its server with its placement driver
+# (1 CPU, 1 GB).
 #
 # Targets: every one of run.sh's, by name (not `all`). On one database server: zeta1, zeta1r,
 # postgres, mariadb, redis, sqlite, tikv, fdb and scylla1; on three: zeta3,
-# zeta3r, zeta3mem, pgsync, galera3, tigerbeetle and scylla3. SQLite runs
-# inside the load generator, on that server's disk.
+# zeta3r, zeta3mem, pgsync, galera3, tikv3, tigerbeetle and scylla3. SQLite
+# runs inside the load generator, on that server's disk.
 #
 # Before each target every server's fsync latency is measured, and across
 # it the share of CPU time that the host gave to others (steal). They go to
@@ -75,7 +76,7 @@ DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 # DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
 IMAGE=docker-20-04
 SINGLE_TARGETS="zeta1 zeta1r postgres mariadb redis sqlite tikv fdb scylla1"
-MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync galera3 tigerbeetle scylla3"
+MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync galera3 tikv3 tigerbeetle scylla3"
 # Without debug information (scripts/build-linux.sh): the same code,
 # a fifth of the upload.
 BIN_AMD64="$PWD/target/linux-amd64/stripped"
