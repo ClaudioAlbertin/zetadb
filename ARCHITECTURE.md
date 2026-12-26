@@ -1105,6 +1105,8 @@ Compaction is leveled, as in RocksDB.
 - Flushes and compactions run on the server's three `zeta-storage`
   threads, or in the simulator at random moments, never on a replica
   thread.
+- They stop when the last replica thread has ended, so they still work
+  while any thread hands its ranges off.
 - Each worker flushes first. Background work runs one compaction at a
   time, so a worker is always free to flush (E-0057).
 - Two flushes may run at once, since half of a flush is waiting for the
