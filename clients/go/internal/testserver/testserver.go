@@ -1,5 +1,6 @@
 // Package testserver builds the commands for the server processes the tests
-// run against, so that none outlives its test process.
+// run against, so that none outlives its test process, and gives them their
+// addresses.
 package testserver
 
 import "os/exec"

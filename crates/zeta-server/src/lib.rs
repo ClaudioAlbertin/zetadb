@@ -42,6 +42,9 @@ mod logs;
 mod logwriter;
 mod metrics;
 mod net;
+#[cfg(test)]
+#[path = "../tests/ports/mod.rs"]
+mod ports;
 mod process;
 mod prometheus;
 mod queue;
