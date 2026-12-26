@@ -369,8 +369,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
     an unknown or evicted session is refused with `SESSION_EXPIRED` and
-    not executed. The client then registers a new session; requests it
-    sent in the old one keep an unknown outcome.
+    not executed. The client then looks up the keyspace's range again if it
+    was not known before (R-PART-6), and registers a new session there;
+    requests it sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
     does not retry after it may have been sent, and so not a transaction

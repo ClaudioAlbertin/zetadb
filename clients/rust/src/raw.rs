@@ -1060,6 +1060,112 @@ pub(crate) mod tests {
         assert!(out[3].is_ok(), "{out:?}");
     }
 
+    /// A keyspace no node knew yet is looked up again once a session is
+    /// refused: its writes went to the meta range, which holds the session,
+    /// and ran where the keyspace is, which does not.
+    // spec: R-API-6, R-API-8, R-PART-6
+    #[tokio::test]
+    async fn a_refused_session_looks_the_range_up_again() {
+        for batched in [false, true] {
+            let lookups = Arc::new(AtomicU64::new(0));
+            let (asked, known) = (lookups.clone(), lookups.clone());
+            let writes = Arc::new(AtomicU64::new(0));
+            let sent = writes.clone();
+            let answer = move |op| {
+                sent.fetch_add(1, Ordering::Relaxed);
+                let result = if known.load(Ordering::Relaxed) < 2 {
+                    pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired))
+                } else {
+                    written()
+                };
+                Some(match op {
+                    pb::request::Op::Batch(b) => {
+                        let one = pb::Response {
+                            result: Some(result),
+                            ..Default::default()
+                        };
+                        let results = vec![one; b.ops.len()];
+                        pb::response::Result::Batch(pb::BatchResponse { results })
+                    }
+                    _ => result,
+                })
+            };
+            // Only the second lookup finds the keyspace.
+            let edit = move |t: &mut pb::TopologyResponse| {
+                for p in &mut t.placements {
+                    if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                        p.range = None;
+                    }
+                }
+                true
+            };
+            let addr = fake_node(answer, edit).await;
+            let c = Client::connect(addr).await.unwrap();
+            let ops = [1u64, 2].map(|i| WriteOp::Delete {
+                keyspace: "far".into(),
+                pk: tuple![i],
+                cond: None,
+            });
+            if batched {
+                let out = c.batch(&ops).await;
+                assert!(out.iter().all(Result::is_ok), "{out:?}");
+            } else {
+                c.write(&ops[0]).await.unwrap();
+            }
+            assert_eq!(lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(writes.load(Ordering::Relaxed), 2);
+            // The refused session is forgotten, the new one is in its range.
+            let sessions = c.shared.sessions.lock().unwrap();
+            assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
+        }
+    }
+
+    /// While no lookup finds the keyspace, refused writes go again after a
+    /// growing pause, and at the deadline are known not to have run.
+    // spec: R-API-5, R-API-6, R-API-8
+    #[tokio::test]
+    async fn refused_sessions_are_not_replaced_in_a_hurry() {
+        for batched in [false, true] {
+            let writes = Arc::new(AtomicU64::new(0));
+            let sent = writes.clone();
+            let answer = move |op| {
+                sent.fetch_add(1, Ordering::Relaxed);
+                let expired =
+                    pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired));
+                Some(match op {
+                    pb::request::Op::Batch(_) => pb::response::Result::Batch(pb::BatchResponse {
+                        results: vec![pb::Response {
+                            result: Some(expired),
+                            ..Default::default()
+                        }],
+                    }),
+                    _ => expired,
+                })
+            };
+            let unknown = |t: &mut pb::TopologyResponse| {
+                t.placements.iter_mut().for_each(|p| p.range = None);
+                true
+            };
+            let addr = fake_node(answer, unknown).await;
+            let c = Client::connect(addr).await.unwrap();
+            let c = c.with_timeout(Duration::from_millis(300));
+            let op = WriteOp::Delete {
+                keyspace: "far".into(),
+                pk: tuple![1u64],
+                cond: None,
+            };
+            let r = if batched {
+                c.batch(&[op]).await.remove(0)
+            } else {
+                c.write(&op).await
+            };
+            assert_eq!(r, Err(Error::DeadlineExceeded), "batched {batched}");
+            // After 0, 5, 15, 35, 75, 155 ms, and perhaps at the deadline.
+            let n = writes.load(Ordering::Relaxed);
+            assert!((2..=7).contains(&n), "batched {batched}: {n} writes");
+        }
+    }
+
     fn lost() -> pb::response::Result {
         pb::response::Result::Error(wire::error_to_pb(&Error::Unavailable("no answer".into())))
     }

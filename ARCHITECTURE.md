@@ -1615,10 +1615,15 @@ per request, and its in-memory stamps change only after the batch commits.
   without an origin and is not sent again once it may have run (T-059).
 - Looking up a keyspace's range and creating a keyspace or an index are
   tried again until the deadline as well.
-- On `SessionExpired` it registers a new session, and resends the write
-  only if no earlier attempt may have run. Otherwise, as at the deadline,
-  the outcome is reported unknown, as `Error::UnknownOutcome`, which only
-  the client makes.
+- On `SessionExpired` it resends the write in a new session, but only if
+  no earlier attempt may have run. Otherwise, as at the deadline, the
+  outcome is reported unknown, as `Error::UnknownOutcome`, which only the
+  client makes.
+- Before that resend it pauses, 5 ms and then twice as long each time up
+  to 200 ms, and looks the keyspace's range up again if the node asked did
+  not know it. Such a write went to the meta range, with a session there; a
+  node that has learned of the keyspace meanwhile passes it to the
+  keyspace's own range, which lacks that session and refuses it.
 
 ### 3.9 Atomic increment (R-API-7)
 

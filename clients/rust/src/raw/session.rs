@@ -11,15 +11,21 @@ use zeta_proto::{self as wire, pb};
 use super::route::{expired_unanswered, refused_unanswered, unanswered, unexpected};
 use super::{BATCH_BYTES, Client, Shared};
 
+/// The first pause before writes that were refused go again, and the
+/// longest: it doubles.
+const FIRST_PAUSE: Duration = Duration::from_millis(5);
+const MAX_PAUSE: Duration = Duration::from_millis(200);
+
 impl Client {
     /// Send a write in the client session (R-API-6): retried until it is
     /// answered or the deadline passes, and executed at most once.
     pub(super) async fn call_in_session(
         &self,
         op: pb::request::Op,
-        range: u32,
+        mut range: u32,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
+        let mut pause = FIRST_PAUSE;
         loop {
             let (session, seq) = self.take_seq(range, deadline).await?;
             // Released however this ends, the caller dropping the future
@@ -47,10 +53,28 @@ impl Client {
                         return Err(expired_unanswered());
                     }
                     // Never executed: send it again in a new session.
+                    range = self.range_again(&op, &mut pause, deadline).await?;
                 }
                 r => return r,
             }
         }
+    }
+
+    /// The range of a write that a session was refused for, after a growing
+    /// pause (R-LAT-4). If no node knew its keyspace, the write went to the
+    /// meta range, and was refused where the keyspace is, which has no such
+    /// session: look it up again, or every new session would be refused too
+    /// (R-PART-6).
+    async fn range_again(
+        &self,
+        op: &pb::request::Op,
+        pause: &mut Duration,
+        deadline: Instant,
+    ) -> Result<u32, Error> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep((*pause).min(left)).await;
+        *pause = (*pause * 2).min(MAX_PAUSE);
+        self.range(op, deadline).await
     }
 
     /// Another sequence number in the range's session, if one is free
@@ -61,7 +85,8 @@ impl Client {
         s.take_seq().map(|seq| (s.id, seq))
     }
 
-    /// Send `ops`, all of range `range`, as batches in its session: each
+    /// Send `ops`, all of range `range`, or all of one keyspace whose range
+    /// is not known yet, as batches in its session: each
     /// batch takes as many sequence numbers as are free, at least one, so
     /// concurrent batches never wait on each other's (R-API-6, R-API-8),
     /// and about [`BATCH_BYTES`] at most. A write too large for any request
@@ -71,7 +96,7 @@ impl Client {
     /// result in `out` never ran.
     pub(super) async fn batch_in(
         &self,
-        range: u32,
+        mut range: u32,
         ops: &[(usize, pb::request::Op)],
         out: &mut [Option<Result<WriteOutcome, Error>>],
         deadline: Instant,
@@ -79,6 +104,7 @@ impl Client {
         // With room for what a request holds besides its operation.
         let size = |op: &(usize, pb::request::Op)| op.1.encoded_len() + 128;
         let mut rest: Vec<&(usize, pb::request::Op)> = ops.iter().collect();
+        let mut new_session = FIRST_PAUSE;
         while !rest.is_empty() {
             let mut held = vec![self.take_seq(range, deadline).await?];
             let mut bytes = size(rest[0]);
@@ -116,7 +142,8 @@ impl Client {
             rest = later;
             // Writes without an answer yet go again, with the same
             // origins, after a growing pause (R-LAT-4).
-            let mut pause = Duration::from_millis(5);
+            let mut pause = FIRST_PAUSE;
+            let mut expired = false;
             while !batch.is_empty() {
                 let op = pb::request::Op::Batch(pb::BatchRequest {
                     ops: batch.iter().map(|w| w.request.clone()).collect(),
@@ -167,6 +194,7 @@ impl Client {
                             self.expire(range, w.session);
                             if !w.maybe_executed {
                                 rest.push(w.op);
+                                expired = true;
                                 continue;
                             }
                             expired_unanswered()
@@ -202,8 +230,15 @@ impl Client {
                 batch = again;
                 if !batch.is_empty() {
                     tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(Duration::from_millis(200));
+                    pause = (pause * 2).min(MAX_PAUSE);
                 }
+            }
+            if expired {
+                // Invariant: a write that met the expired session is in
+                // `rest`.
+                range = self
+                    .range_again(&rest[0].1, &mut new_session, deadline)
+                    .await?;
             }
         }
         Ok(())
