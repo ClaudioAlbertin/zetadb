@@ -18,10 +18,7 @@ func TestTour(t *testing.T) {
 	if bin == "" {
 		t.Skip("ZETA_SERVER is not set: run scripts/test-go.sh")
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	l.Close()
+	addr := testserver.Addr()
 	server := testserver.Command(bin, "--listen", addr, "--admin", "off", "--data", filepath.Join(t.TempDir(), "data"))
 	require.NoError(t, server.Start())
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })

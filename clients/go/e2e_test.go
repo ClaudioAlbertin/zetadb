@@ -46,14 +46,8 @@ func start(t *testing.T, n, ranges int) *cluster {
 	cl := &cluster{}
 	var peers []string
 	for i := range n {
-		// A port the system just gave out: free, and not given out again
-		// soon.
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		defer l.Close()
-		cl.addrs = append(cl.addrs, l.Addr().String())
+		cl.addrs = append(cl.addrs, testserver.Addr())
 		peers = append(peers, fmt.Sprintf("%d=%s", i+1, cl.addrs[i]))
-		l.Close()
 	}
 	for i, addr := range cl.addrs {
 		args := []string{"--listen", addr, "--data", filepath.Join(t.TempDir(), "data"),

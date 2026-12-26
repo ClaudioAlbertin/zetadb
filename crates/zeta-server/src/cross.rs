@@ -934,8 +934,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transaction_that_waits_for_a_leader_gives_its_turn_back() {
         let dir = std::env::temp_dir().join(format!("zeta-leaderless-{}", std::process::id()));
-        let ports = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let addrs = ports.map(|l| l.local_addr().unwrap());
+        let addrs = [(); 3]
+            .map(|()| std::net::SocketAddr::from(([127, 0, 0, 1], crate::ports::free_port())));
         let start = |id: u64| {
             tokio::spawn(crate::Server::start(crate::Config {
                 id,

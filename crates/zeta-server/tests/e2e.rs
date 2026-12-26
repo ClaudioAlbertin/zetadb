@@ -11,6 +11,9 @@ use zeta_client::raw::{Client, Node};
 use zeta_core::*;
 use zeta_server::{Config, Server};
 
+mod ports;
+use ports::free_port;
+
 fn temp_path() -> std::path::PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
@@ -313,14 +316,6 @@ async fn expired_requests_are_not_executed() {
             Err(e) => panic!("unexpected error {e}"),
         }
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn node_config(id: u64, peers: &BTreeMap<u64, String>, data: &std::path::Path) -> Config {
