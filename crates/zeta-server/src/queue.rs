@@ -348,7 +348,7 @@ impl Shell for Ctx {
 }
 
 /// Run a write of `bytes` on this node's replica of `range`, once storage
-/// can take it ([`intake::write`]).
+/// can take it ([`intake::enqueue`]).
 pub(crate) async fn write(
     ctx: &Ctx,
     range: u32,
@@ -357,7 +357,30 @@ pub(crate) async fn write(
     bytes: usize,
     deadline: Instant,
 ) -> Result<Reply, Error> {
-    intake::write(ctx, range, op, origin, bytes, ctx.since_epoch(deadline)).await
+    let queued = enqueue(ctx, range, op, origin, bytes, deadline).await?;
+    outcome(ctx, queued, deadline).await
+}
+
+/// The first half of [`write`]: whatever is queued for `range` after this
+/// lands behind it in the log. The second is [`outcome`].
+pub(crate) async fn enqueue(
+    ctx: &Ctx,
+    range: u32,
+    op: BatchOp,
+    origin: Option<zeta_core::Origin>,
+    bytes: usize,
+    deadline: Instant,
+) -> Result<Waiting, Error> {
+    intake::enqueue(ctx, range, op, origin, bytes, ctx.since_epoch(deadline)).await
+}
+
+/// Wait for the result of what was queued ([`intake::outcome`]).
+pub(crate) async fn outcome(
+    ctx: &Ctx,
+    waiting: Waiting,
+    deadline: Instant,
+) -> Result<Reply, Error> {
+    intake::outcome(ctx, waiting, ctx.since_epoch(deadline)).await
 }
 
 /// Have the replica thread run anything else that changes the state.
@@ -369,7 +392,7 @@ pub(crate) async fn ask(
     let answer = intake::submit(ctx, SMALL_REQUEST, || {
         Waiting::after(|reply| send_small(ctx, input(reply)))
     })?;
-    intake::outcome(ctx, answer, ctx.since_epoch(deadline)).await
+    outcome(ctx, answer, deadline).await
 }
 
 /// Queue a client request for the replica thread, if admission allows.

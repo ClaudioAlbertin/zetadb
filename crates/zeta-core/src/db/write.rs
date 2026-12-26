@@ -14,7 +14,7 @@ use crate::types::{
 use crate::{layout, session};
 
 use super::expiry::{EXPIRE_WHEN_IDLE, budget, expire};
-use super::ops::{Counters, apply, locked_error, txn_in};
+use super::ops::{Counters, apply, txn_in};
 use super::{Db, LAST_VERSION, SESSION_CLOCK, record_applied};
 
 impl Db {
@@ -336,8 +336,7 @@ impl Batch<'_> {
     fn remember(&self, w: &mut WriteView, origin: Option<Origin>, r: Remembered) -> Result<()> {
         let locked = matches!(
             r,
-            Remembered::Write(Err(Error::Locked { .. }))
-                | Remembered::Txn(Err(Error::Locked { .. }))
+            Remembered::Write(Err(Error::Locked(_))) | Remembered::Txn(Err(Error::Locked(_)))
         );
         match origin {
             Some(o) if !locked => w.insert(
@@ -436,7 +435,7 @@ impl Batch<'_> {
             .filter(|k| crate::cross::is_user(self.sys, k));
         if let Some(l) = crate::cross::first_lock(w, self.sys, keys, None)? {
             self.keep_if(w, sp, before, false);
-            return Ok(Err(locked_error(l)));
+            return Ok(Err(Error::Locked(l)));
         }
         self.keep_if(w, sp, before, keep(&r));
         Ok(r)

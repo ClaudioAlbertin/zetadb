@@ -100,6 +100,16 @@ impl Db {
             .clone()
     }
 
+    /// The range that keyspace `name` of the directory lies in. Every
+    /// request asks, so this takes no reference to the directory, whose
+    /// count all cores would contend for.
+    pub fn locate(&self, name: &str) -> Result<u32> {
+        self.directory
+            .read()
+            .expect("directory lock poisoned")
+            .locate(name)
+    }
+
     fn is_meta(&self) -> Result<()> {
         if self.sys == layout::system_ks(layout::META_RANGE) {
             Ok(())

@@ -38,6 +38,7 @@ mod export;
 mod forward;
 mod join;
 mod leads;
+mod lines;
 mod logs;
 mod logwriter;
 mod metrics;
@@ -278,6 +279,8 @@ impl Server {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
             cross_recoveries: AtomicU64::new(0),
+            coordinating: Semaphore::new(cross::MAX_COORDINATED),
+            lines: Default::default(),
             feed_reads: AtomicU64::new(0),
             hlc,
             dbs,

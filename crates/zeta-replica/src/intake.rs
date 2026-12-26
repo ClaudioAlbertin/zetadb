@@ -4,7 +4,7 @@
 //!
 //! The server runs this on each request's task. The clock, the timers and the
 //! queue are its [`Shell`]'s, so the simulator runs the same code with its own
-//! (R-EXEC-3, E-0297). Nothing here needs an async runtime: a simulator polls the
+//! (R-EXEC-3, E-0303). Nothing here needs an async runtime: a simulator polls the
 //! futures itself.
 //!
 //! Times are nanoseconds from any fixed origin, one for each node.
@@ -193,16 +193,17 @@ impl Drop for Reserved<'_> {
     }
 }
 
-/// Run a write of `bytes` on this node's replica of `range`, once storage
+/// Queue a write of `bytes` for this node's replica of `range`, once storage
 /// can take it. Its bytes count against the node's budget while it waits.
-pub async fn write<S: Shell>(
+/// Its result is the [`outcome`] of what this returns.
+pub async fn enqueue<S: Shell>(
     s: &S,
     range: u32,
     op: BatchOp,
     origin: Option<Origin>,
     bytes: usize,
     deadline: u64,
-) -> Result<Reply, Error> {
+) -> Result<S::Answer, Error> {
     let held =
         Reserved::new(s.admission(), bytes).ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
     if is_paced(&op) {
@@ -220,8 +221,7 @@ pub async fn write<S: Shell>(
     }
     // Queued or not, `send_admitted` owns the bytes now.
     std::mem::forget(held);
-    let answer = send_admitted(s, bytes, || s.send(w))?;
-    outcome(s, answer, deadline).await
+    send_admitted(s, bytes, || s.send(w))
 }
 
 /// Whether a write waits its turn in the pacer (R-LAT-4). Of a

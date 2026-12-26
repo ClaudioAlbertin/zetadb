@@ -329,10 +329,12 @@ pub enum Refused {
     Forwarding,
     /// Too much is in the log that a majority does not hold yet.
     Replication,
+    /// Its most transactions across ranges are under way.
+    Transactions,
 }
 
 /// The `reason` label of each [`Refused`], in its order.
-pub const REFUSED: [&str; 8] = [
+pub const REFUSED: [&str; 9] = [
     "connections",
     "requests",
     "queue",
@@ -341,6 +343,7 @@ pub const REFUSED: [&str; 8] = [
     "feed_reads",
     "forwarding",
     "replication",
+    "transactions",
 ];
 
 /// Why a Raft message to or from another node was dropped. Raft sends

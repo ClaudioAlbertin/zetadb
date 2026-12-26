@@ -518,9 +518,10 @@ impl Sim {
             bytes,
             deadline,
             unpaced,
-            run: Box::pin(
-                async move { intake::write(&shell, RANGE, op, None, bytes, deadline).await },
-            ),
+            run: Box::pin(async move {
+                let queued = intake::enqueue(&shell, RANGE, op, None, bytes, deadline).await?;
+                intake::outcome(&shell, queued, deadline).await
+            }),
             woken: Arc::new(Woken(AtomicBool::new(true))),
             told,
             polled: false,
