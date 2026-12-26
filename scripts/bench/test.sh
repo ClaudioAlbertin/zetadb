@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks which binaries run.sh runs with ZETA_BIN set, that the results
-# name them, and that do.sh refuses it. A stand-in for Docker records the
-# commands, so nothing is built or measured.
+# name them, and that do.sh refuses it; and that on remote servers every
+# container and file lands on the right one. Stand-ins for Docker and SSH
+# record the commands, so nothing is built or measured.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(cd "$(mktemp -d)" && pwd)
@@ -52,3 +53,86 @@ if grep -q "zeta-server:e3b0c44298fc" "$tmp/log"; then fail "another server has 
 # do.sh stops before it creates or contacts any server.
 if ZETA_BIN="$tmp/build" scripts/bench/do.sh session zeta1 >"$tmp/out" 2>&1; then fail "do.sh took ZETA_BIN"; fi
 grep -q "ZETA_BIN works only with" "$tmp/out" || fail "do.sh does not refuse ZETA_BIN: $(cat "$tmp/out")"
+
+# do.sh takes every target of run.sh: it gets as far as asking for doctl.
+printf '#!/bin/sh\nexit 1\n' >"$tmp/path/doctl"
+chmod +x "$tmp/path/doctl"
+targets=$(sed -nE 's/^(DEFAULT|ALL)_TARGETS="(\$DEFAULT_TARGETS)?(.*)"$/\3/p' scripts/bench/run.sh)
+[ "$(echo $targets | wc -w)" -ge 16 ] || fail "found only these targets in run.sh: $targets"
+for t in $targets; do
+  if PATH="$tmp/path:$PATH" scripts/bench/do.sh session "$t" >"$tmp/out" 2>&1; then fail "do.sh ran without doctl"; fi
+  grep -q "doctl is not authenticated" "$tmp/out" || fail "do.sh does not take $t: $(cat "$tmp/out")"
+done
+
+# A remote run, from a copy of the scripts since it writes results. SSH
+# records the server and the command and runs the command here, where Docker
+# answers what the targets wait for.
+mkdir -p "$tmp/remote" "$tmp/servers" "$tmp/repo/scripts" "$tmp/repo/bench-results"
+cp -R scripts/bench "$tmp/repo/scripts/"
+cat >"$tmp/remote/ssh" <<EOF
+#!/usr/bin/env bash
+while [[ \$1 != root@* ]]; do shift; done
+echo "\${1#root@} \${*:2}" >>"$tmp/log"
+# Only Linux, as on the servers, has what measures them.
+if [ "\$(uname)" != Linux ]; then
+  case \$2 in
+    python3) echo '"fsync_p50_ms":1,"fsync_p99_ms":2,"fsync_max_ms":3'; exit ;;
+    awk) echo "1 100"; exit ;;
+  esac
+fi
+exec bash -c "\${*:2}"
+EOF
+cat >"$tmp/remote/docker" <<EOF
+#!/bin/sh
+for last; do :; done
+case "\$*" in
+  # Reads its input to the end, as SSH may.
+  "volume create "*) cat >/dev/null ;;
+  *wsrep_cluster_size*) printf 'wsrep_cluster_size\t3\n' ;;
+  *"--exec status"*) echo "Replication health" ;;
+  "exec zeta-fdb cat "*) echo fdb-address ;;
+  *"cat >/client/fdb.cluster"*) cat >"$tmp/fdb.cluster" ;;
+  *oom_kill*) exit 1 ;;
+  inspect*zeta-tb*) echo "10.0.0.\${last##*zeta-tb}" ;;
+  *" benchmark "*) printf '%s\n' "transfer batch size = 8189" "load accepted = 1000 tx/s" \
+    "batch latency p50 = 1 ms" "batch latency p99 = 2 ms" "batch latency p100 = 3 ms" ;;
+esac
+EOF
+cp "$tmp/path/sleep" "$tmp/remote/sleep"
+chmod +x "$tmp/remote/ssh" "$tmp/remote/docker"
+printf '%s\n' "client load -" "db1 one -" "db2 two -" "db3 three -" >"$tmp/servers/hosts"
+: >"$tmp/log"
+env -i PATH="$tmp/remote:$PATH" HOME=/nonexistent BENCH_REMOTE="$tmp/servers" BIN="$tmp/build" BUILD=0 \
+  "$tmp/repo/scripts/bench/run.sh" mariadb galera3 sqlite tikv fdb tigerbeetle </dev/null >"$tmp/out" 2>&1 ||
+  fail "the remote run failed: $(cat "$tmp/out")"
+
+# on SERVER PATTERN: that server, and no other, was sent the command.
+on() {
+  local got
+  got=$(grep -- "$2" "$tmp/log" | cut -d' ' -f1 | sort -u || true)
+  [ "$got" = "$1" ] || fail "sent to '$got' instead of $1: $2"
+}
+for c in maria:one maria2:two maria3:three pd:one tikv:one fdb:one tb1:one tb2:two tb3:three; do
+  on "${c#*:}" "docker run -d --name zeta-${c%:*} "
+  on "${c#*:}" "docker volume create --label zeta-bench zeta-${c%:*}-data *\$"
+done
+on load "docker run --rm --name zeta-client "
+on load "docker volume create --label zeta-bench zeta-sqlite-data"
+on load " benchmark --addresses=10.0.0.1:3000"
+# FoundationDB's address reaches the load generator's volume.
+on load "cat.*/client/fdb.cluster"
+on load "--target fdb .*--url /client/fdb.cluster"
+[ "$(cat "$tmp/fdb.cluster")" = fdb-address ] || fail "the load generator lacks FoundationDB's address"
+# TigerBeetle's results join those on the load generator.
+on load "cat.*jsonl"
+[ "$(cat "$tmp"/repo/bench-results/*[0-9].jsonl | grep -c tb-transfers)" = 2 ] || fail "TigerBeetle's results are missing"
+# Each of the six targets has a row for each of the four servers.
+python3 - "$tmp"/repo/bench-results/*.servers.ndjson <<'EOF' || fail "the servers' rows are wrong"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+targets = ["mariadb", "galera3", "sqlite", "tikv", "fdb", "tigerbeetle"]
+want = [(t, s) for t in targets for s in ("client", "db1", "db2", "db3")]
+assert [(r["run_target"], r["server"]) for r in rows] == want, rows
+assert all(r["fsync_max_ms"] >= r["fsync_p99_ms"] >= r["fsync_p50_ms"] > 0 for r in rows), rows
+assert all(0 <= r["steal_pct"] <= 100 for r in rows), rows
+EOF

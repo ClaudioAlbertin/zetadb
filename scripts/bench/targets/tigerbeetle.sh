@@ -1,5 +1,5 @@
 # TigerBeetle (TB_VERSION, default 0.18.1), on request: a 3-replica
-# cluster (2 CPUs each) running its own `benchmark` command: accounts,
+# cluster (CPUS each, default 2) running its own `benchmark` command: accounts,
 # then TB_TRANSFERS transfers (default 2,000,000) in batches of 8,189,
 # each transfer one record and two balance updates, committed once a
 # replication quorum has it durable. It is a ledger, not a key-value
@@ -34,7 +34,7 @@ run_tigerbeetle() {
   # Uniform accounts, then hot ones (Zipf), where per-key contention shows.
   # Accounts persist across runs, so the second creates its own.
   for dist in uniform zipfian; do
-    log=$(docker run --rm --label "$TAG" --network $NET --cpus 4 --security-opt seccomp=unconfined \
+    log=$(docker run --rm --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" --security-opt seccomp=unconfined \
       --cap-add IPC_LOCK $TB_IMG benchmark --addresses="$addr" --account-count="$RECORDS" \
       --account-distribution=$dist --transfer-count="$TB_TRANSFERS" 2>&1)
     echo "$log" | grep -E "load accepted|batch latency"
@@ -55,7 +55,7 @@ run_tigerbeetle() {
         printf "{\"label\":\"%s\",\"target\":\"tigerbeetle\",\"workload\":\"tb-transfers-%s\",\"mode\":\"closed\",", label, dist
         printf "\"records\":%s,\"batch\":%s,\"ops_per_s\":%s,", records, batch, ops
         printf "\"p50_ms\":%s,\"p99_ms\":%s,\"max_ms\":%s,\"latency_of\":\"batch\"}\n", p50, p99, max
-      }' >> "$OUT"
+      }' | record
   done
   stop zeta-tb1 zeta-tb2 zeta-tb3
 }

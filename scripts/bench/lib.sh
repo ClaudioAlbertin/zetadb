@@ -104,7 +104,6 @@ cleanup() {
   [ -z "$c" ] || docker rm -f $c >/dev/null
   v=$(docker volume ls -q --filter "label=$TAG")
   [ -z "$v" ] || docker volume rm -f $v >/dev/null
-  [ -z "${FDB_DIR:-}" ] || rm -rf "$FDB_DIR"
 }
 
 start() {
@@ -114,9 +113,11 @@ start() {
   docker network create $NET >/dev/null 2>&1 || true
 }
 
-# A labelled volume for a node's data; prints its name.
+# A labelled volume for a node's data; prints its name. Without standard
+# input, which SSH would otherwise read empty on remote runs, taking what
+# the caller was to pass on (client_file).
 vol() {
-  docker volume create --label "$TAG" "$1" >/dev/null
+  docker volume create --label "$TAG" "$1" </dev/null >/dev/null
   echo "$1"
 }
 
@@ -186,10 +187,27 @@ client() {
   # left behind, which would otherwise write into the next run's servers.
   docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
-    -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
+    -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
+}
+
+# Put standard input into a file that the load generator sees as
+# /client/NAME: client_file NAME
+client_file() {
+  docker run --rm -i --label "$TAG" -v "$(vol zeta-client-data)":/client $IMG sh -c "cat >/client/$1"
+}
+
+# Add standard input, JSON lines, to the results: for a target that does
+# not run zeta-bench.
+record() {
+  cat >>"$OUT"
+}
+
+# Run one target. Remote runs also record the state of the servers.
+run_target() {
+  "run_$1"
 }
 
 # The results of this run as tables.
