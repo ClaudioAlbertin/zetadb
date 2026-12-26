@@ -8860,3 +8860,45 @@ so a range now asks only while a freeze would help it.
 - **Not measured.** The share of the old pause in p99 is unknown, and so is the
   gain. What remains is the time to lock every range, each of which may be in
   the middle of a pass, with an fsync of its own in rare cases.
+
+## E-0296 · 2026-12-26 · Decision · A skiplist memtable that commits fill at once
+
+Affects: R-PERF-4, R-EXEC-2, `lsm/memtable.rs`, `Lsm::write_disjoint` (#176).
+The radix tree of #22 is the other candidate for the same place.
+
+The memtable was a B-tree behind one lock. Every commit of every range took it
+exclusively, inside the engine's write lock, and readers waited meanwhile. Now it
+is a skiplist without a lock, and a commit fills it outside the write lock too.
+What all commits still share is that lock, which each takes twice for a few
+instructions: to get a sequence number, and to publish it.
+
+- **Commits are published in order.** One that has filled the memtable waits for
+  those numbered before it. Otherwise a reader's one sequence number could not
+  say which commits it sees. So a commit can still wait for another range's, if
+  that one is large or its thread is not running.
+- **`crossbeam-skiplist`, not code of our own:** lock-free nodes of our own need
+  `unsafe`. It is maintained, has no threads and no clock, and picks node heights
+  from a generator that starts the same in every list, so it runs under the
+  simulator. We use its lower layer, `base`: its `SkipMap` counts a reference
+  on every entry it returns, in lookups and scans, a write to memory that all
+  readers share.
+- **Rejected for now: `skl`.** Its nodes live in one arena, which would avoid the
+  allocations below, but it has few users and much `unsafe` code that runs on
+  every request.
+- **A node per version,** ordered newest first within a key, because a list of
+  versions inside a node could not grow without a lock. A key written often has
+  many nodes, so a scan searches for the next key after eight steps.
+
+What speaks against it:
+
+- **One allocation per key written,** where the B-tree made one per several keys.
+  R-EXEC-2 wants none.
+- **More cache misses per lookup** than a B-tree, and a step backwards in a
+  reverse scan is a whole search.
+- **Reading an old timestamp** steps over all newer versions of a key, one node
+  at a time.
+- **Inserts still share** the crate's counters of length and of heights, and each
+  briefly counts a reference on the node after its own.
+
+**Not measured.** Nothing has shown yet that the lock matters (#25), so this is
+worth merging only if a benchmark on many cores says so.

@@ -683,7 +683,7 @@ flowchart LR
     R1["range 1"]
     R3["range 3"]
   end
-  T0 -->|"build writes unlocked,<br/>lock only to commit"| EN[("shared engine")]
+  T0 -->|"build and fill unlocked,<br/>lock only to number and publish"| EN[("shared engine")]
   T1 --> EN
 ```
 
@@ -693,9 +693,11 @@ store's freeze rule, then route the output (messages to peer queues,
 results and read permits to waiting requests).
 
 - Each range sits behind a lock in the `Store`. A range's writes are built
-  outside the engine's write lock, which is held only to commit them
+  outside the engine's write lock and fill the memtable outside it too
   (`Lsm::write_disjoint`): ranges own disjoint keys, and each is applied
-  by one thread.
+  by one thread. A commit holds the lock only to take its sequence number
+  and to publish it. Commits are published in the order of their numbers,
+  so one that is done waits for those before it (E-0296).
 - Thread 0 alone maintains the store (freezes and checkpoints), every
   5 ms or when the memtable is full. Whether there is anything to do, and
   what a flush made durable, it handles by locking one range at a time.
@@ -955,7 +957,7 @@ arrows are what the manifest records.
 
 ```mermaid
 flowchart TD
-  AP["apply"] --> AM["active memtable<br/>B-tree, versions tagged<br/>with a commit sequence number"]
+  AP["apply"] --> AM["active memtable<br/>skiplist, versions tagged<br/>with a commit sequence number"]
   AM -->|"freeze: memtable full or checkpoint"| FM["frozen memtables<br/>at most max_frozen"]
   FM -->|"flush: keys, small values,<br/>pointers to big values"| L0["level 0<br/>runs overlap, newest first"]
   FM -->|"flush: values of 512 B or more"| BLOB[("blob file<br/>one per flush")]
@@ -974,21 +976,25 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- The memtable's B-tree holds each key's first 16 bytes inline, as a
-  big-endian integer, beside the key: most comparisons end there without
-  reading the key's bytes (E-0100).
-- A writer copies keys and values into 1 MiB chunks held under the write
-  lock, and the memtable keeps them as slices of those chunks (`Bytes`),
-  with one version inline per key; a value of 128 KiB or more gets its
-  own allocation. A write allocates nothing per key or value, and freeing
-  a flushed memtable (done by background work, below) frees a few chunks
-  (E-0065).
+- The memtable is a skiplist (`crossbeam-skiplist`) with a node per
+  version, ordered by key and then newest first. It has no lock: commits
+  of different ranges insert at once, and reads never wait for them.
+  Nothing is removed from it, so its nodes are freed with the memtable
+  (E-0296).
+- Each node holds its key's first 16 bytes inline, as a big-endian
+  integer, beside the key: most comparisons end there without reading the
+  key's bytes (E-0100).
+- A writer copies keys and values into 1 MiB chunks, one per writer at
+  work, and the memtable keeps them as slices of those chunks (`Bytes`); a
+  value of 128 KiB or more gets its own allocation (E-0065). So a write
+  allocates one node per key it writes, and freeing a flushed memtable
+  (done by background work, below) frees those nodes and a few chunks.
 - The memtable's size counts everything copied, including copies a
   commit replaced or an aborted commit left, since a live slice keeps its
   whole chunk (E-0066).
 - Each memtable keeps a small filter of its keys' hashes (two bits in one
   word per key, a bit per 16 bytes of memtable), so a point read of a key
-  it lacks skips its lock and tree (E-0169).
+  it lacks skips the search (E-0169).
 - Beyond `max_frozen` frozen memtables, the writer flushes before its
   next commit (see background work below).
 
