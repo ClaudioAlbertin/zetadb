@@ -107,7 +107,7 @@ const L0_MIN: usize = 4;
 /// level-0 run, up to [`L0_STALL`] while compactions fall behind.
 pub(crate) const L0_RUNS: usize = 12;
 /// At this many runs in level 0, writers stall until a compaction is done.
-const L0_STALL: usize = 36;
+pub const L0_STALL: usize = 36;
 /// Compactions background work runs at once. With more workers than this,
 /// one is always free to flush, so writers rarely wait for memory, as with
 /// RocksDB's flush slot. A stalled writer may still start one more.

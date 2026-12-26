@@ -357,6 +357,11 @@ each guarantees.
 - `ts` is a `Timestamp`, a point in the database's history. `db.SessionTS()`,
   a scan page's `TS` and a feed's events give one, `TimestampAt(t)` makes one of a
   `time.Time`, and `ts.Time()` goes back.
+- `db.Get(ctx, "stock", key, zeta.WithTS(&ts))` sets `ts` to the timestamp of
+  the snapshot read, also when it fails with `ErrNotFound`. `GetMany` takes it
+  too, but not the reads of a `Batch`.
+  [Sessions and timestamps](client-rust.md#sessions-and-timestamps) says how to
+  tell the age of a read from it.
 - `db.WithZone(zone)` returns a handle that sends reads that are not strong to
   the nodes in the application's own zone, while a live one there holds the
   data. See
@@ -492,6 +497,8 @@ The two have the same operations, under the same names, with the same
 guarantees. Options are arguments here, and methods in Rust. Beyond that:
 
 - A missing record is the error `ErrNotFound`, not `None`.
+- `WithTS` sets a variable to a read's timestamp, where `with_ts` in Rust
+  returns it along with the record.
 - Calls take a context, which can end them early and gives a single call its
   timeout. In Rust that is the option `timeout`. Either limits the call as a
   whole. The one in Rust can also be longer than what `with_timeout` set, while

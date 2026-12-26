@@ -801,7 +801,23 @@ strong reads.
 
 Each response carries the timestamp it was served at, and the client
 tracks the latest one it has seen; `db.session_ts()` returns it. A scan
-page reports its snapshot in `page.ts`. Either can go into `AsOf`.
+page reports its snapshot in `page.ts`, and a `get` or `get_many` returns its
+own with `with_ts()`, also when there is no such record. Each can go into
+`AsOf`, to read on at the same moment:
+
+```rust
+let (level, ts) = relaxed.get("stock", key!["widget"]).with_ts().await?;
+let then = db.with_read_mode(ReadMode::AsOf(ts));
+let price = then.get("prices", key!["widget"]).await?;
+```
+
+What was read is at most as old as `ts.time()` says, give or take the
+difference between the clocks, and can be current: a strong read has the time
+of the last commit in its range, usually up to about a second ago if nothing is
+written there. So can a `Bounded` one, if the leader had to serve it: then `ts`
+can be further back than the bound, though the data is not. The reads of a
+[batch](#bulk-operations) do not report theirs.
+
 A `Timestamp` is a wall-clock time in milliseconds with a counter within the
 millisecond: `Timestamp::at(system_time)` makes one of a `SystemTime`, and
 `ts.time()` goes back. To store one, convert it to and from a `u64`. Recent

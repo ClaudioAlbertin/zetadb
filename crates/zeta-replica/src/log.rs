@@ -45,7 +45,7 @@
 //! appends durable together.
 //!
 //! A group with few entries need not give them up for an old segment to go:
-//! they are written again, at the log's end ([`RaftLog::carry`], E-0292). All
+//! they are written again, at the log's end ([`RaftLog::carry`], E-0293). All
 //! of them go into one ENTRIES record, which replaces every entry of the
 //! group before it. Split over two, a crash between them would leave only
 //! the first one's. A COMPACT record after it repeats the compaction point,

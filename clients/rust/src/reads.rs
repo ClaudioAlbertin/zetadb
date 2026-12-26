@@ -89,6 +89,37 @@ pub struct Get {
 
 impl Get {
     timeout!(raw);
+
+    /// Also return the timestamp of the snapshot read, whether there is such a
+    /// record or not. [`ReadMode::AsOf`](crate::ReadMode::AsOf) reads on at
+    /// the same moment.
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) -> Result<(), Error> {
+    /// let (user, ts) = db.get("users", key![1]).with_ts().await?;
+    /// let then = db.with_read_mode(ReadMode::AsOf(ts));
+    /// let cart = then.get("carts", key![1]).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// What was read is at most as old as that says, but for clock skew, and can
+    /// be current: a strong read has the time of the last commit in its range,
+    /// usually up to about a second ago if nothing is written there. So can a
+    /// `Bounded` one, even if that is further back than its bound.
+    pub fn with_ts(self) -> WithTs<Get> {
+        WithTs { read: self }
+    }
+
+    async fn run(self) -> Result<(Option<Record>, Timestamp), Error> {
+        let (r, ts) = match &self.key {
+            RecordKey::Primary(pk) => self.raw.get_ts(&self.keyspace, pk).await?,
+            RecordKey::Index(IndexKey { index, key }) => {
+                self.raw.get_by_ts(&self.keyspace, index, key).await?
+            }
+        };
+        Ok((r.map(Record::from), ts.into()))
+    }
 }
 
 impl IntoFuture for Get {
@@ -96,15 +127,7 @@ impl IntoFuture for Get {
     type IntoFuture = Call<Option<Record>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move {
-            let r = match &self.key {
-                RecordKey::Primary(pk) => self.raw.get(&self.keyspace, pk).await?,
-                RecordKey::Index(IndexKey { index, key }) => {
-                    self.raw.get_by(&self.keyspace, index, key).await?
-                }
-            };
-            Ok(r.map(Record::from))
-        })
+        Box::pin(async move { Ok(self.run().await?.0) })
     }
 }
 
@@ -116,20 +139,63 @@ pub struct GetMany<'a> {
     pks: &'a [Tuple],
 }
 
-impl GetMany<'_> {
+impl<'a> GetMany<'a> {
     timeout!(raw);
+
+    /// Also return the timestamp of the snapshot read, as [`Get::with_ts`]
+    /// does. For no keys, nothing is read, and it is
+    /// [`Client::session_ts`].
+    pub fn with_ts(self) -> WithTs<GetMany<'a>> {
+        WithTs { read: self }
+    }
+
+    async fn run(mut self) -> Result<(Vec<Option<Record>>, Timestamp), Error> {
+        self.raw.begin();
+        let (records, ts) = self.raw.get_many_ts(&self.keyspace, self.pks).await?;
+        let records = records.into_iter().map(|r| r.map(Record::from)).collect();
+        Ok((records, ts.into()))
+    }
 }
 
 impl<'a> IntoFuture for GetMany<'a> {
     type Output = Result<Vec<Option<Record>>, Error>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
-    fn into_future(mut self) -> Self::IntoFuture {
-        Box::pin(async move {
-            self.raw.begin();
-            let records = self.raw.get_many(&self.keyspace, self.pks).await?;
-            Ok(records.into_iter().map(|r| r.map(Record::from)).collect())
-        })
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move { Ok(self.run().await?.0) })
+    }
+}
+
+/// A read that also returns the timestamp of the snapshot it read: see
+/// [`Get::with_ts`] and [`GetMany::with_ts`].
+#[must_use = "nothing is read until this is awaited"]
+pub struct WithTs<R> {
+    read: R,
+}
+
+impl WithTs<Get> {
+    timeout!(read.raw);
+}
+
+impl WithTs<GetMany<'_>> {
+    timeout!(read.raw);
+}
+
+impl IntoFuture for WithTs<Get> {
+    type Output = Result<(Option<Record>, Timestamp), Error>;
+    type IntoFuture = Call<(Option<Record>, Timestamp)>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.read.run())
+    }
+}
+
+impl<'a> IntoFuture for WithTs<GetMany<'a>> {
+    type Output = Result<(Vec<Option<Record>>, Timestamp), Error>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.read.run())
     }
 }
 

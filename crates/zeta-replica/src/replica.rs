@@ -1625,7 +1625,7 @@ impl Replica {
     /// What to do about this range keeping the shared log's oldest segment,
     /// and so every later one, on disk while the log is past its limit. One
     /// with few entries writes them again; one with many, which it keeps for a
-    /// lagging follower, compacts anyway (E-0085, E-0292).
+    /// lagging follower, compacts anyway (E-0085, E-0293).
     fn pin(&self) -> Pin {
         if self.shared {
             self.node.store().pin(self.tuning.max_log_bytes)

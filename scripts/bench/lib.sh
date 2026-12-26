@@ -59,7 +59,27 @@ use_prebuilt() {
   done
   BIN=$ZETA_BIN
   BUILD=0
-  echo "binaries: $BIN"
+}
+
+# Sets BUILD_NAME, which every result carries: the directory of the binaries
+# and the start of zeta-server's SHA-256. The checksum names the file that
+# runs, which a commit would not: the checkout may have changed since it
+# was built. Results are published, so the directory is shown relative to
+# the repository or the home directory.
+name_build() {
+  local dir=$BIN sum
+  case $dir in
+    "$PWD"/*) dir=${dir#"$PWD"/} ;;
+    "$HOME"/*) dir="~/${dir#"$HOME"/}" ;;
+  esac
+  # macOS may have only shasum.
+  if command -v sha256sum >/dev/null; then
+    sum=$(sha256sum <"$BIN/zeta-server")
+  else
+    sum=$(shasum -a 256 <"$BIN/zeta-server")
+  fi
+  BUILD_NAME="$dir zeta-server:${sum:0:12}"
+  echo "build: $BUILD_NAME"
 }
 
 # Run at value size $1 (bytes): unless set, RECORDS keeps the data near
@@ -167,7 +187,7 @@ client() {
   docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "${FDB_DIR:-$PWD/bench-results}":/fdb -e LD_LIBRARY_PATH=/bin/zeta $IMG \
-    /bin/zeta/zeta-bench --target "$target" --label "$label" --records "$RECORDS" --value-size "$VALUE_SIZE" \
+    /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
 }
