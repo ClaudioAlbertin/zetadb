@@ -8754,3 +8754,29 @@ a good part of the time (#150). R-LAT-4 now says so. The policy is unchanged
 here, since a better one has to be measured. A model of the disk must let one
 thread flush while another compacts, and install a merge only when it is
 written. A first one did neither, and showed stalls that a node would not have.
+
+## E-0293 · 2026-12-26 · Decision · The memtable's index is an adaptive radix tree
+
+Affects: `lsm/memtable.rs`, `lsm/art.rs`; R-EXEC-2. Replaces the inline key
+heads of E-0100.
+
+**Context.** #22 (T-041) left two structures to try in place of the B-tree
+with inline key heads: an adaptive radix tree, or a skiplist with inline keys.
+
+**Why the radix tree.** Zeta's keys share long prefixes, on which a B-tree
+spends comparisons at every level and a radix tree one node. A skiplist reads
+more scattered memory per lookup than a B-tree; what it offers is inserts and
+reads without the lock, a separate question (#25). The published comparisons
+are in research/in-memory-ordered-indexes.md. No crate fits: `congee` takes
+keys of 8 bytes only. Ours has no `unsafe`, since nodes refer to each other by
+index into pools.
+
+**What keeps it short.** Nothing is removed from a memtable. So a node stores
+no prefix, only the position of the byte that tells its keys apart and one
+leaf below it, whose key has the prefix. A search ignores the bytes between
+and compares the whole key once, at the leaf.
+
+**Not measured yet.** This was written on a machine that gives no usable
+numbers. It is expected to help point reads and inserts. Scans and flushes
+may lose, since a B-tree keeps about ten keys side by side and here each is a
+leaf of its own. If the benchmarks show no gain, go back to the B-tree.

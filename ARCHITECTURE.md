@@ -947,7 +947,7 @@ arrows are what the manifest records.
 
 ```mermaid
 flowchart TD
-  AP["apply"] --> AM["active memtable<br/>B-tree, versions tagged<br/>with a commit sequence number"]
+  AP["apply"] --> AM["active memtable<br/>radix tree, versions tagged<br/>with a commit sequence number"]
   AM -->|"freeze: memtable full or checkpoint"| FM["frozen memtables<br/>at most max_frozen"]
   FM -->|"flush: keys, small values,<br/>pointers to big values"| L0["level 0<br/>runs overlap, newest first"]
   FM -->|"flush: values of 512 B or more"| BLOB[("blob file<br/>one per flush")]
@@ -966,9 +966,13 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- The memtable's B-tree holds each key's first 16 bytes inline, as a
-  big-endian integer, beside the key: most comparisons end there without
-  reading the key's bytes (E-0100).
+- The memtable's index is an adaptive radix tree (`lsm/art.rs`, E-0293): a
+  node for each place where keys differ, with 4, 16, 48 or 256 children.
+  A search reads one byte of the key per node and compares the whole key
+  once, at the leaf. Commits insert under the memtable's write lock, and
+  reads take its read lock. Nodes and leaves live in pools of segments
+  of up to 64 KiB, addressed by index, which never move and are freed with the
+  memtable.
 - A writer copies keys and values into 1 MiB chunks held under the write
   lock, and the memtable keeps them as slices of those chunks (`Bytes`),
   with one version inline per key; a value of 128 KiB or more gets its

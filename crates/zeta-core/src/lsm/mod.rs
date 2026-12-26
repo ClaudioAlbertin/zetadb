@@ -32,6 +32,7 @@
 //!   writer flushes one itself. That only happens when background work falls
 //!   behind.
 
+mod art;
 mod compaction;
 mod manifest;
 mod memtable;

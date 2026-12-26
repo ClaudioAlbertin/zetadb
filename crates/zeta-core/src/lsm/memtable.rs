@@ -2,15 +2,14 @@
 //! last freeze, tagged with the commit sequence number that wrote it, so a
 //! reader sees exactly the commits up to its snapshot.
 
-use std::borrow::Borrow;
-use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry as MapEntry;
 use std::ops::Bound;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
+
+use super::art::{Tree, Value};
 
 /// A value, or `None` for a deletion (a tombstone).
 pub type Slot = Option<Vec<u8>>;
@@ -18,10 +17,11 @@ pub type Slot = Option<Vec<u8>>;
 /// and its value or tombstone.
 pub type Entry = (Vec<u8>, u64, Slot);
 
-/// Rough memory per entry in the map besides its key and value: the key's
-/// handle and inline head (48 bytes), one inline version (48) and the
-/// B-tree nodes' spare room.
+/// Memory per entry in the map besides its key and value, at most: its
+/// leaf, with the key's handle and one inline version, and its share of
+/// the tree's nodes.
 const OVERHEAD: usize = 144;
+const _: () = assert!(Tree::<Versions>::PER_KEY <= OVERHEAD);
 
 /// Writers copy keys and values into chunks of this size, and memtables
 /// hold them as slices of those chunks: a write allocates nothing per key
@@ -72,8 +72,12 @@ enum Versions {
     Many(Vec<Version>),
 }
 
-impl Versions {
-    fn push(&mut self, v: Version) {
+impl Value<Version> for Versions {
+    fn first(v: Version) -> Versions {
+        Versions::One(v)
+    }
+
+    fn add(&mut self, v: Version) {
         let last = self.as_slice().last().map(|(s, t, _)| (*s, *t));
         assert!(
             last.is_none_or(|(s, t)| s < v.0 && t <= v.1),
@@ -87,7 +91,9 @@ impl Versions {
             Versions::Many(vs) => vs.push(v),
         }
     }
+}
 
+impl Versions {
     fn as_slice(&self) -> &[Version] {
         match self {
             Versions::One(v) => std::slice::from_ref(v),
@@ -96,121 +102,9 @@ impl Versions {
     }
 }
 
-/// A key in the map: its first 16 bytes held inline as a big-endian
-/// integer (zero-padded), beside the key itself. Ordering by the head and
-/// then by the whole key is the bytes' own order, and most comparisons in
-/// the tree end at the head, without reading the key's bytes, which live
-/// elsewhere in memory (E-0100).
-struct Key {
-    head: u128,
-    bytes: Bytes,
-}
-
-pub(super) fn head(b: &[u8]) -> u128 {
-    let mut a = [0u8; 16];
-    let n = b.len().min(16);
-    a[..n].copy_from_slice(&b[..n]);
-    u128::from_be_bytes(a)
-}
-
-impl Key {
-    fn new(bytes: Bytes) -> Key {
-        Key {
-            head: head(&bytes),
-            bytes,
-        }
-    }
-}
-
-/// A key as the map compares it: a stored [`Key`], or a [`Probe`] made
-/// from a borrowed slice, so that lookups need no copy of the key.
-trait View {
-    fn parts(&self) -> (u128, &[u8]);
-}
-
-impl View for Key {
-    fn parts(&self) -> (u128, &[u8]) {
-        (self.head, &self.bytes)
-    }
-}
-
-struct Probe<'a> {
-    head: u128,
-    bytes: &'a [u8],
-}
-
-impl<'a> Probe<'a> {
-    fn new(bytes: &'a [u8]) -> Probe<'a> {
-        Probe {
-            head: head(bytes),
-            bytes,
-        }
-    }
-}
-
-impl View for Probe<'_> {
-    fn parts(&self) -> (u128, &[u8]) {
-        (self.head, self.bytes)
-    }
-}
-
-/// Heads that differ order the keys as their bytes do: they differ at a
-/// byte both keys have, or where one key has ended (a padding zero) and
-/// the other has a non-zero byte after an equal prefix. Equal heads fall
-/// back to the whole keys.
-fn compare(a: (u128, &[u8]), b: (u128, &[u8])) -> Order {
-    a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1))
-}
-
-impl Ord for dyn View + '_ {
-    fn cmp(&self, other: &Self) -> Order {
-        compare(self.parts(), other.parts())
-    }
-}
-
-impl PartialOrd for dyn View + '_ {
-    fn partial_cmp(&self, other: &Self) -> Option<Order> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for dyn View + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Order::Equal
-    }
-}
-
-impl Eq for dyn View + '_ {}
-
-impl Ord for Key {
-    fn cmp(&self, other: &Self) -> Order {
-        compare(self.parts(), other.parts())
-    }
-}
-
-impl PartialOrd for Key {
-    fn partial_cmp(&self, other: &Self) -> Option<Order> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Order::Equal
-    }
-}
-
-impl Eq for Key {}
-
-impl<'a> Borrow<dyn View + 'a> for Key {
-    fn borrow(&self) -> &(dyn View + 'a) {
-        self
-    }
-}
-
 #[derive(Default)]
 struct Inner {
-    map: BTreeMap<Key, Versions>,
+    map: Tree<Versions>,
 }
 
 pub struct Memtable {
@@ -290,12 +184,7 @@ impl Memtable {
             // release ordering), so a reader that sees the commit sees
             // the bits.
             self.filter[w].fetch_or(bits, Ordering::Relaxed);
-            match inner.map.entry(Key::new(k)) {
-                MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
-                MapEntry::Vacant(e) => {
-                    e.insert(Versions::One((seq, t, v)));
-                }
-            }
+            inner.map.upsert(k, (seq, t, v));
         }
         self.bytes.fetch_add(added, Ordering::Relaxed);
     }
@@ -317,10 +206,9 @@ impl Memtable {
             return None;
         }
         let inner = self.read();
-        let probe = Probe::new(key);
         let (_, t, v) = inner
             .map
-            .get(&probe as &dyn View)?
+            .get(key)?
             .as_slice()
             .iter()
             .rev()
@@ -344,19 +232,10 @@ impl Memtable {
             return Vec::new();
         }
         let inner = self.read();
-        let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
-        let range = inner.map.range::<dyn View, _>((
-            lo.as_ref().map(|p| p as &dyn View),
-            hi.as_ref().map(|p| p as &dyn View),
-        ));
-        let pick = |(k, vs): (&Key, &Versions)| {
-            visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
-        };
-        if reverse {
-            range.rev().filter_map(pick).take(max).collect()
-        } else {
-            range.filter_map(pick).take(max).collect()
-        }
+        let pick =
+            |(k, vs): (&Bytes, &Versions)| visible(vs, seq, ts).map(|(t, v)| (k.to_vec(), t, v));
+        let range = inner.map.range(lo, hi, reverse);
+        range.filter_map(pick).take(max).collect()
     }
 
     /// Visit, in key order and newest first, the versions of every key a
@@ -368,23 +247,23 @@ impl Memtable {
         horizon: u64,
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
-        for (k, vs) in self.read().map.iter() {
+        let inner = self.read();
+        for (k, vs) in inner.map.range(Bound::Unbounded, Bound::Unbounded, false) {
             let mut last = None;
             for (_, t, v) in vs.as_slice().iter().rev() {
                 if last.is_some_and(|l| l == *t || l <= horizon) {
                     continue;
                 }
                 last = Some(*t);
-                f(&k.bytes, *t, v.as_deref())?;
+                f(k, *t, v.as_deref())?;
             }
         }
         Ok(())
     }
 }
 
-/// Whether no key lies within the bounds. `BTreeMap::range` panics on such
-/// bounds instead.
-pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
+/// Whether no key can lie within the bounds.
+fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
     match (lo, hi) {
         (Bound::Included(a), Bound::Included(b)) => a > b,
         (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b))
@@ -406,8 +285,7 @@ fn visible(versions: &Versions, seq: u64, ts: u64) -> Option<(u64, Slot)> {
 mod tests {
     use super::*;
 
-    /// Keys whose order the inline head must get right: shared prefixes,
-    /// zero bytes (padding looks like them), and lengths around 16.
+    /// Keys with shared prefixes, zero bytes, and lengths around 16.
     fn keys(seed: u64, n: usize) -> Vec<Vec<u8>> {
         let mut x = seed;
         let mut next = || {
@@ -417,8 +295,7 @@ mod tests {
             x
         };
         // Half the keys share a prefix of 16 bytes or more, as a keyspace
-        // and table prefix does, so their heads are equal and the full
-        // comparison decides.
+        // and table prefix does.
         let prefix: Vec<u8> = (0..20).map(|_| next() as u8).collect();
         (0..n)
             .map(|_| {
@@ -441,7 +318,7 @@ mod tests {
 
     // spec: R-DATA-5, R-DATA-6 (keys order as their bytes)
     #[test]
-    fn inline_heads_keep_the_bytes_order() {
+    fn keys_keep_the_bytes_order() {
         for seed in 1..20 {
             let ks = keys(seed, 300);
             let m = Memtable::new();

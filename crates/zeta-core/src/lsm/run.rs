@@ -33,8 +33,6 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use super::memtable::head;
-
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
 use crate::vfs::VfsFile;
@@ -1476,6 +1474,14 @@ fn index_skip(index: &[(Vec<u8>, u64, u32)]) -> usize {
     };
     // The keys are sorted, so the first and last share the least.
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The first 16 bytes of `b` as a big-endian number, padded with zeros.
+fn head(b: &[u8]) -> u128 {
+    let mut a = [0u8; 16];
+    let n = b.len().min(16);
+    a[..n].copy_from_slice(&b[..n]);
+    u128::from_be_bytes(a)
 }
 
 /// The 16 bytes after the shared prefix of each first key, big-endian
