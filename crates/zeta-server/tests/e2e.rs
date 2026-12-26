@@ -366,8 +366,13 @@ async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     wait_for_leader_of(nodes, FIRST).await
 }
 
+/// The leader of `range`, once it has one. A candidate and then its voter
+/// sync to disk before a vote counts, and elections here time out after 100
+/// to 200 ms: while a busy machine's syncs take about that long, hardly any
+/// succeeds. So this waits far longer than an election takes, for such a
+/// spell to pass.
 async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         for (id, s) in nodes {
             if s.leader_of(range) == *id {
                 return *id;
@@ -375,7 +380,7 @@ async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("no leader elected");
+    panic!("no leader elected for range {range}");
 }
 
 /// Start a node right after killing it. A kill stops the old node's
