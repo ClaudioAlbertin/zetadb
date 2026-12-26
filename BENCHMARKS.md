@@ -27,7 +27,12 @@ on each connection (default 1).
   - Postgres: `synchronous_commit=on`;
   - Redis: AOF with `appendfsync always`;
   - SQLite: WAL with `synchronous=FULL`;
-  - TiKV: its default synced Raft log.
+  - TiKV: its default synced Raft log. Up to 2026-12-26 its placement driver
+    was left at three replicas by mistake (#166). The one store could hold
+    only one, so each record had one copy. Now the script sets one, and
+    `tikv3` runs three stores with three replicas, where a write is
+    acknowledged once two have synced it. `tikv3` is not measured yet. The
+    placement driver runs beside the stores with 1 CPU and 1 GiB of its own.
   - FoundationDB: a commit is acknowledged only after its transaction log is
     fsynced. This is the only mode it has; there is no setting to weaken it.
     One `fdbserver` process, `single` redundancy (one process holds no
@@ -49,9 +54,9 @@ on each connection (default 1).
   database node on its own DigitalOcean droplet (default 4 shared vCPUs,
   8 GB, local SSD) and the load generator on another of the same size,
   created for a session and deleted after it. Containers there may use
-  the whole server but 1 GB (TigerBeetle's use 3 GB, and TiKV shares its
-  server with its placement driver), so remote numbers are not
-  comparable with local ones, and the overlay network between servers
+  the whole server but 1 GB (TigerBeetle's use 3 GB, and TiKV's first
+  store shares its server with the placement driver), so remote numbers are
+  not comparable with local ones, and the overlay network between servers
   adds latency of its own. For each target that finishes, the run records
   every server's fsync latency and CPU steal (`bench-results/<time>.servers.ndjson`); steal
   is averaged over a whole target, with starting and loading, so it
