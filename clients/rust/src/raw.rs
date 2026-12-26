@@ -757,12 +757,22 @@ pub(crate) mod tests {
         mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
         edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
-        fake_node_seeing(move |op, _| answer(op), edit).await
+        let answer = move |req: pb::Request| match req.op.unwrap() {
+            pb::request::Op::RegisterSession(_) => Some(registered()),
+            op => answer(op),
+        };
+        fake_node_seeing(answer, edit).await
     }
 
-    /// As `fake_node`, but `answer` is also given the request's trace id.
-    async fn fake_node_seeing(
-        mut answer: impl FnMut(pb::request::Op, Bytes) -> Option<pb::response::Result> + Send + 'static,
+    /// The answer to a session's registration.
+    pub(crate) fn registered() -> pb::response::Result {
+        pb::response::Result::Ok(pb::Empty {})
+    }
+
+    /// As `fake_node`, but `answer` is given whole requests, and those that
+    /// register a session too.
+    pub(crate) async fn fake_node_seeing(
+        mut answer: impl FnMut(pb::Request) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
@@ -792,7 +802,8 @@ pub(crate) mod tests {
                     let Some(pb::frame::Body::Request(req)) = frame.body else {
                         panic!("not a request: {frame:?}");
                     };
-                    let result = match req.op.unwrap() {
+                    let id = req.id;
+                    let result = match req.op.as_ref().unwrap() {
                         Op::Topology(t) if t.keyspaces == ["late"] && late < 3 => {
                             late += 1;
                             let busy = Error::Unavailable("starting".into());
@@ -807,7 +818,8 @@ pub(crate) mod tests {
                                 holders: vec![],
                                 placements: t
                                     .keyspaces
-                                    .into_iter()
+                                    .iter()
+                                    .cloned()
                                     .map(|keyspace| pb::Placement {
                                         range: Some(u32::from(keyspace == "far")),
                                         keyspace,
@@ -819,8 +831,7 @@ pub(crate) mod tests {
                             }
                             pb::response::Result::Topology(t)
                         }
-                        Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
-                        op => match answer(op, req.trace) {
+                        _ => match answer(req) {
                             Some(r) => r,
                             None => continue,
                         },
@@ -830,7 +841,7 @@ pub(crate) mod tests {
                         result: Some(result),
                         ..Default::default()
                     };
-                    wire::response_frame(&mut buf, req.id, resp);
+                    wire::response_frame(&mut buf, id, resp);
                     s.write_all(&buf).await.unwrap();
                 }
             }
@@ -845,8 +856,12 @@ pub(crate) mod tests {
     async fn a_trace_is_sent() {
         let got = Arc::new(Mutex::new(Vec::new()));
         let seen = got.clone();
-        let answer = move |op, trace| {
-            seen.lock().unwrap().push(trace);
+        let answer = move |req: pb::Request| {
+            let op = req.op.unwrap();
+            if matches!(op, pb::request::Op::RegisterSession(_)) {
+                return Some(registered());
+            }
+            seen.lock().unwrap().push(req.trace);
             Some(match op {
                 pb::request::Op::Get(_) => {
                     pb::response::Result::Get(pb::GetResponse { record: None })
@@ -932,7 +947,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn written() -> pb::response::Result {
+    pub(crate) fn written() -> pb::response::Result {
         let o = WriteOutcome::Written { version: 1 };
         pb::response::Result::Write(wire::write_outcome_to_pb(o))
     }

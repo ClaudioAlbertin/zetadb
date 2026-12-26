@@ -371,3 +371,194 @@ fn random_session_id() -> u128 {
     }
     id
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use zeta_core::tuple;
+
+    use super::*;
+    use crate::raw::tests::{fake_node_seeing, fake_server, registered, written};
+
+    /// Each range has a session of its own, with its own numbers, and one
+    /// that expires is replaced without touching the others.
+    // spec: R-API-6, R-PART-5
+    #[tokio::test]
+    async fn each_range_has_its_own_session() {
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        let (registers, writes) = (sessions.clone(), origins.clone());
+        let answer = move |req: pb::Request| {
+            if let Some(pb::request::Op::RegisterSession(r)) = req.op {
+                registers.lock().unwrap().push((r.range, r.session));
+                return Some(registered());
+            }
+            let o = req.origin.expect("a write in a session");
+            let mut writes = writes.lock().unwrap();
+            writes.push((o.session, o.seq));
+            // The fifth write finds its session expired.
+            Some(match writes.len() {
+                5 => pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired)),
+                _ => written(),
+            })
+        };
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        for ks in ["k", "far", "far", "k", "k", "far", "k"] {
+            c.put(ks, tuple![1], "").await.unwrap();
+        }
+        let sessions = sessions.lock().unwrap();
+        let [(0, near), (1, far), (0, renewed)] = &sessions[..] else {
+            panic!("{sessions:?}");
+        };
+        assert!(near != far && near != renewed && far != renewed);
+        let want = [
+            (near, 0),
+            (far, 0),
+            (far, 1),
+            (near, 1),
+            (near, 2),
+            (renewed, 0),
+            (far, 2),
+            (renewed, 1),
+        ];
+        assert_eq!(
+            origins.lock().unwrap()[..],
+            want.map(|(s, n)| (s.clone(), n))
+        );
+    }
+
+    /// A new number is never 1024 or more past one of its range that may
+    /// still be sent again, whatever is in flight in other ranges.
+    // spec: R-API-6
+    #[tokio::test]
+    async fn a_session_window_is_its_ranges_own() {
+        let addr = fake_server(|_| written()).await;
+        let c = Client::connect(addr).await.unwrap();
+        let put = async |c: &Client, ks: &str| c.put(ks, tuple![1], "").await;
+        put(&c, "k").await.unwrap();
+        let mut held: Vec<HeldSeq> = (0..SESSION_WINDOW)
+            .map(|_| {
+                let (session, seq) = c.try_take_seq(0).expect("a free number");
+                HeldSeq {
+                    shared: &c.shared,
+                    range: 0,
+                    session,
+                    seq,
+                }
+            })
+            .collect();
+        assert_eq!(c.try_take_seq(0), None);
+        put(&c, "far").await.unwrap();
+        let hasty = c.with_timeout(Duration::from_millis(100));
+        assert_eq!(put(&hasty, "k").await, Err(Error::DeadlineExceeded));
+        held.truncate(1);
+        assert_eq!(c.try_take_seq(0), None, "the oldest is still out");
+        // One that waits goes on once the window moves.
+        let waiting = c.with_timeout(Duration::from_secs(60));
+        let waiting = tokio::spawn(async move { waiting.put("k", tuple![1], "").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        held.clear();
+        waiting.await.unwrap().unwrap();
+    }
+
+    /// Several writes may learn that one session expired: the last to do so
+    /// leaves the session that has replaced it alone.
+    // spec: R-API-6
+    #[tokio::test]
+    async fn a_session_expires_once() {
+        let addr = fake_server(|_| written()).await;
+        let c = Client::connect(addr).await.unwrap();
+        let put = async || c.put("k", tuple![1], "").await.unwrap();
+        put().await;
+        let (old, _) = c.try_take_seq(0).unwrap();
+        c.expire(0, old);
+        assert_eq!(c.try_take_seq(0), None, "no session");
+        put().await;
+        let (renewed, seq) = c.try_take_seq(0).unwrap();
+        assert_ne!(renewed, old);
+        c.expire(0, old);
+        assert_eq!(c.try_take_seq(0), Some((renewed, seq + 1)));
+    }
+
+    /// A write that may have run is sent again under the same number; one
+    /// refused for its session, under a new session's.
+    // spec: R-API-5, R-API-6
+    #[tokio::test]
+    async fn a_write_is_retried_in_its_session() {
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        let seen = origins.clone();
+        let answer = move |req: pb::Request| {
+            let Some(origin) = req.origin else {
+                return Some(registered());
+            };
+            let mut seen = seen.lock().unwrap();
+            seen.push(origin);
+            let e = match seen.len() {
+                1 => Error::SessionExpired,
+                2 => Error::Unavailable("no answer".into()),
+                // Only a retry can tell.
+                3 => Error::Overloaded {
+                    retry_after_ms: None,
+                },
+                _ => return Some(written()),
+            };
+            Some(pb::response::Result::Error(wire::error_to_pb(&e)))
+        };
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        c.put("k", tuple![1], "").await.unwrap();
+        let o = origins.lock().unwrap();
+        assert_eq!(o.len(), 4);
+        assert_ne!(o[0].session, o[1].session);
+        assert!(o[1..].iter().all(|x| *x == o[1]), "{o:?}");
+    }
+
+    /// First writes to a range at once register one session between them,
+    /// and one that cannot register yet holds up no other range.
+    // spec: R-API-6
+    #[tokio::test]
+    async fn a_range_registers_once_and_holds_up_no_other() {
+        let electing = Arc::new(AtomicBool::new(true));
+        let sessions = Arc::new(Mutex::new(BTreeSet::new()));
+        let origins = Arc::new(Mutex::new(BTreeSet::new()));
+        let (busy, registers, writes) = (electing.clone(), sessions.clone(), origins.clone());
+        let answer = move |req: pb::Request| {
+            if let Some(pb::request::Op::RegisterSession(r)) = req.op {
+                if r.range == 0 {
+                    registers.lock().unwrap().insert(r.session);
+                    if busy.load(Ordering::Relaxed) {
+                        let e = Error::Unavailable("no leader".into());
+                        return Some(pb::response::Result::Error(wire::error_to_pb(&e)));
+                    }
+                }
+                return Some(registered());
+            }
+            let o = req.origin.expect("a write in a session");
+            writes.lock().unwrap().insert((o.session, o.seq));
+            Some(written())
+        };
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let c = c.with_timeout(Duration::from_secs(60));
+            waiting.spawn(async move { c.put("k", tuple![1], "").await });
+        }
+        while sessions.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        c.put("far", tuple![1], "").await.unwrap();
+        assert_eq!(origins.lock().unwrap().len(), 1, "only the other range's");
+        electing.store(false, Ordering::Relaxed);
+        while let Some(done) = waiting.join_next().await {
+            done.unwrap().unwrap();
+        }
+        assert_eq!(sessions.lock().unwrap().len(), 1);
+        assert_eq!(origins.lock().unwrap().len(), 11, "each its own number");
+    }
+}

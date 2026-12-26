@@ -39,6 +39,23 @@ func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr strin
 // false for no answer at all.
 func fakeNode(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb.TopologyResponse) bool) (addr string, conns func() int) {
 	t.Helper()
+	return fakeNodeSeeing(t, func(req *pb.Request) *pb.Response {
+		if req.GetRegisterSession() != nil {
+			return registered()
+		}
+		return answer(req)
+	}, edit)
+}
+
+// registered is the answer to a session's registration.
+func registered() *pb.Response {
+	return &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
+}
+
+// fakeNodeSeeing is fakeNode, but answer is given the requests that register
+// a session too.
+func fakeNodeSeeing(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb.TopologyResponse) bool) (addr string, conns func() int) {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +104,6 @@ func fakeNode(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb
 							resp = nil
 						}
 						mu.Unlock()
-					case *pb.Request_RegisterSession:
-						resp = &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
 					default:
 						mu.Lock()
 						resp = answer(req)
