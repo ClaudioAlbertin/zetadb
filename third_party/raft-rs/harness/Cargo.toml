@@ -20,7 +20,7 @@ failpoints = ["fail/failpoints"]
 raft = { path = "..", default-features = false }
 raft-proto = { path = "../proto" }
 fail = { version = "0.5", optional = true }
-rand = "0.9.3"
+rand = "0.10.5"
 slog = "2.2"
 
 [dev-dependencies]
