@@ -8796,3 +8796,39 @@ Tried and dropped:
 - **Letting an answer that wrote nothing wait only for its own range's writes,**
   with and without the above. No measurable difference (8.5% to 8.7%), so not
   worth a change to when a replica may answer.
+
+## E-0294 · 2026-12-26 · Decision · A node reports its storage debt once, not once per range
+
+Affects: write pacing (R-LAT-4), the protocol between nodes, the replica.
+
+Since E-0079 every follower replica told its leader how far its node's storage was
+behind, every heartbeat interval. All ranges of a node share one engine and one
+log, so with 256 ranges a node sent the same few numbers some 860 times a
+second, and each report woke a replica thread of the leader. Looking for ways to
+merge them with the answers to heartbeats (E-0293), the owner found that far too
+many.
+
+- **A node now sends one report every heartbeat interval (200 ms) to each node
+  that leads a range it holds:** at most 10 a second from each node of a cluster of
+  three, whatever the number of ranges.
+- **It goes into a table beside the replicas,** as announcements of leaders do,
+  and wakes nobody. The leader's replica threads look at it on each tick instead
+  of on every pass.
+- **What pacing does with it is the same:** the debt of the healthiest followers
+  that complete a quorum, none if too few reported within an election timeout.
+- **A follower counts only if it answered the leader within an election timeout.**
+  A report names a node, not a replica. A node that lost its data reports for its
+  new replica while the old, dead one is still a voter (E-0114), and the leader would
+  have taken the old one for the healthiest follower and not have noticed that the
+  only one left was behind. The review found this.
+- **A removed node reports nothing,** as it acknowledges nothing.
+
+`PeerStatus` is gone from the protocol. The replica no longer keeps reports, so
+the simulator checks which debt a leader picks, and a test with three servers
+that the reports arrive and expire.
+
+**It saves messages, not measurable CPU time.** An idle node with 256 ranges used
+8.3% of a core with this and 8.5% without, averaged over six rounds with the builds
+side by side and started in changing order. Single rounds differed by up to two
+points in either direction. A first single round had shown a full point of gain,
+and the next one a loss: at this level one round proves nothing.
