@@ -47,6 +47,9 @@ func fakeNode(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb
 	}, edit)
 }
 
+// dies, as a fake server's answer, closes the connection and takes no other.
+var dies = &pb.Response{}
+
 // registered is the answer to a session's registration.
 func registered() *pb.Response {
 	return &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
@@ -106,6 +109,10 @@ func fakeNodeSeeing(t *testing.T, answer func(*pb.Request) *pb.Response, edit fu
 						mu.Lock()
 						resp = answer(req)
 						mu.Unlock()
+					}
+					if resp == dies {
+						l.Close()
+						return
 					}
 					if resp == nil {
 						continue
@@ -559,6 +566,132 @@ func TestUnreachableUntilTheContextEnds(t *testing.T) {
 	// spec: R-API-5
 	_, err = c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Key(1), nil)
 	assert.True(t, errors.Is(err, ErrUnavailable) || errors.Is(err, ErrDeadlineExceeded), "%v", err)
+}
+
+// lateContext is one whose timer has not fired though its deadline passed, as
+// on a busy machine.
+type lateContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c lateContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// A call that ends for its context's deadline says so, though the context has
+// not ended yet: its timer is late, or the server or the client gives up a
+// little before the deadline. One that ends for a timeout of the client's own
+// does not.
+// spec: R-API-5
+func TestEndedByTheContextsDeadline(t *testing.T) {
+	var code atomic.Int32
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		no := refused(pb.ErrorCode(code.Load()))
+		if req.GetBatch() != nil {
+			return batch(no)
+		}
+		return no
+	})
+	c := connect(t, addr)
+	calls := map[string]func(ctx context.Context, c *Client) error{
+		"get": func(ctx context.Context, c *Client) error {
+			_, err := c.Get(ctx, "k", Key(1))
+			return err
+		},
+		"put": func(ctx context.Context, c *Client) error {
+			_, err := c.Put(ctx, "k", Key(1), nil)
+			return err
+		},
+		"batch": func(ctx context.Context, c *Client) error {
+			return c.Batch(ctx, DeleteOp("k", Key(1)))[0].Err
+		},
+	}
+	for name, call := range calls {
+		// No request is sent after the deadline.
+		late := lateContext{t.Context(), time.Now().Add(-time.Millisecond)}
+		err := call(late, c)
+		assert.ErrorIs(t, err, ErrDeadlineExceeded, name)
+		assert.ErrorIs(t, err, context.DeadlineExceeded, name)
+		for answer, in := range map[pb.ErrorCode]time.Duration{
+			pb.ErrorCode_DEADLINE_EXCEEDED: time.Minute, // Refused early.
+			pb.ErrorCode_NOT_LEADER:        100 * time.Millisecond,
+			pb.ErrorCode_UNAVAILABLE:       100 * time.Millisecond,
+		} {
+			code.Store(int32(answer))
+			err = call(lateContext{t.Context(), time.Now().Add(in)}, c)
+			assert.ErrorIs(t, err, context.DeadlineExceeded, "%s, %v", name, answer)
+			later := lateContext{t.Context(), time.Now().Add(time.Hour)}
+			err = call(later, c.WithTimeout(100*time.Millisecond))
+			assert.NotErrorIs(t, err, context.DeadlineExceeded, "%s, %v", name, answer)
+		}
+	}
+}
+
+// A write that may have run, and whose node then stays away until the
+// context's deadline, notes that deadline.
+// spec: R-API-5
+func TestTheNodeDiesUntilTheContextEnds(t *testing.T) {
+	put := func(ctx context.Context, c *Client) error {
+		_, err := c.Put(ctx, "k", Key(1), nil)
+		return err
+	}
+	for name, test := range map[string]struct {
+		answer func(n int32, req *pb.Request) *pb.Response // The nth request's.
+		call   func(ctx context.Context, c *Client) error
+		want   error
+	}{
+		"put": {func(_ int32, req *pb.Request) *pb.Response {
+			if req.GetRegisterSession() != nil {
+				return registered()
+			}
+			return dies
+		}, put, ErrUnknownOutcome},
+		// The write itself was never sent.
+		"registration": {func(int32, *pb.Request) *pb.Response { return dies }, put, ErrDeadlineExceeded},
+		"batch": {func(n int32, req *pb.Request) *pb.Response {
+			switch {
+			case req.GetRegisterSession() != nil:
+				return registered()
+			case n == 2:
+				return batch(refused(pb.ErrorCode_UNAVAILABLE))
+			}
+			return dies
+		}, func(ctx context.Context, c *Client) error {
+			return c.Batch(ctx, DeleteOp("k", Key(1)))[0].Err
+		}, ErrUnknownOutcome},
+		// The server gives up a little before the deadline.
+		"transaction": {func(_ int32, req *pb.Request) *pb.Response {
+			time.Sleep(time.Duration(max(req.TimeoutMs, 12)-12) * time.Millisecond)
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}, func(ctx context.Context, c *Client) error {
+			_, err := c.Txn(ctx, DeleteOp("k", Key(1)), DeleteOp("far", Key(1)))
+			return err
+		}, ErrUnknownOutcome},
+	} {
+		var n atomic.Int32
+		addr, _ := fakeNodeSeeing(t, func(req *pb.Request) *pb.Response {
+			return test.answer(n.Add(1), req)
+		}, func(*pb.TopologyResponse) bool { return true })
+		c := connect(t, addr)
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		err := test.call(ctx, c)
+		cancel()
+		assert.ErrorIs(t, err, test.want, name)
+		assert.ErrorIs(t, err, context.DeadlineExceeded, name)
+	}
+}
+
+// A closed client says so, not that the context's deadline passed.
+func TestClosedBeforeTheContextsDeadline(t *testing.T) {
+	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return refused(pb.ErrorCode_NOT_FOUND) })
+	c := connect(t, addr)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	_, err := c.Get(ctx, "k", Key(1))
+	require.ErrorIs(t, err, ErrNotFound)
+	c.Close()
+	_, err = c.Get(ctx, "k", Key(1))
+	assert.ErrorIs(t, err, ErrClosed)
+	assert.NotErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // A write too large for any request fails alone, and at once; so does a

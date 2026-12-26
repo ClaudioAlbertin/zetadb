@@ -113,7 +113,7 @@ func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace strin
 			return 0, c.notRun(ctx)
 		}
 		if time.Until(deadline) <= retryPause {
-			return 0, unreached(ctx, deadline, err)
+			return 0, c.dueTo(ctx, deadline, err)
 		}
 		c.pause(ctx, retryPause)
 	}
@@ -505,9 +505,9 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 				c.pause(ctx, retryPause)
 				continue
 			case *maybeExecuted:
-				return nil, gaveUp()
+				return nil, c.dueTo(ctx, deadline, gaveUp())
 			}
-			return nil, unreached(ctx, deadline, err)
+			return nil, c.dueTo(ctx, deadline, err)
 		}
 		// What connecting left of it.
 		if left = time.Until(deadline); left <= 0 {
@@ -553,7 +553,11 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			if ce.sent {
 				if !retryAfterSend {
 					e := unknownOutcome(ce.err.Message)
-					e.cause = ctx.Err()
+					e.cause = contextErr(ctx)
+					if time.Until(deadline) <= retryPause {
+						// The server gives up a little before the deadline.
+						return nil, c.dueTo(ctx, deadline, e)
+					}
 					return nil, e
 				}
 				*maybeExecuted = true
@@ -569,7 +573,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 		case ErrDeadlineExceeded:
 			// A server that refused it for its deadline never ran this
 			// attempt, but an earlier one may have.
-			return nil, gaveUp()
+			return nil, c.dueTo(ctx, deadline, gaveUp())
 		case ErrLimitExceeded:
 			// As over a limit lower than the node had that may have run an
 			// earlier attempt (R-DATA-8).
