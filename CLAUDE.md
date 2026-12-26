@@ -101,11 +101,18 @@ Open an issue for whatever you put off, leave out or notice and do not fix
 now, without asking.
 
 - **Search first,** closed issues too, and comment on the one that is there.
-- **One issue per item.** The title says what should be done. The text says
-  what and why, and names the requirements (R-…) and entries (E-…) it relates
-  to. One line per paragraph, never hard-wrapped. The repository is public:
-  no private data.
-- **Labels:** `needs-approval` if the owner has to decide or approve
+- **One issue per item.** What one person would do as one piece of work is one
+  issue, so extend a closely related one rather than opening another. The
+  title says what should be done. One line per paragraph, never hard-wrapped.
+  The repository is public: no private data.
+- **Write for someone new to it.** The first paragraph says in plain words what
+  is wrong or missing and whom it affects. Then, as far as each has something
+  to say: **Today**, **Evidence**, **What to do**, **Done when**, and
+  **Related**, with the requirements (R-…), entries (E-…) and issues. Say what
+  is measured, what was only read in the code and what is a guess.
+- **Labels:** one `area: …`, a second only if it needs both. `bug` if Zeta
+  does something wrong, `flaky test` if a test fails now and then, `later` if
+  it waits on purpose. `needs-approval` if the owner has to decide or approve
   something, `benchmark` if it needs measuring. Never `agent`, `needs-you` or
   `needs-review`, which steer the board (E-0274, E-0276).
 - **Leave it in Backlog,** where new issues land. The owner decides what is
