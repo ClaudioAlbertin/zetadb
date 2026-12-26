@@ -265,8 +265,8 @@ Still to do:
     single-range one by the linearizability checker too (E-0283);
     idle ranges read at followers are advanced every 200 ms (E-0154);
     reads go to the client's zone once it names it (E-0155).
-    Left out: the client does not find its own zone, and reports a read's
-    timestamp for a scan page and the session, not for each `get`.
+    Left out: the client does not find its own zone, and does not report
+    the timestamps of a batch's reads.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
 - **Change data capture** (E-0131): a state feed, the current state then
