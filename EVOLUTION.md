@@ -9126,3 +9126,32 @@ trait.
 
 What a replica thread does with the queue, but for the check of the deadline,
 is still the simulation's own version of `driver.rs`.
+
+## E-0305 · 2026-12-26 · Experiment · A radix tree and a skiplist for the memtable: neither adopted
+
+Affects: `lsm/memtable.rs`; R-PERF-4, R-EXEC-2 (#22, #176).
+
+The memtable stays a B-tree behind one lock, with the start of each key inline
+(E-0100). Two replacements were built and measured on a shared cloud machine with
+4 cores, five interleaved runs each, medians, so only the comparisons count. The
+code is on the branches `claude/issue-22` and `claude/issue-176`.
+
+| The memtable alone | Adaptive radix tree | Skiplist |
+|---|---|---|
+| Insert | +26% to +63% | -49% |
+| Point read | +15% to +57% | -57% |
+| Scan of 100 keys | -28% to -41% | -36%, backwards -68% |
+| Flush | -7% to -30% | not measured |
+| Keys committed by 2 threads at once | not measured | +116% |
+
+**Through a server neither was clearly faster** in W1, W2, W3, W4 or W7. With the
+skiplist W1 over six ranges was 7% slower.
+
+- **Radix tree:** every key is a leaf of its own, where a B-tree keeps about ten
+  side by side. Scans and flushes pay for that. Linking the leaves might help.
+- **Skiplist** (`crossbeam-skiplist`): commits fill it without the lock. It costs an
+  allocation per key and more cache misses per lookup.
+
+With the B-tree, two threads commit less than half of what one does alone, so the
+lock does limit the memtable, but a server on two cores did not get there. The
+skiplist is worth another look if a node with many cores does (#25).
