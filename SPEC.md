@@ -595,6 +595,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     than twice the clock bound (R-TXN-7) ahead of the serving node's
     clock is refused as `INVALID_ARGUMENT`: no node gives one out, and no
     wait would resolve it.
+  - **In the API** [PROPOSED]. A client reports the timestamp of the snapshot
+    read with each scan page, and on request with each single `get` and
+    `get_many`, also when there is no such record; not with the reads of a
+    `batch`. An `as_of` read at it sees the same state. What was read is at
+    most as old as its timestamp says, but for clock skew, and can be more
+    recent: a leader that serves a read as a strong one reports its range's
+    last commit, in an idle range usually up to about a second ago
+    (R-TXN-10). That can be further back than a `bounded` read's bound
+    although the data is current.
 
 ### 3.3 Transactions [PROPOSED]
 

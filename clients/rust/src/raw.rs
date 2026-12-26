@@ -408,8 +408,19 @@ impl Client {
         keyspace: &str,
         pks: &[Tuple],
     ) -> Result<Vec<Option<Record>>, Error> {
+        Ok(self.get_many_ts(keyspace, pks).await?.0)
+    }
+
+    /// [`Client::get_many`], with the timestamp of the snapshot read
+    /// (R-CONS-4); of no keys, the session's.
+    pub async fn get_many_ts(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+    ) -> Result<(Vec<Option<Record>>, u64), Error> {
         let mut out = Vec::with_capacity(pks.len());
         let mut at = self.clone();
+        let mut snapshot = self.session_ts();
         while out.len() < pks.len() {
             let mut batch = Vec::new();
             let mut bytes = 0;
@@ -438,8 +449,9 @@ impl Client {
             }
             // The rest at the same snapshot.
             at = self.with_read_mode(ReadMode::AsOf(ts));
+            snapshot = ts;
         }
-        Ok(out)
+        Ok((out, snapshot))
     }
 
     /// Many single writes, in any keyspaces, each with its own result in
@@ -635,6 +647,11 @@ impl Client {
     }
 
     pub async fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>, Error> {
+        Ok(self.get_ts(keyspace, pk).await?.0)
+    }
+
+    /// [`Client::get`], with the timestamp of the snapshot read (R-CONS-4).
+    pub async fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64), Error> {
         let op = pb::request::Op::Get(pb::GetRequest {
             keyspace: keyspace.into(),
             pk: Some(wire::tuple_to_pb(pk)),
@@ -648,6 +665,17 @@ impl Client {
         index: &str,
         key: &Tuple,
     ) -> Result<Option<Record>, Error> {
+        Ok(self.get_by_ts(keyspace, index, key).await?.0)
+    }
+
+    /// [`Client::get_by`], with the timestamp of the snapshot read
+    /// (R-CONS-4).
+    pub async fn get_by_ts(
+        &self,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<(Option<Record>, u64), Error> {
         let op = pb::request::Op::GetBy(pb::GetByRequest {
             keyspace: keyspace.into(),
             index: index.into(),
@@ -656,9 +684,11 @@ impl Client {
         self.record(op).await
     }
 
-    async fn record(&self, op: pb::request::Op) -> Result<Option<Record>, Error> {
-        match self.call(op).await? {
-            pb::response::Result::Get(g) => g.record.map(wire::record_from_pb).transpose(),
+    async fn record(&self, op: pb::request::Op) -> Result<(Option<Record>, u64), Error> {
+        match self.call_ts(op).await? {
+            (pb::response::Result::Get(g), ts) => {
+                Ok((g.record.map(wire::record_from_pb).transpose()?, ts))
+            }
             _ => Err(unavailable("unexpected response type")),
         }
     }

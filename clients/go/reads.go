@@ -32,9 +32,34 @@ type Record struct {
 	ExpiresAt time.Time
 }
 
+// ReadOption is [WithTS].
+type ReadOption interface{ served(Timestamp) }
+
+type withTS struct{ ts *Timestamp }
+
+func (o withTS) served(ts Timestamp) { *o.ts = ts }
+
+// WithTS has a [Client.Get] or [Client.GetMany] also set *ts to the timestamp
+// of the snapshot it read, whether there is such a record or not: also when it
+// fails with [ErrNotFound], but with no other error. [ReadAsOf] reads on at the
+// same moment.
+//
+// What was read is at most as old as that says, but for clock skew, and can be
+// current: a strong read has the time of the last commit in its range, usually
+// up to about a second ago if nothing is written there. So can a bounded one,
+// even if that is further back than its bound.
+func WithTS(ts *Timestamp) ReadOption { return withTS{ts} }
+
+// report tells the options of a read its timestamp.
+func report(ts Timestamp, opts []ReadOption) {
+	for _, o := range opts {
+		o.served(ts)
+	}
+}
+
 // Get returns the record with a primary key, or with a key in a unique
 // index: see [Key] and [IndexKey]. It fails with [ErrNotFound] if there is none.
-func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey) (*Record, error) {
+func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey, opts ...ReadOption) (*Record, error) {
 	var e encoder
 	var req *pb.Request
 	switch k := key.(type) {
@@ -56,16 +81,21 @@ func (c *Client) Get(ctx context.Context, keyspace string, key RecordKey) (*Reco
 		return nil, unexpectedResponse()
 	}
 	r, err := recordFromPB(resp.GetGet().GetRecord())
-	if r == nil && err == nil {
-		err = &Error{kind: ErrNotFound}
+	if err != nil {
+		return nil, err
 	}
-	return r, err
+	report(Timestamp(resp.GetTs()), opts)
+	if r == nil {
+		return nil, &Error{kind: ErrNotFound}
+	}
+	return r, nil
 }
 
 // GetMany returns many records of one keyspace by primary key, all at one
 // snapshot, in the order of pks; nil where there is none. Any number:
-// they are asked for in several requests, each with the client's timeout.
-func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*Record, error) {
+// they are asked for in several requests, each with the client's timeout. For
+// no pks, nothing is read, and [WithTS] gives [Client.SessionTS].
+func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple, opts ...ReadOption) ([]*Record, error) {
 	var e encoder
 	keys := make([]*pb.Tuple, len(pks))
 	for i, pk := range pks {
@@ -75,7 +105,7 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 		return nil, e.err
 	}
 	out := make([]*Record, 0, len(pks))
-	at := c
+	at, ts := c, c.SessionTS()
 	for len(out) < len(pks) {
 		batch, size := keys[len(out):], 0
 		batch = batch[:min(len(batch), maxBatchOps)]
@@ -106,8 +136,10 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple) ([]*
 			out = append(out, r)
 		}
 		// The rest at the same snapshot.
-		at = c.WithReadMode(ReadAsOf(Timestamp(resp.GetTs())))
+		ts = Timestamp(resp.GetTs())
+		at = c.WithReadMode(ReadAsOf(ts))
 	}
+	report(ts, opts)
 	return out, nil
 }
 
