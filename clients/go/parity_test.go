@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
@@ -25,9 +28,7 @@ func repo(t *testing.T, path string) string {
 			t.Skip("not in Zeta's repository")
 		}
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return string(b)
 }
 
@@ -57,9 +58,7 @@ func TestSameMethodsAsRust(t *testing.T) {
 	item := regexp.MustCompile(`(?m)^impl (\w+) \{|^    pub (?:async )?fn (\w+)|^    (\w+): [A-Z]\w+ \(`)
 	used := map[string]bool{}
 	files, err := filepath.Glob("../../clients/rust/src/*.rs")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	found := 0
 	repo(t, "clients/rust/src/lib.rs")
 	for _, f := range files {
@@ -87,19 +86,13 @@ func TestSameMethodsAsRust(t *testing.T) {
 					name += strings.ToUpper(part[:1]) + part[1:]
 				}
 			}
-			if !have[name] {
-				t.Errorf("the Rust client's %s.%s has no counterpart %s here", ty, method, name)
-			}
+			assert.True(t, have[name], "the Rust client's %s.%s has no counterpart %s here", ty, method, name)
 			used[name] = true
 		}
 	}
-	if found < 20 {
-		t.Fatalf("found only %d methods in the Rust client: has its source changed form?", found)
-	}
+	require.GreaterOrEqual(t, found, 20, "too few methods found in the Rust client: has its source changed form?")
 	for name := range have {
-		if !used[name] && !onlyHere[name] {
-			t.Errorf("%s has no counterpart in the Rust client", name)
-		}
+		assert.True(t, used[name] || onlyHere[name], "%s has no counterpart in the Rust client", name)
 	}
 }
 
@@ -118,21 +111,16 @@ func TestSameLimitsAsRust(t *testing.T) {
 		{"clients/rust/src/subscribe.rs", "SUBSCRIPTION_CURSOR", subscriptionCursor},
 	} {
 		m := regexp.MustCompile(`const ` + l.name + `: \w+ = ([\w]+)(?: << (\d+))?;`).FindStringSubmatch(repo(t, l.file))
-		if m == nil {
-			t.Errorf("%s: no %s of the expected form", l.file, l.name)
+		if !assert.NotNil(t, m, "%s: no %s of the expected form", l.file, l.name) {
 			continue
 		}
 		v, err := strconv.ParseUint(strings.ReplaceAll(m[1], "_", ""), 0, 64)
-		if err != nil {
-			t.Error(err)
-		}
+		assert.NoError(t, err)
 		if m[2] != "" {
 			by, _ := strconv.Atoi(m[2])
 			v <<= by
 		}
-		if v != l.here {
-			t.Errorf("%s is %d in %s, and %d here", l.name, v, l.file, l.here)
-		}
+		assert.Equal(t, v, l.here, "%s in %s, and here", l.name, l.file)
 	}
 }
 
@@ -140,8 +128,8 @@ func TestSameLimitsAsRust(t *testing.T) {
 // as unknown.
 func TestEveryErrorHasAKind(t *testing.T) {
 	for n, name := range pb.ErrorCode_name {
-		if _, ok := errorKinds[pb.ErrorCode(n)]; !ok && n != 0 {
-			t.Errorf("%s has no kind of error", name)
+		if n != 0 {
+			assert.Contains(t, errorKinds, pb.ErrorCode(n), "%s has no kind of error", name)
 		}
 	}
 }
@@ -214,8 +202,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			continue // Between nodes only.
 		}
 		want, ok := known[name]
-		if !ok {
-			t.Errorf("message %s is new: handle it, then list it here", name)
+		if !assert.True(t, ok, "message %s is new: handle it, then list it here", name) {
 			continue
 		}
 		fields := map[string]bool{}
@@ -223,9 +210,8 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			fields[f] = true
 		}
 		for j := range m.Fields().Len() {
-			if f := string(m.Fields().Get(j).Name()); !fields[f] {
-				t.Errorf("%s.%s is new: handle it, then list it here", name, f)
-			}
+			f := string(m.Fields().Get(j).Name())
+			assert.True(t, fields[f], "%s.%s is new: handle it, then list it here", name, f)
 		}
 	}
 }

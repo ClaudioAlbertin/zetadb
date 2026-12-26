@@ -2,7 +2,6 @@ package zeta
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"iter"
 	"math"
 	"net"
-	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
@@ -57,9 +57,7 @@ func registered() *pb.Response {
 func fakeNodeSeeing(t *testing.T, answer func(*pb.Request) *pb.Response, edit func(*pb.TopologyResponse) bool) (addr string, conns func() int) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
 	addr = l.Addr().String()
 	var mu sync.Mutex
@@ -156,9 +154,7 @@ func batch(results ...*pb.Response) *pb.Response {
 func connect(t *testing.T, addrs ...string) *Client {
 	t.Helper()
 	c, err := Connect(t.Context(), addrs...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(c.Close)
 	return c
 }
@@ -190,13 +186,14 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 		case calls == 3 && n == 2:
 			return batch(wrote(2), wrote(3))
 		}
-		t.Errorf("unexpected call %d of %d writes", calls, n)
+		assert.Failf(t, "unexpected request", "call %d of %d writes", calls, n)
 		return batch()
 	})
 	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(4))...)
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || out[2].Err != nil || out[3].Err != nil {
-		t.Fatalf("%+v", out)
-	}
+	require.NoError(t, out[0].Err)
+	require.ErrorIs(t, out[1].Err, ErrUnknownOutcome)
+	require.NoError(t, out[2].Err)
+	require.NoError(t, out[3].Err)
 }
 
 // A keyspace no node knew yet is looked up again once a session is refused:
@@ -228,21 +225,18 @@ func TestRefusedSessionLooksTheRangeUpAgain(t *testing.T) {
 		c := connect(t, addr)
 		if batched {
 			for _, r := range c.Batch(t.Context(), batchOf([]WriteOp{DeleteOp("far", Key(1)), DeleteOp("far", Key(2))})...) {
-				if r.Err != nil {
-					t.Fatal(r.Err)
-				}
+				require.NoError(t, r.Err)
 			}
-		} else if _, err := c.Delete(t.Context(), "far", Key(1)); err != nil {
-			t.Fatal(err)
+		} else {
+			_, err := c.Delete(t.Context(), "far", Key(1))
+			require.NoError(t, err)
 		}
-		if lookups.Load() != 2 || writes.Load() != 2 {
-			t.Errorf("batched %v: %d lookups, %d writes", batched, lookups.Load(), writes.Load())
-		}
+		assert.EqualValues(t, 2, lookups.Load(), "lookups, batched: %v", batched)
+		assert.EqualValues(t, 2, writes.Load(), "writes, batched: %v", batched)
 		// The refused session is forgotten, the new one is in its range.
 		c.shared.mu.Lock()
-		if len(c.shared.sessions) != 1 || c.shared.sessions[1] == nil {
-			t.Errorf("batched %v: sessions %v", batched, c.shared.sessions)
-		}
+		assert.Len(t, c.shared.sessions, 1, "batched: %v", batched)
+		assert.NotNil(t, c.shared.sessions[1], "batched: %v", batched)
 		c.shared.mu.Unlock()
 	}
 }
@@ -272,13 +266,12 @@ func TestRefusedSessionsAreNotReplacedInAHurry(t *testing.T) {
 		} else {
 			_, err = c.Delete(t.Context(), "far", Key(1))
 		}
-		if !errors.Is(err, ErrDeadlineExceeded) || errors.Is(err, ErrUnknownOutcome) {
-			t.Errorf("batched %v: %v", batched, err)
-		}
+		assert.ErrorIs(t, err, ErrDeadlineExceeded, "batched: %v", batched)
+		assert.NotErrorIs(t, err, ErrUnknownOutcome, "batched: %v", batched)
 		// After 0, 5, 15, 35, 75, 155 ms, and perhaps at the deadline.
-		if n := writes.Load(); n < 2 || n > 7 {
-			t.Errorf("batched %v: %d writes", batched, n)
-		}
+		n := writes.Load()
+		assert.GreaterOrEqual(t, n, int32(2), "batched: %v", batched)
+		assert.LessOrEqual(t, n, int32(7), "batched: %v", batched)
 	}
 }
 
@@ -297,9 +290,9 @@ func TestBatchKeepsTheAnswersItHas(t *testing.T) {
 	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(3))...)
 	// The second was refused both times: it did not run. The third may have
 	// run the first time.
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrOverloaded) || !errors.Is(out[2].Err, ErrUnknownOutcome) {
-		t.Fatalf("%+v", out)
-	}
+	require.NoError(t, out[0].Err)
+	require.ErrorIs(t, out[1].Err, ErrOverloaded)
+	require.ErrorIs(t, out[2].Err, ErrUnknownOutcome)
 }
 
 // A schema change is sent again after a lost answer, and the first use of a
@@ -317,15 +310,10 @@ func TestSchemaChangesAndLookupsAreRetried(t *testing.T) {
 		return &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
 	})
 	c := connect(t, addr)
-	if err := c.CreateKeyspace(t.Context(), "k"); err != nil {
-		t.Error(err)
-	}
-	if err := c.CreateIndex(t.Context(), "k", Index("i")); err != nil {
-		t.Error(err)
-	}
-	if _, err := c.Put(t.Context(), "late", Key(1), nil); err != nil {
-		t.Error(err)
-	}
+	assert.NoError(t, c.CreateKeyspace(t.Context(), "k"))
+	assert.NoError(t, c.CreateIndex(t.Context(), "k", Index("i")))
+	_, err := c.Put(t.Context(), "late", Key(1), nil)
+	assert.NoError(t, err)
 }
 
 // A transaction across ranges is sent once: after a lost answer its outcome
@@ -345,12 +333,10 @@ func TestTransactionAcrossRangesIsNotSentAgain(t *testing.T) {
 		_, err := c.Txn(t.Context(), DeleteOp("k", Key(1)), DeleteOp(other, Key(1)))
 		return err
 	}
-	if err := txn("far"); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
-		t.Fatal(err, calls.Load())
-	}
-	if err := txn("near"); err != nil || calls.Load() != 3 {
-		t.Fatal(err, calls.Load())
-	}
+	require.ErrorIs(t, txn("far"), ErrUnknownOutcome)
+	require.EqualValues(t, 1, calls.Load())
+	require.NoError(t, txn("near"))
+	require.EqualValues(t, 3, calls.Load())
 }
 
 // A change to the nodes is not sent again after a lost answer; listing them
@@ -365,12 +351,12 @@ func TestNodeChangesAreNotSentAgain(t *testing.T) {
 		return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{}}}
 	})
 	c := connect(t, addr)
-	if _, err := c.Admin().RemoveNodes(t.Context(), 1); !errors.Is(err, ErrUnknownOutcome) || calls.Load() != 1 {
-		t.Fatal(err, calls.Load())
-	}
-	if _, err := c.Admin().Nodes(t.Context()); err != nil || calls.Load() != 3 {
-		t.Fatal(err, calls.Load())
-	}
+	_, err := c.Admin().RemoveNodes(t.Context(), 1)
+	require.ErrorIs(t, err, ErrUnknownOutcome)
+	require.EqualValues(t, 1, calls.Load())
+	_, err = c.Admin().Nodes(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 3, calls.Load())
 }
 
 // Of a batch that takes two requests, only the writes of the one that was
@@ -383,9 +369,8 @@ func TestUnsentWritesOfABatchAreKnownNotToHaveRun(t *testing.T) {
 	out := c.Batch(t.Context(),
 		PutOp("k", Key(1), big), PutOp("k", Key(2), big),
 	)
-	if !errors.Is(out[0].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, ErrDeadlineExceeded) {
-		t.Fatal(out)
-	}
+	require.ErrorIs(t, out[0].Err, ErrUnknownOutcome)
+	require.ErrorIs(t, out[1].Err, ErrDeadlineExceeded)
 }
 
 // A server's hint to wait does not keep a call past its deadline.
@@ -402,12 +387,9 @@ func TestRetryHintDoesNotOutlastTheDeadline(t *testing.T) {
 	})
 	c := connect(t, addr).WithTimeout(200 * time.Millisecond)
 	start := time.Now()
-	if _, err := c.Put(t.Context(), "k", Key(1), nil); !errors.Is(err, ErrUnknownOutcome) {
-		t.Error(err)
-	}
-	if d := time.Since(start); d > 900*time.Millisecond {
-		t.Error("took", d)
-	}
+	_, err := c.Put(t.Context(), "k", Key(1), nil)
+	assert.ErrorIs(t, err, ErrUnknownOutcome)
+	assert.LessOrEqual(t, time.Since(start), 900*time.Millisecond)
 }
 
 // A node checks limits before it looks for a remembered reply, and may have a
@@ -429,14 +411,11 @@ func TestRetryOverALimitMayHaveBeenApplied(t *testing.T) {
 	})
 	c, op := connect(t, addr), DeleteOp("k", Key(1))
 	for _, want := range []error{ErrUnknownOutcome, ErrLimitExceeded} {
-		if _, err := c.write(t.Context(), op); !errors.Is(err, want) {
-			t.Error(err)
-		}
+		_, err := c.write(t.Context(), op)
+		assert.ErrorIs(t, err, want)
 	}
 	for _, want := range []error{ErrLimitExceeded, ErrUnknownOutcome} {
-		if out := c.Batch(t.Context(), op); !errors.Is(out[0].Err, want) {
-			t.Error(out)
-		}
+		assert.ErrorIs(t, c.Batch(t.Context(), op)[0].Err, want)
 	}
 }
 
@@ -446,9 +425,8 @@ func TestCloseEndsReads(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { asked <- struct{}{}; return nil })
 	c := connect(t, addr)
 	go func() { <-asked; c.Close() }()
-	if _, err := c.Get(t.Context(), "k", Key(1)); !errors.Is(err, ErrClosed) {
-		t.Error(err)
-	}
+	_, err := c.Get(t.Context(), "k", Key(1))
+	assert.ErrorIs(t, err, ErrClosed)
 }
 
 // A batch of large values is split so that no request exceeds a frame.
@@ -469,9 +447,8 @@ func TestLargeBatchIsSplit(t *testing.T) {
 	}
 	out := connect(t, addr).Batch(t.Context(), batchOf(ops)...)
 	for i, r := range out {
-		if r.Err != nil || r.Version != uint64(i+1) {
-			t.Fatalf("write %d: %+v", i, r)
-		}
+		require.NoError(t, r.Err, "write %d", i)
+		require.Equal(t, uint64(i+1), r.Version, "write %d", i)
 	}
 }
 
@@ -493,12 +470,11 @@ func TestWriteIsRetriedInItsSession(t *testing.T) {
 		return wrote(9)
 	})
 	v, err := connect(t, addr).Put(t.Context(), "k", Key(1), nil)
-	if err != nil || v != 9 {
-		t.Fatal(v, err)
-	}
-	if proto.Equal(origins[0], origins[1]) || !proto.Equal(origins[1], origins[2]) || !proto.Equal(origins[2], origins[3]) {
-		t.Fatalf("%v", origins)
-	}
+	require.NoError(t, err)
+	require.EqualValues(t, 9, v)
+	require.False(t, proto.Equal(origins[0], origins[1]), "%v", origins)
+	require.True(t, proto.Equal(origins[1], origins[2]), "%v", origins)
+	require.True(t, proto.Equal(origins[2], origins[3]), "%v", origins)
 }
 
 // A write that may have run says so, however its call ends; a read never
@@ -517,51 +493,36 @@ func TestHowCallsEnd(t *testing.T) {
 		return err
 	}
 	answer.Store(refused(pb.ErrorCode_OVERLOADED))
-	if err := put(t.Context(), c); !errors.Is(err, ErrOverloaded) {
-		t.Error(err)
-	}
+	assert.ErrorIs(t, put(t.Context(), c), ErrOverloaded)
 	answer.Store(nil)
 
 	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if err := put(short, c); !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Error(err)
-	}
-	if err := get(short, c); !errors.Is(err, ErrDeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Error(err)
-	}
+	err := put(short, c)
+	assert.ErrorIs(t, err, ErrUnknownOutcome)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	err = get(short, c)
+	assert.ErrorIs(t, err, ErrDeadlineExceeded)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	canceled, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if err := put(canceled, c); !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.Canceled) {
-		t.Error(err)
-	}
-	if err := get(canceled, c); err != context.Canceled {
-		t.Error(err)
-	}
+	err = put(canceled, c)
+	assert.ErrorIs(t, err, ErrUnknownOutcome)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Same(t, context.Canceled, get(canceled, c))
 	// Giving up early says nothing about the connection; an answer that is
 	// late by the client's own timeout does.
-	if n := conns(); n != 1 {
-		t.Errorf("%d connections", n)
-	}
-	if err := put(t.Context(), c.WithTimeout(50*time.Millisecond)); !errors.Is(err, ErrUnknownOutcome) {
-		t.Error(err)
-	}
+	assert.Equal(t, 1, conns(), "connections")
+	assert.ErrorIs(t, put(t.Context(), c.WithTimeout(50*time.Millisecond)), ErrUnknownOutcome)
 	answer.Store(wrote(1))
-	if err := put(t.Context(), c); err != nil {
-		t.Error(err)
-	}
-	if n := conns(); n != 2 {
-		t.Errorf("%d connections", n)
-	}
+	assert.NoError(t, put(t.Context(), c))
+	assert.Equal(t, 2, conns(), "connections")
 	c.Close()
 	start := time.Now()
-	if err := put(t.Context(), c); !errors.Is(err, ErrClosed) || time.Since(start) > time.Second {
-		t.Error(err)
-	}
+	assert.ErrorIs(t, put(t.Context(), c), ErrClosed)
+	assert.LessOrEqual(t, time.Since(start), time.Second)
 	for _, err := range c.Subscribe(t.Context(), []string{"k"}, FromNow()).Events(t.Context()) {
-		if !errors.Is(err, ErrClosed) {
-			t.Error(err)
-		}
+		assert.ErrorIs(t, err, ErrClosed)
 	}
 }
 
@@ -571,12 +532,9 @@ func TestEndlessTimeout(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		return wrote(1)
 	})
-	if _, err := connect(t, addr).WithTimeout(math.MaxInt64).Put(t.Context(), "k", Key(1), nil); err != nil {
-		t.Fatal(err)
-	}
-	if n := conns(); n != 1 {
-		t.Errorf("%d connections", n)
-	}
+	_, err := connect(t, addr).WithTimeout(math.MaxInt64).Put(t.Context(), "k", Key(1), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, conns(), "connections")
 }
 
 // The context's error shows even when no node can be reached.
@@ -590,21 +548,17 @@ func TestUnreachableUntilTheContextEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	c.shared.dropConn(c.shared.conns[addr])
-	if _, err := c.Get(ctx, "k", Key(1)); !errors.Is(err, context.DeadlineExceeded) {
-		t.Error(err)
-	}
+	_, err := c.Get(ctx, "k", Key(1))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	// Nor can it be asked where another keyspace is.
 	ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := c.Get(ctx, "new", Key(1)); !errors.Is(err, context.DeadlineExceeded) {
-		t.Error(err)
-	}
+	_, err = c.Get(ctx, "new", Key(1))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	// A write that was never sent is known not to have run.
 	// spec: R-API-5
-	_, err := c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Key(1), nil)
-	if !errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrDeadlineExceeded) {
-		t.Error(err)
-	}
+	_, err = c.WithTimeout(100*time.Millisecond).Put(t.Context(), "k", Key(1), nil)
+	assert.True(t, errors.Is(err, ErrUnavailable) || errors.Is(err, ErrDeadlineExceeded), "%v", err)
 }
 
 // A write too large for any request fails alone, and at once; so does a
@@ -621,12 +575,11 @@ func TestOversizedRequests(t *testing.T) {
 	c := connect(t, addr)
 	huge := PutOp("k", Key(1), make([]byte, defaultRequestBytes))
 	out := c.Batch(t.Context(), DeleteOp("k", Key(1)), huge, DeleteOp("k", Key(1)))
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrLimitExceeded) || out[2].Err != nil {
-		t.Fatal(out[0].Err, out[1].Err, out[2].Err)
-	}
-	if _, err := c.Txn(t.Context(), huge); !errors.Is(err, ErrLimitExceeded) {
-		t.Fatal(err)
-	}
+	require.NoError(t, out[0].Err)
+	require.ErrorIs(t, out[1].Err, ErrLimitExceeded)
+	require.NoError(t, out[2].Err)
+	_, err := c.Txn(t.Context(), huge)
+	require.ErrorIs(t, err, ErrLimitExceeded)
 }
 
 // A node that does not lead the range may take less than its leader: a large
@@ -639,7 +592,7 @@ func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
 	)
 	asked := 0
 	follower, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
-		t.Error("sent to the follower")
+		assert.Fail(t, "sent to the follower")
 		return wrote(1)
 	}, func(top *pb.TopologyResponse) bool {
 		top.Leads = []bool{false, false}
@@ -655,12 +608,8 @@ func TestOnlyTheLeaderRefusesALargeRequest(t *testing.T) {
 		_, err := c.Put(t.Context(), "k", Key(1), make([]byte, size))
 		return err
 	}
-	if err := put(11 << 20); err != nil {
-		t.Fatal(err)
-	}
-	if err := put(13 << 20); !errors.Is(err, ErrLimitExceeded) {
-		t.Fatal(err)
-	}
+	require.NoError(t, put(11<<20))
+	require.ErrorIs(t, put(13<<20), ErrLimitExceeded)
 }
 
 // A node that does not say what it takes holds a large request up for its
@@ -676,9 +625,7 @@ func TestAskingForTheRequestLimitKeepsTheDeadline(t *testing.T) {
 		_, err := c.Put(ctx, "k", Key(1), make([]byte, size))
 		return err
 	}
-	if err := put(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, put(t.Context(), 1))
 	silent.Store(true)
 	patient, stop := context.WithTimeout(t.Context(), time.Minute)
 	done := make(chan error)
@@ -688,12 +635,9 @@ func TestAskingForTheRequestLimitKeepsTheDeadline(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	err := put(ctx, 11<<20)
-	if errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Error(err)
-	}
-	if time.Since(start) > 5*time.Second {
-		t.Error("held up for", time.Since(start))
-	}
+	assert.NotErrorIs(t, err, ErrUnknownOutcome)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.LessOrEqual(t, time.Since(start), 5*time.Second, "held up")
 	stop()
 	<-done
 }
@@ -712,10 +656,10 @@ func TestCanceledBatch(t *testing.T) {
 		return nil
 	})
 	out := connect(t, addr).Batch(ctx, batchOf(deletes(3))...)
-	if out[0].Err != nil || !errors.Is(out[1].Err, ErrUnknownOutcome) || !errors.Is(out[1].Err, context.Canceled) ||
-		!errors.Is(out[2].Err, context.Canceled) {
-		t.Fatalf("%+v", out)
-	}
+	require.NoError(t, out[0].Err)
+	require.ErrorIs(t, out[1].Err, ErrUnknownOutcome)
+	require.ErrorIs(t, out[1].Err, context.Canceled)
+	require.ErrorIs(t, out[2].Err, context.Canceled)
 }
 
 // A client whose calls all end sooner than a second still gives up on a
@@ -728,9 +672,7 @@ func TestSilentConnectionIsReplaced(t *testing.T) {
 		c.Get(ctx, "k", Key(1))
 		cancel()
 	}
-	if conns() < 2 {
-		t.Error("still on the silent connection")
-	}
+	assert.GreaterOrEqual(t, conns(), 2, "still on the silent connection")
 }
 
 // A redirect is followed to the node it names, and remembered.
@@ -740,22 +682,18 @@ func TestRedirectIsFollowed(t *testing.T) {
 	asked := 0
 	seed, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		asked++
-		if !req.NoForward {
-			t.Error("asked to forward")
-		}
+		assert.True(t, req.NoForward, "asked to forward")
 		r := refused(pb.ErrorCode_NOT_LEADER)
 		r.GetError().Message = leader
 		return r
 	})
 	c := connect(t, seed)
 	for range 3 {
-		if v, err := c.Put(t.Context(), "k", Key(1), nil); err != nil || v != 4 {
-			t.Fatal(v, err)
-		}
+		v, err := c.Put(t.Context(), "k", Key(1), nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 4, v)
 	}
-	if asked != 1 {
-		t.Errorf("asked the seed %d times", asked)
-	}
+	assert.Equal(t, 1, asked, "times the seed was asked")
 }
 
 // A new number is never 1024 or more past one that may still be sent again.
@@ -765,15 +703,12 @@ func TestSessionWindow(t *testing.T) {
 	var held []seqHeld
 	for range sessionWindow {
 		h, ok := s.tryTakeSeq(0)
-		if !ok {
-			t.Fatal("no number free")
-		}
+		require.True(t, ok, "no number free")
 		held = append(held, h)
 	}
 	full := func(when string) {
-		if _, ok := s.tryTakeSeq(0); ok {
-			t.Fatal("a number past the window", when)
-		}
+		_, ok := s.tryTakeSeq(0)
+		require.False(t, ok, "a number past the window %s", when)
 	}
 	full("at first")
 	for _, h := range held[1:] {
@@ -781,9 +716,9 @@ func TestSessionWindow(t *testing.T) {
 	}
 	full("while the oldest is out")
 	s.release(held[0])
-	if h, ok := s.tryTakeSeq(0); !ok || h.seq != sessionWindow {
-		t.Fatal(h.seq, ok)
-	}
+	h, ok := s.tryTakeSeq(0)
+	require.True(t, ok)
+	require.EqualValues(t, sessionWindow, h.seq)
 }
 
 // More writes at once than the window holds wait for each other.
@@ -794,9 +729,8 @@ func TestWritesWaitForTheWindow(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 5000 {
 		wg.Go(func() {
-			if _, err := c.Put(t.Context(), "k", Key(1), nil); err != nil {
-				t.Error(err)
-			}
+			_, err := c.Put(t.Context(), "k", Key(1), nil)
+			assert.NoError(t, err)
 		})
 	}
 	wg.Wait()
@@ -825,25 +759,21 @@ func TestSubscriptionWaitsOutErrors(t *testing.T) {
 	sub := c.Subscribe(t.Context(), []string{"k"}, FromBeginning())
 	var got []error
 	for ev, err := range sub.Events(t.Context()) {
-		if w, is := ev.(*Watermark); err == nil && (!is || w.TS != 5) {
-			t.Errorf("%+v", ev)
+		if w, is := ev.(*Watermark); err == nil && assert.True(t, is, "%+v", ev) {
+			assert.EqualValues(t, 5, w.TS)
 		}
 		got = append(got, err)
 	}
-	if len(got) != 2 || got[0] != nil || !errors.Is(got[1], ErrCursorExpired) {
-		t.Fatal(got)
-	}
+	require.Len(t, got, 2)
+	require.NoError(t, got[0])
+	require.ErrorIs(t, got[1], ErrCursorExpired)
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 	before := calls.Load()
 	for _, err := range sub.Events(ctx) {
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Error(err)
-		}
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	}
-	if n := calls.Load() - before; n > 20 {
-		t.Errorf("asked busy servers %d times", n)
-	}
+	assert.LessOrEqual(t, calls.Load()-before, int32(20), "times busy servers were asked")
 }
 
 // A context with a deadline of its own replaces the default timeout, but not
@@ -861,9 +791,7 @@ func TestWhichDeadlineCounts(t *testing.T) {
 		{c, t.Context(), defaultTimeout}, {c, long, time.Hour},
 		{c.WithTimeout(time.Minute), long, time.Minute}, {c.WithTimeout(2 * time.Hour), long, time.Hour},
 	} {
-		if got := time.Until(d.c.deadline(d.ctx)); (got - d.want).Abs() > time.Second {
-			t.Errorf("%v, want %v", got, d.want)
-		}
+		assert.WithinDuration(t, time.Now().Add(d.want), d.c.deadline(d.ctx), time.Second)
 	}
 }
 
@@ -897,28 +825,25 @@ func TestScansCrossShortPages(t *testing.T) {
 	for limit, want := range map[int]int{1: 1, 4: 4, 5: 5, 10: 10, 99: 10} {
 		n := 0
 		for item, err := range c.Scan(t.Context(), "k", KeyPrefix(), Limit(limit)) {
-			if err != nil || !item.Key.Equal(Key(n)) {
-				t.Fatal(item, err)
-			}
+			require.NoError(t, err)
+			require.True(t, item.Key.Equal(Key(n)), "%v, not %d", item.Key, n)
 			n++
 		}
-		if n != want {
-			t.Errorf("limit %d: %d records", limit, n)
-		}
+		assert.Equal(t, want, n, "records with limit %d", limit)
 		n = 0
 		for cursor := ScanCursor(nil); ; {
 			page, err := c.ScanPage(t.Context(), "k", KeyPrefix(), cursor, Limit(limit))
-			if err != nil || page.TS != 9 || page.Cursor != nil && len(page.Items) != limit {
-				t.Fatal(page, err)
+			require.NoError(t, err)
+			require.EqualValues(t, 9, page.TS)
+			if page.Cursor != nil {
+				require.Len(t, page.Items, limit)
 			}
 			n += len(page.Items)
 			if cursor = page.Cursor; cursor == nil {
 				break
 			}
 		}
-		if n != 10 {
-			t.Errorf("pages of %d: %d records", limit, n)
-		}
+		assert.Equal(t, 10, n, "records in pages of %d", limit)
 	}
 	for range c.Scan(t.Context(), "k", KeyPrefix()) {
 		break // Leaving the loop is no error.
@@ -935,9 +860,7 @@ func TestTupleEqual(t *testing.T) {
 		{Key(now), Key(now.UTC().Truncate(time.Microsecond))}, {Key(UUID{1}), Key(UUID{1})},
 	}
 	for _, p := range same {
-		if !p[0].Equal(p[1]) {
-			t.Errorf("%v is not %v", p[0], p[1])
-		}
+		assert.True(t, p[0].Equal(p[1]), "%v is not %v", p[0], p[1])
 	}
 	differ := [][2]Tuple{
 		{Key(1), Key(uint(1))}, {Key("x"), Key([]byte("x"))}, {Key([]byte("x")), Key("x")}, {Key(1), Key(1, 2)},
@@ -945,9 +868,7 @@ func TestTupleEqual(t *testing.T) {
 		{Key(int8(1)), Key(int8(1))}, {Key([]int{1}), Key([]int{1})}, // No keys at all.
 	}
 	for _, p := range differ {
-		if p[0].Equal(p[1]) {
-			t.Errorf("%v is %v", p[0], p[1])
-		}
+		assert.False(t, p[0].Equal(p[1]), "%v is %v", p[0], p[1])
 	}
 }
 
@@ -964,29 +885,23 @@ func TestSubscriptionCursorIsChecked(t *testing.T) {
 	var e encoder
 	start, end := e.bound(Included(Key(1))), e.bound(Unbounded())
 	froms, err := decodeSubscription(good, names, start, end)
-	if err != nil || !reflect.DeepEqual(froms, []From{FromBeginning(), FromTimestamp(7)}) {
-		t.Fatal(froms, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []From{FromBeginning(), FromTimestamp(7)}, froms)
 	s := &Subscription{start: start, end: end, feeds: []*feed{{keyspace: "a", from: froms[0]}, {keyspace: "b", from: froms[1]}}}
-	if got := s.cursorWith(nil, From{}); !bytes.Equal(got, good) {
-		t.Fatal(got)
-	}
+	require.EqualValues(t, good, s.cursorWith(nil, From{}))
 	moved := s.cursorWith(s.feeds[0], FromCursor([]byte("xyz")))
 	froms, err = decodeSubscription(moved, names, start, end)
-	if err != nil || !reflect.DeepEqual(froms, []From{FromCursor([]byte("xyz")), FromTimestamp(7)}) {
-		t.Fatal(froms, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []From{FromCursor([]byte("xyz")), FromTimestamp(7)}, froms)
 	bad := func(c []byte, names ...string) {
 		t.Helper()
-		if _, err := decodeSubscription(c, names, start, end); !errors.Is(err, ErrInvalidArgument) {
-			t.Errorf("%v: %v", c, err)
-		}
+		_, err := decodeSubscription(c, names, start, end)
+		assert.ErrorIs(t, err, ErrInvalidArgument, "%v", c)
 	}
 	bad(good, "a", "c")
 	bad(good, "a")
-	if _, err := decodeSubscription(good, names, end, end); !errors.Is(err, ErrInvalidArgument) {
-		t.Error("other keys:", err)
-	}
+	_, err = decodeSubscription(good, names, end, end)
+	assert.ErrorIs(t, err, ErrInvalidArgument, "other keys")
 	for cut := range good {
 		bad(good[:cut], names...)
 	}
@@ -1008,33 +923,28 @@ func TestTupleRoundTrip(t *testing.T) {
 	}
 	var e encoder
 	p := e.tuple(in)
-	if e.err != nil {
-		t.Fatal(e.err)
-	}
-	if out, err := tupleFromPB(p); err != nil || !reflect.DeepEqual(in, out) {
-		t.Fatal(out, err)
-	}
+	require.NoError(t, e.err)
+	out, err := tupleFromPB(p)
+	require.NoError(t, err)
+	require.Equal(t, in, out)
 	p = e.tuple(Tuple{1, int32(2), uint(3), uint32(4)})
-	if out, _ := tupleFromPB(p); !reflect.DeepEqual(out, Tuple{int64(1), int64(2), uint64(3), uint64(4)}) {
-		t.Fatal(out)
-	}
+	out, err = tupleFromPB(p)
+	require.NoError(t, err)
+	require.Equal(t, Tuple{int64(1), int64(2), uint64(3), uint64(4)}, out)
 	for _, c := range []any{int8(1), float32(1), "\xff", time.Unix(1<<60, 0), Tuple{1}} {
 		var e encoder
-		if e.tuple(Tuple{c}); !errors.Is(e.err, ErrInvalidArgument) {
-			t.Errorf("%T: %v", c, e.err)
-		}
+		e.tuple(Tuple{c})
+		assert.ErrorIs(t, e.err, ErrInvalidArgument, "%T", c)
 	}
 }
 
 // What a request cannot mean is refused before it is sent.
 func TestBadRequestsAreRefused(t *testing.T) {
-	addr, _ := fakeServer(t, func(r *pb.Request) *pb.Response { t.Errorf("sent %v", r); return nil })
+	addr, _ := fakeServer(t, func(r *pb.Request) *pb.Response { assert.Fail(t, "sent", "%v", r); return nil })
 	c, ctx := connect(t, addr), t.Context()
 	check := func(_ any, err error) {
 		t.Helper()
-		if !errors.Is(err, ErrInvalidArgument) {
-			t.Error(err)
-		}
+		assert.ErrorIs(t, err, ErrInvalidArgument)
 	}
 	for _, ttl := range []time.Duration{0, -1, time.Microsecond, math.MinInt64} {
 		check(c.Put(ctx, "k", Key(1), nil, TTL(ttl)))
@@ -1076,10 +986,10 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 	out := connect(t, addr).Batch(t.Context(),
 		DeleteOp("k", Key(1)), DeleteOp("k", Key(int8(1))), WriteOp{}, DeleteOp("k", Key(2)),
 	)
-	if out[0].Err != nil || out[3].Version != 2 ||
-		!errors.Is(out[1].Err, ErrInvalidArgument) || !errors.Is(out[2].Err, ErrInvalidArgument) {
-		t.Fatalf("%+v", out)
-	}
+	require.NoError(t, out[0].Err)
+	require.ErrorIs(t, out[1].Err, ErrInvalidArgument)
+	require.ErrorIs(t, out[2].Err, ErrInvalidArgument)
+	require.EqualValues(t, 2, out[3].Version)
 }
 
 // Reads that need not be strong go to every live node, not only to the seeds,
@@ -1115,18 +1025,15 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 		mu.Unlock()
 	}
 	c, err := Connect(t.Context(), list[0].Addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(c.Close)
 	c = c.WithReadMode(ReadSession())
 	// The nodes that 30 reads of a keyspace reach, once the list has come.
 	reachedFor := func(c *Client, ks string, want [3]int) {
 		t.Helper()
 		get := func(c *Client) {
-			if _, err := c.Get(t.Context(), ks, Key(1)); !errors.Is(err, ErrNotFound) {
-				t.Error(err)
-			}
+			_, err := c.Get(t.Context(), ks, Key(1))
+			assert.ErrorIs(t, err, ErrNotFound)
 		}
 		c.shared.mu.Lock()
 		c.shared.listDue = time.Time{}
@@ -1141,9 +1048,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if gets != want {
-			t.Errorf("reached %v, want %v", gets, want)
-		}
+		assert.Equal(t, want, gets, "reads that reached each node")
 	}
 	reached := func(c *Client, want [3]int) {
 		t.Helper()
@@ -1177,9 +1082,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 		c.page(t.Context(), &pb.ChangesRequest{Keyspace: "far", Limit: 10})
 	}
 	mu.Lock()
-	if want := [3]int{0, 40, 0}; gets != want {
-		t.Errorf("scans and feeds: reached %v, want %v", gets, want)
-	}
+	assert.Equal(t, [3]int{0, 40, 0}, gets, "scans and feeds that reached each node")
 	mu.Unlock()
 	change(func() { holders = [2][]uint64{} })
 	reached(c, [3]int{15, 0, 15}) // A node that cannot tell.
@@ -1198,9 +1101,7 @@ func TestTimestampAt(t *testing.T) {
 		time.UnixMilli(1 << 50): (1<<48 - 1) << 16,
 		now:                     1_700_000_000_123 << 16,
 	} {
-		if got := TimestampAt(at); got != want {
-			t.Errorf("%v: %d", at, got)
-		}
+		assert.Equal(t, want, TimestampAt(at), "%v", at)
 	}
 }
 
@@ -1208,12 +1109,10 @@ func TestTimestampAt(t *testing.T) {
 func TestEmptyConditionIsRefused(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return wrote(1) })
 	c := connect(t, addr)
-	if _, err := c.Put(t.Context(), "k", Key(1), nil, MatchCondition{}); !errors.Is(err, ErrInvalidArgument) {
-		t.Error(err)
-	}
-	if _, err := c.Update(t.Context(), "k", Key(1), nil, MatchCondition{}); !errors.Is(err, ErrInvalidArgument) {
-		t.Error(err)
-	}
+	_, err := c.Put(t.Context(), "k", Key(1), nil, MatchCondition{})
+	assert.ErrorIs(t, err, ErrInvalidArgument)
+	_, err = c.Update(t.Context(), "k", Key(1), nil, MatchCondition{})
+	assert.ErrorIs(t, err, ErrInvalidArgument)
 }
 
 // Loops over a feed that end sooner than it is polled still get what comes.
@@ -1237,18 +1136,14 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 		for ev, err := range sub.Events(ctx) {
 			if err == nil {
 				got = append(got, ev.(*Watermark).TS)
-			} else if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatal(err)
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 			}
 		}
 		cancel()
 	}
-	if !slices.Equal(got, []Timestamp{5, 6}) {
-		t.Fatal(got)
-	}
-	if n := polls.Load(); n >= 30 {
-		t.Errorf("%d polls: it still pauses between them", n)
-	}
+	require.Equal(t, []Timestamp{5, 6}, got)
+	assert.Less(t, polls.Load(), int32(30), "it still pauses between polls")
 }
 
 // Loops over feeds that end sooner than the server answers still get what
@@ -1282,16 +1177,12 @@ func TestImpatientLoopsGetSlowAnswers(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 		for ev, err := range sub.Events(ctx) {
 			if err != nil {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatal(err)
-				}
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 				break
 			}
 			switch ev := ev.(type) {
 			case *Change:
-				if !reflect.DeepEqual(ev.PK, Key(ev.Keyspace)) {
-					t.Fatalf("a change of %v in %s", ev.PK, ev.Keyspace)
-				}
+				require.Equal(t, Key(ev.Keyspace), ev.PK)
 				got = append(got, fmt.Sprint(ev.Keyspace, " ", uint64(ev.TS)))
 			case *Watermark:
 				got = append(got, fmt.Sprint("to ", uint64(ev.TS)))
@@ -1302,12 +1193,8 @@ func TestImpatientLoopsGetSlowAnswers(t *testing.T) {
 		}
 		cancel()
 	}
-	if want := []string{"a 1", "b 2", "to 1", "a 3", "b 4", "to 2"}; !slices.Equal(got, want) {
-		t.Fatal(got)
-	}
-	if n := polls.Load(); n != 4 {
-		t.Errorf("%d polls for 4 pages", n)
-	}
+	require.Equal(t, []string{"a 1", "b 2", "to 1", "a 3", "b 4", "to 2"}, got)
+	assert.EqualValues(t, 4, polls.Load(), "polls for 4 pages")
 }
 
 // A loop that ends with its context or the client says so, whatever became of
@@ -1322,9 +1209,8 @@ func TestAnEndedLoopSaysWhy(t *testing.T) {
 	for range 20 { // Both are ready, and either may be seen first.
 		sub.reading = make(chan pageRead, 1)
 		sub.reading <- pageRead{err: unavailable("no node")}
-		if _, err := sub.step(ctx); err != context.Canceled {
-			t.Fatal(err)
-		}
+		_, err := sub.step(ctx)
+		require.Same(t, context.Canceled, err)
 	}
 	sub.reading = nil
 	for sub.reading == nil {
@@ -1332,9 +1218,7 @@ func TestAnEndedLoopSaysWhy(t *testing.T) {
 	}
 	c.Close()
 	for _, err := range sub.Events(t.Context()) {
-		if !errors.Is(err, ErrClosed) {
-			t.Fatal(err)
-		}
+		require.ErrorIs(t, err, ErrClosed)
 	}
 }
 
@@ -1344,9 +1228,7 @@ func waitBriefly(t *testing.T, sub *Subscription) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	for _, err := range sub.Events(ctx) {
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	}
 }
 
@@ -1361,15 +1243,11 @@ func TestAPageEndsWithItsSubscription(t *testing.T) {
 		for sub.reading == nil {
 			waitBriefly(t, sub)
 		}
-		if sub.life.Err() != nil {
-			t.Fatal("the page did not outlive the loop")
-		}
+		require.NoError(t, sub.life.Err(), "the page did not outlive the loop")
 		return sub.life
 	}()
 	for begun := time.Now(); life.Err() == nil; time.Sleep(time.Millisecond) {
-		if time.Since(begun) > 10*time.Second {
-			t.Fatal("the page is still being read")
-		}
+		require.LessOrEqual(t, time.Since(begun), 10*time.Second, "the page is still being read")
 		runtime.GC()
 	}
 }
@@ -1387,13 +1265,11 @@ func TestBatchTakesAnyNumber(t *testing.T) {
 		return batch(results...)
 	})
 	out := connect(t, addr).Batch(t.Context(), batchOf(deletes(2500))...)
-	if len(out) != 2500 || most > sessionWindow {
-		t.Fatal(len(out), most)
-	}
+	require.Equal(t, 2500, len(out))
+	require.LessOrEqual(t, most, sessionWindow)
 	for _, r := range out {
-		if r.Err != nil || r.Version != 1 {
-			t.Fatal(r)
-		}
+		require.NoError(t, r.Err)
+		require.EqualValues(t, 1, r.Version)
 	}
 }
 
@@ -1446,18 +1322,17 @@ func TestBatchOfReadsAndWrites(t *testing.T) {
 			GetOp("k", Key(404)), GetOp("k", IndexKey("i", 1)), GetOp("far", Key(3)),
 		)
 		for i, want := range map[int]Tuple{0: Key(2), 5: Key("indexed"), 6: Key(3)} {
-			if r := out[i]; r.Err != nil || !r.Record.PK.Equal(want) {
-				t.Errorf("%v: %d: %+v", bad.key, i, r)
+			if r := out[i]; assert.NoError(t, r.Err, "%v: %d", bad.key, i) {
+				assert.True(t, r.Record.PK.Equal(want), "%v: %d: %+v", bad.key, i, r)
 			}
 		}
-		if out[1].Err != nil || out[1].Version != 7 || !errors.Is(out[2].Err, bad.err) ||
-			!errors.Is(out[3].Err, ErrInvalidArgument) || !errors.Is(out[4].Err, ErrNotFound) {
-			t.Errorf("%v: %+v", bad.key, out)
-		}
+		assert.NoError(t, out[1].Err, "%v", bad.key)
+		assert.EqualValues(t, 7, out[1].Version, "%v", bad.key)
+		assert.ErrorIs(t, out[2].Err, bad.err, "%v", bad.key)
+		assert.ErrorIs(t, out[3].Err, ErrInvalidArgument, "%v", bad.key)
+		assert.ErrorIs(t, out[4].Err, ErrNotFound, "%v", bad.key)
 	}
-	if out := c.Batch(t.Context()); len(out) != 0 {
-		t.Error(out)
-	}
+	assert.Empty(t, c.Batch(t.Context()))
 }
 
 // A range that does not answer holds up only its own operations.
@@ -1471,9 +1346,8 @@ func TestBatchGoesToAllRangesAtOnce(t *testing.T) {
 	})
 	c := connect(t, addr).WithTimeout(300 * time.Millisecond)
 	out := c.Batch(t.Context(), DeleteOp("k", Key(1)), DeleteOp("far", Key(1)))
-	if !errors.Is(out[0].Err, ErrUnknownOutcome) || out[1].Err != nil {
-		t.Errorf("%+v", out)
-	}
+	assert.ErrorIs(t, out[0].Err, ErrUnknownOutcome)
+	assert.NoError(t, out[1].Err)
 }
 
 // Keyspaces that cannot be located hold up only their own writes.
@@ -1493,9 +1367,7 @@ func TestBatchDoesNotWaitForALookup(t *testing.T) {
 	}
 	out := c.Batch(t.Context(), append(ops, DeleteOp("k", Key(1)))...)
 	for i, r := range out {
-		if (r.Err != nil) != (i < 20) {
-			t.Errorf("%d: %+v", i, r)
-		}
+		assert.Equal(t, i < 20, r.Err != nil, "%d: %+v", i, r)
 	}
 }
 
@@ -1518,18 +1390,18 @@ func TestTraceIsSent(t *testing.T) {
 	trace := TraceContext{TraceID: [16]byte{1, 2, 3}, SpanID: [8]byte{4}, Sampled: true}
 	want := append(append(trace.TraceID[:], trace.SpanID[:]...), 1)
 	traced := c.WithTrace(trace).WithTimeout(time.Second)
-	if _, err := traced.Put(t.Context(), "k", Key(1), []byte("v")); err != nil {
-		t.Fatal(err)
+	_, err := traced.Put(t.Context(), "k", Key(1), []byte("v"))
+	require.NoError(t, err)
+	_, err = traced.Get(t.Context(), "k", Key(1))
+	if err != nil {
+		require.ErrorIs(t, err, ErrNotFound)
 	}
-	if _, err := traced.Get(t.Context(), "k", Key(1)); err != nil && !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	if _, err := c.Put(t.Context(), "k", Key(1), []byte("v")); err != nil {
-		t.Fatal(err)
-	}
+	_, err = c.Put(t.Context(), "k", Key(1), []byte("v"))
+	require.NoError(t, err)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(got) != 3 || !bytes.Equal(got[0], want) || !bytes.Equal(got[1], want) || len(got[2]) != 0 {
-		t.Fatalf("got trace ids %v", got)
-	}
+	require.Len(t, got, 3)
+	require.Equal(t, want, got[0])
+	require.Equal(t, want, got[1])
+	require.Empty(t, got[2])
 }
