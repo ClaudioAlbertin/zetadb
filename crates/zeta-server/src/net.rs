@@ -33,6 +33,8 @@ pub(crate) enum PeerMsg {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
     Leads(ipb::Leads),
+    /// How far behind this node's storage is.
+    Debt(ipb::NodeDebt),
 }
 
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -260,6 +262,7 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
         PeerMsg::Raft(r, m) => (r, Kind::Raft(Bytes::from(m.encode_to_vec()))),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
+        PeerMsg::Debt(d) => (0, Kind::Debt(d)),
     };
     let m = ipb::ReplicaMessage {
         range,
@@ -440,6 +443,10 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                     Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
                     Some(Kind::Leads(l)) => {
                         ctx.announced.hear(l);
+                        continue;
+                    }
+                    Some(Kind::Debt(d)) => {
+                        ctx.debts.hear(&d, std::time::Instant::now());
                         continue;
                     }
                     None => None,

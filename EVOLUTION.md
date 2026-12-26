@@ -8755,7 +8755,85 @@ here, since a better one has to be measured. A model of the disk must let one
 thread flush while another compacts, and install a merge only when it is
 written. A first one did neither, and showed stalls that a node would not have.
 
-## E-0293 · 2026-12-26 · Decision · The memtable's index is an adaptive radix tree
+## E-0293 · 2026-12-26 · Discovery · The rest of an idle replica thread's wait for the log's lock
+
+Affects: the log's handles, replica threads.
+
+A second look at an idle node with 256 ranges (E-0279), after a review of the code
+by another model. Half of what its replica threads were seen doing was still
+waiting for the lock of the log that all ranges share, to ask for things that only
+the asking range changes.
+
+- **A handle now knows more without the lock:** the term of the last entry, which
+  raft-rs asks for on every pass and message; the replica held; which
+  change its members reflect, and whether a swap is under way; and the writer.
+- **A flush with nothing to do takes no lock.** A replica flushes after every
+  message, a heartbeat's answer included. It still locks while a compaction's
+  record is on its way to the disk or the segment is full.
+- **Smaller:** a leader asks whether it may start a read round only when it wants
+  to; a pass looks through the queued writes only if there are any, and its loop
+  over the ranges reads the clock once rather than per range while no request
+  waits.
+
+CPU time of an idle node, three on one Mac with 10 replica threads, data on a RAM
+disk, both builds running side by side:
+
+| Ranges | Before | After |
+|---|---|---|
+| 12 | 2.8% of a core | 2.9%, no difference |
+| 64 | 3.8% | 3.3% |
+| 256 | 15.5% | 12.3% |
+
+The figures move by up to a factor of two with what else the Mac does, so only
+builds measured side by side compare.
+
+Tried and dropped:
+
+- **Sending the report of a follower's storage debt inside its answer to a
+  heartbeat.** It costs slightly more: only a third of the answers were ready in
+  the same pass. The others waited for the log write under way, any range's, so
+  the report went by itself.
+- **Letting an answer that wrote nothing wait only for its own range's writes,**
+  with and without the above. No measurable difference (8.5% to 8.7%), so not
+  worth a change to when a replica may answer.
+
+## E-0294 · 2026-12-26 · Decision · A node reports its storage debt once, not once per range
+
+Affects: write pacing (R-LAT-4), the protocol between nodes, the replica.
+
+Since E-0079 every follower replica told its leader how far its node's storage was
+behind, every heartbeat interval. All ranges of a node share one engine and one
+log, so with 256 ranges a node sent the same few numbers some 860 times a
+second, and each report woke a replica thread of the leader. Looking for ways to
+merge them with the answers to heartbeats (E-0293), the owner found that far too
+many.
+
+- **A node now sends one report every heartbeat interval (200 ms) to each node
+  that leads a range it holds:** at most 10 a second from each node of a cluster of
+  three, whatever the number of ranges.
+- **It goes into a table beside the replicas,** as announcements of leaders do,
+  and wakes nobody. The leader's replica threads look at it on each tick instead
+  of on every pass.
+- **What pacing does with it is the same:** the debt of the healthiest followers
+  that complete a quorum, none if too few reported within an election timeout.
+- **A follower counts only if it answered the leader within an election timeout.**
+  A report names a node, not a replica. A node that lost its data reports for its
+  new replica while the old, dead one is still a voter (E-0114), and the leader would
+  have taken the old one for the healthiest follower and not have noticed that the
+  only one left was behind. The review found this.
+- **A removed node reports nothing,** as it acknowledges nothing.
+
+`PeerStatus` is gone from the protocol. The replica no longer keeps reports, so
+the simulator checks which debt a leader picks, and a test with three servers
+that the reports arrive and expire.
+
+**It saves messages, not measurable CPU time.** An idle node with 256 ranges used
+8.3% of a core with this and 8.5% without, averaged over six rounds with the builds
+side by side and started in changing order. Single rounds differed by up to two
+points in either direction. A first single round had shown a full point of gain,
+and the next one a loss: at this level one round proves nothing.
+
+## E-0295 · 2026-12-26 · Decision · The memtable's index is an adaptive radix tree
 
 Affects: `lsm/memtable.rs`, `lsm/art.rs`; R-EXEC-2. Replaces the inline key
 heads of E-0100.

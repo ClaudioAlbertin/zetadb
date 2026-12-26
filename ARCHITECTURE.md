@@ -266,6 +266,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
 | `leads.rs` | which node leads each range, and telling the others |
+| `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
@@ -709,9 +710,11 @@ node (`LogStore`) shared by all Raft groups:
 
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
-- What a replica asks on every pass (its last index, its compaction point,
-  its log's size, whether the log is past its limit) its handle reads
-  without the store's lock (`Bounds`, E-0279).
+- What a replica asks on every pass its handle reads without the store's
+  lock (`Summary`, E-0279, E-0293): its last index and that entry's term, its
+  compaction point, its log's size, which replica it is, which change its
+  members reflect and whether a swap of two is under way, and whether the log is
+  past its limit. A flush with nothing to do takes no lock either.
 - A segment is deleted once no group needs an entry in it.
 - Which replica of the group the node holds, and whether it was deleted, is
   a record too (`KIND_REPLICA`, E-0251), restated in every segment. One that
@@ -966,7 +969,7 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- The memtable's index is an adaptive radix tree (`lsm/art.rs`, E-0293): a
+- The memtable's index is an adaptive radix tree (`lsm/art.rs`, E-0295): a
   node for each place where keys differ, with 4, 16, 48 or 256 children.
   A search reads one byte of the key per node and compares the whole key
   once, at the leaf. Commits insert under the memtable's write lock, and
@@ -1154,12 +1157,15 @@ limit.
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
-- **Quorum debt.** Followers report their debt to the leader once per
-  heartbeat interval (a `PeerStatus` peer message). A commit waits for a
-  quorum, so the leader paces by the worst debt among the healthiest
-  followers that make one with it, when that presses harder than its own.
-  Reports older than an election timeout are ignored, and a leader that
-  steps down forgets them (E-0079). With `--ack memory` a commit does
+- **Quorum debt** (`debts.rs`). A node's ranges share its storage, so each
+  node reports its debt once for all of them, every heartbeat interval (200 ms),
+  to the nodes that lead a range it holds (`NodeDebt`, E-0294). A commit
+  waits for a quorum, so the leader paces by the worst debt among the healthiest
+  followers that make one with it, when that presses harder than its own. The
+  replica threads work it out on every tick. Reports older than an election
+  timeout are ignored (E-0079), and so is a follower that has not answered the
+  leader for as long: a node that lost its data reports for its new replica
+  while the old one is still a voter. With `--ack memory` a commit does
   not wait for a follower's fsync, but a follower's log lag still counts:
   a log writer at its bound blocks that follower's replica thread.
 - Backpressure runs before a commit (`make_room`), never after, so a write
@@ -1907,7 +1913,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `NodeFrame` field | Between | Carries |
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
-| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt), or `Leads`, for no range: which ranges the sender leads |
+| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no range, `Leads`: which ranges the sender leads, or `NodeDebt`: how far its storage is behind |
 | `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 

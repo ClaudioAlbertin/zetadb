@@ -152,6 +152,7 @@ message ReplicaMessage {
     PeerMessage peer = 4;
     // For the whole node; `range` is unused.
     Leads leads = 5;
+    NodeDebt debt = 6;
   }
 }
 
@@ -232,8 +233,7 @@ message PeerProbeReply {
 // What Zeta's replicas exchange besides Raft's own messages. A snapshot is
 // fetched in chunks: the Raft snapshot message names only the log index;
 // the receiver then asks the sender for the state as of that index, one
-// chunk at a time (ARCHITECTURE §3.3, item 7). Followers also report their
-// storage debt to the leader.
+// chunk at a time (ARCHITECTURE §3.3, item 7).
 message PeerMessage {
   uint64 from = 1;
   uint64 to = 2;
@@ -242,20 +242,21 @@ message PeerMessage {
   oneof kind {
     SnapshotFetch fetch = 4;
     SnapshotChunk chunk = 5;
-    PeerStatus status = 6;
   }
 }
 
-// A follower's storage debt, so the leader paces writes by what a quorum
-// absorbs (R-LAT-4).
-message PeerStatus {
-  uint32 frozen = 1;
-  uint32 max_frozen = 2;
-  uint32 l0_runs = 3;
+// How far node `node`'s storage is behind, for the nodes that lead a range it
+// holds, so that they pace writes by what a quorum absorbs (R-LAT-4). One for
+// all of its ranges, which share its storage.
+message NodeDebt {
+  uint64 node = 1;
+  uint32 frozen = 2;
+  uint32 max_frozen = 3;
+  uint32 l0_runs = 4;
   // Log writes acknowledged but not yet fsynced, and the most allowed
   // (--ack memory; both 0 otherwise).
-  uint32 log_unsynced = 4;
-  uint32 max_log_unsynced = 5;
+  uint32 log_unsynced = 5;
+  uint32 max_log_unsynced = 6;
 }
 
 // Ask for the entries after key `after` (from the start if unset).
