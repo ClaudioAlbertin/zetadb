@@ -118,6 +118,33 @@ below); whether the build or the host moved it is not known (T-078).
 This is one run, and write cells on this host move by up to 40%
 between runs.
 
+## A batch of updates against the same updates side by side (2026-12-26)
+
+W3b against W3s, at e4c26e6: 64 connections with one request each, closed
+loop, 50,000 records of 1 KiB, one range. Medians of four rounds of 10 s
+without warm-up. Every run had a fresh server, and the order alternated.
+Raw results: `bench-results/20261226-batches.jsonl`.
+
+It ran on a cloud VM (4 vCPUs, x86-64), without containers: all servers
+shared two vCPUs and the load generator had the other two. So the ratios
+count, not the absolute numbers, which compare with no other section. The
+three nodes shared those two vCPUs and one disk.
+
+| | batch, updates/s | side by side, updates/s | batch faster by (range over the rounds) | server CPU per update | p99 of a request |
+|---|---|---|---|---|---|
+| 1 node, 100 updates | 80.8 k | 63.3 k | 28% (21–35%) | 21.7 vs 29.3 µs | 132 vs 174 ms |
+| 1 node, 10 updates | 57.2 k | 47.7 k | 20% (12–28%) | 27.6 vs 34.1 µs | 23 vs 41 ms |
+| 3 nodes, 100 updates | 40.6 k | 35.5 k | 14% (10–19%) | 49.1 vs 56.6 µs | 253 vs 339 ms |
+
+A batch was faster in all twelve pairs of runs, with no errors. The server
+spends 13% to 26% less CPU on each update, and the load generator, client
+included, 43% to 67% less. The load generator used at most 1.3 of its two
+vCPUs. The latencies are those of a server at its limit.
+
+This is what a batch saves today, while the server runs each of its writes
+as a request of its own (E-0237). It does not show what taking them as one
+unit would save.
+
 ## Zeta alone, three days later (2026-12-24)
 
 Zeta only, at 4d05307, to see what moved since the headline above

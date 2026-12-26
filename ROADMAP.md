@@ -237,7 +237,8 @@ Still to do:
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches exist now
   (`batch`, E-0157, E-0237). `zeta-bench` can compare a batch of updates
   (W3b) with the same updates sent side by side (W3s), to see what a batch
-  saves today; not measured yet. Whether the server should take a batch's
+  saves today: a batch was 14% to 28% faster (BENCHMARKS.md, 2026-12-26).
+  Whether the server should take a batch's
   writes as one unit needs W3b on a server that does, too.
   The benchmark can now also load a target at a fixed rate and search
   for its rated capacity, the most throughput within a p99 target
