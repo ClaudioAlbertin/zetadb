@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ClaudioAlbertin/zetadb/clients/go/internal/testserver"
 )
 
@@ -17,15 +19,11 @@ func TestTour(t *testing.T) {
 		t.Skip("ZETA_SERVER is not set: run scripts/test-go.sh")
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	addr := l.Addr().String()
 	l.Close()
 	server := testserver.Command(bin, "--listen", addr, "--admin", "off", "--data", filepath.Join(t.TempDir(), "data"))
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, server.Start())
 	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		nc, err := net.Dial("tcp", addr)
@@ -33,13 +31,9 @@ func TestTour(t *testing.T) {
 			nc.Close()
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal(err)
-		}
+		require.False(t, time.Now().After(deadline), "cannot connect: %v", err)
 	}
 	for range 2 {
-		if err := tour(t.Context(), addr); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, tour(t.Context(), addr))
 	}
 }

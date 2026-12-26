@@ -1,12 +1,14 @@
 package zeta
 
 import (
-	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
@@ -19,9 +21,8 @@ func asIs(*pb.TopologyResponse) bool { return true }
 
 func putIn(t *testing.T, c *Client, keyspace string) {
 	t.Helper()
-	if _, err := c.Put(t.Context(), keyspace, Key(1), nil); err != nil {
-		t.Fatal(keyspace, err)
-	}
+	_, err := c.Put(t.Context(), keyspace, Key(1), nil)
+	require.NoError(t, err, keyspace)
 }
 
 func (s *shared) leadersNow() []string {
@@ -68,17 +69,13 @@ func TestEachRangeHasItsOwnSession(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(ranges, []uint32{0, 1, 0}) {
-		t.Fatal("registered in ranges", ranges)
-	}
+	require.Equal(t, []uint32{0, 1, 0}, ranges, "registered in ranges")
 	near, far, renewed := sessions[0], sessions[1], sessions[2]
-	if near == far || near == renewed || far == renewed {
-		t.Fatalf("%x", sessions)
-	}
+	require.NotEqual(t, near, far)
+	require.NotEqual(t, near, renewed)
+	require.NotEqual(t, far, renewed)
 	want := []numbered{{near, 0}, {far, 0}, {far, 1}, {near, 1}, {near, 2}, {renewed, 0}, {far, 2}, {renewed, 1}}
-	if !slices.Equal(origins, want) {
-		t.Fatalf("%x, not %x", origins, want)
-	}
+	require.Equal(t, want, origins)
 }
 
 // A full window holds up the writes of its own range only.
@@ -90,16 +87,13 @@ func TestSessionWindowIsItsRangesOwn(t *testing.T) {
 	var held []seqHeld
 	for range sessionWindow {
 		h, ok := c.shared.tryTakeSeq(0)
-		if !ok {
-			t.Fatal("no number free")
-		}
+		require.True(t, ok, "no number free")
 		held = append(held, h)
 	}
 	putIn(t, c, "far")
 	hasty := c.WithTimeout(100 * time.Millisecond)
-	if _, err := hasty.Put(t.Context(), "k", Key(1), nil); !errors.Is(err, ErrDeadlineExceeded) {
-		t.Fatal(err)
-	}
+	_, err := hasty.Put(t.Context(), "k", Key(1), nil)
+	require.ErrorIs(t, err, ErrDeadlineExceeded)
 	// One that waits goes on once the window moves.
 	waiting := make(chan error, 1)
 	go func() {
@@ -108,15 +102,13 @@ func TestSessionWindowIsItsRangesOwn(t *testing.T) {
 	}()
 	select {
 	case err := <-waiting:
-		t.Fatal("did not wait:", err)
+		require.Fail(t, "did not wait", "%v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	for _, h := range held {
 		c.shared.release(h)
 	}
-	if err := <-waiting; err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, <-waiting)
 }
 
 // Several writes may learn that one session expired: the last to do so leaves
@@ -128,18 +120,17 @@ func TestASessionExpiresOnce(t *testing.T) {
 	putIn(t, c, "k")
 	old, _ := c.shared.tryTakeSeq(0)
 	c.shared.expire(0, old.s)
-	if _, ok := c.shared.tryTakeSeq(0); ok {
-		t.Fatal("still a session")
-	}
+	_, ok := c.shared.tryTakeSeq(0)
+	require.False(t, ok, "still a session")
 	putIn(t, c, "k")
 	renewed, ok := c.shared.tryTakeSeq(0)
-	if !ok || renewed.s == old.s {
-		t.Fatal("no new session")
-	}
+	require.True(t, ok, "no new session")
+	require.NotSame(t, old.s, renewed.s)
 	c.shared.expire(0, old.s)
-	if h, ok := c.shared.tryTakeSeq(0); !ok || h.s != renewed.s || h.seq != renewed.seq+1 {
-		t.Fatal("the new session is gone")
-	}
+	h, ok := c.shared.tryTakeSeq(0)
+	require.True(t, ok, "the new session is gone")
+	require.Same(t, renewed.s, h.s)
+	require.Equal(t, renewed.seq+1, h.seq)
 }
 
 // First writes to a range at once register one session between them, and one
@@ -174,23 +165,19 @@ func TestARangeRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			if _, err := patient.Put(t.Context(), "k", Key(1), nil); err != nil {
-				t.Error(err)
-			}
+			_, err := patient.Put(t.Context(), "k", Key(1), nil)
+			assert.NoError(t, err)
 		})
 	}
 	<-first
 	putIn(t, c, "far")
 	mu.Lock()
-	if len(origins) != 1 {
-		t.Error("not only the other range's write:", len(origins))
-	}
+	assert.Len(t, origins, 1, "not only the other range's write")
 	electing = false
 	mu.Unlock()
 	wg.Wait()
-	if len(sessions) != 1 || len(origins) != 11 {
-		t.Errorf("%d sessions, %d numbers", len(sessions), len(origins))
-	}
+	assert.Len(t, sessions, 1)
+	assert.Len(t, origins, 11)
 }
 
 // A redirect is followed and remembered for its range alone, and so is a
@@ -224,9 +211,7 @@ func TestARedirectIsItsRangesOwn(t *testing.T) {
 	c := connect(t, seed)
 	led := func(want ...string) {
 		t.Helper()
-		if got := c.shared.leadersNow(); !slices.Equal(got, want) {
-			t.Fatalf("leaders %q, not %q", got, want)
-		}
+		require.Equal(t, want, c.shared.leadersNow())
 	}
 	// reaches checks which nodes a write reaches, in turn.
 	reaches := func(keyspace string, want ...string) {
@@ -237,9 +222,7 @@ func TestARedirectIsItsRangesOwn(t *testing.T) {
 		putIn(t, c, keyspace)
 		mu.Lock()
 		defer mu.Unlock()
-		if !slices.Equal(asked, want) {
-			t.Fatalf("reached %q, not %q", asked, want)
-		}
+		require.Equal(t, want, asked)
 	}
 	led(seed, seed)
 	reaches("k", "seed")
@@ -270,13 +253,9 @@ func TestALostNodeLeadsNoRange(t *testing.T) {
 		return true
 	})
 	c := connect(t, addr)
-	if got := c.shared.leadersNow(); !slices.Equal(got, []string{addr, gone, gone, ""}) {
-		t.Fatalf("%q", got)
-	}
+	require.Equal(t, []string{addr, gone, gone, ""}, c.shared.leadersNow())
 	putIn(t, c, "far")
-	if got := c.shared.leadersNow(); !slices.Equal(got, []string{addr, "", "", ""}) {
-		t.Fatalf("%q", got)
-	}
+	require.Equal(t, []string{addr, "", "", ""}, c.shared.leadersNow())
 }
 
 // A keyspace that no node knows goes to the meta range, and is looked up again
@@ -305,9 +284,10 @@ func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
 	}{{0, false, 1}, {0, false, 2}, {1, true, 3}, {1, true, 3}} {
 		rng, err := c.rangeOf(t.Context(), c.deadline(t.Context()), "new")
 		_, known := c.shared.placement("new")
-		if err != nil || rng != want.rng || known != want.known || lookups.Load() != want.lookups {
-			t.Fatalf("%d: range %d (known: %t) after %d lookups, %v", i, rng, known, lookups.Load(), err)
-		}
+		require.NoError(t, err, "%d", i)
+		require.Equal(t, want.rng, rng, "%d", i)
+		require.Equal(t, want.known, known, "%d", i)
+		require.Equal(t, want.lookups, lookups.Load(), "%d", i)
 	}
 }
 
@@ -321,13 +301,13 @@ func TestAnImpossibleNumberOfRangesIsRefused(t *testing.T) {
 			return true
 		})
 		c, err := Connect(t.Context(), addr)
-		if ok != (err == nil) || !ok && !errors.Is(err, ErrUnavailable) {
-			t.Errorf("%d ranges: %v", ranges, err)
+		if ok {
+			assert.NoError(t, err, "%d ranges", ranges)
+		} else {
+			assert.ErrorIs(t, err, ErrUnavailable, "%d ranges", ranges)
 		}
 		if err == nil {
-			if n := len(c.shared.leadersNow()); n != int(ranges) {
-				t.Errorf("%d leaders of %d ranges", n, ranges)
-			}
+			assert.Equal(t, int(ranges), len(c.shared.leadersNow()))
 			c.Close()
 		}
 	}

@@ -322,7 +322,8 @@ its I/O, time and randomness as inputs.
 ### 2.1 The Go client
 
 `clients/go` is the Rust client's counterpart (R-WIRE-6, E-0221) and works
-the same way (§1.2). Its only dependency is Go's protobuf library.
+the same way (§1.2). Its only dependency is Go's protobuf library; its
+tests also use testify (`require` to stop a test, `assert` to go on).
 
 | File | Holds | In the Rust client |
 |---|---|---|
