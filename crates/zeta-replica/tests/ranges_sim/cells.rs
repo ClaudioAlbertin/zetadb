@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zeta_core::Moment;
 use zeta_core::rng::SimRng;
 use zeta_core::serialize::{self, Access, Key, RealTime};
 
@@ -30,8 +31,11 @@ pub fn cell_pks() -> impl Iterator<Item = Tuple> {
 }
 
 enum Doing {
-    /// Read every cell of a range, since the given time.
-    Read(Token, u32, u64),
+    /// Read every cell of a range, since the given time; as of a moment if
+    /// it met a lock.
+    Read(Token, u32, u64, Option<Moment>),
+    /// Do so again soon at this node, which it met a lock at.
+    Again(u64, u32, u64, Moment),
     /// Write a cell: the access with this id.
     Write(Token, u64),
     /// Run a transaction: this one of `Sim::moves`, for this access.
@@ -144,6 +148,7 @@ impl Sim {
         for c in 0..CLIENTS {
             let due = self.now >= cells.clients[c].at;
             match cells.clients[c].doing {
+                Some(Doing::Again(..)) if due => self.cells_again(&mut cells, c),
                 None if due && self.clients_on => self.cells_start(&mut cells, c),
                 // No reply: a read is left out, a write has no return.
                 Some(Doing::Read(..) | Doing::Write(..)) if due => cells.idle(c, self.now),
@@ -162,6 +167,24 @@ impl Sim {
             self.cells_snapshot(&mut cells);
         }
         self.cells = Some(cells);
+    }
+
+    /// Client `c` reads again, as the server does for it once it hears that
+    /// the lock is gone (R-TXN-6).
+    fn cells_again(&mut self, cells: &mut Cells, c: usize) {
+        let Some(Doing::Again(node, range, call, m)) = cells.clients[c].doing.take() else {
+            unreachable!("only for a client that waits");
+        };
+        let store = self.nodes[node as usize - 1].store.as_mut();
+        let x = store.and_then(|s| s.replica_mut(range));
+        let Some(mut x) = x.filter(|x| x.is_leader()) else {
+            cells.idle(c, self.now);
+            return;
+        };
+        let t = cells.token();
+        cells.clients[c].at = self.now + TIMEOUT_MS;
+        cells.clients[c].doing = Some(Doing::Read(t, range, call, Some(m)));
+        x.read(t);
     }
 
     fn cells_start(&mut self, cells: &mut Cells, c: usize) {
@@ -191,7 +214,7 @@ impl Sim {
         let store = self.nodes[node as usize - 1].store.as_mut().unwrap();
         let mut x = store.replica_mut(range).unwrap();
         if what < 3 {
-            cells.clients[c].doing = Some(Doing::Read(t, range, now));
+            cells.clients[c].doing = Some(Doing::Read(t, range, now, None));
             x.read(t);
         } else {
             let id = cells.add(Access {
@@ -322,12 +345,15 @@ impl Sim {
         let Some(cells) = self.cells.as_mut().filter(|_| t >= TOKENS) else {
             return false;
         };
-        let waits = |c: &CellClient| match c.doing {
-            Some(Doing::Read(w, range, call)) if w == t => Some((range, call)),
+        let waits = |c: &CellClient| match &c.doing {
+            Some(Doing::Read(w, range, call, began)) if *w == t => {
+                Some((*range, *call, began.clone()))
+            }
             _ => None,
         };
         let mut waiting = cells.clients.iter().enumerate();
-        let Some((c, (range, call))) = waiting.find_map(|(i, c)| Some((i, waits(c)?))) else {
+        let found = waiting.find_map(|(i, c)| Some((i, waits(c)?)));
+        let Some((c, (range, call, began))) = found else {
             return true; // it gave up
         };
         cells.idle(c, now);
@@ -337,14 +363,27 @@ impl Sim {
         let x = self.nodes[node as usize - 1].store.as_ref().unwrap();
         let db = x.replica(range).unwrap().db().clone();
         let pks: Vec<Tuple> = cell_pks().collect();
-        let records = match db.get_many_ts(&acct_ks(range), &pks, usize::MAX) {
-            Ok((records, _)) => records,
+        let ks = acct_ks(range);
+        let records = match &began {
+            None => db.get_many_ts(&ks, &pks, usize::MAX).map(|r| r.0),
+            Some(m) => db
+                .since(m)
+                .and_then(|at| at.get_many(&ks, &pks, usize::MAX)),
+        };
+        let waited = began.is_some();
+        let records = match records {
+            Ok(records) => records,
             Err(Error::Locked(l)) => {
+                let m = began.unwrap_or_else(|| db.moment().unwrap());
+                cells.clients[c].doing = Some(Doing::Again(node, range, call, m));
                 self.waited((l.holder.anchor, l.holder.id), range);
                 return true;
             }
             Err(e) => panic!("seed {}: cells of range {range}: {e}", self.seed),
         };
+        // Only a read as of a moment ignores locks.
+        let latest = || db.get_many_ts(&ks, &pks, usize::MAX);
+        let ignored = waited && matches!(latest(), Err(Error::Locked(_)));
         let reads = (0..).zip(&records);
         let reads: Vec<_> = reads
             .map(|(i, r)| ((range, i), r.as_ref().map(seen)))
@@ -360,6 +399,12 @@ impl Sim {
             reads,
             ..Access::default()
         });
+        if waited {
+            self.stat("cell reads that waited");
+        }
+        if ignored {
+            self.stat("cell reads that ignored a lock");
+        }
         true
     }
 

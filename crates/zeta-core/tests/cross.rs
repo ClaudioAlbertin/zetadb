@@ -614,6 +614,120 @@ fn an_unresolved_part_holds_back_the_resolved_timestamp() {
     assert!(view.get("b", &zeta_core::tuple![2u64]).unwrap().is_none());
 }
 
+/// A read that met a lock goes on as of the moment it did. It waits for the
+/// transactions that held its keys then, and has what they committed, but
+/// passes over the locks and the writes of later ones.
+// spec: R-TXN-6, R-CONS-1
+#[test]
+fn a_read_waits_only_for_locks_from_before_its_moment() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    setup(&db, &mut Model::new());
+    let put = |pk: u64, value: u8| WriteOp::Put {
+        keyspace: "b".into(),
+        pk: tuple![pk],
+        value: vec![value],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let mut index = db.applied_index();
+    let mut apply = |stamp: u64, op: BatchOp| {
+        db.stamp_next(stamp);
+        index += 1;
+        let r = db.apply_batch_from_at(&[op], &[], Some(index)).unwrap();
+        assert_eq!(db.commit_ts(), stamp);
+        r
+    };
+    let prepare = |id: u128, op: WriteOp| {
+        BatchOp::Cross(CrossOp::Prepare {
+            id,
+            anchor: 1,
+            age: 1,
+            part: Txn {
+                conditions: Vec::new(),
+                ops: vec![op],
+            },
+            participants: Vec::new(),
+        })
+    };
+    let resolve = |id: u128, commit: bool, ts: u64| {
+        BatchOp::Cross(CrossOp::Resolve {
+            id,
+            commit,
+            at: 0,
+            ts,
+        })
+    };
+    let value = |at: &At, pk: u64| -> Result<Option<u8>> {
+        Ok(at.get("b", &tuple![pk])?.map(|r| r.value[0]))
+    };
+    let holder = |r: Result<Option<u8>>| match r {
+        Err(Error::Locked(l)) => l.holder.id,
+        r => panic!("{r:?}"),
+    };
+    let scan = ScanRequest {
+        keyspace: "b".into(),
+        index: None,
+        start: std::ops::Bound::Unbounded,
+        end: std::ops::Bound::Unbounded,
+        reverse: false,
+        limit: 10,
+        cursor: None,
+    };
+    let all = |at: &At| -> Result<Vec<u8>> {
+        let page = at.scan(&scan)?;
+        assert_eq!(page.ts, at.ts());
+        Ok(page.items.iter().map(|i| i.record.value[0]).collect())
+    };
+    for pk in 1..=4 {
+        apply(100 + pk, BatchOp::Write(put(pk, 0)));
+    }
+    apply(200, prepare(1, put(1, 1)));
+    apply(210, prepare(2, put(2, 2)));
+    apply(220, prepare(3, put(3, 3)));
+    let m = db.moment().unwrap();
+    let at = db.since(&m).unwrap();
+    assert_eq!(at.ts(), 220);
+    assert_eq!(holder(value(&at, 1)), 1);
+    assert_eq!(value(&at, 4), Ok(Some(0)), "no lock on it");
+
+    // The first one commits, and another takes its lock at once.
+    apply(300, resolve(1, true, 230));
+    apply(310, prepare(4, put(1, 4)));
+    // Something else is written after the moment.
+    apply(320, BatchOp::Write(put(4, 9)));
+    let at = db.since(&m).unwrap();
+    assert_eq!(at.ts(), 230);
+    assert_eq!(value(&at, 1), Ok(Some(1)));
+    assert_eq!(value(&at, 4), Ok(Some(0)));
+    assert_eq!(holder(value(&at, 2)), 2);
+    assert!(matches!(db.get("b", &tuple![1u64]), Err(Error::Locked(_))));
+    // A scan waits for all from before, one after the other.
+    assert!(matches!(at.scan(&scan), Err(Error::Locked(l)) if l.holder.id == 2));
+
+    // One it never met commits later than the lock of a newer one was taken.
+    // It may have been acknowledged before the read began, so the read has
+    // to have it, and to wait for the newer one after all.
+    apply(330, resolve(2, false, 0));
+    apply(340, resolve(3, true, 315));
+    let at = db.since(&m).unwrap();
+    assert_eq!(at.ts(), 315);
+    assert_eq!(value(&at, 2), Ok(Some(0)), "it was aborted");
+    assert_eq!(value(&at, 3), Ok(Some(3)));
+    assert_eq!(holder(value(&at, 1)), 4);
+    apply(350, resolve(4, true, 325));
+    apply(360, prepare(5, put(1, 5)));
+    let at = db.since(&m).unwrap();
+    assert_eq!(all(&at), Ok(vec![1, 0, 3, 0]), "all as of 315");
+
+    // Nobody remembers how the third one ended: the latest state has it.
+    apply(370, BatchOp::Cross(CrossOp::Forget { ids: vec![3] }));
+    let at = db.since(&m).unwrap();
+    assert_eq!(at.ts(), 370);
+    assert_eq!(holder(value(&at, 1)), 5);
+    assert_eq!(value(&at, 4), Ok(Some(9)));
+}
+
 /// The search for abandoned transactions finds every part prepared by one
 /// that began before the cutoff, and only those, however small the slice
 /// it visits per call: each call resumes where the last stopped.

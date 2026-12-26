@@ -271,7 +271,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
-| `lines.rs` | who waits for which lock of a transaction across ranges, and who is next |
+| `lines.rs` | who waits for which lock of a transaction across ranges, and who is next; which reads to call once one is gone |
 | `queue.rs` | the replica threads' input queues, admission and write pacing |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
@@ -1582,13 +1582,22 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   for 1 ms before it joins a line, then twice as long each time, up to 8 ms.
 - **Meeting a lock.** A single-range write, transaction or read that
   touches a locked key stops with `Locked`, which names the key and the
-  holder, undone and never remembered. It waits in the same line
+  holder, undone and never remembered. A write waits in the same line
   (`wait_turn`), among those that hold no locks, and is then re-run from its
-  request bytes. A write goes on when the holder's resolve is queued, and lets
-  the next one go once it is queued itself, as it leaves no lock. A read
-  goes on once the resolve is applied, and lets the next one go when it has
-  ended. A scan waits for every lock in its keyspace, one after the
-  other (#194). After 200 ms on the same transaction, a request recovers
+  request bytes. It goes on when the holder's resolve is queued, and lets
+  the next one go once it is queued itself, as it leaves no lock.
+- **A read that meets a lock** (E-0301) does not queue. It notes the moment
+  (`Db::moment`): the range's last commit, and every transaction with an
+  intent there. It waits until the holder's resolve is applied
+  (`wait_gone`), and then reads the state as of the moment (`Db::since`), but
+  late enough to have those of the noted transactions that committed since:
+  the highest of their commit timestamps, which their markers have. A
+  lock counts only if its intent prepared at or below that timestamp, so
+  the read may wait for a few that it noted, one after the other, but not for
+  those who come later. If a marker is gone, or the timestamp is below the
+  history, it reads the latest state, as at first. A scan looks at all locks of
+  its keyspace, not only those within its bounds (#194).
+- **Holders that are gone.** After 200 ms on the same transaction, a request recovers
   that transaction (`coord::Recovery`, at most 64 at once); at once, if
   the transaction began over 10 s ago (`STALE_AFTER`); its coordinator
   stops trying 8 s after it got its turn, whatever the deadline. A cross-range
@@ -1856,7 +1865,7 @@ agree, whatever each has deleted:
 | Operation | Timestamp |
 |---|---|
 | write, transaction, condition, unique key check (`db/ops.rs`) | the log entry's |
-| read at a timestamp, a scan's later pages (`At`) | that timestamp |
+| read at a timestamp, a scan's later pages, a read that waited for a lock (`At`) | that timestamp |
 | read of the latest state (`db/read.rs`) | the last commit's in the view read |
 | cross-range prepare (`cross.rs`) | the prepare's, see below |
 
@@ -1869,7 +1878,9 @@ agree, whatever each has deleted:
   quiet range can be a second behind the clock. If a strong read returns a
   record that has expired by the leader's clock, the server writes an
   entry that does nothing (a `Forget` of no transaction), which moves the
-  commit timestamp past the clock, and reads again. Such writes share an
+  commit timestamp past the clock, and reads again. A read that waited for a
+  lock (§3.7) then goes on as of a new moment, but only once, so that
+  expiring records cannot keep it waiting. Such writes share an
   entry with whatever else is waiting. Other strong reads only compare the
   expiries of the records they return, if any has one. The first page of
   a scan, or part of a large `get_many`, also looks up the first expiry in
@@ -2025,7 +2036,7 @@ refuses or delays work instead of running out of memory.
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-range transactions coordinated | 512 at once per node (`MAX_COORDINATED`, E-0298) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
-| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does |
+| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does. Reads wait beside the line, on the same terms |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |

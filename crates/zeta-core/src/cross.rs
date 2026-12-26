@@ -398,6 +398,33 @@ fn decided(m: &[u8]) -> Result<CrossOutcome> {
     })
 }
 
+/// What became of a transaction that had prepared in this range.
+pub(crate) enum Fate {
+    /// It still holds its locks.
+    Open,
+    /// At this timestamp.
+    Committed(u64),
+    Aborted,
+    /// It ended, too long ago to tell how.
+    Forgotten,
+}
+
+/// What became of transaction `id`, which had prepared, by `view`.
+pub(crate) fn outcome(view: &crate::lsm::ReadView, sys: u32, id: u128) -> Result<Fate> {
+    if let Some(m) = view.get(&layout::xtxn_key(sys, DONE_INDEX, id))? {
+        return Ok(match decided(&m)? {
+            CrossOutcome::Decided {
+                committed: true,
+                ts,
+                ..
+            } => Fate::Committed(ts),
+            _ => Fate::Aborted,
+        });
+    }
+    let open = view.get_with(&layout::xtxn_key(sys, INTENT_INDEX, id), |i| i.is_some())?;
+    Ok(if open { Fate::Open } else { Fate::Forgotten })
+}
+
 /// The prepare's commit timestamp in a stored intent.
 pub(crate) fn intent_ts(b: &[u8]) -> Result<u64> {
     Reader(b).u64()

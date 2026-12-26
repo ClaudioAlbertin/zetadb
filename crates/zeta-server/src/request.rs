@@ -6,20 +6,24 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
-use zeta_core::{At, BatchOp, Db, Error, Holder, Origin, Record, ScanRequest, coord, layout};
+use zeta_core::{
+    At, BatchOp, Db, Error, Holder, Moment, Origin, Record, ScanRequest, coord, layout,
+};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
-use crate::cross::{MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_turn};
+use crate::cross::{
+    MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_gone, wait_turn,
+};
 use crate::ctx::Ctx;
 use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
 use crate::read::{
-    Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit, redirect,
-    strong_read,
+    Began, Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit,
+    redirect, strong_read,
 };
 use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
@@ -93,10 +97,9 @@ async fn run_waiting(
             }
         }
     }
-    // The rest follow the release of a lock into the log.
-    let reads = {
+    let writes = {
         use pb::request::Op::*;
-        matches!(
+        !matches!(
             req.op,
             Some(Get(_) | GetBy(_) | GetMany(_) | Scan(_) | Changes(_) | DeleteRange(_))
         )
@@ -105,20 +108,32 @@ async fn run_waiting(
     let mut waiting = None;
     let mut me = None;
     let mut ahead = None;
+    let mut began = None;
     let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, no_forward, deadline, ahead.take()).await {
+        match run(ctx, req, no_forward, deadline, ahead.take(), &mut began).await {
+            // A read need not queue: it waits for those that hold locks now,
+            // and not for whoever comes after them.
+            Err(Error::Locked(lock)) if !writes => {
+                if began.is_none() {
+                    began = Some(Began {
+                        moment: ctx.dbs[range as usize].moment()?,
+                        current: false,
+                    });
+                }
+                wait_gone(ctx, range, lock, &mut waiting, deadline).await?;
+            }
             Err(Error::Locked(lock)) => {
                 let me = *me.get_or_insert_with(|| Holder {
                     age: now_ms(),
                     id: new_txn_id(ctx),
                     anchor: range,
                 });
-                let turn = wait_turn(ctx, range, lock, me, reads, &mut waiting, deadline);
+                let turn = wait_turn(ctx, range, lock, me, &mut waiting, deadline);
                 ahead = Some(turn.await?);
             }
             Err(Error::NotResolved { .. }) => {
@@ -261,14 +276,16 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
 }
 
 /// Run one request on this node, or forward it to the leader of its range.
-/// If it had to wait for a lock, those behind it in line are `ahead`'s to
-/// call: they go on once a write is queued, or a read has ended.
+/// If a write had to wait for a lock, those behind it in line are `ahead`'s
+/// to call: they go on once it is queued. A read that had to wait reads as
+/// of when it `began` to.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     no_forward: bool,
     deadline: Instant,
     ahead: Option<Ahead<'_>>,
+    began: &mut Option<Began>,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
@@ -324,6 +341,7 @@ pub(crate) async fn run(
         no_forward,
         deadline,
         ahead,
+        began,
     };
     match op {
         Op::Topology(t) => topology(ctx, t, deadline).await,
@@ -385,6 +403,8 @@ struct Call<'a> {
     deadline: Instant,
     /// Has who waits behind this request in line go on, when dropped.
     ahead: Option<Ahead<'a>>,
+    /// When a strong read met a lock, if it did.
+    began: &'a mut Option<Began>,
 }
 
 impl Call<'_> {
@@ -426,13 +446,13 @@ impl Call<'_> {
     }
 
     /// Read in the request's mode: with `at` from a snapshot this replica
-    /// has, or `strong` from its latest state once that is allowed; or
+    /// has, or that a read which met a lock goes on with, or `strong` from its latest state once that is allowed; or
     /// send the request to the leader. `cursor` is the timestamp a scan
     /// goes on at.
     async fn read<T: Expiring>(
         self,
         cursor: Option<u64>,
-        at: impl FnOnce(At<'_>) -> Result<T, Error>,
+        at: impl Fn(At<'_>) -> Result<T, Error>,
         strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
@@ -443,7 +463,12 @@ impl Call<'_> {
                 strong_read(self.ctx, self.range, self.deadline, strong).await?
             }
             Fresh::Strong => {
-                current_read(self.ctx, self.db, self.range, self.deadline, strong).await?
+                let (ctx, db) = (self.ctx, self.db);
+                let read = |began: Option<&Moment>| match began {
+                    Some(m) => at(db.since(m)?),
+                    None => strong(),
+                };
+                current_read(ctx, db, self.range, self.deadline, self.began, read).await?
             }
             Fresh::Elsewhere => return self.redirect().await,
         };
@@ -576,7 +601,7 @@ impl Call<'_> {
 
     /// Delete the first records of a range of keys, as many as fit in a
     /// batch, and say where the next step starts (R-API-8).
-    async fn delete_range(mut self, d: pb::DeleteRangeRequest) -> Result<pb::Response, Error> {
+    async fn delete_range(self, d: pb::DeleteRangeRequest) -> Result<pb::Response, Error> {
         use pb::response::Result as R;
         // The leader picks the records: a follower's state may lag.
         if !self.leads() {
@@ -594,9 +619,12 @@ impl Call<'_> {
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
         let db = self.db;
-        let page = strong_read(self.ctx, self.range, self.deadline, || db.scan(&req)).await?;
-        // Its deletes wait in line themselves.
-        self.ahead.take();
+        let began = self.began.as_ref();
+        let scan = || match began {
+            Some(b) => db.since(&b.moment)?.scan(&req),
+            None => db.scan(&req),
+        };
+        let page = strong_read(self.ctx, self.range, self.deadline, scan).await?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last

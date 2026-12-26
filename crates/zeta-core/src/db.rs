@@ -42,7 +42,7 @@ pub(crate) use ops::{Counters, txn_in};
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
-pub use read::{At, StaleTransactions};
+pub use read::{At, Moment, StaleTransactions};
 pub use snapshot::{SnapshotChunk, SnapshotStage};
 
 pub type DbOptions = LsmOptions;
@@ -657,13 +657,13 @@ mod tests {
         assert_eq!(db.lock_count(), 0);
         assert!(locks, "taken while a part held a key");
         assert!(matches!(
-            db.get_in(&before, locks, 200, "k", &pk),
+            db.get_in(&before, locks.then_some(&before), 200, "k", &pk),
             Err(Error::Locked(l)) if l.holder.id == 5
         ));
         assert!(matches!(
             db.scan_in(
                 &before,
-                locks,
+                locks.then_some(&before),
                 200,
                 None,
                 &ScanRequest::prefix("k", None, crate::tuple![], 10)
@@ -673,7 +673,10 @@ mod tests {
         // A view taken after has the part's write, and skips the lock table.
         let (after, locks) = db.locks.read(&db.store);
         assert!(!locks);
-        let got = db.get_in(&after, locks, 200, "k", &pk).unwrap().unwrap();
+        let got = db
+            .get_in(&after, locks.then_some(&after), 200, "k", &pk)
+            .unwrap()
+            .unwrap();
         assert_eq!(got.value, vec![2]);
     }
 

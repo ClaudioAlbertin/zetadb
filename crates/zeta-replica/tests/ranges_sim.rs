@@ -3273,6 +3273,9 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64
             !cells || stats["cell transactions committed"] > 0,
             "no transaction on cells committed"
         );
+        for k in ["cell reads that waited", "cell reads that ignored a lock"] {
+            assert!(!cells || stats.get(k).is_some_and(|n| *n > 0), "{k}: none");
+        }
         for k in [
             "disks lost",
             "replicas taken up",

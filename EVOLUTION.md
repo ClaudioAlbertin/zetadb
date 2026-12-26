@@ -9014,3 +9014,38 @@ disk, p99 of runs of 3 s:
   every 100 ms whether it still does, and else go to who leads.
 - **Not solved: a scan waits for every lock in its keyspace** (as before), one line
   after the other, so on a busy keyspace it may still wait for long.
+
+## E-0301 · 2026-12-26 · Decision · A read waits only for the locks from before it
+
+Affects: R-TXN-6, R-TXN-7. Replaces what E-0300 says about reads.
+
+A read has to wait for a lock because its transaction may already be acknowledged,
+with its release still on the way. That goes only for transactions that had prepared when
+the read began. Any later one overlaps with the read, which may be ordered before
+it, as R-TXN-7 always had it. So a read that meets a lock now goes on as of that moment,
+waits only for the locks from before it, and leaves the line. Same loads
+as in E-0300, p99:
+
+| | Reads in the line | Reads as of a moment |
+|---|---|---|
+| 8 transfers, 4 readers, 4 writers: read | 4 to 5 ms | 1 ms |
+| the same on three nodes: read | 15 ms | 1.2 ms |
+| 64 transfers, 4 readers, 4 writers: read | 28 ms | 0.9 ms |
+| 8 transfers from any of 1000 records, 4 clients that scan: scan | 99 to 111 ms | 11 to 12 ms |
+| 64 transfers, the same: scan | 0.8 to 1.3 s | 43 to 44 ms |
+
+- **What held locks at the moment matters as a whole, not only the lock that was met.** While a
+  read of several keys waits for one transaction, another of those from before may
+  commit and let go, at a timestamp above the moment. It may have been acknowledged before the
+  read began, so the read must have it. This is why the moment names them
+  all. Without that, the simulation finds a contradiction in its first seed; and in its
+  second or third, if the read passes over newer locks but reads the latest state.
+- **The timestamp must be that of the state read.** With the range's latest one, a session
+  or the next page of a scan could skip the transaction that was passed over.
+- **A read moves its moment at most once,** when a record expired while it waited
+  (R-API-9). Else records that keep expiring would keep it waiting. So a read that began
+  before an expiry may return the record after another found it gone.
+- **Transfers got back what the reads in line took:** with 8 of them, 11 to 18% more on one node
+  and 27% on three. Where clients scan all the time, they get fewer
+  (37 to 32 k/s with 64), as over 14 times as many scans compete for the CPU. Loads
+  without locked reads (W1, W5, W7, W7z, W8) stayed level.

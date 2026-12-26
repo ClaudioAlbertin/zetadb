@@ -814,7 +814,7 @@ let price = then.get("prices", key!["widget"]).await?;
 What was read is at most as old as `ts.time()` says, give or take the
 difference between the clocks, and can be current: a strong read has the time
 of the last commit in its range, usually up to about a second ago if nothing is
-written there. So can a `Bounded` one, if the leader had to serve it: then `ts`
+written there, or the time it began if it had to wait for a transaction. So can a `Bounded` one, if the leader had to serve it: then `ts`
 can be further back than the bound, though the data is not. The reads of a
 [batch](#bulk-operations) do not report theirs.
 

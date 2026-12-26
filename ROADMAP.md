@@ -212,7 +212,7 @@ Still to do:
     transactions abandoned with a part prepared, in the background
     (E-0197), retries of steps refused as overloaded (E-0199), a limit on
     how many a node coordinates at once (E-0298), and lines to wait in for
-    each other's locks (E-0299, E-0300). Still to do: deduplicating retries by
+    each other's locks (E-0299 to E-0301). Still to do: deduplicating retries by
     session (T-059), forgetting markers and peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
