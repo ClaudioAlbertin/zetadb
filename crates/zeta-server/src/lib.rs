@@ -32,6 +32,7 @@ mod config;
 mod cross;
 mod ctx;
 mod datadir;
+mod debts;
 mod driver;
 mod export;
 mod forward;
@@ -70,6 +71,7 @@ use crate::ctx::Ctx;
 use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
 };
+use crate::debts::{Debts, report_debt};
 use crate::export::Exporter;
 use crate::join::{Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
@@ -100,6 +102,7 @@ pub struct Server {
     zone_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
     leads: tokio::task::JoinHandle<()>,
+    debt_report: tokio::task::JoinHandle<()>,
     deletions: tokio::task::JoinHandle<()>,
     stale_sweep: tokio::task::JoinHandle<()>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
@@ -288,6 +291,7 @@ impl Server {
             gates,
             leaders,
             announced,
+            debts: Arc::new(Debts::new(cfg.tick * cfg.tuning.election_ticks as u32)),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
             forwarder: forward::Forwarder::new(cfg.all_ranges(), gauges.clone()),
             metrics: metrics::Metrics::default(),
@@ -322,6 +326,7 @@ impl Server {
         let removal_check =
             (!ctx.cfg.peers.is_empty()).then(|| tokio::spawn(check_removed(ctx.clone())));
         let leads = tokio::spawn(announce_leads(ctx.clone()));
+        let debt_report = tokio::spawn(report_debt(ctx.clone()));
         let deletions = tokio::spawn(limit_deletions(ctx.clone()));
         let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
         let zone_report = ctx
@@ -355,6 +360,7 @@ impl Server {
             zone_report,
             removal_check,
             leads,
+            debt_report,
             deletions,
             stale_sweep,
         })
@@ -419,6 +425,7 @@ impl Server {
         for task in [
             &self.accept,
             &self.leads,
+            &self.debt_report,
             &self.deletions,
             &self.stale_sweep,
         ]
