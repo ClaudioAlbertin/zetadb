@@ -19,7 +19,7 @@ use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, ipb, pb};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
-use crate::join::{EarlyLink, MAX_PROBE_FRAME, send_probe_reply};
+use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
 use crate::leads::Announced;
 use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
@@ -46,10 +46,6 @@ pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
 pub(crate) fn decode_node_frame(body: Bytes) -> Option<Body> {
     <ipb::NodeFrame as prost::Message>::decode(body).ok()?.body
 }
-
-/// The first frame on a connection, which says what it is for: decoded, and
-/// as it came.
-pub(crate) type First = (Body, Bytes);
 
 /// Read the next frame on a connection (R-WIRE-1): its encoded `Frame`.
 /// `limit` gives the largest accepted for the frame's first byte, the tag
@@ -129,9 +125,9 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
-/// Dial `addr` and send `hello` at once, not with the first message: a peer
-/// that is still starting keeps the link only once it knows that it is one
-/// (#93).
+/// Dial `addr` and send `hello` at once, not with the first message. A peer
+/// that is still starting closes the link when it gets one: at once, and not
+/// when the link has stood for a while and its loss counts as an outage (#93).
 async fn open_link(addr: &str, hello: &[u8]) -> std::io::Result<TcpStream> {
     let mut s = dial_peer(addr).await?;
     s.write_all(hello).await?;
@@ -300,19 +296,13 @@ static ACCEPT_FAILED: Limiter = Limiter::every(1);
 /// this task: stopping it (a stop or a kill) closes them, as the end of the
 /// process would. Otherwise a stopped node's connections would keep
 /// answering for it.
-///
-/// `early` has the links that were opened while the node was starting.
-pub(crate) async fn accept_connections(
-    listener: TcpListener,
-    mut early: mpsc::Receiver<EarlyLink>,
-    ctx: Arc<Ctx>,
-) {
+pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             r = listener.accept() => match r {
                 Ok((stream, from)) => {
-                    conns.spawn(handle_conn(stream, from, None, ctx.clone()));
+                    conns.spawn(handle_conn(stream, from, ctx.clone()));
                 }
                 Err(e) => {
                     if let Some(skipped) = ACCEPT_FAILED.allow() {
@@ -321,9 +311,6 @@ pub(crate) async fn accept_connections(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
-            Some(l) = early.recv() => {
-                conns.spawn(handle_conn(l.stream, l.from, Some(l.hello), ctx.clone()));
-            }
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
     }
@@ -336,8 +323,7 @@ pub(crate) async fn accept_connections(
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Serve a connection, whose first frame is `first` if it was read already.
-async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<First>, ctx: Arc<Ctx>) {
+async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
         &socket2::TcpKeepalive::new()
@@ -346,17 +332,11 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, first: Option<Firs
     );
     let max_request = ctx.cfg.max_request_bytes();
     let limit = |t| node_frame_limit(t, false, max_request);
-    let first = match first {
-        Some(first) => first,
-        None => {
-            let Some(raw) = read_frame(&mut stream, limit).await else {
-                return;
-            };
-            let Some(body) = decode_node_frame(raw.clone()) else {
-                return;
-            };
-            (body, raw)
-        }
+    let Some(first) = read_frame(&mut stream, limit).await else {
+        return;
+    };
+    let Some(first) = decode_node_frame(first.clone()).map(|b| (b, first)) else {
+        return;
     };
     // A probe comes alone on a connection of its own (E-0114).
     if let Body::Probe(ask) = &first.0 {
@@ -595,7 +575,7 @@ mod tests {
     }
 
     /// A link says hello at once, before there is a message for the peer: one
-    /// that is still starting keeps it for that (#93).
+    /// that is still starting then closes it before it counts as standing (#93).
     // spec: R-WIRE-1
     #[tokio::test]
     async fn a_link_says_hello_without_traffic() {
