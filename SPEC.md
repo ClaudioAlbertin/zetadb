@@ -688,7 +688,7 @@ keeps the guarantee of R-CONS-1.
     the sender's HLC (R-TXN-7) and holds either a Raft message (raft-rs's
     own encoding, as `bytes`) or one of Zeta's replication messages. A
     node opens each connection to a peer with a hello naming its range
-    count; the peer closes a connection whose count differs from its own,
+    count, sent at once; the peer closes one whose count differs from its own,
     or that sends replica messages before a hello, since nodes with
     different counts would place keyspaces in different ranges. A probe
     comes alone on a connection of its own, and is answered with one

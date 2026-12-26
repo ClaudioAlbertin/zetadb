@@ -1267,7 +1267,9 @@ so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 
 Each peer connection opens with a hello frame carrying the
-sender's range count, and a node refuses a peer whose count differs.
+sender's range count, sent as soon as it is connected, and a node refuses a
+peer whose count differs. A node that is still starting closes the link then,
+and the sender dials again.
 
 #### Starting with empty data
 
