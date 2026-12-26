@@ -2155,8 +2155,10 @@ request cannot affect is skipped.
   `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
   binaries to run instead of building this checkout, to compare server
-  builds (local runs only); `scripts/bench/test.sh`, in the quick tier,
-  checks that with a stand-in for Docker.
+  builds (local runs only). Each `zeta-bench` result names its build, in the
+  field `build`: the directory of the binaries and the start of
+  `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
+  checks both with a stand-in for Docker.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs

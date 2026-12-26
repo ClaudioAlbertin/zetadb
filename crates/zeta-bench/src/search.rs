@@ -112,7 +112,7 @@ pub async fn rated<T: Target>(
         );
         report::append(
             cfg,
-            &json!({
+            json!({
                 "label": cfg.label, "target": cfg.target, "workload": w.name(),
                 "mode": "rated", "slo_p99_ms": p99_ms, "rated_ops_per_s": 0,
             }),
