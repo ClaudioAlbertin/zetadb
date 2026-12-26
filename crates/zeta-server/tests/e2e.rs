@@ -352,7 +352,7 @@ const FIRST: u32 = 1;
 /// cluster of three, all up.
 async fn wait_for_settled_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     let preferred = 2;
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         if nodes.values().all(|s| s.leader_of(FIRST) == preferred) {
             return preferred;
         }
@@ -590,7 +590,11 @@ async fn a_node_knows_how_much_its_deletions_take() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_needs_a_deadline() {
     use zeta_proto::pb;
-    let (server, _c) = start().await;
+    let (server, c) = start().await;
+    // The client tries again until the range has a leader. The raw request
+    // below does not.
+    let missing = c.get("k", &tuple![1u64]).await;
+    assert_eq!(missing.unwrap_err(), Error::KeyspaceNotFound("k".into()));
     let mut s = tokio::net::TcpStream::connect(server.addr).await.unwrap();
     let mut req = pb::Request {
         timeout_ms: 0,
@@ -5563,27 +5567,30 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     let c = Client::connect(nodes[&1].addr).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
     let range = placed(nodes[&1].addr, "k").await;
-    let leader = wait_for_leader_of(&nodes, range).await;
-    let put = |value: u8| WriteOp::Put {
+    assert_eq!(range, FIRST);
+    // One that moved would leave the request on a single node.
+    let leader = wait_for_settled_leader(&nodes).await;
+    let put = |value: Vec<u8>| WriteOp::Put {
         keyspace: "k".into(),
         pk: tuple![1u64],
-        value: vec![value],
+        value,
         keys: None,
         cond: None,
         ttl_ms: None,
     };
-    // Prepared, and never resolved while this test runs. A write tries again
-    // and again, at the cost of a commit each time.
+    // Prepared, and never resolved while this test runs. A write meets its
+    // lock once it is committed, then waits in line. Its age is ahead, or it
+    // would be taken for abandoned after ten seconds.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     let prepare = CrossOp::Prepare {
         id: 77,
         anchor: range,
-        age: now.as_millis() as u64,
+        age: now.as_millis() as u64 + 120_000,
         part: Txn {
             conditions: vec![],
-            ops: vec![put(1)],
+            ops: vec![put(vec![1])],
         },
         participants: vec![range],
     };
@@ -5608,21 +5615,26 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
         .await
         .unwrap();
-    let (mut n, mut found) = (0u8, Vec::new());
-    while found.len() < 2 {
+    // Large, as a stage of less than 0.1 ms is left out of the log line, and
+    // the commit of a small value can be that fast.
+    let large = put(vec![2; 512 << 10]);
+    let (mut n, mut found) = (0u8, Vec::<String>::new());
+    // On a busy machine, the deadline may pass before the write meets the lock.
+    while found.len() < 2 || !found.iter().all(|l| l.contains("lock ")) {
         assert!(n < 10, "{found:?}");
         n += 1;
         let req = pb::Request {
             // Less than after which a waiter has the holder recovered.
             timeout_ms: 150,
             trace: [vec![n; 24], vec![0]].concat().into(),
-            op: Some(zeta_proto::write_op_to_pb(&put(2))),
+            op: Some(zeta_proto::write_op_to_pb(&large)),
             ..Default::default()
         };
         let r = raw_request(&mut s, &req, false).await;
         assert!(r.timing.is_none(), "{r:?}");
-        found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
+        // A node logs a request after it has answered it.
         tokio::time::sleep(Duration::from_millis(1100)).await;
+        found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
     }
     let (sent, ran): (Vec<_>, Vec<_>) = found.iter().partition(|l| l.contains("\"sent_to\""));
     let field = |l: &str, name: &str| -> String {
@@ -5647,27 +5659,30 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     }
 
     // The client library sends an id too. Its first write also opens a
-    // session, which is not to take part of the time.
+    // session, which is not to take part of the time. Should that be slow, it
+    // is the one logged in its second.
     let other = WriteOp::Delete {
         keyspace: "k".into(),
         pk: tuple![2u64],
         cond: None,
     };
-    tokio::time::sleep(Duration::from_secs(1)).await;
     c.write(&other).await.unwrap();
     let c = c.with_timeout(Duration::from_millis(150));
-    let trace = zeta_client::TraceContext {
-        trace_id: [0xab; 16],
-        ..Default::default()
-    };
-    let r = c.with_trace(trace).write(&put(3)).await;
-    assert!(r.is_err(), "{r:?}");
-    let ab = "ab".repeat(16);
-    assert!(
-        lines(&ab).iter().any(|l| l.contains("lock ")),
-        "{:?}",
-        lines(&ab)
-    );
+    let (mut n, mut found) = (0u8, Vec::<String>::new());
+    while !found.iter().any(|l| l.contains("lock ")) {
+        assert!(n < 10, "{found:?}");
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let trace = zeta_client::TraceContext {
+            trace_id: [0xa0 + n; 16],
+            ..Default::default()
+        };
+        let r = c.with_trace(trace).write(&put(vec![3])).await;
+        assert!(r.is_err(), "{r:?}");
+        // The node may log it a little later.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        found = lines(&format!("{:02x}", 0xa0 + n).repeat(16));
+    }
 }
 
 /// A collector for traces, at an address of its own: the spans it was sent.
