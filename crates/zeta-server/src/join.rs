@@ -194,8 +194,10 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
             me
         }
     };
-    // With data, it waited for them before.
-    if me.id == cfg.id && !has_data(cfg) {
+    // With data, it waited for them before. One alone has none to wait for,
+    // and whoever connects is a client, for the server to answer.
+    let alone = me.founding.slots.iter().all(|s| *s == cfg.id);
+    if me.id == cfg.id && !alone && !has_data(cfg) {
         let reply = me.founding.reply(State::Founding, me.id, false);
         while_answering(listener, reply, every_founder(cfg, &me.founding)).await?;
     }
@@ -636,5 +638,30 @@ mod tests {
         ] {
             assert!(read(bad).is_none(), "{bad:?}");
         }
+    }
+
+    /// A client that connects to a node alone, while that starts, is served
+    /// once it has: nothing closes its connection as a peer's.
+    // spec: R-REPL-4a
+    #[tokio::test]
+    async fn a_node_alone_keeps_the_connections_that_wait() {
+        let data = std::env::temp_dir().join(format!("zeta-join-{}", std::process::id()));
+        for i in 0..20 {
+            let cfg = Config {
+                id: 1,
+                data: data.join(i.to_string()),
+                ..Config::default()
+            };
+            std::fs::create_dir_all(&cfg.data).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _client = TcpStream::connect(addr).await.unwrap();
+            // The listener learns that it has a connection.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            identity(&cfg, &listener).await.unwrap();
+            let kept = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            assert!(kept.is_ok(), "start {i} took the client's connection");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

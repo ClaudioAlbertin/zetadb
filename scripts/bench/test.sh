@@ -5,7 +5,7 @@
 # record the commands, so nothing is built or measured.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-tmp=$(cd "$(mktemp -d)" && pwd)
+tmp=$(cd "$(mktemp -d)" && pwd -P) # macOS: a symlink
 trap 'rm -rf "$tmp"' EXIT
 
 fail() {
@@ -76,8 +76,8 @@ echo "\${1#root@} \${*:2}" >>"$tmp/log"
 # Only Linux, as on the servers, has what measures them.
 if [ "\$(uname)" != Linux ]; then
   case \$2 in
-    python3) echo '"fsync_p50_ms":1,"fsync_p99_ms":2,"fsync_max_ms":3'; exit ;;
-    awk) echo "1 100"; exit ;;
+    "python3 "*) echo '"fsync_p50_ms":1,"fsync_p99_ms":2,"fsync_max_ms":3'; exit ;;
+    "awk "*) echo "1 100"; exit ;;
   esac
 fi
 exec bash -c "\${*:2}"

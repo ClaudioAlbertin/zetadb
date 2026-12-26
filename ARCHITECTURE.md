@@ -753,7 +753,9 @@ node (`LogStore`) shared by all Raft groups:
 
 Every 64 MiB of applied log (or as much as `--write-buffer-size`), a checkpoint makes the state durable, and
 the log is compacted up to the newest durable index. On the leader the
-log is also kept for what followers still need, unless it exceeds 1 GiB.
+log is also kept for what followers still need, unless the range's part of it
+exceeds 1 GiB, or the node's whole log does and the range keeps its oldest
+segment.
 A checkpoint only freezes the memtable; a storage thread flushes it
 (§3.5), so apply never waits for it. (It used to wait about 190 ms, with
 redb: E-0037.)
@@ -2026,7 +2028,7 @@ refuses or delays work instead of running out of memory.
 | Peer send queue | 4096 messages | dropped; Raft retransmits |
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
-| Log size | 1 GiB (`--follower-log-size`) | leader compacts even if a follower then needs a snapshot |
+| Log size | 1 GiB per node (`--follower-log-size`), and what was written since the last checkpoint; up to twice that for each range that sends a snapshot | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |

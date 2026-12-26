@@ -396,15 +396,46 @@ async fn start_again(cfg: impl Fn() -> Config) -> Server {
 /// Start nodes at once, as a StatefulSet does: a node with empty data
 /// waits for every peer before founding the cluster (E-0114).
 async fn start_nodes(cfgs: Vec<(u64, Config)>) -> BTreeMap<u64, Server> {
-    let tasks: Vec<_> = cfgs
-        .into_iter()
-        .map(|(id, cfg)| (id, tokio::spawn(Server::start(cfg))))
-        .collect();
+    let mut starts = Starts::new();
+    for (id, cfg) in cfgs {
+        start_soon(&mut starts, id, cfg);
+    }
+    started(starts).await
+}
+
+/// Nodes that are starting, by their ids.
+type Starts = tokio::task::JoinSet<(u64, zeta_core::Result<Server>)>;
+
+fn start_soon(starts: &mut Starts, id: u64, cfg: Config) {
+    starts.spawn(async move { (id, Server::start(cfg).await) });
+}
+
+/// The nodes once all have started. Panics as soon as one fails to: the
+/// others may wait for it for ever.
+async fn started(mut starts: Starts) -> BTreeMap<u64, Server> {
     let mut nodes = BTreeMap::new();
-    for (id, t) in tasks {
-        nodes.insert(id, t.await.unwrap().unwrap());
+    while let Some(start) = starts.join_next().await {
+        let (id, node) = start.unwrap();
+        let node = node.unwrap_or_else(|e| panic!("node {id} did not start: {e}"));
+        nodes.insert(id, node);
     }
     nodes
+}
+
+/// A node that cannot start fails its test, rather than leaving the test to
+/// wait for the others, which wait for that node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_start_fails_its_test() {
+    let (peers, data) = three_peers();
+    let _taken = std::net::TcpListener::bind(&peers[&2]).unwrap();
+    let starts = peers.keys().map(|&id| (id, node_config(id, &peers, &data)));
+    let nodes = tokio::spawn(start_nodes(starts.collect()));
+    let ended = tokio::time::timeout(Duration::from_secs(20), nodes).await;
+    let Err(e) = ended.expect("start_nodes hangs") else {
+        panic!("a node started on a port that is taken");
+    };
+    let why = e.into_panic().downcast::<String>().unwrap();
+    assert!(why.starts_with("node 2 did not start"), "{why}");
 }
 
 async fn write_range(c: &Client, from: u64, to: u64) {
@@ -1712,24 +1743,21 @@ async fn founders_that_start_late_still_found_the_cluster() {
             ..node_config(id, &of, &data)
         }
     };
-    let mut tasks = Vec::new();
+    let mut starts = Starts::new();
     for id in [1, 2] {
         let dir = data.join(format!("n{id}"));
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!("{id}\nreplicas 3\nfounders 1 2 3 4 5\n");
         std::fs::write(dir.join("NODE"), text).unwrap();
-        tasks.push((id, tokio::spawn(Server::start(cfg(id, 5)))));
+        start_soon(&mut starts, id, cfg(id, 5));
     }
     // Several election timeouts.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(tasks.iter().all(|(_, t)| !t.is_finished()), "did not wait");
+    assert!(starts.try_join_next().is_none(), "did not wait");
     for id in 3..=6 {
-        tasks.push((id, tokio::spawn(Server::start(cfg(id, 6)))));
+        start_soon(&mut starts, id, cfg(id, 6));
     }
-    let mut nodes = BTreeMap::new();
-    for (id, t) in tasks {
-        nodes.insert(id, t.await.unwrap().unwrap());
-    }
+    let mut nodes = started(starts).await;
     range_leaders(&nodes, 6).await;
     for (id, n) in &nodes {
         let founded = n.id() == *id;
