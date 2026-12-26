@@ -138,8 +138,10 @@ Not done, carried forward:
   (E-0074), black-box. Still to do: record histories from real clusters
   (T-024); client sessions now settle unknown outcomes (E-0075).
 - **Failover benchmark** with injected latency between zones.
-- The real-directory `Vfs` and the server loop are covered only by e2e
-  tests, not by the simulator.
+- The real-directory `Vfs` and the replica thread's loop are covered only by
+  e2e tests, not by the simulator. ~~So was a write's way into that
+  thread~~: simulated since E-0297. Its check of strong reads (#94) and
+  range deletes (#125) are to follow the same way.
 - From the independent review of stage 2:
   - **A corrupt record at the end of the last log segment** is treated as
     a torn write and cut off. If it had been synced, an acknowledged entry

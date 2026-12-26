@@ -2,7 +2,9 @@
 //! write-ahead log, and a state machine on top of `zeta_core::Db`. A node
 //! runs one group per range, all over one shared engine and log:
 //! [`store::Store`] holds them, [`replica::Replica`] is one of them.
+//! [`intake`] is what a write goes through before it reaches one.
 
+pub mod intake;
 pub mod log;
 pub mod membership;
 pub mod placement;

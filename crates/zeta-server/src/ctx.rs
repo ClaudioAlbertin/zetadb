@@ -11,6 +11,7 @@ use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Db, Directory, PlacedReplica, layout};
 use zeta_proto::ipb;
 use zeta_replica::ReadGate;
+use zeta_replica::intake::Admission;
 use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
 
@@ -22,7 +23,7 @@ use crate::join::Founding;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, spawn_peer};
-use crate::queue::{Admission, Router};
+use crate::queue::Router;
 use crate::read::strong_read;
 use crate::{forward, logwriter, metrics, vfs};
 
@@ -219,10 +220,15 @@ impl Ctx {
             || self.announced.installed_version(range) >= dir.version
     }
 
-    /// Nanoseconds since `epoch`, the clock of the read gates and the
-    /// admin endpoint.
+    /// Nanoseconds since `epoch`, the clock of the read gates, of writes on
+    /// their way in and of the admin endpoint.
     pub(crate) fn started_ns(&self) -> u64 {
-        Instant::now().duration_since(self.epoch).as_nanos() as u64
+        self.since_epoch(Instant::now())
+    }
+
+    /// `at` on that clock; 0 if it was before `epoch`.
+    pub(crate) fn since_epoch(&self, at: Instant) -> u64 {
+        at.duration_since(self.epoch).as_nanos() as u64
     }
 
     /// Whether the cluster this node belongs to has formed: it joined one,
