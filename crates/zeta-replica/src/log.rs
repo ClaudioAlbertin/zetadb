@@ -10,7 +10,8 @@
 //! ENTRIES := count:u32le  (n:u32le  eraftpb.Entry[n])*    entries i, i+1, ...
 //! HARD    := term:u64le  vote:u64le  commit:u64le
 //! COMPACT := index:u64le  term:u64le                     entries <= index gone
-//! RESET   := index:u64le  term:u64le      a snapshot at index: all entries gone
+//! RESET   := index:u64le  term:u64le      all entries gone: a snapshot at index,
+//!                                         or nothing left after it to carry
 //! STATE   := index:u64le  term:u64le  last:u64le   COMPACT, and entries > last
 //!                                                  gone (they were truncated)
 //! CONF    := eraftpb.ConfState                      the group's members
@@ -42,6 +43,14 @@
 //! not even the record that truncated or reset a group's entries, whose
 //! effect STATE repeats. Older segments may then be deleted in any order. One flush makes every group's
 //! appends durable together.
+//!
+//! A group with few entries need not give them up for an old segment to go:
+//! they are written again, at the log's end ([`RaftLog::carry`], E-0296). All
+//! of them go into one ENTRIES record, which replaces every entry of the
+//! group before it. Split over two, a crash between them would leave only
+//! the first one's. A COMPACT record after it repeats the compaction point,
+//! for a replay that finds some of the older segments gone already. A group
+//! with none left, of which old segments hold only a stale tail, writes RESET.
 //!
 //! A group's configuration, its voters and learners, is data in the log
 //! (E-0110): it is given when the group is created and read back from the
@@ -110,6 +119,13 @@ const KIND_REPLICA: u8 = 8;
 /// byte. The log writes only these; the plain kinds, from before the log
 /// was shared, read as group 1.
 const GROUP_KINDS: u8 = 10;
+
+/// Most bytes of entries a group writes again to free old segments
+/// ([`RaftLog::carry`]), and that may be on their way to the disk before
+/// another group starts to: about a millisecond's work under the log's lock.
+const CARRY_BYTES: u64 = 1 << 20;
+/// What an entry takes in the log besides its data, about.
+const ENTRY_OVERHEAD: u64 = 32;
 
 /// Where a group created with voters starts: after an empty snapshot at
 /// this index, in this term (see the module documentation).
@@ -237,6 +253,27 @@ struct Closed {
     max_index: BTreeMap<u64, u64>,
 }
 
+/// A group whose entries were written again and are not yet known to be
+/// durable there.
+struct Carried {
+    group: u64,
+    job: u64,
+    /// The segment that holds them now: older ones need not.
+    segment: u64,
+    bytes: u64,
+}
+
+/// What a group is to do about the shared log's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    /// Nothing: the log is within its limit, or other groups keep it long.
+    None,
+    /// Write its few entries again, at the log's end ([`RaftLog::carry`]).
+    Carry,
+    /// Compact: it has too many entries for that.
+    Compact,
+}
+
 /// One Raft group's part of the log.
 #[derive(Default)]
 struct Group {
@@ -264,6 +301,11 @@ struct Group {
 impl Group {
     fn last(&self) -> u64 {
         self.snap_index + self.entries.len() as u64
+    }
+
+    /// About what the group's entries take in the log.
+    fn log_bytes(&self) -> u64 {
+        self.entry_bytes + ENTRY_OVERHEAD * self.entries.len() as u64
     }
 
     fn last_term(&self) -> u64 {
@@ -377,12 +419,16 @@ pub struct LogStore {
     /// While a flush would do nothing, the number it returns, `submitted`,
     /// and otherwise [`UNSETTLED`]: a replica flushes after every message,
     /// also those that wrote nothing, and need not lock the log for that. A
-    /// compaction not yet durable or a full segment leaves a flush work.
+    /// compaction or carried entries not yet durable, or a full segment, leave
+    /// a flush work.
     settled: Arc<AtomicU64>,
     /// The job holding the latest compaction record, if segments may be
     /// dead once it is durable: a segment is deleted only after the record
     /// that makes its entries unneeded is on disk.
     compacted_in: Option<u64>,
+    /// Groups whose entries are being written again, in the order of their
+    /// jobs: at most one of each.
+    carried: VecDeque<Carried>,
 }
 
 /// See [`LogStore::settled`]. No job gets this number.
@@ -454,6 +500,7 @@ impl LogStore {
             submitted: writer.completed()?,
             settled: Arc::new(AtomicU64::new(UNSETTLED)),
             compacted_in: None,
+            carried: VecDeque::new(),
             writer,
         };
         // Start every run in a fresh segment that restates the state, so
@@ -503,11 +550,13 @@ impl LogStore {
             // freed, even if newer compactions kept `compacted_in` from
             // ever being durable when checked.
             self.compacted_in = None;
+            self.settle_carried(self.submitted);
             self.remove_dead_segments()?;
             self.rotate()?;
         }
         if self.pending.is_empty()
             && self.compacted_in.is_none()
+            && self.carried.is_empty()
             && self.file_len < self.segment_bytes
         {
             self.settled.store(self.submitted, Ordering::Release);
@@ -593,7 +642,7 @@ impl LogStore {
 
     /// Whether group `g` has an entry in the oldest closed segment while
     /// the closed segments hold more than `limit` bytes: that segment, and
-    /// so every later one, stays on disk for its sake (T-028).
+    /// so every later one, stays on disk for its sake (E-0085).
     fn pins_oldest(&self, g: u64, limit: u64) -> bool {
         let Some(oldest) = self.closed.first() else {
             return false;
@@ -605,13 +654,44 @@ impl LogStore {
         oldest.max_index.get(&g).is_some_and(|m| *m > snap)
     }
 
-    /// Once the latest compaction record is durable, delete the segments it
-    /// left with nothing anyone needs.
+    /// Whether group `g`'s entries are few enough to write them again. All
+    /// groups' together then stay within half of `limit`, so they never keep
+    /// the log above it, and at most half of what the log writes is this.
+    fn carries(&self, g: u64, limit: u64) -> bool {
+        // Never 0: `g` is a group.
+        let share = limit / 2 / self.groups.len().max(1) as u64;
+        self.group(g).log_bytes() <= share.min(CARRY_BYTES).min(self.segment_bytes)
+    }
+
+    /// Entries written again up to job `done` are durable: the segments
+    /// before need not keep them. Returns whether there were any.
+    fn settle_carried(&mut self, done: u64) -> bool {
+        let mut any = false;
+        while let Some(c) = self.carried.pop_front_if(|c| c.job <= done) {
+            for old in self.closed.iter_mut().filter(|s| s.id < c.segment) {
+                old.max_index.remove(&c.group);
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Once the records that make entries in old segments unneeded are
+    /// durable (the latest compaction, entries written again), delete the
+    /// segments left with nothing anyone needs.
     fn remove_compacted(&mut self) -> io::Result<()> {
-        if let Some(job) = self.compacted_in
-            && self.writer.completed()? >= job
-        {
+        if self.compacted_in.is_none() && self.carried.is_empty() {
+            return Ok(());
+        }
+        let done = self.writer.completed()?;
+        let mut freed = self.settle_carried(done);
+        if self.compacted_in.is_some_and(|job| done >= job) {
             self.compacted_in = None;
+            freed = true;
+        }
+        // While a compaction is not durable, groups' compaction points are
+        // ahead of the disk, and tell nothing of what it still needs.
+        if freed && self.compacted_in.is_none() {
             self.remove_dead_segments()?;
         }
         Ok(())
@@ -703,12 +783,41 @@ impl LogStore {
         self.end_record(start);
     }
 
+    /// One record of `entries`, which are contiguous.
+    fn push_entries<'a>(
+        &mut self,
+        g: u64,
+        entries: impl ExactSizeIterator<Item = &'a Entry>,
+    ) -> io::Result<()> {
+        let start = self.begin_record(KIND_ENTRIES, g);
+        self.pending
+            .extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in entries {
+            let len_at = self.pending.len();
+            self.pending.extend_from_slice(&[0; 4]);
+            e.encode(&mut self.pending).map_err(io_err)?;
+            let n = (self.pending.len() - len_at - 4) as u32;
+            self.pending[len_at..len_at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        self.end_record(start);
+        Ok(())
+    }
+
     fn push_compact(&mut self, g: u64) {
+        self.push_point(KIND_COMPACT, g);
+    }
+
+    fn push_reset(&mut self, g: u64) {
+        self.push_point(KIND_RESET, g);
+    }
+
+    /// A record of the group's compaction point.
+    fn push_point(&mut self, kind: u8, g: u64) {
         let (index, term) = {
             let gr = self.group(g);
             (gr.snap_index, gr.snap_term)
         };
-        let start = self.begin_record(KIND_COMPACT, g);
+        let start = self.begin_record(kind, g);
         for v in [index, term] {
             self.pending.extend_from_slice(&v.to_le_bytes());
         }
@@ -968,11 +1077,7 @@ impl RaftLog {
         gr.snap_term = term;
         gr.hard.commit = gr.hard.commit.max(index);
         drop(gr);
-        let start = l.begin_record(KIND_RESET, g);
-        for v in [index, term] {
-            l.pending.extend_from_slice(&v.to_le_bytes());
-        }
-        l.end_record(start);
+        l.push_reset(g);
         l.push_hard(g);
         l.sync()?;
         // Older segments hold nothing of this group's that replay would
@@ -1061,17 +1166,7 @@ impl RaftLog {
             });
             let (record, later) = rest.split_at(fits.count().max(1));
             rest = later;
-            let start = l.begin_record(KIND_ENTRIES, g);
-            l.pending
-                .extend_from_slice(&(record.len() as u32).to_le_bytes());
-            for e in record {
-                let len_at = l.pending.len();
-                l.pending.extend_from_slice(&[0; 4]);
-                e.encode(&mut l.pending).map_err(io_err)?;
-                let n = (l.pending.len() - len_at - 4) as u32;
-                l.pending[len_at..len_at + 4].copy_from_slice(&n.to_le_bytes());
-            }
-            l.end_record(start);
+            l.push_entries(g, record.iter())?;
         }
         let mut gr = l.group_mut(g);
         for e in ents {
@@ -1157,9 +1252,72 @@ impl RaftLog {
     /// Whether this group keeps the shared log's oldest segment alive
     /// while the log holds more than `limit` bytes of closed segments.
     pub fn pins_oldest_segment(&self, limit: u64) -> bool {
-        // Asked on every pass, and nearly always the log is short.
+        self.over(limit) && self.lock().pins_oldest(self.group, limit)
+    }
+
+    /// Asked on every pass, and nearly always the log is short.
+    fn over(&self, limit: u64) -> bool {
         self.closed_count.load(Ordering::Acquire) > limit / self.segment_bytes
-            && self.lock().pins_oldest(self.group, limit)
+    }
+
+    /// What this group is to do for the shared log to stay within `limit`
+    /// bytes of closed segments.
+    pub fn pin(&self, limit: u64) -> Pin {
+        if !self.over(limit) {
+            return Pin::None;
+        }
+        let l = self.lock();
+        if !l.pins_oldest(self.group, limit) {
+            Pin::None
+        } else if l.carries(self.group, limit) {
+            Pin::Carry
+        } else {
+            Pin::Compact
+        }
+    }
+
+    /// Write this group's entries again, at the log's end, so that older
+    /// segments can go without a compaction: a follower that still needs the
+    /// entries then gets them, and no snapshot. For a group that [`Pin::Carry`]
+    /// names. Does nothing while enough is on its way already (R-LAT-3): the
+    /// group asks again on its next pass.
+    pub fn carry(&mut self) -> io::Result<()> {
+        let g = self.group;
+        let mut l = self.lock();
+        // What was on its way may have arrived: an idle node flushes nothing,
+        // and would not notice.
+        l.remove_compacted()?;
+        let snap = l.group(g).snap_index;
+        let holds = |c: &Closed| c.max_index.get(&g).is_some_and(|m| *m > snap);
+        if !l.closed.iter().any(holds) {
+            return Ok(());
+        }
+        let waiting: u64 = l.carried.iter().map(|c| c.bytes).sum();
+        if waiting >= CARRY_BYTES || l.carried.iter().any(|c| c.group == g) {
+            return Ok(());
+        }
+        let gr = l.group(g);
+        let (bytes, last) = (gr.log_bytes(), gr.last());
+        if gr.entries.is_empty() {
+            // Only a stale tail keeps the segment.
+            l.push_reset(g);
+        } else {
+            // Clones share the entries' data.
+            let entries = gr.entries.clone();
+            l.push_entries(g, entries.iter())?;
+            let m = l.file_max_index.entry(g).or_default();
+            *m = (*m).max(last);
+            l.push_compact(g);
+        }
+        // Like a compaction, it goes with the writer's next fsync.
+        let (job, segment) = (l.submit()?, l.file_id);
+        l.carried.push_back(Carried {
+            group: g,
+            job,
+            segment,
+            bytes,
+        });
+        l.remove_compacted()
     }
 }
 
@@ -1282,7 +1440,16 @@ fn replay_record(
             let index = u64_at(&mut b)?;
             let term = u64_at(&mut b)?;
             let last = u64_at(&mut b)?;
-            if index >= r.snap_index {
+            if index < r.snap_index && last <= r.snap_index && r.gap.is_some() {
+                // All that replay has seen is a stale tail, above `last`, in
+                // a segment kept for another group: the group's entries were
+                // carried to a later one, or compacted there, which is gone
+                // too. So the point inferred from that tail is wrong.
+                r.entries.clear();
+                r.snap_index = index;
+                r.snap_term = term;
+                r.gap = (last > index).then_some(index);
+            } else if index >= r.snap_index {
                 let drop = ((index - r.snap_index) as usize).min(r.entries.len());
                 r.entries.drain(..drop);
                 r.snap_index = index;
@@ -1604,6 +1771,7 @@ mod tests {
         if settled != UNSETTLED {
             assert_eq!(settled, l.submitted);
             assert!(l.pending.is_empty() && l.compacted_in.is_none());
+            assert!(l.carried.is_empty());
             assert!(l.file_len < l.segment_bytes);
         }
     }
@@ -2187,6 +2355,292 @@ mod tests {
         let [a, b] = open_groups(&vfs, 1 << 20).unwrap();
         assert_eq!((a.snap_index(), a.last()), (6, 6));
         assert_eq!((b.snap_index(), b.last()), (0, 1));
+    }
+
+    /// Runs jobs when told to: what waits is lost in a crash, but for the
+    /// first few, which may have been written.
+    #[derive(Default)]
+    struct QueueWriter {
+        jobs: Mutex<VecDeque<LogJob>>,
+        done: AtomicU64,
+    }
+
+    impl QueueWriter {
+        fn run_one(&self) -> io::Result<bool> {
+            let mut jobs = self.jobs.lock().unwrap();
+            let Some(job) = jobs.front() else {
+                return Ok(false);
+            };
+            job.write()?;
+            job.file.sync_data()?;
+            self.done.store(job.number, Ordering::Release);
+            jobs.pop_front();
+            Ok(true)
+        }
+
+        fn crash(&self, rng: &mut SimRng) {
+            for job in self.jobs.lock().unwrap().drain(..) {
+                if rng.chance(1, 2) || job.write().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl LogWriter for QueueWriter {
+        fn submit(&self, job: LogJob) -> io::Result<()> {
+            self.jobs.lock().unwrap().push_back(job);
+            Ok(())
+        }
+        fn wait_all(&self) -> io::Result<()> {
+            while self.run_one()? {}
+            Ok(())
+        }
+        fn wait_for(&self, job: u64) -> io::Result<()> {
+            while self.completed()? < job && self.run_one()? {}
+            Ok(())
+        }
+        fn completed(&self) -> io::Result<u64> {
+            Ok(self.done.load(Ordering::Acquire))
+        }
+    }
+
+    /// Entries carried by one group become durable while another's compaction
+    /// is not: the segments that one needs until it is stay.
+    // spec: R-STOR-3, R-STOR-5
+    #[test]
+    fn a_durable_carry_frees_nothing_for_a_compaction_that_is_not() {
+        let vfs = SimVfs::new();
+        let open = |vfs: &SimVfs| {
+            let w = Arc::new(QueueWriter::default());
+            let log = LogStore::open(Arc::new(vfs.clone()), 1 << 20, w.clone()).unwrap();
+            let [a, b] = [1, 2].map(|g| RaftLog::group(log.clone(), g, conf()).unwrap());
+            (w, a, b)
+        };
+        let (_, mut a, mut b) = open(&vfs);
+        a.append(&[ent(1, 1, b"a")]).unwrap();
+        b.append(&[ent(1, 1, b"b"), ent(2, 1, b"b")]).unwrap();
+        a.sync().unwrap();
+        // The next segment holds the rest of group 2's.
+        let (w, mut a, mut b) = open(&vfs);
+        b.append(&[ent(3, 1, b"b")]).unwrap();
+        b.sync().unwrap();
+        a.carry().unwrap();
+        assert!(w.run_one().unwrap());
+        b.compact(2).unwrap();
+        assert_eq!(vfs.list().unwrap().len(), 2);
+        let vfs = vfs.crash(&mut SimRng::new(1));
+        let (_, a, b) = open(&vfs);
+        assert_eq!((a.last(), b.snap_index(), b.last()), (1, 0, 3));
+    }
+
+    /// A group writes its entries again once, whenever it asks: not while they
+    /// are on their way, nor when they have arrived.
+    // spec: R-STOR-5, R-LAT-3
+    #[test]
+    fn entries_are_carried_once() {
+        let vfs = SimVfs::new();
+        let open = || {
+            let w = Arc::new(QueueWriter::default());
+            let log = LogStore::open(Arc::new(vfs.clone()), 1 << 20, w.clone()).unwrap();
+            (w, RaftLog::group(log, 1, conf()).unwrap())
+        };
+        let (_, mut log) = open();
+        log.append(&[ent(1, 1, b"a")]).unwrap();
+        log.sync().unwrap();
+        let (w, mut log) = open();
+        log.carry().unwrap();
+        log.carry().unwrap();
+        assert_eq!(w.jobs.lock().unwrap().len(), 1);
+        assert_eq!(vfs.list().unwrap().len(), 2, "not yet durable");
+        w.run_one().unwrap();
+        log.carry().unwrap();
+        assert_eq!(w.jobs.lock().unwrap().len(), 0);
+        assert_eq!(vfs.list().unwrap().len(), 1);
+    }
+
+    /// Flushes with nothing to write still delete what carried entries freed,
+    /// once those are durable.
+    // spec: R-STOR-5
+    #[test]
+    fn a_flush_deletes_what_carried_entries_freed_later() {
+        let vfs = SimVfs::new();
+        let mut log = open(&vfs);
+        log.append(&[ent(1, 1, b"a")]).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let w = Arc::new(QueueWriter::default());
+        let v = Arc::new(vfs.clone());
+        let mut log = RaftLog::open_with(v, conf(), 1 << 20, w.clone()).unwrap();
+        log.carry().unwrap();
+        for _ in 0..3 {
+            log.flush().unwrap();
+            summary_matches(&log);
+            assert_eq!(vfs.list().unwrap().len(), 2, "deleted too early");
+        }
+        w.wait_all().unwrap();
+        log.flush().unwrap();
+        assert_eq!(vfs.list().unwrap().len(), 1);
+        assert_eq!(log.last(), 1);
+    }
+
+    /// Crashes at random points, of the machine or the process alone, while
+    /// three groups write their entries again, truncate and compact them, and
+    /// keep segments for each other that hold what is stale of the others':
+    /// each recovers a state, down to the data, that all had at one moment
+    /// since the last completed sync.
+    // spec: R-VER-5, R-STOR-3, R-STOR-5
+    #[test]
+    fn crashes_while_entries_are_carried_lose_nothing() {
+        let open = |vfs: &SimVfs| {
+            let writer = Arc::new(QueueWriter::default());
+            let log = LogStore::open(Arc::new(vfs.clone()), 512, writer.clone()).unwrap();
+            let logs = [1, 2, 3].map(|g| RaftLog::group(log.clone(), g, conf()).unwrap());
+            (writer, logs)
+        };
+        let (mut carried, mut freed) = (0, 0);
+        for seed in 0..1000 {
+            let mut rng = SimRng::new(seed);
+            let mut vfs = SimVfs::new();
+            let (mut writer, mut logs) = open(&vfs);
+            // Every entry of each group since the start.
+            let mut shadow: [Vec<Entry>; 3] = Default::default();
+            let mut term = 1;
+            for _round in 0..4 {
+                let mut allowed = vec![shadow.clone()];
+                // Up to where each group's entries are durable, and so may be
+                // compacted.
+                let mut safe = shadow.each_ref().map(|s| s.len() as u64);
+                for _ in 0..rng.range(1, 50) {
+                    let g = rng.below(3);
+                    let log = &mut logs[g];
+                    // The disk is now quick, now slow.
+                    if rng.chance(1, 2) && writer.run_one().is_err() {
+                        break;
+                    }
+                    let done = match rng.below(11) {
+                        8 => log.flush().map(|_| ()),
+                        9 | 10 if safe[g] >= log.first() => {
+                            log.compact(rng.range(log.first(), safe[g] + 1))
+                        }
+                        9 | 10 => Ok(()),
+                        0..=3 => {
+                            term += rng.below(2) as u64;
+                            // Often well below the end: a long stale tail.
+                            let lo = log.first().max(log.last().saturating_sub(20));
+                            let at = if rng.chance(1, 3) {
+                                rng.range(lo, log.last() + 2)
+                            } else {
+                                log.last() + 1
+                            };
+                            let ents: Vec<Entry> = (0..rng.range(1, 5))
+                                .map(|i| ent(at + i, term, &rng.bytes(40)))
+                                .collect();
+                            log.append(&ents).unwrap();
+                            shadow[g].truncate(at as usize - 1);
+                            shadow[g].extend(ents);
+                            safe[g] = safe[g].min(at - 1);
+                            allowed.push(shadow.clone());
+                            Ok(())
+                        }
+                        4 | 5 => {
+                            let before = vfs.list().unwrap().len();
+                            carried += 1;
+                            let done = log.carry();
+                            freed += before.saturating_sub(vfs.list().unwrap().len());
+                            done
+                        }
+                        n => {
+                            if rng.chance(1, 6) {
+                                vfs.arm_failure_all(rng.range(0, 4));
+                            }
+                            let mut done = log.sync();
+                            if done.is_ok() {
+                                allowed = vec![shadow.clone()];
+                                safe = shadow.each_ref().map(|s| s.len() as u64);
+                                if n == 7 && log.last() >= log.first() {
+                                    let to = if rng.chance(1, 2) {
+                                        log.last()
+                                    } else {
+                                        rng.range(log.first(), log.last() + 1)
+                                    };
+                                    done = log.compact(to);
+                                }
+                            }
+                            done
+                        }
+                    };
+                    if done.is_err() {
+                        break;
+                    }
+                }
+                drop(logs);
+                writer.crash(&mut rng);
+                if rng.chance(1, 2) {
+                    vfs = vfs.crash(&mut rng);
+                } else {
+                    vfs.clear_failures();
+                }
+                (writer, logs) = open(&vfs);
+                let matches = |a: &[Vec<Entry>; 3]| {
+                    logs.iter().zip(a).all(|(got, a)| {
+                        let l = got.lock();
+                        let gr = l.group(got.group);
+                        let snap = gr.snap_index as usize;
+                        gr.entries.iter().eq(a.iter().skip(snap))
+                            && snap <= a.len()
+                            && (snap == 0 || gr.snap_term == a[snap - 1].term)
+                    })
+                };
+                let Some(m) = allowed.iter().find(|a| matches(a)) else {
+                    let got = logs.each_ref().map(terms);
+                    panic!("seed {seed}: recovered {got:?}");
+                };
+                shadow = m.clone();
+                term += 1;
+            }
+        }
+        assert!(carried > 1000 && freed > 1000, "{carried}, {freed}");
+    }
+
+    /// A segment that another group keeps may hold only entries of a stale
+    /// tail, once carrying freed the ones before it and a compaction the one
+    /// carried to: no gap in the log, but entries that are gone.
+    // spec: R-STOR-3, R-STOR-5
+    #[test]
+    fn a_stale_tail_alone_is_no_gap() {
+        for (carry_empty, compact) in [(false, true), (true, false), (true, true)] {
+            let vfs = SimVfs::new();
+            let [mut a, b] = open_groups(&vfs, 1 << 20).unwrap();
+            let ents: Vec<Entry> = (1..=8).map(|i| ent(i, 1, b"x")).collect();
+            a.append(&ents[..6]).unwrap();
+            a.sync().unwrap();
+            drop((a, b));
+            // The next segment: the tail, and what keeps it.
+            let [mut a, mut b] = open_groups(&vfs, 1 << 20).unwrap();
+            a.append(&ents[6..]).unwrap();
+            b.append(&[ent(1, 1, b"pin")]).unwrap();
+            a.sync().unwrap();
+            drop((a, b));
+            let [mut a, b] = open_groups(&vfs, 1 << 20).unwrap();
+            a.append(&[ent(5, 2, b"y")]).unwrap();
+            a.sync().unwrap();
+            if carry_empty {
+                a.compact(5).unwrap();
+            }
+            a.carry().unwrap();
+            assert_eq!(vfs.list().unwrap().len(), 2, "the first is gone");
+            drop((a, b));
+            let [mut a, b] = open_groups(&vfs, 1 << 20).unwrap();
+            if compact && !carry_empty {
+                a.compact(5).unwrap();
+            }
+            a.sync().unwrap();
+            drop((a, b));
+            let [a, b] = open_groups(&vfs, 1 << 20).unwrap();
+            assert_eq!((a.snap_index(), a.last()), (5, 5));
+            assert_eq!((a.term(5), b.last()), (Ok(2), 1));
+        }
     }
 
     /// A restatement larger than a segment does not rotate forever.
