@@ -2855,6 +2855,16 @@ async fn reads_in_every_mode() {
                 .any(|(_, i)| r.value == i.to_be_bytes().to_vec())
         );
     }
+    // Each read reports its own snapshot's timestamp, whoever serves it: one
+    // at that timestamp finds the same.
+    for mode in [&session, &bounded] {
+        for _ in 0..10 {
+            let (r, ts) = mode.get_ts("k", &tuple![1u64]).await.unwrap();
+            let then = c.with_read_mode(ReadMode::AsOf(ts));
+            let again = then.get_ts("k", &tuple![1u64]).await.unwrap();
+            assert_eq!(again, (r, ts));
+        }
+    }
     // A scan in a mode reports its snapshot's timestamp.
     let page = c
         .with_read_mode(ReadMode::AsOf(stamps[10].0))
@@ -7228,6 +7238,60 @@ async fn records_expire() {
         .put_with_ttl(ks, tuple![0u64], b"x".as_slice(), Duration::ZERO)
         .await;
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+}
+
+/// A read says on request which snapshot it read, whether it found a record
+/// or not, and a read at that timestamp finds the same.
+// spec: R-CONS-4, R-CONS-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_reports_its_timestamp() {
+    use zeta_client::{ReadMode, index_key};
+    let (_server, c) = start().await;
+    let db = c.api();
+    let index = IndexDef::new("email", true);
+    c.create_keyspace("k", &[index]).await.unwrap();
+    let email = || index_key("email", tuple!["a@x"]);
+    let (none, before) = db.get("k", tuple![1u64]).with_ts().await.unwrap();
+    assert_eq!(none, None);
+    db.put("k", tuple![1u64], "old")
+        .index_key("email", tuple!["a@x"])
+        .await
+        .unwrap();
+    let written = db.session_ts();
+    assert!(before < written);
+
+    // Whether read by its key, by an index or among many. The last are more
+    // than one request has.
+    let pks = vec![tuple![1u64]; 2500];
+    let (old, by_pk) = db.get("k", tuple![1u64]).with_ts().await.unwrap();
+    assert_eq!(old.as_ref().unwrap().value, b"old");
+    let (r, by_index) = db.get("k", email()).with_ts().await.unwrap();
+    assert_eq!(r, old);
+    let (many, of_many) = db.get_many("k", &pks).with_ts().await.unwrap();
+    assert_eq!(many, vec![old.clone(); pks.len()]);
+    assert!(by_pk >= written && by_index >= by_pk && of_many >= by_index);
+
+    db.delete("k", tuple![1u64]).await.unwrap();
+    let (r, deleted) = db.get("k", email()).with_ts().await.unwrap();
+    assert_eq!(r, None);
+    assert!(deleted > of_many);
+    for (ts, want) in [
+        (before, None),
+        (by_pk, old.clone()),
+        (by_index, old.clone()),
+        (of_many, old),
+        (deleted, None),
+    ] {
+        let then = db.with_read_mode(ReadMode::AsOf(ts));
+        let one = then.get("k", tuple![1u64]).with_ts().await.unwrap();
+        assert_eq!(one, (want.clone(), ts));
+        let many = then.get_many("k", &pks[..2]).with_ts().await.unwrap();
+        assert_eq!(many, (vec![want; 2], ts));
+    }
+    // Not the session's latest, but its own.
+    assert!(db.session_ts() >= deleted);
+    let nothing = db.get_many("k", &[]).with_ts().await.unwrap();
+    assert_eq!(nothing, (vec![], db.session_ts()));
 }
 
 /// `put` replaces a record whole, `insert` only creates, and `update`

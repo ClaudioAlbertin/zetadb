@@ -35,3 +35,5 @@ The Raft library (SPEC R-IMPL-5, E-0289). Apache-2.0.
   - `src/raw_node.rs`: a leader's messages wait until its term and vote are
     persisted (upstream issue 613, open; E-0290). Tests:
     `test_lone_voter_leads_same_term_twice` in the harness, from that issue.
+- **`rand` 0.10** instead of 0.9. It renamed the trait with `random_range` to
+  `RngExt`, which `src/raft.rs` imports.

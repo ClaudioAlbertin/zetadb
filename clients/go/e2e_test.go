@@ -521,6 +521,84 @@ func TestBulkAndScans(t *testing.T) {
 	}
 }
 
+// A read says on request which snapshot it read, whether it found a record or
+// not, and a read at that timestamp finds the same.
+// spec: R-CONS-4, R-CONS-6
+func TestReadReportsItsTimestamp(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 1, 1).connect(t), t.Context()
+	ok(t, c.CreateKeyspace(ctx, "k", zeta.UniqueIndex("email")))
+	pk, email := zeta.Key(1), zeta.IndexKey("email", "a@x")
+	var before, byPK, byIndex, ofMany, deleted zeta.Timestamp
+	_, err := c.Get(ctx, "k", pk, zeta.WithTS(&before))
+	is(t, err, zeta.ErrNotFound)
+	must(c.Put(ctx, "k", pk, []byte("old"), email))(t)
+	written := c.SessionTS()
+
+	// Whether read by its key, by an index or among many. The last are more
+	// than one request has.
+	pks := slices.Repeat([]zeta.Tuple{pk}, 2500)
+	old := must(c.Get(ctx, "k", pk, zeta.WithTS(&byPK)))(t)
+	if r := must(c.Get(ctx, "k", email, zeta.WithTS(&byIndex)))(t); !reflect.DeepEqual(r, old) {
+		t.Fatal(r)
+	}
+	many := must(c.GetMany(ctx, "k", pks, zeta.WithTS(&ofMany)))(t)
+	if len(many) != len(pks) || !reflect.DeepEqual(many[2499], old) {
+		t.Fatal(len(many))
+	}
+	must(c.Delete(ctx, "k", pk))(t)
+	_, err = c.Get(ctx, "k", email, zeta.WithTS(&deleted))
+	is(t, err, zeta.ErrNotFound)
+	stamps := []zeta.Timestamp{before, written, byPK, byIndex, ofMany, deleted}
+	if before == 0 || before == written || ofMany == deleted || !slices.IsSorted(stamps) {
+		t.Fatal(stamps)
+	}
+
+	for _, at := range []struct {
+		ts   zeta.Timestamp
+		want *zeta.Record
+	}{{before, nil}, {byPK, old}, {byIndex, old}, {ofMany, old}, {deleted, nil}} {
+		then := c.WithReadMode(zeta.ReadAsOf(at.ts))
+		var one, two zeta.Timestamp
+		r, err := then.Get(ctx, "k", pk, zeta.WithTS(&one))
+		if at.want == nil {
+			is(t, err, zeta.ErrNotFound)
+		} else {
+			ok(t, err)
+		}
+		many := must(then.GetMany(ctx, "k", pks[:2], zeta.WithTS(&two)))(t)
+		if !reflect.DeepEqual(r, at.want) || !reflect.DeepEqual(many, []*zeta.Record{at.want, at.want}) {
+			t.Errorf("as of %d: %+v, %+v", at.ts, r, many)
+		}
+		if one != at.ts || two != at.ts {
+			t.Errorf("as of %d: reported %d and %d", at.ts, one, two)
+		}
+	}
+
+	// In a mode that any replica may serve, too.
+	for _, mode := range []zeta.ReadMode{zeta.ReadSession(), zeta.ReadBounded(time.Minute)} {
+		must(c.Put(ctx, "k", pk, []byte("new")))(t)
+		var ts, again zeta.Timestamp
+		r, err := c.WithReadMode(mode).Get(ctx, "k", pk, zeta.WithTS(&ts))
+		then, errThen := c.WithReadMode(zeta.ReadAsOf(ts)).Get(ctx, "k", pk, zeta.WithTS(&again))
+		if ts == 0 || again != ts || !reflect.DeepEqual(r, then) || errors.Is(err, zeta.ErrNotFound) != errors.Is(errThen, zeta.ErrNotFound) {
+			t.Errorf("%v: %+v at %d (%v), then %+v at %d (%v)", mode, r, ts, err, then, again, errThen)
+		}
+	}
+
+	// Of no keys, the session's; and none of a read that fails.
+	ts := zeta.Timestamp(0)
+	must(c.GetMany(ctx, "k", nil, zeta.WithTS(&ts)))(t)
+	if ts != c.SessionTS() {
+		t.Error(ts, c.SessionTS())
+	}
+	ts = 7
+	_, err = c.Get(ctx, "none", pk, zeta.WithTS(&ts))
+	if err == nil || errors.Is(err, zeta.ErrNotFound) || ts != 7 {
+		t.Error(err, ts)
+	}
+}
+
 // losingAnswers starts a proxy in front of a node that loses the first n
 // answers that lose picks: it closes the connection instead, once the node
 // has done what it was asked. It returns its address, and how many answers it

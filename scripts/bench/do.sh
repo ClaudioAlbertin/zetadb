@@ -212,7 +212,7 @@ run() {
   [ "${BUILD:-1}" = 0 ] || PLATFORM=linux/amd64 scripts/build-linux.sh
   # Each server gets only what it runs, compressed: the binaries carry
   # debug information and the upload is the slow part.
-  local h files
+  local h files pids=()
   for h in $(all_hosts); do
     remote "$h" mkdir -p "$BIN_AMD64" "$PWD/bench-results"
     if [ "$h" = "$(host_ip client)" ]; then
@@ -221,8 +221,12 @@ run() {
       files=("$BIN_AMD64"/zeta-server)
     fi
     rsync -az -e "ssh ${SSH_OPTS[*]}" "${files[@]}" "root@$h:$BIN_AMD64/" &
+    pids+=($!)
   done
-  wait
+  # A server left with an earlier build would run under this one's name.
+  for h in "${pids[@]}"; do
+    wait "$h" || die "copying the binaries to the servers failed"
+  done
   local db client cpus mem ccpus rc=0
   db=$(host_ip db1)
   client=$(host_ip client)

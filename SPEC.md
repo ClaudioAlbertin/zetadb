@@ -369,10 +369,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
     an unknown or evicted session is refused with `SESSION_EXPIRED` and
-    not executed. The client then registers a new session; requests it
-    sent in the old one keep an unknown outcome. It first looks up the
-    range again if it did not learn it before (R-PART-6): it may have
-    registered in the meta range, which holds no keyspace.
+    not executed. The client then looks up the keyspace's range again if it
+    was not known before (R-PART-6), and registers a new session there;
+    requests it sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
     does not retry after it may have been sent, and so not a transaction
@@ -597,6 +596,15 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     than twice the clock bound (R-TXN-7) ahead of the serving node's
     clock is refused as `INVALID_ARGUMENT`: no node gives one out, and no
     wait would resolve it.
+  - **In the API** [PROPOSED]. A client reports the timestamp of the snapshot
+    read with each scan page, and on request with each single `get` and
+    `get_many`, also when there is no such record; not with the reads of a
+    `batch`. An `as_of` read at it sees the same state. What was read is at
+    most as old as its timestamp says, but for clock skew, and can be more
+    recent: a leader that serves a read as a strong one reports its range's
+    last commit, in an idle range usually up to about a second ago
+    (R-TXN-10). That can be further back than a `bounded` read's bound
+    although the data is current.
 
 ### 3.3 Transactions [PROPOSED]
 
@@ -927,6 +935,9 @@ Latency targets, measured at the server and excluding the client's network hop:
   never wait. The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
+  The present policy does not reach this under every load: with far more
+  writes than storage absorbs, the debt still meets the hard limits
+  (E-0292, issue #150).
 
 ### 4.3 Execution model [PROPOSED]
 

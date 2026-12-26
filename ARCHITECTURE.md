@@ -255,7 +255,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
-| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes and the session timestamp (R-CONS-3, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
+| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
@@ -1139,6 +1139,13 @@ limit.
   below 1 MiB/s.
 - The pacer takes the time as an argument, so it is deterministic
   (E-0071).
+- Every connection shares the pacer, but no write waits for another in it
+  (E-0292): a write reads the rate and takes its turn with atomic
+  operations. A lock guards only what changes the rate, about once in
+  100 ms, and a write that finds it taken goes by the rate as it is.
+- Pacing does not hold the debt below the hard limits under every load: in
+  the simulation it does with 240 MB/s of writes on a disk of 1 GB/s, but
+  not with twice as many (issue #150).
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
@@ -1603,8 +1610,8 @@ per request, and its in-memory stamps change only after the batch commits.
 
 **The client side.**
 
-- The client registers a random session on its first write and gives each
-  write a new sequence number.
+- The client registers a random session on its first write to each range,
+  and gives each write a new sequence number in its range's session.
 - It retries a write with an unknown outcome (a dropped connection, a
   failover) with the same origin until its deadline. That includes
   `Overloaded` once an earlier attempt may have run.
@@ -1615,13 +1622,15 @@ per request, and its in-memory stamps change only after the batch commits.
   without an origin and is not sent again once it may have run (T-059).
 - Looking up a keyspace's range and creating a keyspace or an index are
   tried again until the deadline as well.
-- On `SessionExpired` it registers a new session, and resends the write
-  only if no earlier attempt may have run. Otherwise, as at the deadline,
-  the outcome is reported unknown, as `Error::UnknownOutcome`, which only
-  the client makes.
-  Before it registers, it looks up the range again if it does not know
-  it: a node that has just started may not have known the keyspace, and
-  the client then registered in the meta range.
+- On `SessionExpired` it resends the write in a new session, but only if
+  no earlier attempt may have run. Otherwise, as at the deadline, the
+  outcome is reported unknown, as `Error::UnknownOutcome`, which only the
+  client makes.
+- Before that resend it pauses, 5 ms and then twice as long each time up
+  to 200 ms, and looks the keyspace's range up again if the node asked did
+  not know it. Such a write went to the meta range, with a session there; a
+  node that has learned of the keyspace meanwhile passes it to the
+  keyspace's own range, which lacks that session and refuses it.
 
 ### 3.9 Atomic increment (R-API-7)
 
@@ -1992,6 +2001,8 @@ flowchart LR
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
+| Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
+| Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
@@ -1999,7 +2010,8 @@ flowchart LR
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Serializability checker | `zeta-core/src/serialize.rs` | what must come before what, from the versions and writers that clients saw and from real time between accesses that share a range, forms no cycle (R-CONS-1). It lets the R-CONS-7 anomaly pass, and can tell whether a history has it |
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
-| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: retries, sessions, batches and how calls end; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
+| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
+| Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
@@ -2158,8 +2170,10 @@ request cannot affect is skipped.
   `WORKLOADS` in the environment; each database's setup is a file in
   `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
   binaries to run instead of building this checkout, to compare server
-  builds (local runs only); `scripts/bench/test.sh`, in the quick tier,
-  checks that with a stand-in for Docker.
+  builds (local runs only). Each `zeta-bench` result names its build, in the
+  field `build`: the directory of the binaries and the start of
+  `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
+  checks both with a stand-in for Docker.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs

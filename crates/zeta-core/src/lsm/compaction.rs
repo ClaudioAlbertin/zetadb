@@ -222,6 +222,18 @@ pub struct Compaction<'a> {
 }
 
 impl Compaction<'_> {
+    /// About how much [`Compaction::finish`] writes: what it reads, or
+    /// nothing if a run only moves down a level. Leaves out large values,
+    /// which are in files of their own. For tests that give a
+    /// compaction its time on a simulated disk.
+    pub fn input_bytes(&self) -> u64 {
+        if self.trivial {
+            0
+        } else {
+            self.inputs.iter().map(|r| r.size).sum()
+        }
+    }
+
     pub fn finish(self) -> Result<()> {
         let lsm = self.lsm;
         let (from, out, bottom) = (self.from, self.out, self.bottom);

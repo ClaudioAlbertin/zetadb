@@ -408,8 +408,19 @@ impl Client {
         keyspace: &str,
         pks: &[Tuple],
     ) -> Result<Vec<Option<Record>>, Error> {
+        Ok(self.get_many_ts(keyspace, pks).await?.0)
+    }
+
+    /// [`Client::get_many`], with the timestamp of the snapshot read
+    /// (R-CONS-4); of no keys, the session's.
+    pub async fn get_many_ts(
+        &self,
+        keyspace: &str,
+        pks: &[Tuple],
+    ) -> Result<(Vec<Option<Record>>, u64), Error> {
         let mut out = Vec::with_capacity(pks.len());
         let mut at = self.clone();
+        let mut snapshot = self.session_ts();
         while out.len() < pks.len() {
             let mut batch = Vec::new();
             let mut bytes = 0;
@@ -438,8 +449,9 @@ impl Client {
             }
             // The rest at the same snapshot.
             at = self.with_read_mode(ReadMode::AsOf(ts));
+            snapshot = ts;
         }
-        Ok(out)
+        Ok((out, snapshot))
     }
 
     /// Many single writes, in any keyspaces, each with its own result in
@@ -489,7 +501,10 @@ impl Client {
         let (places, ops): (Vec<_>, Vec<_>) = ops.into_iter().unzip();
         let ops: Vec<_> = ops.into_iter().enumerate().collect();
         let mut out = vec![None; ops.len()];
-        let r = self.batch_in(&ops, &mut out, deadline).await;
+        let r = match self.range(&ops[0].1, deadline).await {
+            Ok(range) => self.batch_in(range, &ops, &mut out, deadline).await,
+            Err(e) => Err(e),
+        };
         // Invariant: `batch_in` answers every operation it was given,
         // or fails. The writes answered before that keep their answers.
         let missing = || Err(r.clone().expect_err("every write answered"));
@@ -632,6 +647,11 @@ impl Client {
     }
 
     pub async fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>, Error> {
+        Ok(self.get_ts(keyspace, pk).await?.0)
+    }
+
+    /// [`Client::get`], with the timestamp of the snapshot read (R-CONS-4).
+    pub async fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64), Error> {
         let op = pb::request::Op::Get(pb::GetRequest {
             keyspace: keyspace.into(),
             pk: Some(wire::tuple_to_pb(pk)),
@@ -645,6 +665,17 @@ impl Client {
         index: &str,
         key: &Tuple,
     ) -> Result<Option<Record>, Error> {
+        Ok(self.get_by_ts(keyspace, index, key).await?.0)
+    }
+
+    /// [`Client::get_by`], with the timestamp of the snapshot read
+    /// (R-CONS-4).
+    pub async fn get_by_ts(
+        &self,
+        keyspace: &str,
+        index: &str,
+        key: &Tuple,
+    ) -> Result<(Option<Record>, u64), Error> {
         let op = pb::request::Op::GetBy(pb::GetByRequest {
             keyspace: keyspace.into(),
             index: index.into(),
@@ -653,9 +684,11 @@ impl Client {
         self.record(op).await
     }
 
-    async fn record(&self, op: pb::request::Op) -> Result<Option<Record>, Error> {
-        match self.call(op).await? {
-            pb::response::Result::Get(g) => g.record.map(wire::record_from_pb).transpose(),
+    async fn record(&self, op: pb::request::Op) -> Result<(Option<Record>, u64), Error> {
+        match self.call_ts(op).await? {
+            (pb::response::Result::Get(g), ts) => {
+                Ok((g.record.map(wire::record_from_pb).transpose()?, ts))
+            }
             _ => Err(unavailable("unexpected response type")),
         }
     }
@@ -754,12 +787,22 @@ pub(crate) mod tests {
         mut answer: impl FnMut(pb::request::Op) -> Option<pb::response::Result> + Send + 'static,
         edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
-        fake_node_seeing(move |op, _| answer(op), edit).await
+        let answer = move |req: pb::Request| match req.op.unwrap() {
+            pb::request::Op::RegisterSession(_) => Some(registered()),
+            op => answer(op),
+        };
+        fake_node_seeing(answer, edit).await
     }
 
-    /// As `fake_node`, but `answer` is also given the request's trace id.
-    async fn fake_node_seeing(
-        mut answer: impl FnMut(pb::request::Op, Bytes) -> Option<pb::response::Result> + Send + 'static,
+    /// The answer to a session's registration.
+    pub(crate) fn registered() -> pb::response::Result {
+        pb::response::Result::Ok(pb::Empty {})
+    }
+
+    /// As `fake_node`, but `answer` is given whole requests, and those that
+    /// register a session too.
+    pub(crate) async fn fake_node_seeing(
+        mut answer: impl FnMut(pb::Request) -> Option<pb::response::Result> + Send + 'static,
         mut edit: impl FnMut(&mut pb::TopologyResponse) -> bool + Send + 'static,
     ) -> std::net::SocketAddr {
         use pb::request::Op;
@@ -789,7 +832,8 @@ pub(crate) mod tests {
                     let Some(pb::frame::Body::Request(req)) = frame.body else {
                         panic!("not a request: {frame:?}");
                     };
-                    let result = match req.op.unwrap() {
+                    let id = req.id;
+                    let result = match req.op.as_ref().unwrap() {
                         Op::Topology(t) if t.keyspaces == ["late"] && late < 3 => {
                             late += 1;
                             let busy = Error::Unavailable("starting".into());
@@ -804,7 +848,8 @@ pub(crate) mod tests {
                                 holders: vec![],
                                 placements: t
                                     .keyspaces
-                                    .into_iter()
+                                    .iter()
+                                    .cloned()
                                     .map(|keyspace| pb::Placement {
                                         range: Some(u32::from(keyspace == "far")),
                                         keyspace,
@@ -816,8 +861,7 @@ pub(crate) mod tests {
                             }
                             pb::response::Result::Topology(t)
                         }
-                        Op::RegisterSession(_) => pb::response::Result::Ok(pb::Empty {}),
-                        op => match answer(op, req.trace) {
+                        _ => match answer(req) {
                             Some(r) => r,
                             None => continue,
                         },
@@ -827,7 +871,7 @@ pub(crate) mod tests {
                         result: Some(result),
                         ..Default::default()
                     };
-                    wire::response_frame(&mut buf, req.id, resp);
+                    wire::response_frame(&mut buf, id, resp);
                     s.write_all(&buf).await.unwrap();
                 }
             }
@@ -842,8 +886,12 @@ pub(crate) mod tests {
     async fn a_trace_is_sent() {
         let got = Arc::new(Mutex::new(Vec::new()));
         let seen = got.clone();
-        let answer = move |op, trace| {
-            seen.lock().unwrap().push(trace);
+        let answer = move |req: pb::Request| {
+            let op = req.op.unwrap();
+            if matches!(op, pb::request::Op::RegisterSession(_)) {
+                return Some(registered());
+            }
+            seen.lock().unwrap().push(req.trace);
             Some(match op {
                 pb::request::Op::Get(_) => {
                     pb::response::Result::Get(pb::GetResponse { record: None })
@@ -929,7 +977,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn written() -> pb::response::Result {
+    pub(crate) fn written() -> pb::response::Result {
         let o = WriteOutcome::Written { version: 1 };
         pb::response::Result::Write(wire::write_outcome_to_pb(o))
     }
@@ -998,65 +1046,6 @@ pub(crate) mod tests {
         patient.abort();
     }
 
-    /// A node that has just started may not know a keyspace yet, which sends
-    /// the client to the meta range. If the keyspace is known by the time the
-    /// write arrives, its range knows no session registered there: the client
-    /// looks the keyspace up again, instead of registering in the meta range
-    /// until the deadline.
-    // spec: R-API-6, R-PART-6
-    #[tokio::test]
-    async fn an_expired_session_has_the_keyspace_looked_up_again() {
-        for batched in [false, true] {
-            let lookups = Arc::new(AtomicU32::new(0));
-            let (asked, seen) = (lookups.clone(), lookups.clone());
-            let addr = fake_node(
-                move |op| {
-                    let r = match seen.load(Ordering::Relaxed) {
-                        0 | 1 => {
-                            pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired))
-                        }
-                        _ => written(),
-                    };
-                    Some(match op {
-                        pb::request::Op::Batch(_) => {
-                            pb::response::Result::Batch(pb::BatchResponse {
-                                results: vec![pb::Response {
-                                    result: Some(r),
-                                    ..Default::default()
-                                }],
-                            })
-                        }
-                        _ => r,
-                    })
-                },
-                move |t| {
-                    for p in &mut t.placements {
-                        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
-                            p.range = None;
-                        }
-                    }
-                    true
-                },
-            )
-            .await;
-            let c = Client::connect(addr).await.unwrap();
-            let op = WriteOp::Delete {
-                keyspace: "far".into(),
-                pk: tuple![1u64],
-                cond: None,
-            };
-            let r = if batched {
-                c.batch(&[op]).await.remove(0)
-            } else {
-                c.write(&op).await
-            };
-            assert!(r.is_ok(), "batched: {batched}, {r:?}");
-            assert_eq!(lookups.load(Ordering::Relaxed), 2);
-            let sessions = c.shared.sessions.lock().unwrap();
-            assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
-        }
-    }
-
     /// Each write of a batch ends as one sent alone would: one refused
     /// before it ran goes again, in a new session once the old one has
     /// expired; one that may have run when the session expired has an
@@ -1114,6 +1103,112 @@ pub(crate) mod tests {
         assert!(matches!(out[1], Err(Error::UnknownOutcome(_))), "{out:?}");
         assert!(out[2].is_ok(), "{out:?}");
         assert!(out[3].is_ok(), "{out:?}");
+    }
+
+    /// A keyspace no node knew yet is looked up again once a session is
+    /// refused: its writes went to the meta range, which holds the session,
+    /// and ran where the keyspace is, which does not.
+    // spec: R-API-6, R-API-8, R-PART-6
+    #[tokio::test]
+    async fn a_refused_session_looks_the_range_up_again() {
+        for batched in [false, true] {
+            let lookups = Arc::new(AtomicU64::new(0));
+            let (asked, known) = (lookups.clone(), lookups.clone());
+            let writes = Arc::new(AtomicU64::new(0));
+            let sent = writes.clone();
+            let answer = move |op| {
+                sent.fetch_add(1, Ordering::Relaxed);
+                let result = if known.load(Ordering::Relaxed) < 2 {
+                    pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired))
+                } else {
+                    written()
+                };
+                Some(match op {
+                    pb::request::Op::Batch(b) => {
+                        let one = pb::Response {
+                            result: Some(result),
+                            ..Default::default()
+                        };
+                        let results = vec![one; b.ops.len()];
+                        pb::response::Result::Batch(pb::BatchResponse { results })
+                    }
+                    _ => result,
+                })
+            };
+            // Only the second lookup finds the keyspace.
+            let edit = move |t: &mut pb::TopologyResponse| {
+                for p in &mut t.placements {
+                    if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                        p.range = None;
+                    }
+                }
+                true
+            };
+            let addr = fake_node(answer, edit).await;
+            let c = Client::connect(addr).await.unwrap();
+            let ops = [1u64, 2].map(|i| WriteOp::Delete {
+                keyspace: "far".into(),
+                pk: tuple![i],
+                cond: None,
+            });
+            if batched {
+                let out = c.batch(&ops).await;
+                assert!(out.iter().all(Result::is_ok), "{out:?}");
+            } else {
+                c.write(&ops[0]).await.unwrap();
+            }
+            assert_eq!(lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(writes.load(Ordering::Relaxed), 2);
+            // The refused session is forgotten, the new one is in its range.
+            let sessions = c.shared.sessions.lock().unwrap();
+            assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
+        }
+    }
+
+    /// While no lookup finds the keyspace, refused writes go again after a
+    /// growing pause, and at the deadline are known not to have run.
+    // spec: R-API-5, R-API-6, R-API-8
+    #[tokio::test]
+    async fn refused_sessions_are_not_replaced_in_a_hurry() {
+        for batched in [false, true] {
+            let writes = Arc::new(AtomicU64::new(0));
+            let sent = writes.clone();
+            let answer = move |op| {
+                sent.fetch_add(1, Ordering::Relaxed);
+                let expired =
+                    pb::response::Result::Error(wire::error_to_pb(&Error::SessionExpired));
+                Some(match op {
+                    pb::request::Op::Batch(_) => pb::response::Result::Batch(pb::BatchResponse {
+                        results: vec![pb::Response {
+                            result: Some(expired),
+                            ..Default::default()
+                        }],
+                    }),
+                    _ => expired,
+                })
+            };
+            let unknown = |t: &mut pb::TopologyResponse| {
+                t.placements.iter_mut().for_each(|p| p.range = None);
+                true
+            };
+            let addr = fake_node(answer, unknown).await;
+            let c = Client::connect(addr).await.unwrap();
+            let c = c.with_timeout(Duration::from_millis(300));
+            let op = WriteOp::Delete {
+                keyspace: "far".into(),
+                pk: tuple![1u64],
+                cond: None,
+            };
+            let r = if batched {
+                c.batch(&[op]).await.remove(0)
+            } else {
+                c.write(&op).await
+            };
+            assert_eq!(r, Err(Error::DeadlineExceeded), "batched {batched}");
+            // After 0, 5, 15, 35, 75, 155 ms, and perhaps at the deadline.
+            let n = writes.load(Ordering::Relaxed);
+            assert!((2..=7).contains(&n), "batched {batched}: {n} writes");
+        }
     }
 
     fn lost() -> pb::response::Result {

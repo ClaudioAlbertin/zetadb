@@ -22,6 +22,13 @@ const sessionWindow = 1024
 // that large values never fill a frame.
 const maxBatchBytes = 4 << 20
 
+// The first pause before writes that were refused go again, and the longest:
+// it doubles.
+const (
+	firstPause = 5 * time.Millisecond
+	maxPause   = 200 * time.Millisecond
+)
+
 // session is a client session in one range, and the sequence numbers in
 // flight in it. The client's lock guards it.
 type session struct {
@@ -187,6 +194,7 @@ func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Req
 	if err != nil {
 		return nil, err
 	}
+	pause := firstPause
 	for {
 		h, err := c.takeSeq(ctx, rng, deadline)
 		if err != nil {
@@ -203,13 +211,22 @@ func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Req
 		if maybeExecuted {
 			return nil, expiredUnanswered()
 		}
-		// Never executed: send it again in a new session. Its range may have
-		// been unknown when it was looked up, and the session registered in
-		// the wrong one.
-		if rng, err = c.rangeOf(ctx, deadline, keyspace); err != nil {
+		// Never executed: send it again in a new session.
+		if rng, err = c.rangeAgain(ctx, keyspace, &pause, deadline); err != nil {
 			return nil, err
 		}
 	}
+}
+
+// rangeAgain returns the range of a write to keyspace that a session was
+// refused for, after a growing pause (R-LAT-4). If no node knew the keyspace,
+// the write went to the meta range, and was refused where the keyspace is,
+// which has no such session: look it up again, or every new session would be
+// refused too (R-PART-6).
+func (c *Client) rangeAgain(ctx context.Context, keyspace string, pause *time.Duration, deadline time.Time) (uint32, error) {
+	c.pause(ctx, min(*pause, time.Until(deadline)))
+	*pause = min(2**pause, maxPause)
+	return c.rangeOf(ctx, deadline, keyspace)
 }
 
 // batchedWrite is a write of a batch that has no answer yet.
@@ -222,20 +239,16 @@ type batchedWrite struct {
 	maybeExecuted bool
 }
 
-// writeBatchIn sends writes, all of the range that holds keyspace, as batches
-// in its session, and puts each one's result in out. Each batch takes as many
-// sequence numbers as are free and writes as fit in a request, at least one,
-// so concurrent batches never wait on each other's (R-API-6, R-API-8). Each
+// writeBatchIn sends writes, all of range rng, or all of one keyspace whose
+// range is not known yet, as batches in its session,
+// and puts each one's result in out. Each batch takes as many sequence
+// numbers as are free and writes as fit in a request, at least one, so
+// concurrent batches never wait on each other's (R-API-6, R-API-8). Each
 // write is retried, and fails, as one sent alone would be. After an error,
-// the writes without a result in out never ran.
-func (c *Client) writeBatchIn(ctx context.Context, keyspace string, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
+// the writes without a result in out never ran. ops is the caller's list.
+func (c *Client) writeBatchIn(ctx context.Context, rng uint32, ops []WriteOp, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
+	pause := firstPause
 	for len(rest) > 0 {
-		// Again for writes whose session had expired, as for a single write:
-		// it may have been registered in the wrong range.
-		rng, err := c.rangeOf(ctx, deadline, keyspace)
-		if err != nil {
-			return err
-		}
 		h, err := c.takeSeq(ctx, rng, deadline)
 		if err != nil {
 			return err
@@ -256,6 +269,11 @@ func (c *Client) writeBatchIn(ctx context.Context, keyspace string, rest []*batc
 			c.shared.release(w.seq)
 		}
 		rest = append(rest[n:], expired...)
+		if len(expired) > 0 {
+			if rng, err = c.rangeAgain(ctx, ops[rest[0].at].keyspace, &pause, deadline); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -265,7 +283,7 @@ func (c *Client) writeBatchIn(ctx context.Context, keyspace string, rest []*batc
 func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*BatchResult, deadline time.Time) (expired []*batchedWrite) {
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
-	pause := 5 * time.Millisecond
+	pause := firstPause
 	for {
 		reqs := make([]*pb.Request, len(batch))
 		for i, w := range batch {
@@ -344,6 +362,6 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 		}
 		batch = again
 		c.pause(ctx, pause)
-		pause = min(2*pause, 200*time.Millisecond)
+		pause = min(2*pause, maxPause)
 	}
 }

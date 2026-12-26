@@ -45,7 +45,7 @@ pub(crate) struct Ctx {
     /// (E-0104).
     pub(crate) gates: Vec<Arc<ReadGate>>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
-    pub(crate) pacer: std::sync::Mutex<Pacer>,
+    pub(crate) pacer: Pacer,
     pub(crate) epoch: Instant,
     /// The id of each range's leader as this node's replica of it knows,
     /// 0 if none. See [`Ctx::leads`] and [`Ctx::leader`].
