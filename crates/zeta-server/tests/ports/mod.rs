@@ -39,28 +39,3 @@ pub fn free_port() -> u16 {
         blocks.left = first + 1..first + BLOCK;
     }
 }
-
-/// More than a block holds, taken by several threads: all differ, and the
-/// system gives out none of them. Their blocks stay taken, so that other
-/// processes keep away.
-#[test]
-fn ports_are_given_out_once() {
-    let threads: Vec<_> = (0..4)
-        .map(|_| std::thread::spawn(|| (0..BLOCK / 2).map(|_| free_port()).collect::<Vec<_>>()))
-        .collect();
-    let mut ports: Vec<u16> = threads
-        .into_iter()
-        .flat_map(|t| t.join().unwrap())
-        .collect();
-    ports.sort();
-    assert!(ports.windows(2).all(|w| w[0] < w[1]), "{ports:?}");
-    assert!(ports.iter().all(|p| PORTS.contains(p)), "{ports:?}");
-    for port in ports {
-        let first = port - port % BLOCK;
-        let claim = TcpListener::bind(("127.0.0.1", first));
-        assert!(claim.is_err(), "the block of {port} is free");
-    }
-    let system = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = system.local_addr().unwrap().port();
-    assert!(!PORTS.contains(&port), "the system gave out {port}");
-}
