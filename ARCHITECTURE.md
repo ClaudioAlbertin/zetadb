@@ -522,12 +522,13 @@ meta range at first.
 Sharing one engine and one log has consequences the `Store` handles:
 
 - **Freezing the memtable.** The memtable is shared, so the store, not a
-  range, decides when to freeze it. It does so only when every range's
-  applied entries are durable in the log (the freeze rule), and only when
-  the memtable is full, a range's log or applied bytes call for a
-  checkpoint, or a range waits to install a snapshot. The freeze records
-  each range's applied index. Once that freeze is flushed, each range may
-  compact its log up to it.
+  range, decides when to freeze it: when the memtable is full, a range's
+  log or applied bytes call for a checkpoint, or a range waits to install
+  a snapshot. The freeze records each range's applied index and the last
+  log write handed over. Ranges may have applied entries that their own
+  log does not hold durably yet, so the flush waits for that log write
+  before it installs (the freeze rule, E-0295). Once that freeze is
+  flushed, each range may compact its log up to its recorded index.
 - **One flush for every group.** One log flush job covers every group's
   appends.
 - **Snapshots.** A range receiving a snapshot stops applying until it is
@@ -637,10 +638,12 @@ The numbered points below give the details.
    just begun (R-REPL-5). Committed
    entries are applied as soon as raft-rs's commit index covers them, even
    before this node's own copy is durable (Raft thesis §10.2.1), so a
-   leader with a slow disk still answers. The state machine never freezes
-   past what this node's log has fsynced (`Replica::persisted`, the
-   smaller of raft-rs's persisted index and its own count), so after a
-   crash it is never ahead of the log.
+   leader with a slow disk still answers. The state machine never becomes
+   durable past what this node's log has fsynced, so after a crash it is
+   never ahead of the log: the flush of the node's shared memtable waits
+   for the log (§3.2, "Freezing the memtable"), and a replica with an
+   engine of its own (tests) freezes only up to `Replica::persisted`, the
+   smaller of raft-rs's persisted index and its own count.
    - The server's writer is a thread (`zeta-log`) with a bounded queue
      of 1024 jobs, at most 256 per fsync; a full queue blocks the replica
      thread.
@@ -694,10 +697,12 @@ results and read permits to waiting requests).
   (`Lsm::write_disjoint`): ranges own disjoint keys, and each is applied
   by one thread.
 - Thread 0 alone maintains the store (freezes and checkpoints), every
-  5 ms or when the memtable is full, with every range locked. Whether there
-  is anything to do it finds out by locking one range at a time. No range
-  applies while the memtable freezes, so the applied indexes a freeze
-  records are exact.
+  5 ms or when the memtable is full. Whether there is anything to do, and
+  what a flush made durable, it handles by locking one range at a time.
+  Only the freeze itself locks every range: none applies meanwhile, so the
+  applied indexes it records are exact. Locking them all takes until each
+  has ended its pass, but once they are locked it waits for no disk: the
+  flush waits for the log instead (E-0295).
 - Each thread publishes the quorum debt of the ranges it leads in its own
   slot; the pacer takes the worst.
 - With one thread (one core) this is the single replica
@@ -1106,12 +1111,18 @@ Compaction is leveled, as in RocksDB.
 #### Background work
 
 - Flushes and compactions run on the server's three `zeta-storage`
-  threads, or in the simulator at random moments, never on a replica
-  thread.
+  threads, or in the simulator at random moments. A replica thread does
+  them only when it has to make room (below).
+- They stop when the last replica thread has ended, so they still work
+  while any thread hands its ranges off.
 - Each worker flushes first. Background work runs one compaction at a
   time, so a worker is always free to flush (E-0057).
 - Two flushes may run at once, since half of a flush is waiting for the
   disk; they install in the order their memtables were frozen (E-0059).
+- A flush installs only once the log writes handed over before the freeze
+  are durable (E-0295). It waits holding its place among the two, so a
+  writer that makes room, or a snapshot install, which waits for flushes
+  in progress, can wait for the log too.
 - A replaced version is freed by background work once no reader holds it
   (at most 64 wait), never by the reader or writer that drops the last
   reference, so none of them pays for freeing a flushed memtable or
@@ -2072,6 +2083,8 @@ flowchart LR
   snapshots of their own span. Node clocks up to 250 ms apart. Each node
   proposes a different change feed retention. Odd seeds keep idle ranges
   advanced every 200 ms (E-0153, E-0154, E-0156).
+- Maintaining the store must never complete a log write, and a flush must
+  install only once every one submitted before its freeze is durable (E-0295).
 - Faults: loss, duplication, delay, partitions, and crashes with lost and
   torn log writes.
 - Checks: every key's history is linearizable, and every range's replicas

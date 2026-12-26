@@ -298,6 +298,10 @@ fn table_of(store: &Store) -> Arc<Placement> {
 struct QueueWriter {
     jobs: std::sync::Mutex<VecDeque<LogJob>>,
     done: AtomicU64,
+    submitted: AtomicU64,
+    /// For each memtable frozen and not yet flushed, oldest first: the last
+    /// job submitted before the freeze.
+    frozen: std::sync::Mutex<VecDeque<u64>>,
 }
 
 impl QueueWriter {
@@ -309,6 +313,18 @@ impl QueueWriter {
         job.file.sync_data().unwrap();
         self.done.store(job.number, Ordering::Release);
         true
+    }
+
+    /// Whatever was flushed since the last call was in the log first: every
+    /// write submitted before its freeze is durable. Else a crash could
+    /// leave a range's state ahead of its log (E-0295).
+    fn check_flushes(&self, frozen: usize, ctx: &str) {
+        let mut waiting = self.frozen.lock().unwrap();
+        while waiting.len() > frozen {
+            let job = waiting.pop_front().unwrap();
+            let done = self.done.load(Ordering::Acquire);
+            assert!(job <= done, "{ctx}: flushed ahead of log job {job}");
+        }
     }
 
     fn crash(&self, rng: &mut SimRng) {
@@ -323,11 +339,18 @@ impl QueueWriter {
 
 impl LogWriter for QueueWriter {
     fn submit(&self, job: LogJob) -> std::io::Result<()> {
+        self.submitted.store(job.number, Ordering::Release);
         self.jobs.lock().unwrap().push_back(job);
         Ok(())
     }
     fn wait_all(&self) -> std::io::Result<()> {
         while self.run_one() {}
+        Ok(())
+    }
+    fn wait_for(&self, job: u64) -> std::io::Result<()> {
+        while self.completed()? < job {
+            assert!(self.run_one(), "log job {job} was never submitted");
+        }
         Ok(())
     }
     fn completed(&self) -> std::io::Result<u64> {
@@ -825,6 +848,7 @@ impl Sim {
     fn process(&mut self, id: u64) {
         let seed = self.seed;
         let nodes: Vec<u64> = (1..=self.nodes.len() as u64).collect();
+        let writer = self.nodes[(id - 1) as usize].writer.clone();
         let Some(store) = self.store(id) else { return };
         let mut outs = Vec::new();
         for (r, mut x) in store.replicas_mut() {
@@ -832,13 +856,28 @@ impl Sim {
                 .unwrap_or_else(|e| panic!("seed {seed}: node {id} range {r}: {e}"));
             outs.push((r, x.take_output()));
         }
+        let ctx = format!("seed {seed}: node {id}");
+        let logged = writer.completed().unwrap();
+        // A range that had to make room may have flushed.
+        let frozen = store.engine().frozen();
+        writer.check_flushes(frozen, &ctx);
         store
             .maintain()
             .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
+        // It stops every range, so it must not wait for the disk (R-LAT-1).
+        assert_eq!(
+            writer.completed().unwrap(),
+            logged,
+            "{ctx}: maintaining waited for the log"
+        );
+        if store.engine().frozen() > frozen {
+            let last = writer.submitted.load(Ordering::Acquire);
+            writer.frozen.lock().unwrap().push_back(last);
+        }
         let table = table_of(store);
         let transfers = store.balance(&nodes, &table) as u64;
         // The freeze rule must not let the shared memtable grow without
-        // bound (one pass's writes past twice its size, at most).
+        // bound (one pass's writes past its size, at most).
         let e = store.engine();
         assert!(
             e.active_bytes() <= 4 * e.memtable_bytes(),
@@ -1675,7 +1714,14 @@ impl Sim {
                 self.nodes[i].writer.run_one();
             }
             if self.rng.chance(1, 3) {
+                let writer = &self.nodes[i].writer;
+                let logged = writer.completed().unwrap();
                 store.background_work().unwrap();
+                let ctx = format!("seed {}: node {id}", self.seed);
+                writer.check_flushes(store.engine().frozen(), &ctx);
+                if writer.completed().unwrap() > logged {
+                    *self.stats.entry("flushes behind the log").or_default() += 1;
+                }
             }
             self.process(id);
         }
@@ -3216,6 +3262,10 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64
     }
     if std::env::var("ZETA_SEED").is_err() {
         assert!(installs > 0, "no range caught up from a snapshot");
+        assert!(
+            stats["flushes behind the log"] > 0,
+            "no flush waited for the log"
+        );
         for k in ["committed", "aborted", "recoveries", "coordinators lost"] {
             assert!(stats.get(k).is_some_and(|n| *n > 0), "no transfer was {k}");
         }

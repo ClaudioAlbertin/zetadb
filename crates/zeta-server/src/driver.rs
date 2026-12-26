@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc as smpsc};
-use std::thread::Thread;
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -54,9 +54,6 @@ struct Driver {
     /// The version of the directory of schemas last seen by thread 0, which
     /// applies it.
     directory_seen: u64,
-    /// The threads that flush and compact, to wake after a freeze. Only the
-    /// thread that maintains the store has them.
-    storage: Vec<Thread>,
     admission: Arc<Admission>,
     /// When the next tick period ends.
     next_tick: Instant,
@@ -110,7 +107,7 @@ struct Driver {
     /// Whether any of `batches` may hold a write.
     batched: bool,
     /// Whether this thread maintains the store (freezes and checkpoints),
-    /// and when next: it locks every range, so not on every pass. One
+    /// and when next: it looks at every range, so not on every pass. One
     /// thread does, thread 0.
     maintains: bool,
     maintain_every: Duration,
@@ -119,6 +116,10 @@ struct Driver {
     epoch: Instant,
     /// For the log line of a pass that took long.
     held_up: Limiter,
+    /// The threads that flush and compact, to wake after a freeze. Last, so
+    /// that dropping the rest, which fails the requests still waiting, does
+    /// not wait for them to end.
+    storage: Arc<StorageThreads>,
 }
 
 /// What the meta range's leader remembers to place replicas (R-PART-7).
@@ -264,6 +265,64 @@ fn storage_loop(
     }
 }
 
+/// The threads that flush and compact. Every replica thread holds on to
+/// them, and the last one to end stops them: while any still hands its
+/// ranges off, writes go on.
+struct StorageThreads {
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl StorageThreads {
+    fn start(engine: &Arc<Lsm>, gauges: &Arc<metrics::Gauges>) -> StorageThreads {
+        let stop = Arc::new(AtomicBool::new(false));
+        // Several workers, so a flush never waits behind a long compaction
+        // (E-0054, E-0059).
+        let all: Arc<OnceLock<Vec<Thread>>> = Arc::default();
+        let workers: Vec<_> = (0..STORAGE_WORKERS)
+            .filter_map(|i| {
+                let engine = engine.clone();
+                let stop = stop.clone();
+                let gauges = gauges.clone();
+                let all = all.clone();
+                std::thread::Builder::new()
+                    .name(format!("zeta-storage-{i}"))
+                    .spawn(move || {
+                        let run = std::panic::AssertUnwindSafe(|| {
+                            storage_loop(&engine, &stop, &gauges, &all)
+                        });
+                        if std::panic::catch_unwind(run).is_err() {
+                            // A failed assertion in the storage engine is
+                            // fatal to the node (R-IMPL-3); the message is
+                            // printed.
+                            std::process::abort();
+                        }
+                    })
+                    .inspect_err(
+                        |e| tracing::error!(error = %e, "could not start a storage thread"),
+                    )
+                    .ok()
+            })
+            .collect();
+        let _ = all.set(workers.iter().map(|w| w.thread().clone()).collect());
+        StorageThreads { stop, workers }
+    }
+
+    fn wake(&self) {
+        self.workers.iter().for_each(|w| w.thread().unpark());
+    }
+}
+
+impl Drop for StorageThreads {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 /// Start the replica threads, one per queue in `inputs`, each with its
 /// share of the ranges. They keep nothing of `ctx` that would hold their
 /// own queues open: a queue whose server is gone must disconnect.
@@ -276,11 +335,13 @@ pub(crate) fn spawn_threads(
     single: bool,
 ) -> Result<(), Error> {
     let threads = inputs.len();
+    let storage = Arc::new(StorageThreads::start(store.engine(), &ctx.gauges));
     let stores = store.split(threads as u32);
     for (i, (store, input)) in stores.into_iter().zip(inputs).enumerate() {
         let driver = Driver::new(
             ctx,
             store,
+            storage.clone(),
             wakers.clone(),
             peers.clone(),
             single,
@@ -291,11 +352,7 @@ pub(crate) fn spawn_threads(
             .name(format!("zeta-replica-{i}"))
             .spawn(move || {
                 let _rt = rt.enter();
-                if i == 0 {
-                    driver.run(input);
-                } else {
-                    driver.run_loop(input);
-                }
+                driver.run(input);
             })
             .map_err(unavailable)?;
     }
@@ -307,6 +364,7 @@ impl Driver {
     fn new(
         ctx: &Ctx,
         store: Store,
+        storage: Arc<StorageThreads>,
         wakers: Arc<Wakers>,
         peers: BTreeMap<u64, Peer>,
         single: bool,
@@ -324,7 +382,7 @@ impl Driver {
             wakers,
             first_job: None,
             directory_seen: 0,
-            storage: Vec::new(),
+            storage,
             admission: ctx.admission.clone(),
             next_tick: Instant::now() + cfg.tick,
             store,
@@ -352,9 +410,9 @@ impl Driver {
             batched: false,
             thread,
             maintains: thread == 0,
-            // Maintaining stops every thread, so with several it waits
-            // for the memtable to fill or 5 ms; alone it costs nothing
-            // more than it did, so it runs on every pass.
+            // Maintaining looks at every range, and a freeze stops every
+            // thread, so with several it waits for the memtable to fill or
+            // 5 ms; alone it runs on every pass.
             maintain_every: if threads == 1 {
                 Duration::ZERO
             } else {
@@ -368,47 +426,6 @@ impl Driver {
     }
 
     pub(crate) fn run(mut self, rx: smpsc::Receiver<Input>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        // Several workers, so a flush never waits behind a long compaction
-        // (E-0054, E-0059).
-        let all: Arc<OnceLock<Vec<Thread>>> = Arc::default();
-        let storage: Vec<_> = (0..STORAGE_WORKERS)
-            .map(|i| {
-                let engine = self.store.engine().clone();
-                let stop = stop.clone();
-                let gauges = self.gauges.clone();
-                let all = all.clone();
-                std::thread::Builder::new()
-                    .name(format!("zeta-storage-{i}"))
-                    .spawn(move || {
-                        let run = std::panic::AssertUnwindSafe(|| {
-                            storage_loop(&engine, &stop, &gauges, &all)
-                        });
-                        if std::panic::catch_unwind(run).is_err() {
-                            // A failed assertion in the storage engine is
-                            // fatal to the node (R-IMPL-3); the message is
-                            // printed.
-                            std::process::abort();
-                        }
-                    })
-                    .inspect_err(
-                        |e| tracing::error!(error = %e, "could not start a storage thread"),
-                    )
-            })
-            .collect();
-        let threads = storage.iter().flatten();
-        let threads: Vec<Thread> = threads.map(|w| w.thread().clone()).collect();
-        self.storage = threads.clone();
-        let _ = all.set(threads.clone());
-        self.run_loop(rx);
-        stop.store(true, Ordering::Release);
-        threads.iter().for_each(Thread::unpark);
-        for worker in storage.into_iter().flatten() {
-            let _ = worker.join();
-        }
-    }
-
-    pub(crate) fn run_loop(mut self, rx: smpsc::Receiver<Input>) {
         if self.single {
             for (_, mut x) in self.store.replicas_mut() {
                 x.campaign();
@@ -1248,7 +1265,38 @@ impl Driver {
             std::process::abort();
         }
         if store.engine().frozen() > 0 {
-            storage.iter().for_each(Thread::unpark);
+            storage.wake();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::lsm::LsmOptions;
+    use zeta_core::vfs::SimVfs;
+
+    /// The storage threads work on while any replica thread still hands its
+    /// ranges off, and end with the last one.
+    // spec: R-HA-4
+    #[test]
+    fn storage_threads_outlive_all_but_the_last_replica_thread() {
+        let vfs = Arc::new(SimVfs::new());
+        let engine = Arc::new(Lsm::open(vfs, "s", LsmOptions::default()).unwrap());
+        let gauges = Arc::new(metrics::Gauges::new(2));
+        let first = Arc::new(StorageThreads::start(&engine, &gauges));
+        let last = first.clone();
+        drop(first);
+        engine.write(|w| w.insert(b"a", b"1")).unwrap();
+        engine.freeze(1);
+        last.wake();
+        let until = Instant::now() + Duration::from_secs(10);
+        while engine.frozen() > 0 {
+            assert!(Instant::now() < until, "nothing flushes any more");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(last);
+        // They were joined, so nothing else holds the engine.
+        assert_eq!(Arc::strong_count(&engine), 1);
     }
 }
