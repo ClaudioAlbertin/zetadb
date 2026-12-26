@@ -1,16 +1,18 @@
 //! The in-memory write buffer: every version of every key written since the
 //! last freeze, tagged with the commit sequence number that wrote it, so a
-//! reader sees exactly the commits up to its snapshot.
+//! reader sees exactly the commits up to its snapshot. It is a skiplist
+//! that takes no lock: commits of different keys fill it at once, while
+//! readers read it (E-0296).
 
 use std::borrow::Borrow;
 use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry as MapEntry;
 use std::ops::Bound;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
+use crossbeam_epoch::{self as epoch, Guard};
+use crossbeam_skiplist::base::{self, SkipList};
 
 /// A value, or `None` for a deletion (a tombstone).
 pub type Slot = Option<Vec<u8>>;
@@ -18,15 +20,19 @@ pub type Slot = Option<Vec<u8>>;
 /// and its value or tombstone.
 pub type Entry = (Vec<u8>, u64, Slot);
 
-/// Rough memory per entry in the map besides its key and value: the key's
-/// handle and inline head (48 bytes), one inline version (48) and the
-/// B-tree nodes' spare room.
+/// Rough memory per entry in the list besides its key and value: the node's
+/// [`Key`] (64 bytes) and [`Value`] (40), its header and padding (16), two
+/// links on average (16), and what the allocator rounds up.
 const OVERHEAD: usize = 144;
 
+/// How many versions of one key a scan steps over on its way to the next
+/// key before it searches for that instead: a step is cheaper than a search, but a key may
+/// have any number of versions.
+const STEPS: usize = 8;
+
 /// Writers copy keys and values into chunks of this size, and memtables
-/// hold them as slices of those chunks: a write allocates nothing per key
-/// or value, and freeing a flushed memtable frees a few chunks instead of
-/// every key and value (E-0065).
+/// hold them as slices of those chunks, so that a write does not allocate
+/// each key and value (E-0065).
 const CHUNK: usize = 1 << 20;
 
 /// A key or value at least this large gets an allocation of its own, so
@@ -62,48 +68,19 @@ impl Chunk {
     }
 }
 
-/// A version: the commit's sequence number, its commit timestamp (MVCC,
-/// R-STOR-4) and its value or tombstone.
-type Version = (u64, u64, Option<Bytes>);
+/// A version's commit timestamp (MVCC, R-STOR-4) and its value or tombstone.
+type Value = (u64, Option<Bytes>);
 
-/// A key's versions, oldest first. Most keys have one, held inline.
-enum Versions {
-    One(Version),
-    Many(Vec<Version>),
-}
-
-impl Versions {
-    fn push(&mut self, v: Version) {
-        let last = self.as_slice().last().map(|(s, t, _)| (*s, *t));
-        assert!(
-            last.is_none_or(|(s, t)| s < v.0 && t <= v.1),
-            "a key's sequence numbers increase, and its timestamps never fall"
-        );
-        match self {
-            Versions::One(first) => {
-                let first = (first.0, first.1, first.2.take());
-                *self = Versions::Many(vec![first, v]);
-            }
-            Versions::Many(vs) => vs.push(v),
-        }
-    }
-
-    fn as_slice(&self) -> &[Version] {
-        match self {
-            Versions::One(v) => std::slice::from_ref(v),
-            Versions::Many(vs) => vs,
-        }
-    }
-}
-
-/// A key in the map: its first 16 bytes held inline as a big-endian
-/// integer (zero-padded), beside the key itself. Ordering by the head and
-/// then by the whole key is the bytes' own order, and most comparisons in
-/// the tree end at the head, without reading the key's bytes, which live
-/// elsewhere in memory (E-0100).
+/// A version's place in the list: by key, then newest first. The key's
+/// first 16 bytes are held inline as a big-endian integer (zero-padded),
+/// beside the key itself. Ordering by the head and then by the whole key is
+/// the bytes' own order, and most comparisons in the list end at the head,
+/// without reading the key's bytes, which live elsewhere in memory (E-0100).
 struct Key {
     head: u128,
     bytes: Bytes,
+    /// The sequence number of the commit that wrote the version.
+    seq: u64,
 }
 
 pub(super) fn head(b: &[u8]) -> u128 {
@@ -113,44 +90,45 @@ pub(super) fn head(b: &[u8]) -> u128 {
     u128::from_be_bytes(a)
 }
 
-impl Key {
-    fn new(bytes: Bytes) -> Key {
-        Key {
-            head: head(&bytes),
-            bytes,
-        }
-    }
-}
-
-/// A key as the map compares it: a stored [`Key`], or a [`Probe`] made
-/// from a borrowed slice, so that lookups need no copy of the key.
+/// A place in the list as it compares them: a stored [`Key`], or a
+/// [`Probe`] made from a borrowed slice, so that lookups need no copy of
+/// the key.
 trait View {
-    fn parts(&self) -> (u128, &[u8]);
+    fn parts(&self) -> (u128, &[u8], u64);
 }
 
 impl View for Key {
-    fn parts(&self) -> (u128, &[u8]) {
-        (self.head, &self.bytes)
+    fn parts(&self) -> (u128, &[u8], u64) {
+        (self.head, &self.bytes, self.seq)
     }
 }
 
+/// The place of the version of `bytes` that commit `seq` wrote, or would
+/// have: at or after it come the versions a reader at `seq` may see.
 struct Probe<'a> {
     head: u128,
     bytes: &'a [u8],
+    seq: u64,
 }
 
+/// Commits count from more than 0, and never get as far as `u64::MAX`, so these
+/// come after and before every version of a key.
+const OLDEST: u64 = 0;
+const NEWEST: u64 = u64::MAX;
+
 impl<'a> Probe<'a> {
-    fn new(bytes: &'a [u8]) -> Probe<'a> {
+    fn new(bytes: &'a [u8], seq: u64) -> Probe<'a> {
         Probe {
             head: head(bytes),
             bytes,
+            seq,
         }
     }
 }
 
 impl View for Probe<'_> {
-    fn parts(&self) -> (u128, &[u8]) {
-        (self.head, self.bytes)
+    fn parts(&self) -> (u128, &[u8], u64) {
+        (self.head, self.bytes, self.seq)
     }
 }
 
@@ -158,8 +136,10 @@ impl View for Probe<'_> {
 /// byte both keys have, or where one key has ended (a padding zero) and
 /// the other has a non-zero byte after an equal prefix. Equal heads fall
 /// back to the whole keys.
-fn compare(a: (u128, &[u8]), b: (u128, &[u8])) -> Order {
-    a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1))
+fn compare(a: (u128, &[u8], u64), b: (u128, &[u8], u64)) -> Order {
+    a.0.cmp(&b.0)
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| b.2.cmp(&a.2))
 }
 
 impl Ord for dyn View + '_ {
@@ -208,18 +188,20 @@ impl<'a> Borrow<dyn View + 'a> for Key {
     }
 }
 
-#[derive(Default)]
-struct Inner {
-    map: BTreeMap<Key, Versions>,
-}
+/// A version in the list.
+type Node<'g> = base::Entry<'g, 'g, Key, Value>;
 
 pub struct Memtable {
-    inner: RwLock<Inner>,
+    /// Nothing is ever removed from it, so its nodes are freed only with
+    /// the memtable, and the epochs the crate frees removed ones by have
+    /// nothing to do. The heights of its nodes come from a generator that
+    /// starts the same in every list (R-EXEC-3).
+    list: SkipList<Key, Value>,
     bytes: AtomicUsize,
     /// A filter over the hashes ([`super::run::hash`]) of the keys
     /// written: two bits in one word per key. Most lookups are of keys a
-    /// memtable does not hold, and the filter answers them without the lock
-    /// or the tree (E-0169).
+    /// memtable does not hold, and the filter answers them without a
+    /// search (E-0169).
     filter: Box<[AtomicU64]>,
 }
 
@@ -234,7 +216,7 @@ impl Memtable {
     /// more bits per key (about 4% false positives).
     pub fn sized(bytes: usize) -> Memtable {
         Memtable {
-            inner: RwLock::default(),
+            list: SkipList::new(epoch::default_collector().clone()),
             bytes: AtomicUsize::new(0),
             filter: (0..(bytes / 16 / 64).max(64))
                 .map(|_| AtomicU64::new(0))
@@ -257,16 +239,15 @@ impl Memtable {
         self.bytes() == 0
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
-        // Invariant: no code panics while holding this lock.
-        self.inner.read().expect("memtable lock poisoned")
-    }
-
     /// Add one commit's writes, all at sequence number `seq` and commit
     /// timestamp `ts`, but for the keys `ts_of` gives a timestamp of their
     /// own (no higher). They are slices of `chunk`, kept as they are, and
     /// the memory the chunk has taken since it was last applied counts
     /// towards this memtable.
+    ///
+    /// Several commits may be added at once if they share no key. Nobody
+    /// sees any of this until the caller publishes `seq`, with release
+    /// ordering.
     pub fn apply(
         &self,
         seq: u64,
@@ -276,7 +257,7 @@ impl Memtable {
         chunk: &mut Chunk,
     ) {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
-        let mut inner = self.inner.write().expect("memtable lock poisoned");
+        let guard = &epoch::pin();
         for (k, v) in writes {
             let t = match ts_of.get(&k) {
                 Some(t) => {
@@ -290,19 +271,27 @@ impl Memtable {
             // release ordering), so a reader that sees the commit sees
             // the bits.
             self.filter[w].fetch_or(bits, Ordering::Relaxed);
-            match inner.map.entry(Key::new(k)) {
-                MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
-                MapEntry::Vacant(e) => {
-                    e.insert(Versions::One((seq, t, v)));
-                }
+            let key = Key {
+                head: head(&k),
+                bytes: k,
+                seq,
+            };
+            let new = self.list.insert(key, (t, v), guard);
+            if let Some(older) = new.next(guard) {
+                assert!(
+                    older.key().bytes != new.key().bytes || older.value().0 <= t,
+                    "a key's timestamps never fall"
+                );
+                older.release(guard);
             }
+            new.release(guard);
         }
         self.bytes.fetch_add(added, Ordering::Relaxed);
     }
 
     /// `f` of the newest version of `key` visible at `seq` with a
     /// timestamp at or below `ts`, and of its timestamp, read in place
-    /// under the lock (`None` for a tombstone); `None` if this memtable has
+    /// (`None` for a tombstone); `None` if this memtable has
     /// no such version.
     pub fn get_with<R>(
         &self,
@@ -316,21 +305,44 @@ impl Memtable {
         if self.filter[w].load(Ordering::Relaxed) & bits != bits {
             return None;
         }
-        let inner = self.read();
-        let probe = Probe::new(key);
-        let (_, t, v) = inner
-            .map
-            .get(&probe as &dyn View)?
-            .as_slice()
-            .iter()
-            .rev()
-            .find(|(s, t, _)| *s <= seq && *t <= ts)?;
+        let guard = &epoch::pin();
+        let first = self.seek(key, seq, guard)?;
+        let (t, v) = visible(first, key, ts)?.value();
         Some(f(*t, v.as_deref()))
     }
 
+    /// The first version in the list at or after that of `key` by commit
+    /// `seq`: the newest a reader at `seq` may see, if it is one of `key`.
+    fn seek<'g>(&'g self, key: &[u8], seq: u64, guard: &'g Guard) -> Option<Node<'g>> {
+        let probe = Probe::new(key, seq);
+        self.list
+            .lower_bound::<dyn View>(Bound::Included(&probe), guard)
+    }
+
+    /// The last version in the list before every version of `key`: the
+    /// oldest of the key before it.
+    fn before<'g>(&'g self, key: &[u8], guard: &'g Guard) -> Option<Node<'g>> {
+        let probe = Probe::new(key, NEWEST);
+        self.list
+            .upper_bound::<dyn View>(Bound::Excluded(&probe), guard)
+    }
+
+    /// The newest version of the key after `e`'s.
+    fn next_key<'g>(&'g self, e: &Node<'g>, guard: &'g Guard) -> Option<Node<'g>> {
+        let key = &e.key().bytes;
+        let mut next = e.next()?;
+        for _ in 0..STEPS {
+            if next.key().bytes != *key {
+                return Some(next);
+            }
+            next = next.next()?;
+        }
+        // No version has this sequence number, so this is past them all.
+        self.seek(key, OLDEST, guard)
+    }
+
     /// Up to `max` entries visible at `seq` and `ts` within the bounds, in
-    /// order: each key's newest such version. Copies them out, so no lock
-    /// is held while the caller works.
+    /// order: each key's newest such version, copied out.
     pub fn chunk(
         &self,
         lo: Bound<&[u8]>,
@@ -343,24 +355,74 @@ impl Memtable {
         if is_empty(lo, hi) {
             return Vec::new();
         }
-        let inner = self.read();
-        let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
-        let range = inner.map.range::<dyn View, _>((
-            lo.as_ref().map(|p| p as &dyn View),
-            hi.as_ref().map(|p| p as &dyn View),
-        ));
-        let pick = |(k, vs): (&Key, &Versions)| {
-            visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
+        let guard = &epoch::pin();
+        let mut out = Vec::new();
+        let mut take = |key: &[u8], first: Option<Node<'_>>| {
+            if let Some(v) = first.and_then(|n| visible(n, key, ts)) {
+                let (t, v) = v.value();
+                out.push((key.to_vec(), *t, v.as_deref().map(<[u8]>::to_vec)));
+            }
+            out.len() < max
         };
         if reverse {
-            range.rev().filter_map(pick).take(max).collect()
+            // At the oldest version of each key.
+            let mut at = match hi {
+                Bound::Unbounded => self.list.back(guard),
+                Bound::Excluded(k) => self.before(k, guard),
+                Bound::Included(k) => {
+                    let probe = Probe::new(k, OLDEST);
+                    self.list
+                        .upper_bound::<dyn View>(Bound::Included(&probe), guard)
+                }
+            };
+            while let Some(oldest) = at {
+                let key = &oldest.key().bytes;
+                if !above(lo, key) {
+                    break;
+                }
+                // Each step back is a search. Most keys have one version.
+                let prev = oldest.prev();
+                let one = prev.as_ref().is_none_or(|p| p.key().bytes != *key);
+                let first = if !one {
+                    self.seek(key, seq, guard)
+                } else if oldest.key().seq <= seq {
+                    Some(oldest.clone())
+                } else {
+                    None
+                };
+                if !take(key, first) {
+                    break;
+                }
+                at = if one { prev } else { self.before(key, guard) };
+            }
         } else {
-            range.filter_map(pick).take(max).collect()
+            // At the newest version of each key.
+            let mut at = match lo {
+                Bound::Unbounded => self.list.front(guard),
+                Bound::Included(k) => self.seek(k, NEWEST, guard),
+                Bound::Excluded(k) => self.seek(k, OLDEST, guard),
+            };
+            while let Some(newest) = at {
+                let key = &newest.key().bytes;
+                if !below(hi, key) {
+                    break;
+                }
+                let first = if newest.key().seq <= seq {
+                    Some(newest.clone())
+                } else {
+                    self.seek(key, seq, guard)
+                };
+                if !take(key, first) {
+                    break;
+                }
+                at = self.next_key(&newest, guard);
+            }
         }
+        out
     }
 
     /// Visit, in key order and newest first, the versions of every key a
-    /// flush keeps (once frozen: no writer then waits on the lock): one per
+    /// flush keeps: one per
     /// timestamp, the last written, and of those at or below `horizon`
     /// only the newest (R-STOR-4).
     pub fn for_each_retained(
@@ -368,22 +430,54 @@ impl Memtable {
         horizon: u64,
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
-        for (k, vs) in self.read().map.iter() {
-            let mut last = None;
-            for (_, t, v) in vs.as_slice().iter().rev() {
-                if last.is_some_and(|l| l == *t || l <= horizon) {
-                    continue;
-                }
-                last = Some(*t);
-                f(&k.bytes, *t, v.as_deref())?;
+        let guard = &epoch::pin();
+        let mut at = self.list.front(guard);
+        // The key visited, and the timestamp of its last version kept.
+        let mut last: Option<(&Bytes, u64)> = None;
+        while let Some(e) = at {
+            let (k, (t, v)) = (&e.key().bytes, e.value());
+            if !last.is_some_and(|(l, lt)| l == k && (lt == *t || lt <= horizon)) {
+                last = Some((k, *t));
+                f(k, *t, v.as_deref())?;
             }
+            at = e.next();
         }
         Ok(())
     }
 }
 
-/// Whether no key lies within the bounds. `BTreeMap::range` panics on such
-/// bounds instead.
+/// The newest version of `key` with a timestamp at or below `ts`, from
+/// `first` on.
+fn visible<'g>(first: Node<'g>, key: &[u8], ts: u64) -> Option<Node<'g>> {
+    let mut at = first;
+    while at.key().bytes == key {
+        if at.value().0 <= ts {
+            return Some(at);
+        }
+        at = at.next()?;
+    }
+    None
+}
+
+/// Whether `key` lies on the right side of a lower bound.
+fn above(lo: Bound<&[u8]>, key: &[u8]) -> bool {
+    match lo {
+        Bound::Included(b) => key >= b,
+        Bound::Excluded(b) => key > b,
+        Bound::Unbounded => true,
+    }
+}
+
+/// Whether `key` lies on the right side of an upper bound.
+fn below(hi: Bound<&[u8]>, key: &[u8]) -> bool {
+    match hi {
+        Bound::Included(b) => key <= b,
+        Bound::Excluded(b) => key < b,
+        Bound::Unbounded => true,
+    }
+}
+
+/// Whether no key lies within the bounds.
 pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
     match (lo, hi) {
         (Bound::Included(a), Bound::Included(b)) => a > b,
@@ -391,15 +485,6 @@ pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
         | (Bound::Excluded(a), Bound::Included(b)) => a >= b,
         _ => false,
     }
-}
-
-fn visible(versions: &Versions, seq: u64, ts: u64) -> Option<(u64, Slot)> {
-    versions
-        .as_slice()
-        .iter()
-        .rev()
-        .find(|(s, t, _)| *s <= seq && *t <= ts)
-        .map(|(_, t, v)| (*t, v.as_deref().map(<[u8]>::to_vec)))
 }
 
 #[cfg(test)]
@@ -504,6 +589,101 @@ mod tests {
                     expect,
                     "seed {seed}: reverse range"
                 );
+            }
+        }
+    }
+
+    /// Keys with many versions, more than a reader steps over, beside keys
+    /// with few, against a map of every version: reads at each commit and
+    /// timestamp, both ways and with bounds, and what a flush keeps.
+    // spec: R-STOR-4, R-DATA-6
+    #[test]
+    fn versions_read_as_a_map_of_them_would() {
+        type Model = BTreeMap<Vec<u8>, Vec<(u64, u64, Slot)>>;
+        for seed in 1..12u64 {
+            let mut rng = crate::rng::SimRng::new(seed);
+            let ks = keys(seed, 12);
+            let m = Memtable::new();
+            let mut chunk = Chunk::default();
+            let mut model = Model::new();
+            let mut ts = 5;
+            let commits = 40u64;
+            for seq in 1..=commits {
+                ts += rng.range(0, 3);
+                let mut writes = BTreeMap::new();
+                for (i, k) in ks.iter().enumerate() {
+                    // The first keys are written by nearly every commit.
+                    if rng.range(0, i as u64 + 2) > 1 {
+                        continue;
+                    }
+                    let v = (rng.range(0, 4) > 0).then(|| seq.to_be_bytes().to_vec());
+                    writes.insert(Bytes::from(k.clone()), v.clone().map(Bytes::from));
+                    model.entry(k.clone()).or_default().push((seq, ts, v));
+                }
+                m.apply(seq, ts, writes, &BTreeMap::new(), &mut chunk);
+            }
+            assert!(model.values().any(|vs| vs.len() > 2 * STEPS), "seed {seed}");
+            for _ in 0..400 {
+                let seq = rng.range(0, commits + 2);
+                let at = if rng.range(0, 2) == 0 {
+                    u64::MAX
+                } else {
+                    rng.range(4, ts + 2)
+                };
+                let mut bound = || {
+                    let k = ks[rng.range(0, ks.len() as u64) as usize].clone();
+                    match rng.range(0, 3) {
+                        0 => Bound::Unbounded,
+                        1 => Bound::Included(k),
+                        _ => Bound::Excluded(k),
+                    }
+                };
+                let (lo, hi) = (bound(), bound());
+                let (lo, hi) = (
+                    lo.as_ref().map(|k| k.as_slice()),
+                    hi.as_ref().map(|k| k.as_slice()),
+                );
+                let newest = |vs: &[(u64, u64, Slot)]| {
+                    let v = vs.iter().rev().find(|(s, t, _)| *s <= seq && *t <= at);
+                    v.map(|(_, t, v)| (*t, v.clone()))
+                };
+                let mut want: Vec<Entry> = model
+                    .iter()
+                    .filter(|(k, _)| above(lo, k) && below(hi, k))
+                    .filter_map(|(k, vs)| newest(vs).map(|(t, v)| (k.clone(), t, v)))
+                    .collect();
+                let ctx = format!("seed {seed}, commit {seq}, timestamp {at}, {lo:?}..{hi:?}");
+                let max = rng.range(1, 14) as usize;
+                let got = m.chunk(lo, hi, false, seq, at, max);
+                assert_eq!(got, want[..max.min(want.len())], "{ctx}");
+                want.reverse();
+                let got = m.chunk(lo, hi, true, seq, at, max);
+                assert_eq!(got, want[..max.min(want.len())], "{ctx}, reverse");
+                for k in &ks {
+                    let h = super::super::run::hash(k);
+                    let got = m.get_with(k, h, seq, at, &mut |t, v| (t, v.map(<[u8]>::to_vec)));
+                    let want = model.get(k).and_then(|vs| newest(vs));
+                    assert_eq!(got, want, "{ctx}, key {k:?}");
+                }
+            }
+            for horizon in 0..ts + 2 {
+                let mut want = Vec::new();
+                for (k, vs) in &model {
+                    let mut last = None;
+                    for (_, t, v) in vs.iter().rev() {
+                        if last.is_none_or(|l| l != *t && l > horizon) {
+                            last = Some(*t);
+                            want.push((k.clone(), *t, v.clone()));
+                        }
+                    }
+                }
+                let mut got = Vec::new();
+                m.for_each_retained(horizon, |k, t, v| {
+                    got.push((k.to_vec(), t, v.map(<[u8]>::to_vec)));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, want, "seed {seed}, horizon {horizon}");
             }
         }
     }

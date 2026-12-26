@@ -10,7 +10,7 @@ use super::memtable::{Entry, Memtable};
 use super::run;
 use super::run::{Raw, Run, RunCursor};
 
-/// Reads a memtable a chunk at a time, so no lock is held between chunks.
+/// Reads a memtable a chunk at a time, so nothing is pinned between chunks.
 pub(super) struct MemCursor<'a> {
     mem: &'a Memtable,
     /// The sequence number and the commit timestamp read at.

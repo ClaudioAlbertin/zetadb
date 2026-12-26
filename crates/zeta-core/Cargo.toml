@@ -10,4 +10,6 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 crc32c.workspace = true
+crossbeam-epoch.workspace = true
+crossbeam-skiplist.workspace = true
 uuid.workspace = true

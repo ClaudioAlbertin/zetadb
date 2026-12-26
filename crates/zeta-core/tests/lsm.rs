@@ -727,6 +727,129 @@ fn concurrent_readers_see_whole_commits() {
     assert!(l0 <= 36 + 2, "{l0} runs in level 0");
 }
 
+/// Several threads commit to one memtable at once, each to keys of its own,
+/// as ranges do, while others read. A writer must see its own last commit,
+/// and a snapshot must hold, whole, every commit that returned before it was
+/// taken.
+// spec: R-PERF-4, R-TXN-1
+#[test]
+fn commits_filling_one_memtable_at_once_are_whole_and_in_order() {
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const WRITERS: usize = 4;
+    const KEYS: u8 = 12;
+    let opts = LsmOptions {
+        memtable_bytes: 64 << 10,
+        ..LsmOptions::default()
+    };
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "state", opts).unwrap();
+    // The writers' keys interleave, so they insert side by side.
+    let key = |w: usize, i: u8| vec![b'k', i, w as u8];
+    let done: Vec<AtomicU64> = (0..WRITERS).map(|_| AtomicU64::new(0)).collect();
+    // Held to write, and alone to freeze, as the node locks every range.
+    let ranges = RwLock::new(());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let mut last = [0u64; WRITERS];
+                let mut round = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    let floor: Vec<u64> = done.iter().map(|d| d.load(Ordering::Acquire)).collect();
+                    let view = lsm.read();
+                    let mut seen = vec![Vec::new(); WRITERS];
+                    let reverse = round.is_multiple_of(2);
+                    view.scan(Bound::Unbounded, Bound::Unbounded, reverse, |k, v| {
+                        seen[k[2] as usize].push(u64::from_be_bytes(v.try_into().unwrap()));
+                        Ok(true)
+                    })
+                    .unwrap();
+                    for (w, seen) in seen.iter().enumerate() {
+                        let Some(&first) = seen.first() else {
+                            assert_eq!(floor[w], 0, "a commit went missing");
+                            continue;
+                        };
+                        assert_eq!(seen.len(), KEYS as usize, "a commit is all or nothing");
+                        assert!(seen.iter().all(|v| *v == first), "torn commit: {seen:?}");
+                        assert!(first >= floor[w].max(last[w]), "writer {w} went back");
+                        last[w] = first;
+                    }
+                    // Each writer's commit `i` has timestamp `i`: one that
+                    // every writer has passed reads as it was.
+                    let at = *floor.iter().min().unwrap();
+                    if at > 0 {
+                        let mut n = 0;
+                        let view = lsm.read_at(at).unwrap();
+                        view.scan(Bound::Unbounded, Bound::Unbounded, reverse, |_, v| {
+                            assert_eq!(v, at.to_be_bytes(), "the past changed");
+                            n += 1;
+                            Ok(true)
+                        })
+                        .unwrap();
+                        assert_eq!(n, WRITERS * KEYS as usize);
+                    }
+                }
+            });
+        }
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (lsm, ranges, done) = (&lsm, &ranges, &done);
+                s.spawn(move || {
+                    for i in 1..=4_000u64 {
+                        let r = ranges.read().unwrap();
+                        let commit = |v: &mut zeta_core::lsm::WriteView| {
+                            let was = v.get(&key(w, 0))?;
+                            let was = was.map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()));
+                            assert_eq!(was, i - 1, "a writer sees its own commits");
+                            for k in 0..KEYS {
+                                v.insert(&key(w, k), &i.to_be_bytes())?;
+                            }
+                            Ok(())
+                        };
+                        // Now and then under the lock, which waits for the
+                        // others' commits.
+                        if w == 1 && i % 16 == 0 {
+                            lsm.write_at(i, commit).unwrap();
+                        } else {
+                            lsm.write_disjoint(i, commit).unwrap();
+                        }
+                        done[w].store(i, Ordering::Release);
+                        drop(r);
+                        if w == 0 && lsm.active_bytes() >= lsm.memtable_bytes() {
+                            let r = ranges.write().unwrap();
+                            lsm.freeze(i);
+                            drop(r);
+                            while lsm.background_work().unwrap() {}
+                        }
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        stop.store(true, Ordering::Relaxed);
+        assert!(results.iter().all(|r| r.is_ok()), "a writer failed");
+    });
+}
+
+/// A commit that breaks an invariant half-way is never published, and the
+/// commits after it fail instead of waiting for it for ever.
+// spec: R-IMPL-3
+#[test]
+fn commits_after_one_that_panicked_fail() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "state", LsmOptions::default()).unwrap();
+    let put = |ts: u8, k: &[u8]| lsm.write_disjoint(ts.into(), |w| w.insert(k, &[ts]));
+    put(10, b"a").unwrap();
+    let r = catch_unwind(AssertUnwindSafe(|| put(5, b"a")));
+    assert!(r.is_err(), "a key's timestamp fell");
+    let r = catch_unwind(AssertUnwindSafe(|| put(11, b"b")));
+    assert!(r.is_err(), "a commit passed one that failed");
+    let view = lsm.read();
+    assert_eq!(view.get(b"a").unwrap(), Some(vec![10]));
+    assert_eq!(view.get(b"b").unwrap(), None);
+}
+
 /// Compactions in progress interleaved with commits, flushes and other
 /// compactions: several may hold claimed runs at once, finish in any order,
 /// or be abandoned, and readers must always see the model. Ends with a crash,

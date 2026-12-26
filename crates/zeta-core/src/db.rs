@@ -275,10 +275,10 @@ impl Db {
     }
 
     /// Run `f` as one atomic engine commit. A range sharing the engine
-    /// builds its writes outside the engine's write lock, so ranges
-    /// applied on different threads build theirs at once (R-PERF-4): its
-    /// keys are its own, and its writes are serialized by `writer` or by
-    /// the one thread applying it.
+    /// builds its writes and fills the memtable outside the engine's write
+    /// lock, so ranges applied on different threads do both at once
+    /// (R-PERF-4): its keys are its own, and its writes are serialized by
+    /// `writer` or by the one thread applying it.
     fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         if self.shared {
             self.store.write_disjoint(ts, f)

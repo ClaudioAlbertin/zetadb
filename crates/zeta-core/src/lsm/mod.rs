@@ -44,7 +44,7 @@ mod view;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::error::{Error, Result};
 use crate::vfs::Vfs;
@@ -226,9 +226,13 @@ pub struct Lsm {
     current: RwLock<Arc<Version>>,
     /// The last committed sequence number.
     seq: AtomicU64,
-    /// Serializes writers (one writer at a time), and holds the chunk their
-    /// keys and values are copied into (see [`memtable::Chunk`]).
-    write: Mutex<memtable::Chunk>,
+    /// Held for a whole [`Lsm::write`], by [`Lsm::write_disjoint`] only to
+    /// take a sequence number and to publish it, and to freeze the memtable
+    /// or install a snapshot.
+    write: Mutex<Writer>,
+    /// Signalled whenever a commit that filled the memtable without the
+    /// write lock is published.
+    published: Condvar,
     /// Chunks for [`Lsm::write_disjoint`], which builds writes outside the
     /// write lock: one per writer building at once, so as many as threads
     /// that write.
@@ -451,7 +455,8 @@ impl Lsm {
                 durable_tag: m.durable_tag,
             })),
             seq: AtomicU64::new(1),
-            write: Mutex::new(memtable::Chunk::default()),
+            write: Mutex::default(),
+            published: Condvar::new(),
             chunks: Mutex::new(Vec::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
@@ -598,10 +603,13 @@ impl Lsm {
     /// timestamps never go down from one commit to the next.
     pub fn write_at<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
+        while w.filling > 0 {
+            w = self.wait_published(w);
+        }
         let mut view = WriteView {
             base: self.read(),
             writes: BTreeMap::new(),
-            chunk: std::mem::take(&mut *w),
+            chunk: std::mem::take(&mut w.chunk),
             undo: Vec::new(),
             undoing: false,
             reads: None,
@@ -612,25 +620,29 @@ impl Lsm {
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
         // next commit.
-        *w = std::mem::take(&mut view.chunk);
+        w.chunk = std::mem::take(&mut view.chunk);
         let out = out?;
         if !view.writes.is_empty() {
             let seq = self.seq.load(Ordering::Acquire) + 1;
             view.base
                 .version
                 .mem
-                .apply(seq, ts, view.writes, &view.ts_of, &mut w);
+                .apply(seq, ts, view.writes, &view.ts_of, &mut w.chunk);
             self.seq.store(seq, Ordering::Release);
         }
         Ok(out)
     }
 
-    /// As [`Lsm::write`], but `f` runs outside the write lock, which is
-    /// held only to commit what it wrote, so writers on several threads
-    /// build their writes at once (R-PERF-4). The caller guarantees that
-    /// no two writers in progress read or write the same keys: ranges
-    /// sharing the engine own disjoint keys, and each range's writes come
-    /// from one thread. Nothing may freeze the memtable while such a
+    /// As [`Lsm::write`], but `f` runs outside the write lock, and so does
+    /// filling the memtable with what it wrote, so writers on several
+    /// threads do both at once (R-PERF-4). The lock is held only to take a
+    /// sequence number and to publish it, in order: a commit waits for
+    /// those that took theirs before it, so that a reader who sees a
+    /// commit sees every earlier one, and the writer sees its own.
+    ///
+    /// The caller guarantees that no two writers in progress read or write
+    /// the same keys: ranges sharing the engine own disjoint keys, and each
+    /// range's writes come from one thread. Nothing may freeze the memtable while such a
     /// write is in progress (the node freezes with every range locked).
     pub fn write_disjoint<T>(
         &self,
@@ -658,22 +670,60 @@ impl Lsm {
             ..
         } = view;
         if out.is_ok() && !writes.is_empty() {
-            let _w = self.write.lock().expect("write lock poisoned");
-            let mem = self.version().mem.clone();
-            // Invariant: no freeze runs while a disjoint write builds (the
-            // caller's), so it commits to the memtable it read.
-            assert!(
-                Arc::ptr_eq(&mem, &base.version.mem),
-                "the memtable froze during a disjoint write"
-            );
-            let seq = self.seq.load(Ordering::Acquire) + 1;
+            let mem = &base.version.mem;
+            let seq = self.begin_fill(mem);
+            let filling = Filling(self);
             mem.apply(seq, ts, writes, &ts_of, &mut chunk);
-            self.seq.store(seq, Ordering::Release);
+            self.publish(seq);
+            drop(filling);
         }
         // What an aborted write copied stays in the chunk, counted by the
         // next commit that uses it.
         self.chunks.lock().expect("chunk lock poisoned").push(chunk);
         out
+    }
+
+    /// Take the next sequence number, for a commit that fills `mem` without
+    /// the write lock.
+    fn begin_fill(&self, mem: &Arc<Memtable>) -> u64 {
+        let mut w = self.write.lock().expect("write lock poisoned");
+        // Invariant: no freeze runs while a disjoint write builds (the
+        // caller's), so it commits to the memtable it read.
+        assert!(
+            Arc::ptr_eq(&self.version().mem, mem),
+            "the memtable froze during a disjoint write"
+        );
+        w.filling += 1;
+        self.seq.load(Ordering::Acquire) + w.filling
+    }
+
+    /// Let readers see commit `seq`, which has filled the memtable, once
+    /// they see every commit before it.
+    fn publish(&self, seq: u64) {
+        let mut w = self.write.lock().expect("write lock poisoned");
+        while self.seq.load(Ordering::Acquire) + 1 != seq {
+            w = self.wait_published(w);
+        }
+        self.seq.store(seq, Ordering::Release);
+        w.filling -= 1;
+        let waiting = w.waiting > 0;
+        drop(w);
+        // Waking nobody would still cost a system call.
+        if waiting {
+            self.published.notify_all();
+        }
+    }
+
+    /// Wait until some commit in progress is published. None of them waits
+    /// for anything but those before it, so the wait is for memory only.
+    fn wait_published<'a>(&self, mut w: MutexGuard<'a, Writer>) -> MutexGuard<'a, Writer> {
+        // Invariant: filling panics only when an invariant is broken, and
+        // then no later commit may be seen.
+        assert!(!w.failed, "a commit failed half-way");
+        w.waiting += 1;
+        let mut w = self.published.wait(w).expect("write lock poisoned");
+        w.waiting -= 1;
+        w
     }
 
     /// Memory held by the active memtable.
@@ -706,7 +756,9 @@ impl Lsm {
     }
 
     fn freeze_held(&self, tag: u64, hold: Option<Hold>) {
-        let _w = self.write.lock().expect("write lock poisoned");
+        let w = self.write.lock().expect("write lock poisoned");
+        // Invariant: the caller's, as for `write_disjoint`.
+        assert_eq!(w.filling, 0, "the memtable froze during a disjoint write");
         if self.version().mem.is_empty() {
             return;
         }
@@ -1442,7 +1494,9 @@ impl Lsm {
         while !_f.is_empty() {
             _f = self.flushed.wait(_f).expect("flush lock poisoned");
         }
-        let _w = self.write.lock().expect("write lock poisoned");
+        let w = self.write.lock().expect("write lock poisoned");
+        // Invariant: the caller's, as for `write_disjoint`.
+        assert_eq!(w.filling, 0, "the memtable froze during a disjoint write");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
@@ -1544,6 +1598,37 @@ impl Lsm {
             .chain(&v.levels)
             .map(|l| (l.len(), level_bytes(l)))
             .collect()
+    }
+}
+
+/// What the write lock guards.
+#[derive(Default)]
+struct Writer {
+    /// The chunk that writes under the lock copy into.
+    chunk: memtable::Chunk,
+    /// How many commits are filling the memtable without the lock. They
+    /// have the sequence numbers after the last published one, so the
+    /// next to start gets the one after theirs.
+    filling: u64,
+    /// How many threads wait for one of those to be published.
+    waiting: usize,
+    /// One of them panicked, so none after it can ever be published.
+    failed: bool,
+}
+
+/// A commit filling the memtable without the write lock, until it is
+/// published. If it panics, the commits that wait for it do too, instead of
+/// waiting for ever.
+struct Filling<'a>(&'a Lsm);
+
+impl Drop for Filling<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Ok(mut w) = self.0.write.lock() {
+                w.failed = true;
+            }
+            self.0.published.notify_all();
+        }
     }
 }
 

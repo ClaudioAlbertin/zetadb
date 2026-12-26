@@ -1,6 +1,6 @@
 # In-memory ordered indexes: what Zeta can learn from them
 
-Research note for Zeta (a distributed key-value database in Rust whose Raft-replicated nodes run Zeta's own LSM engine). Group: memtable and index structures (Masstree, ART, HOT, START, Wormhole, skip lists, B-trees, and Rust crates). Date: 2026-12-17.
+Research note for Zeta (a distributed key-value database in Rust whose Raft-replicated nodes run Zeta's own LSM engine). Group: memtable and index structures (Masstree, ART, HOT, START, Wormhole, skip lists, B-trees, and Rust crates). Date: 2026-12-17, updated 2026-12-26: E-0296 replaces the B-tree this note describes as in use with `crossbeam-skiplist`, which section 3 advises against for its allocations. E-0296 has what that measured: slower on one thread, faster when several commit at once.
 
 ## Method and confidence
 
@@ -93,7 +93,7 @@ Read in full (ar5iv above). Leaf nodes are sorted B+-tree-like arrays of keys; a
 | Crate | What | State (as seen) | Fit for Zeta |
 |---|---|---|---|
 | `std::BTreeMap` | ordered, single-threaded | in use | needs the entry layout fix, not replacement |
-| `crossbeam-skiplist` 0.1.3 | lock-free skip list, `SkipMap` | updated 2024-01-08, MIT/Apache, about 22 M downloads, MSRV 1.74 (https://crates.io/api/v1/crates/crossbeam-skiplist); 116 open issues on the monorepo, one titled "SkipList Memory Release Issue" (#540) | one heap node per entry, epoch-based reclamation (global collector, thread-local state, harder to run under a simulator), no arena, no version support. Reject for the no-allocation rule. |
+| `crossbeam-skiplist` 0.1.3 (tried in E-0296, 2026-12-26) | lock-free skip list, `SkipMap` | updated 2024-01-08, MIT/Apache, about 22 M downloads, MSRV 1.74 (https://crates.io/api/v1/crates/crossbeam-skiplist); 116 open issues on the monorepo, one titled "SkipList Memory Release Issue" (#540) | one heap node per entry, epoch-based reclamation (global collector, thread-local state, harder to run under a simulator), no arena, no version support. Reject for the no-allocation rule. |
 | `skl` 0.22 | lock-free arena skip list "for MVCC memtables", multiple versions per key built in, heap or mmap arena, Miri-tested, MIT/Apache | 67 stars, no releases listed, no benchmark numbers on the page (https://github.com/al8n/skl); on-disk mode explicitly not crash-safe | the closest ready-made match: arena, bounded, versions. A new dependency with third-party `unsafe`; needs human approval; evaluate behind a microbenchmark. |
 | `congee` | concurrent ART (ART-OLC), SIMD | 397 commits, MIT, claims about 150 Mops/s on 32 cores; **keys limited to 8 bytes** (https://github.com/XiangpengHao/congee) | not usable for variable-length keys |
 | `fastskip`, `skiplist-rust`, `mmdb` skiplist | assorted arena skip lists | very new, unknown quality **[unverified: only crate-page descriptions]** | do not rely on |
