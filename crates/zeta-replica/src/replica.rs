@@ -1601,24 +1601,27 @@ impl Replica {
 
     /// With a shared engine: whether this range waits for the engine's
     /// memtables to be flushed, to install a snapshot or delete its state.
+    /// Not once they hold nothing of it: it goes on by itself at its next
+    /// pass or tick, and further freezes would only write tiny runs.
     pub fn needs_flush(&self) -> bool {
-        self.installing.is_some() || self.wiping.as_ref().is_some_and(|s| s.is_done())
-    }
-
-    /// Whether every entry this replica applied is durable in its log: the
-    /// engine may then freeze its writes (E-0048).
-    pub fn applied_is_logged(&self) -> bool {
-        self.applied <= self.persisted()
+        let wiping = self.wiping.as_ref().filter(|s| s.is_done());
+        let installing = self.installing.as_ref().map(|f| &f.stage);
+        // An error means that it never can be installed: no flush helps.
+        installing
+            .into_iter()
+            .chain(wiping)
+            .any(|s| !self.db.can_install(s).unwrap_or(true))
     }
 
     /// With a shared engine: whether this range's log or applied bytes
     /// call for a checkpoint.
     pub fn wants_checkpoint(&self) -> bool {
-        self.applied_bytes >= self.tuning.checkpoint_bytes
-            || self.node.store().entry_bytes() >= self.max_log()
-            // Only if a freeze would let it compact: else every flush
-            // would freeze again.
-            || (self.pins_log() && self.applied > self.durable_applied)
+        // Only if a freeze would let it compact: else every flush would
+        // freeze again.
+        self.applied > self.durable_applied
+            && (self.applied_bytes >= self.tuning.checkpoint_bytes
+                || self.node.store().entry_bytes() >= self.max_log()
+                || self.pins_log())
     }
 
     /// This range keeps the shared log's oldest segment, and so every
@@ -1641,11 +1644,6 @@ impl Replica {
         } else {
             self.tuning.max_log_bytes
         }
-    }
-
-    /// Note log writes that completed (the store waited for them).
-    pub fn poll_log(&mut self) -> io::Result<()> {
-        self.poll_persisted()
     }
 
     /// With a shared engine: the store froze the engine with this range's
@@ -2563,7 +2561,8 @@ impl Replica {
 
     /// The last index up to which this node's durable log holds the
     /// entries the log holds now. The state machine may become durable only
-    /// up to here, or recovery would find it ahead of the log. raft-rs
+    /// up to here, or recovery would find it ahead of the log; with a shared
+    /// engine, its flush sees to that ([`crate::store`]). raft-rs
     /// tracks the same index (rising as writes complete, checking terms,
     /// falling when a conflicting suffix is replaced), but its term check
     /// cannot tell an old write of the same entries' indexes and term from
@@ -2972,6 +2971,10 @@ mod tests {
         }
 
         fn wait_all(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn wait_for(&self, _: u64) -> io::Result<()> {
             Ok(())
         }
 

@@ -336,7 +336,7 @@ allows.
 | `zeta_queued_requests` | Requests waiting for a replica thread. |
 | `zeta_replica_thread_busy_seconds_total{thread}` | A replica thread runs the writes of its ranges. A rate near 1 means the thread, and so a core, is the limit. |
 | `zeta_storage_debt_pressure` | How far storage is behind. From 1 on, writes are slowed so that compaction keeps up (with `--ack memory`, so that the log does too). A high value under steady load means the disk is too slow for the write rate. |
-| `zeta_storage_background_seconds_total{work}`, `zeta_storage_background_workers` | The time spent on flushes and on compactions, and the threads there are for both. Compaction runs on one thread at a time, so a rate near 1 for it means it is at its limit. |
+| `zeta_storage_background_seconds_total{work}`, `zeta_storage_background_workers` | The time spent on flushes (with any wait for the log to be durable first) and on compactions, and the threads there are for both. Compaction runs on one thread at a time, so a rate near 1 for it means it is at its limit. |
 | `zeta_storage_write_stalls_total` | Log entries that had to wait for a flush or a compaction. Pacing should keep it at 0, but cannot when far more writes arrive than storage absorbs: one that rises means that writes stop and go. |
 | `zeta_disk_operation_duration_seconds{dir,op}` | A histogram of the time each `read`, `write` and `sync` took, for the files of the data and of the log. Every write waits for a `sync` of the log on a majority of nodes, unless `--ack memory`: a slow one here is the disk's doing. |
 | `zeta_disk_read_bytes_total{dir}`, `zeta_disk_written_bytes_total{dir}` | What was read and written. The log's counts as `log` even where both share a directory. |

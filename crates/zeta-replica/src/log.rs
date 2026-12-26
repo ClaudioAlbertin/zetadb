@@ -178,6 +178,10 @@ pub trait LogWriter: Send + Sync {
     fn submit(&self, job: LogJob) -> io::Result<()>;
     /// Return once every submitted job is durable.
     fn wait_all(&self) -> io::Result<()>;
+    /// Return once job `job`, and so every one before it, is durable. A
+    /// writer whose jobs come from other threads must not also wait for
+    /// those submitted meanwhile, which may never end.
+    fn wait_for(&self, job: u64) -> io::Result<()>;
     /// The number of the last durable job (all before it are durable too).
     /// An error means a job failed: the log is unusable.
     fn completed(&self) -> io::Result<u64>;
@@ -215,6 +219,10 @@ impl LogWriter for InlineWriter {
     }
 
     fn wait_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wait_for(&self, _: u64) -> io::Result<()> {
         Ok(())
     }
 
@@ -442,6 +450,11 @@ impl LogStore {
             group: self.groups.get_mut(&g).expect("the group exists"),
             bounds: self.bounds.get(&g).expect("the group has bounds"),
         }
+    }
+
+    /// The number of the last job submitted.
+    pub fn last_job(&self) -> u64 {
+        self.submitted
     }
 
     /// Start making everything appended so far, by any group, durable.

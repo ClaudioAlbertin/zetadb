@@ -103,7 +103,7 @@ struct Driver {
     /// bytes.
     batches: Vec<(Batch, usize)>,
     /// Whether this thread maintains the store (freezes and checkpoints),
-    /// and when next: it locks every range, so not on every pass. One
+    /// and when next: it looks at every range, so not on every pass. One
     /// thread does, thread 0.
     maintains: bool,
     maintain_every: Duration,
@@ -404,9 +404,9 @@ impl Driver {
             batches: (0..cfg.all_ranges()).map(|_| (Vec::new(), 0)).collect(),
             thread,
             maintains: thread == 0,
-            // Maintaining stops every thread, so with several it waits
-            // for the memtable to fill or 5 ms; alone it costs nothing
-            // more than it did, so it runs on every pass.
+            // Maintaining looks at every range, and a freeze stops every
+            // thread, so with several it waits for the memtable to fill or
+            // 5 ms; alone it runs on every pass.
             maintain_every: if threads == 1 {
                 Duration::ZERO
             } else {
