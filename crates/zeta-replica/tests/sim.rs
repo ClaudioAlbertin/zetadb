@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message as _;
 use zeta_core::linearize;
+use zeta_core::lsm::pace::Debt;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
@@ -3144,53 +3145,75 @@ fn a_leader_that_applies_its_own_removal_steps_down() {
     }
 }
 
-/// A leader learns its followers' storage debt, so it can pace writes by
-/// what a quorum absorbs, and forgets a follower that stops reporting.
+/// A leader paces writes by the storage of the followers a commit waits for:
+/// with three nodes the healthier of the two. Nobody else does, and it does not
+/// guess when it knows too little. A follower that does not answer counts for
+/// nothing, even if its node reports: that may be its successor's (E-0114).
 // spec: R-LAT-4
 #[test]
-fn the_leader_knows_its_quorums_storage_debt() {
+fn the_leader_paces_by_its_quorums_storage_debt() {
+    let debt = |l0_runs| Debt {
+        l0_runs,
+        ..Default::default()
+    };
     for seed in seeds(8) {
         let mut sim = Sim::new(seed);
         sim.faults = false;
         sim.clients_on = false;
         sim.create_schema();
-        let leader = |sim: &Sim| {
-            (1..=NODES).find(|id| {
-                sim.nodes[(*id - 1) as usize]
-                    .replica
-                    .as_ref()
-                    .is_some_and(|r| r.is_leader())
-            })
-        };
-        let mut known = None;
-        for _ in 0..2000 {
-            sim.step();
-            if let Some(l) = leader(&sim) {
-                let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
-                if r.quorum_debt().is_some() {
-                    known = Some(l);
-                    break;
-                }
-            }
-        }
-        let l = known.unwrap_or_else(|| panic!("seed {seed}: no follower debt reported"));
-        for id in (1..=NODES).filter(|id| *id != l) {
+        let replica = |sim: &Sim, id: u64, known: &BTreeMap<u64, Debt>| {
             let r = sim.nodes[(id - 1) as usize].replica.as_ref().unwrap();
-            assert!(r.quorum_debt().is_none(), "seed {seed}: a follower paces");
-        }
-        // Cut the leader off: it stops hearing reports and, once they are
-        // stale or it has stepped down, no longer claims to know its
-        // quorum's debt.
-        sim.isolated = Some((l, u64::MAX));
+            let paces_by = r.quorum_debt(|id| known.get(&id).copied());
+            (r.is_leader(), paces_by)
+        };
+        let nobody = BTreeMap::new();
+        let mut leader = None;
         for _ in 0..2000 {
             sim.step();
-            let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
-            if r.quorum_debt().is_none() {
+            leader = (1..=NODES).find(|id| replica(&sim, *id, &nobody).0);
+            if leader.is_some() {
                 break;
             }
         }
-        let r = sim.nodes[(l - 1) as usize].replica.as_ref().unwrap();
-        assert!(r.quorum_debt().is_none(), "seed {seed}: stale debt kept");
+        let l = leader.unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        let others: Vec<u64> = (1..=NODES).filter(|id| *id != l).collect();
+        // Until both have answered it.
+        for _ in 0..200 {
+            sim.step();
+        }
+        assert!(replica(&sim, l, &nobody).0, "seed {seed}: it stepped down");
+        // The leader's own does not count here.
+        let mut known = BTreeMap::from([(l, debt(99))]);
+        assert_eq!(replica(&sim, l, &known).1, None, "seed {seed}");
+        known.insert(others[0], debt(40));
+        assert_eq!(replica(&sim, l, &known).1, Some(debt(40)), "seed {seed}");
+        known.insert(others[1], debt(3));
+        assert_eq!(replica(&sim, l, &known).1, Some(debt(3)), "seed {seed}");
+        for &id in &others {
+            let paces_by = replica(&sim, id, &known).1;
+            assert_eq!(paces_by, None, "seed {seed}: a follower paces");
+        }
+        // The healthier of the two is lost, and its node still reports.
+        sim.isolated = Some((others[1], u64::MAX));
+        for _ in 0..2000 {
+            sim.step();
+            if replica(&sim, l, &known).1 != Some(debt(3)) {
+                break;
+            }
+        }
+        let paces_by = replica(&sim, l, &known);
+        assert_eq!(paces_by, (true, Some(debt(40))), "seed {seed}");
+        sim.isolated = None;
+        // Cut off, it steps down, and then paces no more.
+        sim.isolated = Some((l, u64::MAX));
+        for _ in 0..2000 {
+            sim.step();
+            if !replica(&sim, l, &known).0 {
+                break;
+            }
+        }
+        let old = replica(&sim, l, &known);
+        assert_eq!(old, (false, None), "seed {seed}: an old leader paces");
     }
 }
 
