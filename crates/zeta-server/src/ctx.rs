@@ -198,10 +198,7 @@ impl Ctx {
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_RANGE as usize]
-            .directory()
-            .locate(name)
-            .ok()
+        self.dbs[layout::META_RANGE as usize].locate(name).ok()
     }
 
     /// Whether keyspace `name` of directory `dir` is in place in its range:

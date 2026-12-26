@@ -558,13 +558,13 @@ impl Db {
 
 /// A `u64` meta value of range `sys` in `view`, 0 if unset.
 fn meta_u64_in(view: &ReadView, sys: u32, name: &str) -> Result<u64> {
-    match view.get(&layout::meta_key(sys, name))? {
+    view.get_with(&layout::meta_key(sys, name), |b| match b {
         Some(b) => Ok(u64::from_be_bytes(
             b.try_into()
                 .map_err(|_| Error::Corruption(format!("bad {name}")))?,
         )),
         None => Ok(0),
-    }
+    })?
 }
 
 /// Record the log index `at` a commit applies, with its commit timestamp
