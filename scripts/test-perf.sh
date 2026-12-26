@@ -8,9 +8,10 @@
 #                             (R-PERF-1)
 #   scripts/bench-engines.sh  the storage engine against RocksDB and others
 #   scripts/k8s-smoke.sh      failover and growth under load on Kubernetes
-# Every workload always runs. After a change to Zeta only Zeta is
-# measured (the other systems did not change); `all` adds the default
-# comparison set. Other arguments are targets for scripts/bench/run.sh,
+# Every workload always runs, but for w3b and w3s, a batch of writes against
+# the same writes side by side (WORKLOADS, scripts/bench/run.sh). After a
+# change to Zeta only Zeta is measured (the other systems did not change);
+# `all` adds the default comparison set. Other arguments are targets for scripts/bench/run.sh,
 # and its settings (MODE, DURATION, ...) pass through the environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."

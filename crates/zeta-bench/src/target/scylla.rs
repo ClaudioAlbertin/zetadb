@@ -633,6 +633,7 @@ impl Target for Scylla {
                 credit,
                 amount,
             } => self.transfer(id, debit, credit, amount).await,
+            Op::Updates { .. } => unreachable!("scylla does not run W3b or W3s"),
             Op::Order {
                 id,
                 customer,

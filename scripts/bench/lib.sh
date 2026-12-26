@@ -13,6 +13,7 @@ WARMUP=${WARMUP:-5}
 RECORDS=${RECORDS:-200000}
 CONNECTIONS=${CONNECTIONS:-64}
 INFLIGHT=${INFLIGHT:-1}
+BATCH_SIZE=${BATCH_SIZE:-100}
 # The standard value sizes are 128, 1024 and 16384 bytes (SPEC §4.1).
 VALUE_SIZES=${VALUE_SIZES:-${VALUE_SIZE:-1024}}
 VALUE_SIZE=1024
@@ -31,6 +32,8 @@ OUT="bench-results/$(date +%Y%m%d-%H%M%S).jsonl"
 TAG=zeta-bench
 # The targets whose transfers are all or nothing, which run W7 and W7z.
 LEDGER_TARGETS="zeta postgres mariadb scylla"
+# The targets that run W3b and W3s, many writes per request.
+BATCH_TARGETS="zeta"
 # W8's other ways of placing an order, each run again after the default.
 order_styles() {
   case $1 in
@@ -163,6 +166,9 @@ run_bench() {
   if [[ " $LEDGER_TARGETS " != *" $target "* ]]; then
     w=$(echo "$w" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true)
   fi
+  if [[ " $BATCH_TARGETS " != *" $target "* ]]; then
+    w=$(echo "$w" | tr ',' '\n' | grep -v '^w3[bs]$' | paste -sd, - || true)
+  fi
   [ -n "$w" ] || return 0
   client "$target" "$label" "$w" "$@"
   # W8 again, on the shop the first run left, in each other style.
@@ -189,7 +195,7 @@ client() {
     -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
     -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
-    --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
+    --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" --batch-size "$BATCH_SIZE" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
 }
 

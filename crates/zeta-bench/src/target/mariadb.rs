@@ -162,6 +162,7 @@ impl Target for MariaDb {
                     }
                 }
             },
+            Op::Updates { .. } => unreachable!("mariadb does not run W3b or W3s"),
             Op::Order { .. } => unreachable!("orders are placed above"),
         }
         .map_err(|e| e.to_string())

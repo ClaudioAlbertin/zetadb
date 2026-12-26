@@ -265,6 +265,7 @@ impl Target for Postgres {
                 .await
                 .map(|_| ()),
             Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
+            Op::Updates { .. } => unreachable!("postgres does not run W3b or W3s"),
             Op::Transfer { .. } | Op::Order { .. } => unreachable!("handled above"),
         }
         .map_err(|e| explain(&e))

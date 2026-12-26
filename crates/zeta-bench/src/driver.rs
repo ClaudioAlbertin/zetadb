@@ -133,7 +133,7 @@ pub async fn closed<T: Target>(
         tasks.push(tokio::spawn(async move {
             let mut rng = SimRng::new(i as u64 * 7919 + w.name().len() as u64);
             while Instant::now() < end {
-                let op = pick(w, &mut rng, cfg.records, &next_id);
+                let op = pick(w, &mut rng, cfg.records, cfg.batch_size, &next_id);
                 let value = value_for(&op, &mut rng, cfg.value_size);
                 let sent = Instant::now();
                 let r = t.run(client, &op, value).await;
@@ -296,7 +296,7 @@ pub async fn open<T: Target>(
             free: free.clone(),
             permit: Some(permit),
         };
-        let op = pick(w, &mut rng, cfg.records, next_id);
+        let op = pick(w, &mut rng, cfg.records, cfg.batch_size, next_id);
         let value = value_for(&op, &mut rng, cfg.value_size);
         let (t, tallies, shown) = (t.clone(), tallies.clone(), shown.clone());
         let client = slot / cfg.inflight;
@@ -363,11 +363,11 @@ pub async fn open<T: Target>(
     }
 }
 
+/// The values `op` writes, `size` bytes each, one after another.
 fn value_for(op: &Op, rng: &mut SimRng, size: usize) -> Vec<u8> {
-    if op.writes_value() {
-        rng.bytes(size)
-    } else {
-        Vec::new()
+    match op.values() {
+        0 => Vec::new(),
+        n => rng.bytes(n * size),
     }
 }
 

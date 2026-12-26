@@ -64,6 +64,7 @@ Workloads:
 | W1 | point read by primary key |
 | W2 | insert, maintaining two secondary keys |
 | W3 | update a value |
+| W3b, W3s | on request, Zeta only: many W3 updates per request (100 unless `BATCH_SIZE` says otherwise), in one `batch` (W3b) or each sent on its own at the same time (W3s); results count requests, not updates |
 | W4 | scan of 100 records via the secondary index |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta, Postgres and MariaDB only) |

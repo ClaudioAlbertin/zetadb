@@ -33,7 +33,9 @@ MODES (how load is offered; the default is a closed loop):
                       by search, then the latency at 80% of it (R-LAT-1).
 
 OPTIONS:
-    --workload LIST     w1,w2,w3,w4,w5,w7,w7z,w8 (default w1,w2,w3,w4,w5)
+    --workload LIST     w1,w2,w3,w4,w5,w7,w7z,w8 (default w1,w2,w3,w4,w5);
+                        zeta also w3b and w3s: the updates of w3, many per
+                        request, in one batch (w3b) or side by side (w3s)
     --duration S        measured seconds per run or search step (default 30)
     --warmup S          unmeasured seconds before each (default 5)
     --connections N     connections to the target (default 64)
@@ -46,6 +48,8 @@ OPTIONS:
                         the most requests out at once
     --records N         records, and W7 accounts (default 100000)
     --value-size B      value bytes (default 1024)
+    --batch-size N      w3b, w3s: writes per request (default 100). Rates,
+                        latencies and errors count requests, not writes
     --no-load           use the data already there
     --out FILE          append one JSON object per result to FILE
     --label TEXT        a name for this setup in the results
@@ -100,6 +104,8 @@ pub struct Config {
     pub inflight: usize,
     pub records: u64,
     pub value_size: usize,
+    /// Writes per request of W3b and W3s.
+    pub batch_size: usize,
     pub load: bool,
     pub out: Option<String>,
     pub label: String,
@@ -146,6 +152,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         inflight: 1,
         records: 100_000,
         value_size: 1024,
+        batch_size: 100,
         load: true,
         out: None,
         label: String::new(),
@@ -186,6 +193,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--inflight" => c.inflight = number(a, v()?)?,
             "--records" => c.records = number(a, v()?)?,
             "--value-size" => c.value_size = number(a, v()?)?,
+            "--batch-size" => c.batch_size = number(a, v()?)?,
             "--no-load" => c.load = false,
             "--out" => c.out = Some(v()?.to_string()),
             "--label" => c.label = v()?.to_string(),
@@ -212,6 +220,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         ("--connections", c.connections as u64),
         ("--inflight", c.inflight as u64),
         ("--records", c.records),
+        ("--batch-size", c.batch_size as u64),
         ("--keyspaces", c.keyspaces),
     ] {
         if n == 0 {
@@ -300,6 +309,7 @@ mod tests {
         assert!(parse(&args("--target postgres --order-style advisory")).is_ok());
         assert!(parse(&args("--target zeta --connections 0")).is_err());
         assert!(parse(&args("--target zeta --inflight 0")).is_err());
+        assert!(parse(&args("--target zeta --batch-size 0")).is_err());
         assert!(parse(&args("--target zeta --workload w6")).is_err());
     }
 }

@@ -3907,6 +3907,7 @@ dependencies = [
  "tokio-postgres",
  "zeta-client",
  "zeta-core",
+ "zeta-server",
 ]
 
 [[package]]

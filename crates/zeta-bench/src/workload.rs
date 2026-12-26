@@ -53,6 +53,13 @@ pub enum Workload {
     W2,
     /// Update a value, keys unchanged.
     W3,
+    /// `--batch-size` updates as in W3, sent as one batch. A request is the
+    /// whole batch, answered once all its writes are.
+    W3b,
+    /// The same updates as W3b, each a request of its own, all sent at once.
+    /// Not a standard workload, and neither is W3b: the two together show
+    /// what a batch saves (E-0237).
+    W3s,
     /// Read one tenant's 100 records through the tenant index.
     W4,
     /// 70% W1, 20% W3, 5% W2, 5% W4.
@@ -81,6 +88,8 @@ impl Workload {
             "w1" => Workload::W1,
             "w2" => Workload::W2,
             "w3" => Workload::W3,
+            "w3b" => Workload::W3b,
+            "w3s" => Workload::W3s,
             "w4" => Workload::W4,
             "w5" => Workload::W5,
             "w7" => Workload::W7,
@@ -88,7 +97,7 @@ impl Workload {
             "w8" => Workload::W8,
             _ => {
                 return Err(format!(
-                    "unknown workload {s}: expected w1-w5, w7, w7z or w8"
+                    "unknown workload {s}: expected w1-w5, w3b, w3s, w7, w7z or w8"
                 ));
             }
         })
@@ -99,6 +108,8 @@ impl Workload {
             Workload::W1 => "w1",
             Workload::W2 => "w2",
             Workload::W3 => "w3",
+            Workload::W3b => "w3b",
+            Workload::W3s => "w3s",
             Workload::W4 => "w4",
             Workload::W5 => "w5",
             Workload::W7 => "w7",
@@ -111,6 +122,11 @@ impl Workload {
     /// all or nothing run.
     pub fn is_ledger(self) -> bool {
         matches!(self, Workload::W7 | Workload::W7z)
+    }
+
+    /// Many writes per request, which only targets with batches run.
+    pub fn is_batched(self) -> bool {
+        matches!(self, Workload::W3b | Workload::W3s)
     }
 }
 
@@ -126,6 +142,12 @@ pub enum Op {
     Read(u64),
     Insert(u64),
     Update(u64),
+    /// Update each of these records, independently: in one batch, or else
+    /// side by side. The same record may be there twice.
+    Updates {
+        ids: Vec<u64>,
+        batch: bool,
+    },
     /// Read a tenant's records.
     Scan(u64),
     Transfer {
@@ -144,19 +166,34 @@ pub enum Op {
 }
 
 impl Op {
-    /// Whether the request carries a value to write.
-    pub fn writes_value(&self) -> bool {
-        matches!(self, Op::Insert(_) | Op::Update(_))
+    /// How many values the request carries to write.
+    pub fn values(&self) -> usize {
+        match self {
+            Op::Insert(_) | Op::Update(_) => 1,
+            Op::Updates { ids, .. } => ids.len(),
+            Op::Read(_) | Op::Scan(_) | Op::Transfer { .. } | Op::Order { .. } => 0,
+        }
     }
 }
 
 /// The next request of workload `w`. New records and transfers take their
-/// ids from `next_id`.
-pub fn pick(w: Workload, rng: &mut SimRng, records: u64, next_id: &AtomicU64) -> Op {
+/// ids from `next_id`. W3b and W3s make `batch_size` writes, the same ones
+/// given the same `rng`.
+pub fn pick(
+    w: Workload,
+    rng: &mut SimRng,
+    records: u64,
+    batch_size: usize,
+    next_id: &AtomicU64,
+) -> Op {
     match w {
         Workload::W1 => Op::Read(rng.range(0, records)),
         Workload::W2 => Op::Insert(next_id.fetch_add(1, Ordering::Relaxed)),
         Workload::W3 => Op::Update(rng.range(0, records)),
+        Workload::W3b | Workload::W3s => Op::Updates {
+            ids: (0..batch_size).map(|_| rng.range(0, records)).collect(),
+            batch: w == Workload::W3b,
+        },
         Workload::W4 => Op::Scan(rng.range(0, records / PER_TENANT)),
         Workload::W5 => {
             let w = match rng.below(100) {
@@ -165,7 +202,7 @@ pub fn pick(w: Workload, rng: &mut SimRng, records: u64, next_id: &AtomicU64) ->
                 90..=94 => Workload::W2,
                 _ => Workload::W4,
             };
-            pick(w, rng, records, next_id)
+            pick(w, rng, records, batch_size, next_id)
         }
         Workload::W7 | Workload::W7z => {
             let (debit, credit) = if w == Workload::W7z {
@@ -241,7 +278,9 @@ mod tests {
 
     #[test]
     fn workloads_parse_and_print() {
-        for name in ["w1", "w2", "w3", "w4", "w5", "w7", "w7z", "w8"] {
+        for name in [
+            "w1", "w2", "w3", "w3b", "w3s", "w4", "w5", "w7", "w7z", "w8",
+        ] {
             assert_eq!(Workload::parse(name).unwrap().name(), name);
         }
         assert!(Workload::parse("w6").is_err());
@@ -252,12 +291,14 @@ mod tests {
         let (mut rng, next) = (SimRng::new(1), AtomicU64::new(1_000));
         let mut counts = [0u32; 4];
         for _ in 0..10_000 {
-            match pick(Workload::W5, &mut rng, 1_000, &next) {
+            match pick(Workload::W5, &mut rng, 1_000, 1, &next) {
                 Op::Read(_) => counts[0] += 1,
                 Op::Update(_) => counts[1] += 1,
                 Op::Insert(_) => counts[2] += 1,
                 Op::Scan(_) => counts[3] += 1,
-                Op::Transfer { .. } | Op::Order { .. } => panic!("W5 is W1-W4 only"),
+                Op::Updates { .. } | Op::Transfer { .. } | Op::Order { .. } => {
+                    panic!("W5 is W1-W4 only")
+                }
             }
         }
         let share = |c: u32| f64::from(c) / 10_000.0;
@@ -265,6 +306,24 @@ mod tests {
         assert!((share(counts[1]) - 0.20).abs() < 0.02, "{counts:?}");
         assert!((share(counts[2]) - 0.05).abs() < 0.01, "{counts:?}");
         assert!((share(counts[3]) - 0.05).abs() < 0.01, "{counts:?}");
+    }
+
+    /// Otherwise W3b and W3s would not compare the same writes.
+    #[test]
+    fn batched_and_side_by_side_writes_are_the_same() {
+        let next = AtomicU64::new(0);
+        let draw = |w| {
+            let mut rng = SimRng::new(4);
+            [(); 3].map(|()| match pick(w, &mut rng, 1_000, 100, &next) {
+                Op::Updates { ids, batch } => {
+                    assert_eq!(batch, w == Workload::W3b);
+                    assert!(ids.len() == 100 && ids.iter().all(|&id| id < 1_000));
+                    ids
+                }
+                op => panic!("{op:?}"),
+            })
+        };
+        assert_eq!(draw(Workload::W3b), draw(Workload::W3s));
     }
 
     #[test]
@@ -276,7 +335,7 @@ mod tests {
                 credit,
                 amount,
                 ..
-            } = pick(Workload::W7, &mut rng, 50, &next)
+            } = pick(Workload::W7, &mut rng, 50, 1, &next)
             else {
                 panic!("W7 is transfers only")
             };
@@ -297,7 +356,7 @@ mod order_tests {
         for _ in 0..2_000 {
             let Op::Order {
                 customer, lines, ..
-            } = pick(Workload::W8, &mut rng, 1, &next)
+            } = pick(Workload::W8, &mut rng, 1, 1, &next)
             else {
                 panic!("W8 is orders only")
             };

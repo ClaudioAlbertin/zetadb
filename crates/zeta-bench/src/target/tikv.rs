@@ -92,6 +92,7 @@ impl Target for Tikv {
                         .collect();
                     let _ = s.batch_get(ids).await?.count();
                 }
+                Op::Updates { .. } => unreachable!("tikv does not run W3b or W3s"),
                 Op::Transfer { .. } => unreachable!("tikv does not run W7"),
                 Op::Order { .. } => unreachable!("orders are placed above"),
             }

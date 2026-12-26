@@ -91,6 +91,7 @@ impl Target for Sqlite {
                     while rows.next()?.is_some() {}
                     Ok(())
                 }
+                Op::Updates { .. } => unreachable!("sqlite does not run W3b or W3s"),
                 Op::Transfer { .. } => unreachable!("sqlite does not run W7"),
                 Op::Order {
                     id,

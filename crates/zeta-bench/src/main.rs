@@ -2,7 +2,7 @@
 //! Zeta and the databases it is compared with. `zeta-bench --help` lists
 //! the targets, modes and options.
 //!
-//! - [`workload`]: the dataset and the operations of W1–W8.
+//! - [`workload`]: the dataset and the operations of each.
 //! - [`target`]: one module per database, behind the `Target` trait.
 //! - [`driver`]: how load is offered: the closed loop and the open loop.
 //! - [`search`]: rated capacity, the highest rate within a p99 target.
@@ -71,6 +71,11 @@ fn main() {
 /// Run every workload `cfg` names against target `T`.
 async fn bench<T: Target>(cfg: &Config) {
     if let Some(w) = cfg.workloads.iter().find(|w| w.is_ledger() && !T::LEDGER) {
+        eprintln!("{} does not run {w}", cfg.target);
+        std::process::exit(2);
+    }
+    let batched = cfg.workloads.iter().find(|w| w.is_batched());
+    if let Some(w) = batched.filter(|_| !T::BATCHES) {
         eprintln!("{} does not run {w}", cfg.target);
         std::process::exit(2);
     }

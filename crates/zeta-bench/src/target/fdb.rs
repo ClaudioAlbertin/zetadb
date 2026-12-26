@@ -125,6 +125,7 @@ impl Target for Fdb {
                 }
                 .await
             }
+            Op::Updates { .. } => unreachable!("fdb does not run W3b or W3s"),
             Op::Transfer { .. } => unreachable!("fdb does not run W7"),
             Op::Order {
                 id,

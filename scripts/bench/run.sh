@@ -26,7 +26,16 @@
 #   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; W7 and W7z run only on the
 #                targets that can apply a transfer all or nothing. W8
 #                runs on Postgres and MariaDB once per way of placing an
-#                order (zeta-bench --help, --order-style).
+#                order (zeta-bench --help, --order-style). On request only,
+#                and on Zeta only: w3b, W3's updates in batches, and w3s, the
+#                same updates side by side. Compare them from runs in both
+#                orders (w3b,w3s and w3s,w3b), since the second one starts
+#                with the compaction the first left behind.
+#   BATCH_SIZE   writes per request of w3b and w3s (default 100), whose
+#                results count requests, not writes. Keep BATCH_SIZE x
+#                INFLIGHT within 1024 and a batch within 4 MiB, or the
+#                client splits batches and holds writes back; and that x
+#                CONNECTIONS within 16384, or the server refuses some
 #   DURATION     measured seconds per run or search step (default 20)
 #   WARMUP       unmeasured seconds before each (default 5)
 #   VALUE_SIZES  value sizes in bytes, run one after another (default 1024;

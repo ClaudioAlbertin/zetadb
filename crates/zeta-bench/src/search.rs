@@ -114,11 +114,13 @@ pub async fn rated<T: Target>(
             cfg,
             json!({
                 "label": cfg.label, "target": cfg.target, "workload": w.name(),
+                "batch_size": w.is_batched().then_some(cfg.batch_size),
                 "mode": "rated", "slo_p99_ms": p99_ms, "rated_ops_per_s": 0,
             }),
         );
         return;
     }
+    let digits = report::rate_digits(w);
     let at = driver::open(t, cfg, w, next_id, search.pass * 0.8).await;
     report::record(
         cfg,
@@ -127,7 +129,7 @@ pub async fn rated<T: Target>(
         &at,
         json!({
             "slo_p99_ms": p99_ms,
-            "rated_ops_per_s": search.pass.round(),
+            "rated_ops_per_s": report::round(search.pass, digits),
             "rated_is_lower_bound": search.fail.is_none(),
         }),
     );

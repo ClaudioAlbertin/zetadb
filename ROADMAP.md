@@ -235,7 +235,10 @@ Still to do:
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
   batch sizes reported. W7 runs it with uniform accounts and W7z with
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches exist now
-  (`batch`, E-0157, E-0237) and are still to be benchmarked.
+  (`batch`, E-0157, E-0237). `zeta-bench` can compare a batch of updates
+  (W3b) with the same updates sent side by side (W3s), to see what a batch
+  saves today; not measured yet. Whether the server should take a batch's
+  writes as one unit needs W3b on a server that does, too.
   The benchmark can now also load a target at a fixed rate and search
   for its rated capacity, the most throughput within a p99 target
   (R-PERF-5, E-0160), and W8 places orders across stock and customers

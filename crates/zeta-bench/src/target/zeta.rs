@@ -17,8 +17,10 @@
 //! nothing, a declined order. Two round trips, nothing locked, nothing
 //! retried.
 
+use std::future::IntoFuture;
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use zeta_client::{
     BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, key,
 };
@@ -57,6 +59,7 @@ fn addrs(cfg: &Config) -> Vec<String> {
 
 impl Target for Zeta {
     const LEDGER: bool = true;
+    const BATCHES: bool = true;
 
     async fn setup(cfg: &Config) {
         let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
@@ -114,6 +117,30 @@ impl Target for Zeta {
                 .update(space(id / PER_TENANT), key![id], value)
                 .await
                 .map(|_| ()),
+            Op::Updates { ref ids, batch } => {
+                // Invariant: `value` holds one value for each id.
+                let size = value.len() / ids.len();
+                let writes = ids.iter().enumerate().map(|(i, &id)| {
+                    let v = &value[i * size..(i + 1) * size];
+                    (space(id / PER_TENANT), key![id], v)
+                });
+                if batch {
+                    let ops = writes.map(|(ks, pk, v)| Write::update(ks, pk, v));
+                    let results = c.batch().ops(ops).await;
+                    results.into_iter().try_for_each(|r| r.map(|_| ()))
+                } else {
+                    // A task for each, as in an application that serves
+                    // many users.
+                    let mut out: JoinSet<_> = writes
+                        .map(|(ks, pk, v)| c.update(ks, pk, v).into_future())
+                        .collect();
+                    let mut all = Ok(());
+                    while let Some(r) = out.join_next().await {
+                        all = all.and(r.expect("a write panicked").map(|_| ()));
+                    }
+                    all
+                }
+            }
             Op::Scan(t) => c
                 .scan(space(t))
                 .index_prefix("by_tenant", key![t])
@@ -305,5 +332,76 @@ async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> 
             Ok(())
         }
         Err(e) => Err(format!("transfer {id} failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The batches the server has answered, from its metrics.
+    async fn batches(admin: std::net::SocketAddr) -> u64 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(admin).await.unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: zeta\r\n\r\n")
+            .await
+            .unwrap();
+        let mut page = String::new();
+        s.read_to_string(&mut page).await.unwrap();
+        let count = "zeta_request_duration_seconds_count{op=\"batch\"} ";
+        let line = page.lines().find_map(|l| l.strip_prefix(count));
+        // The line is not there before the first batch.
+        line.map_or(0, |n| n.parse().unwrap())
+    }
+
+    /// W3b and W3s write every record they name, each with its own value,
+    /// and fail if one of their writes does. Only W3b sends batches.
+    // spec: R-API-8
+    #[tokio::test(flavor = "multi_thread")]
+    async fn updates_reach_every_record_in_a_batch_and_side_by_side() {
+        let data = std::env::temp_dir().join(format!("zeta-bench-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let server = zeta_server::Server::start(zeta_server::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            admin: Some("127.0.0.1:0".parse().unwrap()),
+            data: data.clone(),
+            ranges: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let flags = format!(
+            "--target zeta --url {} --connections 1 --keyspaces 2",
+            server.addr
+        );
+        let args: Vec<String> = flags.split(' ').map(str::to_string).collect();
+        let cfg = crate::cli::parse(&args).unwrap();
+        Zeta::setup(&cfg).await;
+        let t = Zeta::open(&cfg).await;
+        // Two tenants, so both keyspaces.
+        let ids: Vec<u64> = (PER_TENANT - 5..PER_TENANT + 5).collect();
+        for &id in &ids {
+            t.run(0, &Op::Insert(id), vec![0; 3]).await.unwrap();
+        }
+        for (batch, salt) in [(true, 1u8), (false, 101)] {
+            let value: Vec<u8> = (0..10).flat_map(|i| [i + salt; 3]).collect();
+            let ids = ids.clone();
+            let before = batches(server.admin_addr.unwrap()).await;
+            t.run(0, &Op::Updates { ids, batch }, value).await.unwrap();
+            let sent = batches(server.admin_addr.unwrap()).await - before;
+            assert_eq!(sent > 0, batch, "{sent} batches");
+            for i in 0..10 {
+                let id = PER_TENANT - 5 + i;
+                let r = t.clients[0].get(ks(2, id / PER_TENANT), key![id]).await;
+                assert_eq!(r.unwrap().unwrap().value, [i as u8 + salt; 3]);
+            }
+            let missing = Op::Updates {
+                ids: vec![PER_TENANT, 9_999],
+                batch,
+            };
+            assert!(t.run(0, &missing, vec![7; 6]).await.is_err());
+        }
+        drop(server);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

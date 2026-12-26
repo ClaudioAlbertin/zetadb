@@ -21,6 +21,9 @@ tikv-client.workspace = true
 scylla.workspace = true
 foundationdb = { workspace = true, optional = true }
 
+[dev-dependencies]
+zeta-server = { path = "../zeta-server" }
+
 [features]
 # FoundationDB target. Off by default: it links libfdb_c, which a plain
 # `cargo build` on a development machine does not have. scripts/build-linux.sh

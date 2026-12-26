@@ -68,9 +68,13 @@ impl Sample {
 /// Print a run and append it to `--out`. `mode` says what kind of run it
 /// was (closed, rate, slo-step, rated); `extra` adds fields.
 pub fn record(cfg: &Config, w: Workload, mode: &str, s: &Sample, extra: Value) {
-    let offered = s.offered.map(|r| format!(" of {r:.0}")).unwrap_or_default();
+    let digits = rate_digits(w) as usize;
+    let offered = s
+        .offered
+        .map(|r| format!(" of {r:.digits$}"))
+        .unwrap_or_default();
     println!(
-        "{:<9} {:<4} {:<8} {:>9.0}{offered} ops/s  p50 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  max {:>7.2}ms  errors {}{}",
+        "{:<9} {:<4} {:<8} {:>9.digits$}{offered} ops/s  p50 {:>7.2}ms  p99 {:>7.2}ms  p99.9 {:>7.2}ms  max {:>7.2}ms  errors {}{}",
         cfg.target,
         w.name(),
         mode,
@@ -96,10 +100,11 @@ pub fn record(cfg: &Config, w: Workload, mode: &str, s: &Sample, extra: Value) {
         "connections": cfg.connections,
         "inflight": cfg.inflight,
         "value_size": cfg.value_size,
+        "batch_size": w.is_batched().then_some(cfg.batch_size),
         "records": cfg.records,
         "duration_s": s.secs,
-        "ops_per_s": round(s.ops_per_s(), 0),
-        "offered_ops_per_s": s.offered.map(|r| round(r, 0)),
+        "ops_per_s": round(s.ops_per_s(), rate_digits(w)),
+        "offered_ops_per_s": s.offered.map(|r| round(r, rate_digits(w))),
         "p50_ms": round(s.ms(0.5), 3),
         "p95_ms": round(s.ms(0.95), 3),
         "p99_ms": round(s.ms(0.99), 3),
@@ -134,7 +139,13 @@ pub fn append(cfg: &Config, mut line: Value) {
     }
 }
 
-fn round(x: f64, digits: i32) -> f64 {
+/// The decimals a rate of `w` is shown with: a request of many writes is
+/// slow enough for its rate to need one.
+pub fn rate_digits(w: Workload) -> i32 {
+    if w.is_batched() { 1 } else { 0 }
+}
+
+pub fn round(x: f64, digits: i32) -> f64 {
     let m = 10f64.powi(digits);
     (x * m).round() / m
 }
@@ -181,6 +192,11 @@ pub fn summarize(files: &[String]) -> Result<(), String> {
             let setup = match v["label"].as_str() {
                 Some(l) if !l.is_empty() => l.to_string(),
                 _ => v["target"].as_str().unwrap_or("?").to_string(),
+            };
+            // W3b and W3s: the writes per request, which ops/s counts.
+            let setup = match v["batch_size"].as_u64() {
+                Some(n) => format!("{setup} x{n}"),
+                None => setup,
             };
             let mode = v["mode"].as_str().unwrap_or("closed");
             let ops = if mode == "rated" {

@@ -26,6 +26,9 @@ pub trait Target: Send + Sync + Sized + 'static {
     /// records itself all or nothing, and refuses an overdraft.
     const LEDGER: bool = false;
 
+    /// Whether it runs W3b and W3s: many independent updates per request.
+    const BATCHES: bool = false;
+
     /// Start from an empty database holding the benchmark's schema.
     fn setup(cfg: &Config) -> impl Future<Output = ()> + Send;
 
@@ -35,7 +38,8 @@ pub trait Target: Send + Sync + Sized + 'static {
     fn open(cfg: &Config) -> impl Future<Output = Self> + Send;
 
     /// Run `op` for client `client`. `value` is the value an insert or
-    /// update writes, empty otherwise. An insufficient-funds transfer is a
+    /// update writes, those of [`Op::Updates`] one after another, and empty
+    /// otherwise. An insufficient-funds transfer is a
     /// valid outcome, not an error.
     fn run(
         &self,

@@ -146,6 +146,7 @@ impl Target for Redis {
                 .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
                 .await
                 .map(|_| ()),
+            Op::Updates { .. } => unreachable!("redis does not run W3b or W3s"),
             Op::Transfer { .. } => unreachable!("redis does not run W7"),
             Op::Order {
                 id,
