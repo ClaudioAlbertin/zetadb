@@ -73,7 +73,7 @@ use crate::datadir::{
 };
 use crate::debts::{Debts, report_debt};
 use crate::export::Exporter;
-use crate::join::{Identity, announce, identity};
+use crate::join::{EARLY_LINKS, Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
@@ -142,7 +142,10 @@ impl Server {
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
-        let Identity { id, founding } = identity(&cfg, &listener).await?;
+        // Peers that are ready before this node connect to it already.
+        let (links, early) = tokio::sync::mpsc::channel(EARLY_LINKS);
+        let Identity { id, founding } = identity(&cfg, &listener, &links).await?;
+        drop(links);
         // A node that founds the cluster creates its ranges with their
         // first members; one that joins creates them with none, and waits to
         // be added (R-REPL-4).
@@ -338,7 +341,7 @@ impl Server {
             Some(addr) => admin::listen(addr, ctx.clone()).await,
             None => None,
         };
-        let accept = tokio::spawn(accept_connections(listener, ctx.clone()));
+        let accept = tokio::spawn(accept_connections(listener, early, ctx.clone()));
         let (admin, admin_addr) = admin.unzip();
         let clean_stop = recovery.map(|recovery| CleanStop {
             recovery,

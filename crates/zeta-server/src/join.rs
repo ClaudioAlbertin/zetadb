@@ -2,6 +2,7 @@
 //! joins it, or takes up the data it has (E-0114).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use zeta_core::Error;
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::ipb::peer_probe_reply::State;
@@ -18,7 +20,7 @@ use zeta_replica::membership::{SLOT_BITS, slot_of};
 use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::datadir::{has_data, write_file};
-use crate::net::{decode_node_frame, dial_peer, node_frame, read_frame};
+use crate::net::{First, decode_node_frame, dial_peer, node_frame, read_frame};
 use crate::unavailable;
 
 /// How long an announcement counts: a joining node repeats it every
@@ -148,14 +150,18 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
 
 /// Which replica this node is: read from its data, or for empty data decided
 /// with its peers and recorded (E-0114). While deciding, the node answers
-/// its peers' probes from `listener`.
+/// its peers' probes from `listener`, and passes on the `links` they open.
 ///
 /// A founder goes on only once every founder has recorded that it is one,
 /// with the same settings (E-0259). Until then none of them votes, so the
 /// cluster has not formed, and one that starts late founds it too. Were it to
 /// join instead, a range placed on it and another late node would lack a
 /// majority for good.
-pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
+pub(crate) async fn identity(
+    cfg: &Config,
+    listener: &TcpListener,
+    links: &mpsc::Sender<EarlyLink>,
+) -> Result<Identity, Error> {
     let path = cfg.data.join(NODE_FILE);
     let recorded = match std::fs::read_to_string(&path) {
         Ok(s) => Some(parse_node_file(&s, cfg).ok_or_else(|| {
@@ -184,7 +190,7 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
             });
         }
         None => {
-            let me = decide(cfg, listener).await?;
+            let me = decide(cfg, listener, links).await?;
             let mut text = format!("{}\nreplicas {}\n", me.id, me.founding.factor);
             if me.id == cfg.id {
                 let slots: Vec<String> = me.founding.slots.iter().map(u64::to_string).collect();
@@ -197,14 +203,18 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
     // With data, it waited for them before.
     if me.id == cfg.id && !has_data(cfg) {
         let reply = me.founding.reply(State::Founding, me.id, false);
-        while_answering(listener, reply, every_founder(cfg, &me.founding)).await?;
+        while_answering(listener, links, reply, every_founder(cfg, &me.founding)).await?;
     }
     Ok(me)
 }
 
 /// Whether a node with empty data founds the cluster or joins it, and as
 /// which replica.
-async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
+async fn decide(
+    cfg: &Config,
+    listener: &TcpListener,
+    links: &mpsc::Sender<EarlyLink>,
+) -> Result<Identity, Error> {
     let mine = Founding::of(cfg);
     // A node alone, or a cluster decided with the peers.
     if cfg.peers.len() <= 1 {
@@ -214,7 +224,7 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
         });
     }
     let reply = mine.reply(State::Empty, 0, false);
-    match while_answering(listener, reply, probe_until_decided(cfg, &mine)).await {
+    match while_answering(listener, links, reply, probe_until_decided(cfg, &mine)).await {
         Start::Found(founding) => {
             tracing::info!(node = cfg.id, "founding the cluster");
             let room = cfg.ranges as usize * founding.factor;
@@ -375,9 +385,25 @@ async fn every_founder(cfg: &Config, mine: &Founding) -> Result<(), Error> {
     }
 }
 
-/// Wait for `until`, answering peers' probes with `reply` meanwhile.
+/// A link that another node opened before this one was ready to serve it: the
+/// other learned first that all founders are, say. It is served once this node
+/// has started, and what was sent on it waits in the socket (#93).
+pub(crate) struct EarlyLink {
+    pub(crate) stream: TcpStream,
+    pub(crate) from: SocketAddr,
+    /// The hello it opened with.
+    pub(crate) hello: First,
+}
+
+/// How many early links are kept; any more are closed, and dialed again. A peer
+/// may restart many times while a founder is missing.
+pub(crate) const EARLY_LINKS: usize = 64;
+
+/// Wait for `until`, answering peers' probes with `reply` meanwhile, and
+/// keeping the links they open in `links`.
 async fn while_answering<T>(
     listener: &TcpListener,
+    links: &mpsc::Sender<EarlyLink>,
     reply: ipb::PeerProbeReply,
     until: impl Future<Output = T>,
 ) -> T {
@@ -388,10 +414,10 @@ async fn while_answering<T>(
         tokio::select! {
             d = &mut until => return d,
             a = listener.accept() => {
-                if let (Ok((stream, _)), Ok(permit)) = (a, answering.clone().try_acquire_owned()) {
-                    let reply = reply.clone();
+                if let (Ok((stream, from)), Ok(permit)) = (a, answering.clone().try_acquire_owned()) {
+                    let (reply, links) = (reply.clone(), links.clone());
                     tokio::spawn(async move {
-                        answer_probe(stream, |_| reply).await;
+                        answer_early(stream, from, reply, &links).await;
                         drop(permit);
                     });
                 }
@@ -438,18 +464,32 @@ async fn probe_peer(addr: &str, ask: &ipb::PeerProbe) -> Option<ipb::PeerProbeRe
         .flatten()
 }
 
-/// Answer one probe on `stream` with `reply`, then close. Anything else
-/// on the connection closes it.
-async fn answer_probe(
+/// Answer one probe on `stream` with `reply`, then close. A link goes to
+/// `links`; anything else on the connection closes it.
+async fn answer_early(
     mut stream: TcpStream,
-    reply: impl FnOnce(&ipb::PeerProbe) -> ipb::PeerProbeReply,
+    from: SocketAddr,
+    reply: ipb::PeerProbeReply,
+    links: &mpsc::Sender<EarlyLink>,
 ) {
     let read = read_frame(&mut stream, |_| MAX_PROBE_FRAME);
     let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await else {
         return;
     };
-    if let Some(Body::Probe(ask)) = decode_node_frame(body) {
-        let _ = send_probe_reply(&mut stream, reply(&ask)).await;
+    match decode_node_frame(body.clone()) {
+        Some(Body::Probe(_)) => {
+            let _ = send_probe_reply(&mut stream, reply).await;
+        }
+        Some(hello @ Body::Hello(_)) => {
+            let hello = (hello, body);
+            // Without room for it, it closes.
+            let _ = links.try_send(EarlyLink {
+                stream,
+                from,
+                hello,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -615,6 +655,39 @@ mod tests {
             ready(one(), r(&other, State::Formed, joined)).unwrap(),
             [2].into()
         );
+    }
+
+    /// A node that is starting keeps the links it has room for, and closes
+    /// any more.
+    // spec: R-REPL-4a, R-LAT-2
+    #[tokio::test]
+    async fn early_links_are_kept_up_to_a_limit() {
+        use tokio::io::AsyncReadExt;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let mut hello = BytesMut::new();
+        let ranges = 13;
+        wire::encode_frame(
+            &mut hello,
+            &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+        );
+        let (links, mut early) = mpsc::channel(1);
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let mut peer = dial_peer(&addr).await.unwrap();
+            peer.write_all(&hello).await.unwrap();
+            let (stream, from) = l.accept().await.unwrap();
+            let reply = founding(&[1, 2, 3]).reply(State::Empty, 0, false);
+            answer_early(stream, from, reply, &links).await;
+            peers.push(peer);
+        }
+        // The second is closed; the first stands, and is the one kept.
+        let closed = tokio::time::timeout(Duration::from_secs(2), peers[1].read_u8()).await;
+        assert!(closed.expect("still open").is_err());
+        let kept = early.try_recv().unwrap();
+        assert_eq!(kept.from, peers[0].local_addr().unwrap());
+        assert!(matches!(kept.hello.0, Body::Hello(h) if h.ranges == ranges));
+        assert!(early.try_recv().is_err());
     }
 
     /// What a founder recorded is read back, whatever its settings say.
