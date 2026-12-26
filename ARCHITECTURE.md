@@ -253,7 +253,7 @@ Arrows point from a crate to what it depends on.
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`) and the membership planner (`membership.rs`). No threads, no clock, no sockets. | zeta-core, zeta-proto, raft, prost |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
@@ -270,7 +270,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
-| `queue.rs` | the replica threads' input queues, admission and write pacing |
+| `queue.rs` | the replica threads' input queues, and the clock, timers and queue that admission and write pacing (`zeta-replica/src/intake.rs`) run with |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
 
@@ -1132,7 +1132,7 @@ Compaction is leveled, as in RocksDB.
 - A checkpoint does not freeze again while an earlier frozen memtable
   still waits for its flush.
 
-#### Write pacing and backpressure (R-LAT-4, `lsm/pace.rs`)
+#### Write pacing and backpressure (R-LAT-4, `lsm/pace.rs`, `intake.rs`)
 
 Writes are slowed before they are queued, so storage's backlog (the
 engine's, and with `--ack memory` the log's fsyncs) cannot grow without
@@ -1153,7 +1153,9 @@ limit.
   falls by 20% while debt grows and rises by 25% while it shrinks, never
   below 1 MiB/s.
 - The pacer takes the time as an argument, so it is deterministic
-  (E-0071).
+  (E-0071). The code around it, from admission to the answer or the
+  deadline, asks a `Shell` for the time, the timers and the queue: the
+  server's is its `Ctx`, and the simulator has its own (E-0297).
 - Every connection shares the pacer, but no write waits for another in it
   (E-0292): a write reads the rate and takes its turn with atomic
   operations. A lock guards only what changes the rate, about once in
@@ -2021,6 +2023,7 @@ flowchart LR
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
 | Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
+| A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |

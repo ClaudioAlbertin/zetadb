@@ -63,6 +63,7 @@ use tokio::sync::Semaphore;
 use zeta_core::lsm::pace::Pacer;
 use zeta_core::{Db, Error};
 use zeta_replica::ReplicaConfig;
+use zeta_replica::intake::Admission;
 use zeta_replica::membership::{Members, founding_members};
 use zeta_replica::store::Store;
 
@@ -77,7 +78,7 @@ use crate::join::{Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
-use crate::queue::{Admission, Input, RAFT_HEADROOM, Router, Wakers};
+use crate::queue::{Input, RAFT_HEADROOM, Router, Wakers};
 use crate::tasks::{check_removed, limit_deletions, report_zone};
 
 pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
@@ -112,10 +113,6 @@ pub struct Server {
 
 fn unavailable(e: impl std::fmt::Display) -> Error {
     Error::Unavailable(e.to_string())
-}
-
-fn unknown_outcome() -> Error {
-    unavailable("deadline passed; the write may or may not have been applied")
 }
 
 impl Server {
@@ -285,7 +282,10 @@ impl Server {
             hlc,
             dbs,
             input: input.clone(),
-            admission: Arc::new(Admission::new(cfg.request_budget(cfg.max_queued_bytes))),
+            admission: Arc::new(Admission::new(
+                cfg.input_queue,
+                cfg.request_budget(cfg.max_queued_bytes),
+            )),
             pacer: Pacer::new(),
             epoch,
             gates,

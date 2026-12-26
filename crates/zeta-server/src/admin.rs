@@ -333,9 +333,9 @@ fn status(ctx: &Ctx) -> String {
         "requests: {} in hand of at most {}, {} queued, {:.1} of {:.1} MiB waiting",
         ctx.requests.load(Ordering::Relaxed),
         ctx.cfg.input_queue,
-        ctx.admission.count.load(Ordering::Relaxed),
-        mib(ctx.admission.bytes.load(Ordering::Relaxed)),
-        mib(ctx.admission.max_bytes),
+        ctx.admission.count(),
+        mib(ctx.admission.bytes()),
+        mib(ctx.admission.max_bytes()),
     );
     let _ = writeln!(
         out,

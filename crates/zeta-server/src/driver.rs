@@ -13,6 +13,7 @@ use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
 use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
 use zeta_proto::pb::{self, nodes_request::Action};
+use zeta_replica::intake::Admission;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
 use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
 use zeta_replica::raft::prelude::Message as RaftMessage;
@@ -28,7 +29,7 @@ use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
-use crate::queue::{Admission, Answer, Input, ReplyTx, Times, Wakers};
+use crate::queue::{Answer, Input, ReplyTx, Times, Wakers};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
 use crate::{fatal, metrics, unavailable};
@@ -112,7 +113,7 @@ struct Driver {
     maintains: bool,
     maintain_every: Duration,
     next_maintain: Instant,
-    /// The clock of the read gates.
+    /// The clock of the read gates and of writes' deadlines.
     epoch: Instant,
     /// For the log line of a pass that took long.
     held_up: Limiter,
@@ -831,19 +832,13 @@ impl Driver {
                     x.step_peer(m);
                 }
             }
-            Input::Write {
-                range,
-                op,
-                bytes,
-                deadline,
-                reply,
-            } => {
+            Input::Write(w, reply) => {
                 let now = Instant::now();
-                if deadline <= now {
-                    let _ = reply.send(Answer::refused(Error::DeadlineExceeded, now));
+                if let Err(e) = w.in_time(now.duration_since(self.epoch).as_nanos() as u64) {
+                    let _ = reply.send(Answer::refused(e, now));
                     return None;
                 }
-                self.batch(range, op, bytes, Waiter::Write(reply, now));
+                self.batch(w.range, w.op, w.bytes, Waiter::Write(reply, now));
             }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));

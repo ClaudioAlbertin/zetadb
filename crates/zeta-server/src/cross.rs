@@ -15,7 +15,7 @@ use crate::ctx::Ctx;
 use crate::logs::Limiter;
 use crate::queue::{WRITE_COST, write};
 use crate::trace::{self, Finished, Stage};
-use crate::{unavailable, unknown_outcome};
+use crate::unavailable;
 
 /// How long a request waits on one transaction's locks before it
 /// recovers that transaction, whose coordinator may be gone. A recovery
@@ -478,7 +478,7 @@ pub(crate) async fn coordinate(
                     send_in_background(&ctx2, a.resolves(now_ms()));
                 }
             });
-            return Err(unknown_outcome());
+            return Err(zeta_replica::intake::unknown_outcome());
         };
         send_in_background(ctx, a.resolves(now_ms()));
         if !retry || Instant::now() + pause >= deadline {

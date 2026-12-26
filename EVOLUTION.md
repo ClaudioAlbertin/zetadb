@@ -8860,3 +8860,28 @@ so a range now asks only while a freeze would help it.
 - **Not measured.** The share of the old pause in p99 is unknown, and so is the
   gain. What remains is the time to lock every range, each of which may be in
   the middle of a pass, with an fsync of its own in rare cases.
+
+## E-0297 · 2026-12-26 · Decision · Request steps the simulator should run move to `zeta-replica`
+
+Affects: R-EXEC-3, R-VER-2, R-LAT-2, R-LAT-4 (#151).
+
+The simulator could not run what the server does with a write between its client
+and its replica thread: admission, the wait in the pacer, the queue and the
+deadline. That code asked tokio and the system for the time. It is now
+`zeta-replica/src/intake.rs`: plain async functions over a trait, `Shell`, that
+stands for the node around them (clock, timers, leadership, debt, queue). The
+server's `Ctx` implements it, and so does a simulation, which polls the futures
+itself. The check of strong reads against the clock (#94) and a step of
+`delete_range` (#125) are to move the same way, with what they need added to the
+trait.
+
+- **Rejected: tokio's paused clock,** with the code left in the server. It would
+  replace the timers with few changes, but the simulators would have to depend
+  on the server and build a whole `Ctx`, with its sockets, files and threads. The
+  order in which tasks run would be tokio's to choose, not the seed's.
+- **Rejected: a state machine without futures,** as the replica is. It is as easy
+  to simulate, but the server would need another layer to drive it, and a
+  sequence with two waits reads better as an async function.
+
+What a replica thread does with the queue, but for the check of the deadline,
+is still the simulation's own version of `driver.rs`.
