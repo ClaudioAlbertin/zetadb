@@ -123,7 +123,7 @@ A third way, between Calvin's one sequencer and locks: the ranges a transaction 
 
 It cannot deadlock: a transaction waits only for earlier ones, and the earliest undecided one waits for none. The gain is on popular records: the range that holds one can work through its queue in memory once it has the others' answers, instead of handing a lock on through the log for each transaction. Transactions that do not compete gain little, as they still write to each range's log.
 
-[ordered-groups.md](../proposals/ordered-groups.md) works this out further, with rules for these problems.
+[ordered-groups.md](../proposals/ordered-groups.md) works this out further, with rules for these problems. Since 2026-12-27 it agrees on the place **before** logging, where Granola logs its proposal first. The number of messages the client waits for is the same, but every log entry then knows its place, which removes the second problem below.
 
 Open problems, hardest first:
 
