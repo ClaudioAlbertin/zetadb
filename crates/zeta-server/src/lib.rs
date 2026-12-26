@@ -281,6 +281,7 @@ impl Server {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
             cross_recoveries: AtomicU64::new(0),
+            coordinating: Semaphore::new(cross::MAX_COORDINATED),
             feed_reads: AtomicU64::new(0),
             hlc,
             dbs,

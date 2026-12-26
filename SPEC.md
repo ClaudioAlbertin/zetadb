@@ -1376,6 +1376,12 @@ The system tolerates, with no data loss:
     waits for it, by wait-die: an older transaction (by its first attempt)
     waits; a younger one aborts with a retryable conflict and is retried,
     keeping its age. A read that meets an intent waits for its resolution.
+    A node coordinates a limited number of transactions at once, so that
+    under overload they do not keep aborting each other. The others wait
+    their turn before they lock anything, for at most half of the time they
+    have left, and are then refused as overloaded (R-LAT-2). One that meets a
+    range without a leader gives its turn back, so that those between other
+    ranges go on (R-HA-3).
   - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
     record whose coordinator is gone asks every participant. One that has
     not prepared records a refusal through its log, so a late prepare
@@ -1383,9 +1389,9 @@ The system tolerates, with no data loss:
     timestamp: committed; otherwise aborted. A step refused as
     overloaded did not run (R-LAT-2) and is tried again while its
     deadline allows, not taken for an unknown outcome. A coordinator
-    stops trying 8 s after the transaction began, whatever the client's
-    deadline (outcome unknown, R-API-5), so one that
-    began over 10 s ago is taken for abandoned: the leader of each range
+    stops trying 8 s after the transaction got its turn, whatever the client's
+    deadline (outcome unknown, R-API-5), so one that got its turn over
+    10 s ago is taken for abandoned: the leader of each range
     holding a part of it recovers it in the background, on a budget
     (R-LAT-3), and a request that meets one of its locks recovers it at
     once instead of waiting first.

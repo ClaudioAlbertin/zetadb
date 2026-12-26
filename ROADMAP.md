@@ -210,8 +210,8 @@ Still to do:
   - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
     done, with recovery of a lost coordinator (E-0118..E-0120), of
     transactions abandoned with a part prepared, in the background
-    (E-0197), and retries of steps refused as overloaded (E-0199). Still to
-    do: deduplicating retries by session (T-059), forgetting markers and
+    (E-0197), retries of steps refused as overloaded (E-0199), and a
+    limit on how many a node coordinates at once (E-0298). Still to do: deduplicating retries by session (T-059), forgetting markers and
     peer-only steps (T-060).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).

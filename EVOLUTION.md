@@ -8894,5 +8894,48 @@ beyond the caches. A cache has to be measured with data that fits it, too.
   share a write to the socket, as answers to clients now do. It gave 2% under a
   heavy load and cost 2% of the median under a light one: the replica
   threads, which send them, do not run on that scheduler.
+- **Letting large answers wait for others too.** Index scans, whose answers have
+  110 KB, lost 17% of their throughput. So only a connection with less than
+  16 KiB to send waits. The first measurements missed this, as they looked at
+  small answers only.
 - **The same for requests in the Rust client.** Point reads fell from 280-299 k/s to
   251 k/s, though their p99 fell from 1.3 to 0.9 ms.
+
+## E-0298 · 2026-12-26 · Decision · A node coordinates 512 transactions across ranges at once
+
+Affects: R-TXN-6, R-LAT-2 (#162).
+
+With thousands of transactions across ranges in flight, throughput collapsed and
+requests failed. The counters showed why: about 50,000 transfers had taken
+700,000 attempts and 1.4 million recoveries. The more transactions hold locks at
+once, the more meet an older one, give way and start again, each time with new
+log entries in every range. That makes all of them slower, so locks are held longer.
+
+Now a transaction waits for one of 512 turns before it locks anything, for at most
+half of the time it has left. On a Mac
+with a RAM disk, 100 k records, closed loop:
+
+| Load | No limit | 256 | 512 | 1024 |
+|---|---|---|---|---|
+| W7, one node, 6 ranges, 8192 in flight | 5.6-6.8 k/s, 6-7 k errors | 33.5 k/s | 35.6 k/s | 35.0 k/s |
+| W8, the same | 0.3 k/s, 8 k errors | 6.5 k/s | 6.0 k/s | 5.0 k/s |
+| W7, three nodes, 12 ranges, 3072 in flight | 25.4 k/s, p99 402 ms | 21.2 k/s, 222 ms | 24.5 k/s, 198 ms |  |
+| W8, the same | 0.9 k/s, 2 k errors | 2.5 k/s | 2.3 k/s |  |
+
+No run with one of these limits had an error; with 2048, W8 failed
+again. W7 with 64 in flight is as fast as before.
+
+- **512, not 256.** W8, where orders compete for a few items, prefers fewer. But a
+  limit must not hold back transactions that do not compete: with 512 a node can
+  still finish 50 k/s if each takes 10 ms, more than it has the CPU for.
+- **Dead end: waiting longer before recovering a transaction.** A request
+  recovers, and so may abort, a transaction whose lock it met for 200 ms, which under
+  this load may well be alive. With 2 s it got worse (2.3-2.6 k/s): these recoveries
+  are few. Nearly all come from attempts that give way.
+- **Found by the review.** Transactions that waited for a range without a leader
+  kept all turns, and stopped those between healthy ranges for as long. So one
+  whose step gets no proper answer now gives its turn back. One sent to a
+  node that falls silent without closing the connection still keeps it until
+  its deadline (#189). And with the whole deadline to wait, those that got a turn in a long
+  overload would have had no time left to use it.
+- **Not measured:** an open load above capacity (#189). All runs were closed loops.

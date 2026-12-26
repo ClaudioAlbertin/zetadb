@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use prost::Message;
+use tokio::sync::SemaphorePermit;
 use zeta_core::{BatchOp, CrossOp, CrossOutcome, Error, TxnOutcome, coord};
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 
 use crate::ctx::Ctx;
 use crate::logs::Limiter;
+use crate::metrics::Refused;
 use crate::queue::{WRITE_COST, write};
 use crate::trace::{self, Finished, Stage};
 use crate::{unavailable, unknown_outcome};
@@ -374,12 +376,16 @@ fn spawn_step(
     });
 }
 
-/// Drive attempt `a` until it decides, or until `deadline` (`None`).
+/// Drive attempt `a` until it decides, or until `deadline` (`None`). If a
+/// range does not answer as it should, as while it has no leader, the attempt
+/// gives back its `turn`: it may wait for long, and must not keep those
+/// between other ranges from running (R-HA-3).
 async fn decide(
     ctx: &Arc<Ctx>,
     a: &mut coord::Attempt,
     set: &mut Steps,
     waiting: &mut Option<LockWait>,
+    turn: &mut Option<SemaphorePermit<'_>>,
     deadline: Instant,
 ) -> Option<(Result<TxnOutcome, Error>, bool)> {
     let mut recover_pause = Duration::ZERO;
@@ -414,8 +420,11 @@ async fn decide(
                 // counts as waiting on it: it may have lost its
                 // coordinator, and blocks every younger one until
                 // recovered.
-                if let Some(h) = holder {
-                    note_wait(ctx, waiting, h, None, range);
+                match holder {
+                    Some(h) => {
+                        note_wait(ctx, waiting, h, None, range);
+                    }
+                    None => *turn = None,
                 }
                 // Asked again after an error: back off, as the range may
                 // be electing a leader.
@@ -426,6 +435,28 @@ async fn decide(
             }
             coord::Next::Done { reply, retry } => return Some((reply, retry)),
         }
+    }
+}
+
+/// Transactions across ranges a node coordinates at once; the others wait
+/// their turn, before they lock anything. With more, those that meet each
+/// other's locks give way and start again so often that hardly any gets
+/// done (E-0298). It is enough to keep a node busy even if each takes 10 ms.
+pub(crate) const MAX_COORDINATED: usize = 512;
+
+/// Wait for a turn to coordinate. One that does not come in half the time
+/// left is refused, so that whoever gets one has the time to use it.
+async fn take_turn(ctx: &Ctx, deadline: Instant) -> Result<SemaphorePermit<'_>, Error> {
+    if let Ok(turn) = ctx.coordinating.try_acquire() {
+        return Ok(turn);
+    }
+    let start = Instant::now();
+    let most = deadline.saturating_duration_since(start) / 2;
+    let turn = tokio::time::timeout(most, ctx.coordinating.acquire()).await;
+    trace::spent(Stage::Pacing, start, start.elapsed());
+    match turn {
+        Ok(Ok(turn)) => Ok(turn),
+        _ => Err(ctx.gauges.refuse(Refused::Transactions, None)),
     }
 }
 
@@ -441,6 +472,7 @@ pub(crate) async fn coordinate(
     parts: Vec<coord::Part>,
     deadline: Instant,
 ) -> Result<(TxnOutcome, u64), Error> {
+    let mut turn = Some(take_turn(ctx, deadline).await?);
     // Wall-clock milliseconds: across nodes, skew only shifts which of
     // two conflicting transactions counts as older.
     let age = now_ms();
@@ -456,8 +488,8 @@ pub(crate) async fn coordinate(
         for p in a.prepares() {
             spawn_step(&mut set, ctx, Step::Prepare, p, Duration::ZERO, deadline);
         }
-        let Some((reply, retry)) = decide(ctx, &mut a, &mut set, &mut waiting, deadline).await
-        else {
+        let decided = decide(ctx, &mut a, &mut set, &mut waiting, &mut turn, deadline).await;
+        let Some((reply, retry)) = decided else {
             let unsure = a.unsure(now_ms());
             // Its line cannot say what that range does, but names it.
             if let Some((range, _)) = unsure.first() {
@@ -471,7 +503,7 @@ pub(crate) async fn coordinate(
                 for r in unsure {
                     spawn_step(&mut set, &ctx2, Step::Recover, r, Duration::ZERO, late);
                 }
-                if decide(&ctx2, &mut a, &mut set, &mut None, late)
+                if decide(&ctx2, &mut a, &mut set, &mut None, &mut None, late)
                     .await
                     .is_some()
                 {
@@ -487,6 +519,9 @@ pub(crate) async fn coordinate(
         ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
         trace::wait(Stage::Lock, tokio::time::sleep(pause)).await;
         pause = (pause * 2).min(Duration::from_millis(50));
+        if turn.is_none() {
+            turn = Some(take_turn(ctx, deadline).await?);
+        }
     }
 }
 
@@ -557,5 +592,125 @@ async fn recover(ctx: &Arc<Ctx>, (anchor, id): (u32, u128), met: u32) {
             return;
         };
         next = r.on_recover(range, out, now_ms());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_client::raw::Client;
+    use zeta_core::{Txn, WriteOp, tuple};
+
+    /// With as many transactions across ranges under way as a node
+    /// coordinates, one more waits for its turn. If that does not come while
+    /// half its time is left, it is refused, and nothing of it ran.
+    // spec: R-TXN-6, R-LAT-2, R-API-5
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_across_ranges_waits_for_its_turn() {
+        let dir = std::env::temp_dir().join(format!("zeta-turns-{}", std::process::id()));
+        let server = crate::Server::start(crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data: dir.clone(),
+            tick: Duration::from_millis(10),
+            ranges: 2,
+            ..crate::Config::default()
+        })
+        .await
+        .unwrap();
+        let ctx = server.ctx.clone();
+        let c = Client::connect(server.addr).await.unwrap();
+        // Each new keyspace goes to the range with the fewest.
+        for ks in ["a", "b"] {
+            c.create_keyspace(ks, &[]).await.unwrap();
+        }
+        assert_ne!(ctx.locate("a"), ctx.locate("b"));
+        let txn = || Txn {
+            conditions: vec![],
+            ops: ["a", "b"]
+                .map(|ks| WriteOp::Put {
+                    keyspace: ks.into(),
+                    pk: tuple![1u64],
+                    value: vec![1],
+                    keys: None,
+                    cond: None,
+                    ttl_ms: None,
+                })
+                .into(),
+        };
+        let others = ctx.coordinating.acquire_many(MAX_COORDINATED as u32);
+        let others = others.await.unwrap();
+        let hasty = c.with_timeout(Duration::from_millis(400));
+        let began = Instant::now();
+        let late = hasty.txn(&txn()).await;
+        assert!(matches!(late, Err(Error::Overloaded { .. })), "{late:?}");
+        assert!(began.elapsed() >= Duration::from_millis(200));
+        for ks in ["a", "b"] {
+            assert!(c.get(ks, &tuple![1u64]).await.unwrap().is_none());
+        }
+        let patient = tokio::spawn({
+            let (c, txn) = (c.clone(), txn());
+            async move { c.txn(&txn).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!patient.is_finished());
+        drop(others);
+        let done = patient.await.unwrap().unwrap();
+        assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A transaction that waits for a range without a leader does not keep
+    /// its turn, so those between other ranges go on.
+    // spec: R-HA-3, R-TXN-6
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_that_waits_for_a_leader_gives_its_turn_back() {
+        let dir = std::env::temp_dir().join(format!("zeta-leaderless-{}", std::process::id()));
+        let ports = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let addrs = ports.map(|l| l.local_addr().unwrap());
+        let start = |id: u64| {
+            tokio::spawn(crate::Server::start(crate::Config {
+                id,
+                listen: addrs[id as usize - 1],
+                peers: (1..).zip(addrs.map(|a| a.to_string())).collect(),
+                data: dir.join(format!("n{id}")),
+                tick: Duration::from_millis(10),
+                ranges: 2,
+                ..crate::Config::default()
+            }))
+        };
+        // All at once: the founders wait for each other.
+        let starting = [start(1), start(2), start(3)];
+        let mut nodes = Vec::new();
+        for node in starting {
+            nodes.push(node.await.unwrap().unwrap());
+        }
+        // Alone, the first soon leads nothing, and no other node does.
+        nodes.drain(1..).for_each(|n| n.kill());
+        let server = nodes.remove(0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!(0..3).any(|r| server.ctx.leads(r)));
+        let ctx = server.ctx.clone();
+        let delete = |ks: &str| WriteOp::Delete {
+            keyspace: ks.into(),
+            pk: tuple![1u64],
+            cond: None,
+        };
+        let txn = Txn {
+            conditions: vec![],
+            ops: vec![delete("a"), delete("b")],
+        };
+        let parts = coord::split(&txn, |ks| if ks == "a" { 1 } else { 2 });
+        let waits = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { coordinate(&ctx, parts, Instant::now() + Duration::from_secs(2)).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waits.is_finished());
+        assert_eq!(ctx.coordinating.available_permits(), MAX_COORDINATED);
+        let r = waits.await.unwrap();
+        assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

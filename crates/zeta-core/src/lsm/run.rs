@@ -331,11 +331,10 @@ impl Run {
     /// holds is served from it. Otherwise a point read reads the value
     /// alone, and caches it at once while there is room, and otherwise on its
     /// second miss, so that values read once do not evict others (E-0172). A
-    /// scan reads [`SCAN_SPAN`] bytes from
-    /// the value on, in its direction, uncached: values next to each other
-    /// in key order sit next to each other in their file, and `near`, the
-    /// spans a scan read last from each file, serves the next ones without
-    /// even a cache lookup. A value is checked against its pointer's
+    /// scan reads [`SCAN_SPAN`] bytes from the value on, in its direction,
+    /// uncached: values next to each other in key order sit next to each other
+    /// in their file, and `near`, the spans a scan read last from each file,
+    /// serves the next ones without even a cache lookup. A value is checked against its pointer's
     /// checksum when it is read from the file alone, and each time a span
     /// serves it, as a span has none of its own (E-0175).
     pub fn blob_value(&self, ptr: &[u8], near: &[BlobValue], read: BlobRead) -> Result<BlobValue> {

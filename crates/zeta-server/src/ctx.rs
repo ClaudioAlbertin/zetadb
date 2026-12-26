@@ -38,6 +38,9 @@ pub(crate) struct Ctx {
     /// another transaction, or for a lock whose holder seemed gone
     /// (R-TXN-6).
     pub(crate) cross_recoveries: AtomicU64,
+    /// Turns to coordinate a transaction across ranges
+    /// (`cross::MAX_COORDINATED`).
+    pub(crate) coordinating: Semaphore,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
