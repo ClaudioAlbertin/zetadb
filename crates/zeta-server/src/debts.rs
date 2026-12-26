@@ -161,14 +161,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn leaders_hear_from_their_followers() {
         use crate::{Config, Server};
-        let ports: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
         let peers: BTreeMap<u64, String> = (1..=3)
-            .zip(&ports)
-            .map(|(id, l)| (id, l.local_addr().unwrap().to_string()))
+            .map(|id| (id, format!("127.0.0.1:{}", crate::ports::free_port())))
             .collect();
-        drop(ports);
         let dir = std::env::temp_dir().join(format!("zeta-debts-{}", std::process::id()));
         // All at once: the founders wait for each other.
         let mut starting = Vec::new();

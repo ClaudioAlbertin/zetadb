@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,12 +50,7 @@ func serveExamples(bin string) (stop func(), err error) {
 		return stop, err
 	}
 	stop = func() { os.RemoveAll(dir) }
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return stop, err
-	}
-	addr := l.Addr().String()
-	l.Close()
+	addr := testserver.Addr()
 	server := testserver.Command(bin, "--listen", addr, "--data", filepath.Join(dir, "data"), "--admin", "off")
 	if err := server.Start(); err != nil {
 		return stop, err
