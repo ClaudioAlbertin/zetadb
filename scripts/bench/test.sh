@@ -93,6 +93,13 @@ case "\$*" in
   "exec zeta-fdb cat "*) echo fdb-address ;;
   *"cat >/client/fdb.cluster"*) cat >"$tmp/fdb.cluster" ;;
   *oom_kill*) exit 1 ;;
+  # PD has the replicas that its configuration file asks for, and says that
+  # as many stores are up.
+  "run "*" --name zeta-pd "*) echo "\$*" | sed -n 's/.*max-replicas = \([0-9]*\).*/\1/p' >"$tmp/replicas" ;;
+  *" config show replication") echo "  \"max-replicas\": \$(cat "$tmp/replicas")," ;;
+  "exec zeta-pd "*" store") for _ in \$(seq "\$(cat "$tmp/replicas")"); do printf '%s\n' '"state_name": "Up"' '"region_count": 5,'; done ;;
+  "exec zeta-pd "*" region") echo '{"count":5,"regions":[]}' ;;
+  *" region check "*) echo '{"count":0,"regions":[]}' ;;
   inspect*zeta-tb*) echo "10.0.0.\${last##*zeta-tb}" ;;
   *" benchmark "*) printf '%s\n' "transfer batch size = 8189" "load accepted = 1000 tx/s" \
     "batch latency p50 = 1 ms" "batch latency p99 = 2 ms" "batch latency p100 = 3 ms" ;;
@@ -103,7 +110,7 @@ chmod +x "$tmp/remote/ssh" "$tmp/remote/docker"
 printf '%s\n' "client load -" "db1 one -" "db2 two -" "db3 three -" >"$tmp/servers/hosts"
 : >"$tmp/log"
 env -i PATH="$tmp/remote:$PATH" HOME=/nonexistent BENCH_REMOTE="$tmp/servers" BIN="$tmp/build" BUILD=0 \
-  "$tmp/repo/scripts/bench/run.sh" mariadb galera3 sqlite tikv fdb tigerbeetle </dev/null >"$tmp/out" 2>&1 ||
+  "$tmp/repo/scripts/bench/run.sh" mariadb galera3 sqlite tikv tikv3 fdb tigerbeetle </dev/null >"$tmp/out" 2>&1 ||
   fail "the remote run failed: $(cat "$tmp/out")"
 
 # on SERVER PATTERN: that server, and no other, was sent the command.
@@ -112,13 +119,40 @@ on() {
   got=$(grep -- "$2" "$tmp/log" | cut -d' ' -f1 | sort -u || true)
   [ "$got" = "$1" ] || fail "sent to '$got' instead of $1: $2"
 }
-for c in maria:one maria2:two maria3:three pd:one tikv:one fdb:one tb1:one tb2:two tb3:three; do
+for c in maria:one maria2:two maria3:three pd:one tikv:one tikv1:one tikv2:two tikv3:three fdb:one tb1:one tb2:two tb3:three; do
   on "${c#*:}" "docker run -d --name zeta-${c%:*} "
   on "${c#*:}" "docker volume create --label zeta-bench zeta-${c%:*}-data *\$"
 done
 on load "docker run --rm --name zeta-client "
 on load "docker volume create --label zeta-bench zeta-sqlite-data"
 on load " benchmark --addresses=10.0.0.1:3000"
+# TiKV keeps as many replicas as it has stores.
+for n in 1 3; do
+  grep -q "^tikv: $n store(s) up, max-replicas $n," "$tmp/out" || fail "TiKV lacks its $n replica(s): $(cat "$tmp/out")"
+  on load "--target tikv --label tikv-${n}store .*--url zeta-pd:2379"
+done
+# A run starts only once every store is up and holds every region.
+(
+  source scripts/bench/targets/tikv.sh
+  tikv_pd_ctl() {
+    case "$*" in
+      "config show replication") echo "  \"max-replicas\": $replicas," ;;
+      store) for r in $held; do printf '%s\n' "\"state_name\": \"$state\"" "\"region_count\": $r,"; done ;;
+      region) echo "$region" ;;
+      "region check $bad") echo '{"count":1,"regions":[{}]}' ;;
+      "region check "*) echo '{"count":0,"regions":[]}' ;;
+    esac
+  }
+  healthy() { replicas=3 held="5 5 5" state=Up region='{"count":5,"regions":[]}' bad=none; }
+  healthy
+  tikv_ready 3 || fail "a healthy TiKV is not ready"
+  for broken in replicas=1 held="5 5" held="5 5 0" state=Down region="Failed to get region" \
+    bad=miss-peer bad=extra-peer bad=pending-peer bad=learner-peer; do
+    healthy
+    printf -v "${broken%%=*}" %s "${broken#*=}"
+    if tikv_ready 3; then fail "TiKV counts as ready with $broken"; fi
+  done
+)
 # FoundationDB's address reaches the load generator's volume.
 on load "cat.*/client/fdb.cluster"
 on load "--target fdb .*--url /client/fdb.cluster"
@@ -126,11 +160,11 @@ on load "--target fdb .*--url /client/fdb.cluster"
 # TigerBeetle's results join those on the load generator.
 on load "cat.*jsonl"
 [ "$(cat "$tmp"/repo/bench-results/*[0-9].jsonl | grep -c tb-transfers)" = 2 ] || fail "TigerBeetle's results are missing"
-# Each of the six targets has a row for each of the four servers.
+# Each of the seven targets has a row for each of the four servers.
 python3 - "$tmp"/repo/bench-results/*.servers.ndjson <<'EOF' || fail "the servers' rows are wrong"
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
-targets = ["mariadb", "galera3", "sqlite", "tikv", "fdb", "tigerbeetle"]
+targets = ["mariadb", "galera3", "sqlite", "tikv", "tikv3", "fdb", "tigerbeetle"]
 want = [(t, s) for t in targets for s in ("client", "db1", "db2", "db3")]
 assert [(r["run_target"], r["server"]) for r in rows] == want, rows
 assert all(r["fsync_max_ms"] >= r["fsync_p99_ms"] >= r["fsync_p50_ms"] > 0 for r in rows), rows
