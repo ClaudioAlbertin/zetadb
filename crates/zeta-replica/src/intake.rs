@@ -4,7 +4,7 @@
 //!
 //! The server runs this on each request's task. The clock, the timers and the
 //! queue are its [`Shell`]'s, so the simulator runs the same code with its own
-//! (R-EXEC-3, E-0303). Nothing here needs an async runtime: a simulator polls the
+//! (R-EXEC-3, E-0304). Nothing here needs an async runtime: a simulator polls the
 //! futures itself.
 //!
 //! Times are nanoseconds from any fixed origin, one for each node.

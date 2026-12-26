@@ -140,7 +140,7 @@ Not done, carried forward:
 - **Failover benchmark** with injected latency between zones.
 - The real-directory `Vfs` and the replica thread's loop are covered only by
   e2e tests, not by the simulator. ~~So was a write's way into that
-  thread~~: simulated since E-0303. Its check of strong reads (#94) and
+  thread~~: simulated since E-0304. Its check of strong reads (#94) and
   range deletes (#125) are to follow the same way.
 - From the independent review of stage 2:
   - **A corrupt record at the end of the last log segment** is treated as
