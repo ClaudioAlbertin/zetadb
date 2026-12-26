@@ -738,8 +738,8 @@ same account then never conflict.
 
 Cost: a transaction within one range costs about as much as a single
 write. One across ranges takes an extra round of messages between the
-ranges, and is given at most 8 seconds, whatever its deadline: past that,
-it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
+ranges, and is given at most 8 seconds once it runs, whatever its
+deadline: past that, it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
 Keyspaces are placed in ranges by the cluster; you do not choose. With the
 default of 12 ranges, two keyspaces are usually in different ones.
 
@@ -814,7 +814,7 @@ let price = then.get("prices", key!["widget"]).await?;
 What was read is at most as old as `ts.time()` says, give or take the
 difference between the clocks, and can be current: a strong read has the time
 of the last commit in its range, usually up to about a second ago if nothing is
-written there. So can a `Bounded` one, if the leader had to serve it: then `ts`
+written there, or the time it began if it had to wait for a transaction. So can a `Bounded` one, if the leader had to serve it: then `ts`
 can be further back than the bound, though the data is not. The reads of a
 [batch](#bulk-operations) do not report theirs.
 
@@ -1124,7 +1124,7 @@ groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
-| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, or too many client connections, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
+| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across ranges under way, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |

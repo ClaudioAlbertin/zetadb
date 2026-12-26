@@ -38,6 +38,12 @@ pub(crate) struct Ctx {
     /// another transaction, or for a lock whose holder seemed gone
     /// (R-TXN-6).
     pub(crate) cross_recoveries: AtomicU64,
+    /// Turns to coordinate a transaction across ranges
+    /// (`cross::MAX_COORDINATED`).
+    pub(crate) coordinating: Semaphore,
+    /// Who waits for the locks of transactions across ranges, in the ranges
+    /// this node leads.
+    pub(crate) lines: crate::lines::Lines,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
@@ -198,10 +204,7 @@ impl Ctx {
     /// The range holding keyspace `name`, as this node's replica of the
     /// meta range's directory says (R-PART-6).
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_RANGE as usize]
-            .directory()
-            .locate(name)
-            .ok()
+        self.dbs[layout::META_RANGE as usize].locate(name).ok()
     }
 
     /// Whether keyspace `name` of directory `dir` is in place in its range:
