@@ -90,7 +90,7 @@ start
 for size in ${VALUE_SIZES//,/ }; do
   use_value_size "$size"
   for t in "${targets[@]}"; do
-    "run_$t"
+    run_target "$t"
   done
 done
 summary

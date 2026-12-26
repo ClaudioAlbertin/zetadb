@@ -16,6 +16,7 @@ use zeta_replica::membership::slot_of;
 
 use crate::config::Config;
 use crate::datadir::Recovery;
+use crate::debts::Debts;
 use crate::export::Exporter;
 use crate::join::Founding;
 use crate::leads::Announced;
@@ -52,6 +53,8 @@ pub(crate) struct Ctx {
     pub(crate) leaders: Arc<Vec<AtomicU64>>,
     /// What the ranges' leaders announce.
     pub(crate) announced: Arc<Announced>,
+    /// What other nodes report of their storage debt.
+    pub(crate) debts: Arc<Debts>,
     /// The storage debt of the followers commits wait for: the worst over
     /// the ranges this node leads, one slot per replica thread. The pacer
     /// takes the worst slot, as there is one engine and one pacer.

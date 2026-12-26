@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::Recovery;
+use crate::debts::Debts;
 use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
@@ -43,6 +44,7 @@ struct Driver {
     status: Arc<Vec<metrics::RangeStatus>>,
     gauges: Arc<metrics::Gauges>,
     quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
+    debts: Arc<Debts>,
     /// This thread's number, its slot in `quorum_debt`.
     thread: usize,
     wakers: Arc<Wakers>,
@@ -105,6 +107,8 @@ struct Driver {
     /// Each range's writes waiting to be proposed together, and their
     /// bytes.
     batches: Vec<(Batch, usize)>,
+    /// Whether any of `batches` may hold a write.
+    batched: bool,
     /// Whether this thread maintains the store (freezes and checkpoints),
     /// and when next: it locks every range, so not on every pass. One
     /// thread does, thread 0.
@@ -316,6 +320,7 @@ impl Driver {
             status: ctx.status.clone(),
             gauges: ctx.gauges.clone(),
             quorum_debt: ctx.quorum_debt.clone(),
+            debts: ctx.debts.clone(),
             wakers,
             first_job: None,
             directory_seen: 0,
@@ -344,6 +349,7 @@ impl Driver {
             waiting: HashMap::new(),
             next_token: 1,
             batches: (0..cfg.all_ranges()).map(|_| (Vec::new(), 0)).collect(),
+            batched: false,
             thread,
             maintains: thread == 0,
             // Maintaining stops every thread, so with several it waits
@@ -746,14 +752,25 @@ impl Driver {
         }
         let tick = self.cfg.tick;
         let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
+        let nodes = self.debts.lately(now);
+        let mut debt: Option<Debt> = None;
         for (_, mut x) in self.store.replicas_mut() {
             x.tick_elapsed(periods);
+            if let Some(q) = x.quorum_debt(|id| nodes.get(&slot_of(id)).copied())
+                && debt.is_none_or(|d| q.pressure() > d.pressure())
+            {
+                debt = Some(q);
+            }
             if x.take_recovered()
                 && let Some(b) = &self.recovery
             {
                 b.recovered();
             }
         }
+        // Invariant: no code panics while holding this lock.
+        *self.quorum_debt[self.thread]
+            .lock()
+            .expect("debt lock poisoned") = debt;
         self.next_tick += tick * periods as u32;
     }
 
@@ -1070,6 +1087,7 @@ impl Driver {
         let t = self.token(waiter);
         let (batch, batch_bytes) = &mut self.batches[range as usize];
         batch.push((t, op));
+        self.batched = true;
         *batch_bytes += bytes;
     }
 
@@ -1083,6 +1101,9 @@ impl Driver {
     }
 
     fn flush_batches(&mut self) {
+        if !std::mem::take(&mut self.batched) {
+            return;
+        }
         for r in 0..self.batches.len() as u32 {
             self.flush_batch(r);
         }
@@ -1104,8 +1125,6 @@ impl Driver {
             leaders,
             announced,
             status,
-            quorum_debt,
-            thread,
             storage,
             first_job,
             maintains,
@@ -1116,8 +1135,8 @@ impl Driver {
             cfg,
             ..
         } = self;
-        let mut debt: Option<Debt> = None;
         *first_job = None;
+        let began = Instant::now();
         for (range, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
                 for m in msgs {
@@ -1127,8 +1146,13 @@ impl Driver {
                 }
             };
             // Each entry's replies leave as soon as it is applied.
-            // What is found committed below is known to be from here on.
-            let committed = Instant::now();
+            // What is found committed below is known to be from here on. No
+            // clock is read for each range while nobody waits for an answer.
+            let committed = if waiting.is_empty() {
+                began
+            } else {
+                Instant::now()
+            };
             let answer = |result, taken| Answer {
                 result,
                 times: Times {
@@ -1183,11 +1207,6 @@ impl Driver {
                 next_tick.saturating_duration_since(*epoch).as_nanos() as u64,
                 cfg.tick.as_nanos() as u64,
             ));
-            if let Some(q) = x.quorum_debt()
-                && debt.is_none_or(|d| q.pressure() > d.pressure())
-            {
-                debt = Some(q);
-            }
             *first_job = (*first_job).into_iter().chain(x.awaited_job()).min();
             let mut out = x.take_output();
             if removed.load(Ordering::Acquire) {
@@ -1215,8 +1234,6 @@ impl Driver {
                 }
             }
         }
-        // Invariant: no code panics while holding this lock.
-        *quorum_debt[*thread].lock().expect("debt lock poisoned") = debt;
         let now = Instant::now();
         let due = *maintains
             && (now >= *next_maintain

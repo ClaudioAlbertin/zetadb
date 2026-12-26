@@ -23,7 +23,7 @@ use crate::eraftpb::{
 };
 use raft_proto::protocompat::*;
 use raft_proto::ConfChangeI;
-use rand::Rng;
+use rand::RngExt;
 use slog::Logger;
 
 #[cfg(feature = "failpoints")]

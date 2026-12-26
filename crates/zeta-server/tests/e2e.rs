@@ -5594,7 +5594,9 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         "{r:?}"
     );
 
-    // Each node logs one slow request a second, so give each its turn.
+    // Each node logs one slow request a second. Tries further apart than that
+    // are logged by both, whatever each logged before; closer together, the
+    // two could take turns for ever.
     let lines = |trace: &str| -> Vec<String> {
         let all = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
         all.lines()
@@ -5620,7 +5622,7 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         let r = raw_request(&mut s, &req, false).await;
         assert!(r.timing.is_none(), "{r:?}");
         found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
     }
     let (sent, ran): (Vec<_>, Vec<_>) = found.iter().partition(|l| l.contains("\"sent_to\""));
     let field = |l: &str, name: &str| -> String {

@@ -27,10 +27,7 @@ run_fdb() {
   sleep 3
   docker exec zeta-fdb fdbcli -C /var/fdb/fdb.cluster --exec "configure new single ssd" >/dev/null
   wait_for 60 "foundationdb" fdb_ready
-  FDB_DIR=$(mktemp -d)
-  docker cp zeta-fdb:/var/fdb/fdb.cluster "$FDB_DIR/fdb.cluster"
-  run_bench fdb fdb-1process --url /fdb/fdb.cluster
+  docker exec zeta-fdb cat /var/fdb/fdb.cluster | client_file fdb.cluster
+  run_bench fdb fdb-1process --url /client/fdb.cluster
   stop zeta-fdb
-  rm -rf "$FDB_DIR"
-  FDB_DIR=
 }

@@ -266,6 +266,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
 | `leads.rs` | which node leads each range, and telling the others |
+| `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
 | `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
@@ -322,7 +323,8 @@ its I/O, time and randomness as inputs.
 ### 2.1 The Go client
 
 `clients/go` is the Rust client's counterpart (R-WIRE-6, E-0221) and works
-the same way (§1.2). Its only dependency is Go's protobuf library.
+the same way (§1.2). Its only dependency is Go's protobuf library; its
+tests also use testify (`require` to stop a test, `assert` to go on).
 
 | File | Holds | In the Rust client |
 |---|---|---|
@@ -708,11 +710,13 @@ node (`LogStore`) shared by all Raft groups:
 
 - Records carry a group id. Each group reads and appends through its own
   `RaftLog` handle, and one flush makes every group's appends durable.
-- What a replica asks on every pass (its last index, its compaction point,
-  its log's size, whether the log is past its limit) its handle reads
-  without the store's lock (`Bounds`, E-0279).
+- What a replica asks on every pass its handle reads without the store's
+  lock (`Summary`, E-0279, E-0293): its last index and that entry's term, its
+  compaction point, its log's size, which replica it is, which change its
+  members reflect and whether a swap of two is under way, and whether the log is
+  past its limit. A flush with nothing to do takes no lock either.
 - A segment is deleted once no group needs an entry in it.
-- The closed segments have one limit for the node (`max_log_bytes`, E-0293).
+- The closed segments have one limit for the node (`max_log_bytes`, E-0295).
   Past it, each group with an entry in the oldest one lets go of it
   (`RaftLog::pin`). One with few entries writes them again at the log's end
   (`RaftLog::carry`), in one record, and loses none; a leader first compacts
@@ -1159,12 +1163,15 @@ limit.
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
-- **Quorum debt.** Followers report their debt to the leader once per
-  heartbeat interval (a `PeerStatus` peer message). A commit waits for a
-  quorum, so the leader paces by the worst debt among the healthiest
-  followers that make one with it, when that presses harder than its own.
-  Reports older than an election timeout are ignored, and a leader that
-  steps down forgets them (E-0079). With `--ack memory` a commit does
+- **Quorum debt** (`debts.rs`). A node's ranges share its storage, so each
+  node reports its debt once for all of them, every heartbeat interval (200 ms),
+  to the nodes that lead a range it holds (`NodeDebt`, E-0294). A commit
+  waits for a quorum, so the leader paces by the worst debt among the healthiest
+  followers that make one with it, when that presses harder than its own. The
+  replica threads work it out on every tick. Reports older than an election
+  timeout are ignored (E-0079), and so is a follower that has not answered the
+  leader for as long: a node that lost its data reports for its new replica
+  while the old one is still a voter. With `--ack memory` a commit does
   not wait for a follower's fsync, but a follower's log lag still counts:
   a log writer at its bound blocks that follower's replica thread.
 - Backpressure runs before a commit (`make_room`), never after, so a write
@@ -1912,7 +1919,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `NodeFrame` field | Between | Carries |
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
-| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch, a snapshot chunk, or a `PeerStatus` with storage debt), or `Leads`, for no range: which ranges the sender leads |
+| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no range, `Leads`: which ranges the sender leads, or `NodeDebt`: how far its storage is behind |
 | `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
@@ -2183,7 +2190,8 @@ request cannot affect is skipped.
   builds (local runs only). Each `zeta-bench` result names its build, in the
   field `build`: the directory of the binaries and the start of
   `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
-  checks both with a stand-in for Docker.
+  checks both with a stand-in for Docker, and with one for SSH that a
+  remote run places every container and file on the right server.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
@@ -2195,8 +2203,11 @@ request cannot affect is skipped.
   servers form a Docker swarm whose overlay network carries the
   containers' traffic; `scripts/bench/remote/docker.sh` sends each Docker
   command to the server holding the container it names, so the target
-  scripts run unchanged. Only Zeta, Postgres and Redis run remotely so
-  far.
+  scripts run unchanged. Every target runs remotely; SQLite runs inside
+  the load generator, on that server's disk. Before each target the run
+  measures every server's fsync latency, and across it the CPU steal
+  (time the host gave to others), and writes both, once it finishes, to
+  `bench-results/<time>.servers.ndjson`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
   `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and
