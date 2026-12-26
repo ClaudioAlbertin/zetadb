@@ -678,8 +678,9 @@ async fn decide(
 /// Transactions across ranges a node coordinates at once; the others wait
 /// their turn, before they lock anything. With more, those that meet each
 /// other's locks give way and start again so often that hardly any gets
-/// done (E-0298). It is enough to keep a node busy even if each takes 10 ms.
-pub(crate) const MAX_COORDINATED: usize = 512;
+/// done (E-0298). With fewer, a node whose commits are slow has nothing to
+/// do while they wait (E-0302).
+pub(crate) const MAX_COORDINATED: usize = 1024;
 
 /// Wait for a turn to coordinate. One that does not come in half the time
 /// left is refused, so that whoever gets one has the time to use it.

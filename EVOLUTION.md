@@ -9049,3 +9049,33 @@ as in E-0300, p99:
   and 27% on three. Where clients scan all the time, they get fewer
   (37 to 32 k/s with 64), as over 14 times as many scans compete for the CPU. Loads
   without locked reads (W1, W5, W7, W7z, W8) stayed level.
+
+## E-0302 · 2026-12-26 · Decision · A node coordinates 1024 transactions across ranges at once
+
+Affects: R-TXN-6, R-LAT-2. Replaces the number in E-0298.
+
+The limit of 512 (E-0298) dates from when a transaction that gave way tried again and
+again. Since they wait in line (E-0299), more of them at once do less harm. On a Mac,
+closed loop with 8192 in flight, one or two runs of 2 s each, three for W7 on the SSD
+(the slowest with 1024 ran partly beside another benchmark):
+
+| Load | 256 | 512 | 1024 | 2048 | No limit |
+|---|---|---|---|---|---|
+| W7, SSD, one node | 21.4 k/s | 24.2-25.2 k/s | 25.9-29.4 k/s | 26.8-31.1 k/s |  |
+| W7z, SSD, one node |  | 3.4 k/s | 4.4 k/s | 6.0 k/s |  |
+| W8, SSD, one node | 1.6 k/s | 2.1-2.2 k/s | 2.7-2.8 k/s | 3.7 k/s |  |
+| W7, RAM disk, one node | 36.0 k/s | 29.0-34.5 k/s | 32.8-34.5 k/s | 32.0-34.9 k/s | 28.2 k/s |
+| W8, RAM disk, one node | 9.4 k/s, p99 1.7 s | 8.7-9.3 k/s, 1.9-2.1 s | 8.3-8.8 k/s, 2.4-2.6 s | 8.2-8.7 k/s, 3.4-3.5 s | 6.6 k/s, 6.2 s |
+| W7, RAM disk, three nodes | 25.4 k/s | 24.1-25.7 k/s | 24.7-25.1 k/s | 22.7 k/s | 15.2 k/s |
+| W8, RAM disk, three nodes | 6.1 k/s, p99 4.3 s | 6.1 k/s, 4.7-4.8 s | 6.3-6.4 k/s, 5.4-5.5 s | 6.2 k/s, 6.8 s | 4.0 k/s, 2.2 k errors |
+
+- **A limit is still needed,** but it matters less where it is. Without one, W8 on one node
+  no longer fails, but on three nodes it does, and the slowest requests take many times as long.
+- **How slow a commit is decides which is best.** Where it is fast, even 64 is enough for one node.
+  On the SSD each turn lasts longer, and 64 allow only 11.2 k/s of W7. A real cluster is more like the
+  SSD, as a commit also crosses the network.
+- **1024, not 2048.** On the SSD, loads that compete gain from still more, but with a fast
+  commit the slowest requests take longer, for more CPU and no more throughput.
+- **On the SSD, W7z and W8 refuse a part of the requests with any of these limits,** as this load is several
+  times what they can do. With 1024 there are fewer than with 512.
+- **Not measured:** real networks, and nodes with more cores (#25).

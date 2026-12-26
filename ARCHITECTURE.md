@@ -18,7 +18,7 @@
   transactions abandoned by their coordinator in the background.
 - A node admits at most 16,384 requests at once, and refuses the rest as
   `Overloaded` before running them. Of transactions across ranges it
-  coordinates 512 at once; the others wait their turn.
+  coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
@@ -1560,7 +1560,7 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   checks them; the writer raises the count before the commit that lays
   locks and lowers it only after the one that releases them, and a
   snapshot install counts as locked while it runs (E-0204).
-- **Taking turns.** A node coordinates 512 transactions at once
+- **Taking turns.** A node coordinates 1024 transactions at once
   (`take_turn`), as with thousands they keep giving way to each other
   (E-0298). One whose step gets no proper answer, as from a range without a
   leader, gives its turn back, and takes a new one if it starts again.
@@ -2035,7 +2035,7 @@ refuses or delays work instead of running out of memory.
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
-| Cross-range transactions coordinated | 512 at once per node (`MAX_COORDINATED`, E-0298) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Cross-range transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
 | Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does. Reads wait beside the line, on the same terms |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |

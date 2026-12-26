@@ -284,7 +284,7 @@ count one by one.
 
 | Stage | The request waits |
 |---|---|
-| `pacing` | until storage or a queue keeps up, as writes are slowed before they are refused, or for its turn: a node runs 512 transactions across ranges at once. |
+| `pacing` | until storage or a queue keeps up, as writes are slowed before they are refused, or for its turn: a node runs 1024 transactions across ranges at once. |
 | `queue` | for a replica thread to take it. |
 | `commit` | for a majority of nodes to have it on disk, this one included. |
 | `apply` | for its entry, and those before it, to be applied. |
@@ -327,7 +327,7 @@ allows.
 | `queue` | The replica threads do not keep up. |
 | `pacing` | Storage does not keep up, so far that the write would not have finished by its deadline. |
 | `replication` | Too much is waiting for a majority of nodes to store it: the others, or the network to them, do not keep up. |
-| `transactions` | The node runs 512 transactions across ranges at once. Others wait for their turn, but for no more than half of the time they have. |
+| `transactions` | The node runs 1024 transactions across ranges at once. Others wait for their turn, but for no more than half of the time they have. |
 | `forwarding` | Too many requests wait to be sent on to the leader of their range. |
 
 **Where is the bottleneck?**
