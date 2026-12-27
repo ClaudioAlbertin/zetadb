@@ -12,7 +12,7 @@
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
-use crate::lsm::ReadView;
+use crate::lsm::{ReadView, WriteView};
 use crate::record::StoredRecord;
 use crate::session::{self, Admission, Remembered};
 use crate::tuple::Tuple;
@@ -140,6 +140,55 @@ impl Db {
         })?;
         g.next_expiry_ms = n.next_expiry_ms;
         Ok(())
+    }
+
+    /// Decide and run transactions that nobody else has a say in, each at its
+    /// timestamp as [`Db::try_at`] and [`Db::run_at`] would, in one commit,
+    /// and keep the replies to those that a session sent. No two may name the
+    /// same record, or the later one would replace the version of the other,
+    /// and none may name a unique key. `None`, with nothing done, if a record
+    /// may have expired by then, which takes more care.
+    pub fn run_all(&self, all: &[(u64, &Txn, Option<Origin>)]) -> Result<Option<Vec<TxnOutcome>>> {
+        let mut g = self.lock_writer();
+        let last = all.iter().map(|(ts, ..)| *ts).max().unwrap_or(0);
+        let settled = g.commit_ts;
+        if g.next_expiry_ms <= crate::hlc::millis(last) {
+            return Ok(None);
+        }
+        let above = all.iter().all(|(ts, ..)| *ts > settled);
+        assert!(above, "nothing changes in the settled past");
+        let cat = self.catalog();
+        self.store.make_room()?;
+        let mut next = g.next_expiry_ms;
+        let outcomes = self.commit(last.max(settled), |w| {
+            let mut outcomes = Vec::with_capacity(all.len());
+            for (ts, txn, origin) in all {
+                w.read_as_of(*ts);
+                w.write_ts(Some(*ts));
+                let mut n = Counters {
+                    next_expiry_ms: next,
+                    ..placed(&g, *ts)
+                };
+                let sp = w.savepoint();
+                let outcome = txn_in(w, &cat, txn, &mut n, *ts, true)?;
+                match outcome {
+                    TxnOutcome::Committed(_) => {
+                        w.release(sp);
+                        next = n.next_expiry_ms;
+                    }
+                    TxnOutcome::Aborted(_) => w.rollback(sp),
+                }
+                w.write_ts(Some(settled));
+                if let Some(o) = origin.filter(|o| g.sessions.contains(o.session)) {
+                    self.remember_in(w, o, &outcome)?;
+                }
+                outcomes.push(outcome);
+            }
+            crate::feed::count_markers(w, self.sys)?;
+            Ok(outcomes)
+        })?;
+        g.next_expiry_ms = next;
+        Ok(Some(outcomes))
     }
 
     /// Delete expired records, each at the moment it expired: nothing before
@@ -282,21 +331,27 @@ impl Db {
         )
     }
 
-    /// A request of this session is in the log now.
-    pub fn touch_session(&self, id: u128) -> Result<()> {
+    /// Requests of these sessions are in the log now, in this order.
+    pub fn touch_sessions(&self, ids: &[u128]) -> Result<()> {
         let mut g = self.lock_writer();
-        if !g.sessions.contains(id) {
+        let known = ids.iter().filter(|id| g.sessions.contains(**id));
+        let first = g.sessions.clock + 1;
+        let known: Vec<(u64, u128)> = (first..).zip(known.copied()).collect();
+        let Some((last, _)) = known.last().copied() else {
             return Ok(());
-        }
-        let clock = g.sessions.clock + 1;
+        };
         self.commit(g.commit_ts, |w| {
-            let header = session::encode_header(clock);
-            w.insert(&layout::session_key(self.sys, id), &header)?;
+            for (clock, id) in &known {
+                let header = session::encode_header(*clock);
+                w.insert(&layout::session_key(self.sys, *id), &header)?;
+            }
             let key = layout::meta_key(self.sys, SESSION_CLOCK);
-            w.insert(&key, &clock.to_be_bytes())
+            w.insert(&key, &last.to_be_bytes())
         })?;
-        g.sessions.clock = clock;
-        g.sessions.touch(id, clock);
+        g.sessions.clock = last;
+        for (clock, id) in known {
+            g.sessions.touch(id, clock);
+        }
         Ok(())
     }
 
@@ -307,15 +362,17 @@ impl Db {
         if !g.sessions.contains(o.session) {
             return Ok(());
         }
+        self.commit(g.commit_ts, |w| self.remember_in(w, o, outcome))
+    }
+
+    fn remember_in(&self, w: &mut WriteView, o: Origin, outcome: &TxnOutcome) -> Result<()> {
         let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
-        self.commit(g.commit_ts, |w| {
-            let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
-            if has.is_some_and(|seq| seq > o.seq) {
-                return Ok(());
-            }
-            let reply = Remembered::Txn(Ok(outcome.clone()));
-            w.insert(&key, &session::encode_reply(o.seq, &reply))
-        })
+        let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
+        if has.is_some_and(|seq| seq > o.seq) {
+            return Ok(());
+        }
+        let reply = Remembered::Txn(Ok(outcome.clone()));
+        w.insert(&key, &session::encode_reply(o.seq, &reply))
     }
 }
 

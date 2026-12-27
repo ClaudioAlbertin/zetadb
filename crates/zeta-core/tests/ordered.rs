@@ -150,3 +150,31 @@ fn a_snapshot_may_be_behind_what_it_replaces() {
     let to = open();
     assert_eq!((to.applied_index(), to.commit_ts()), (25, at(179)));
 }
+
+// spec: R-API-6 (an experiment)
+#[test]
+fn the_session_used_least_recently_is_forgotten() {
+    let db = open();
+    let max = zeta_core::limits::MAX_SESSIONS as u128;
+    for id in 0..max {
+        db.register_session_at(id, None).unwrap();
+    }
+    // The second is used after the first was used again.
+    db.touch_sessions(&[0, 1, 0, max + 7]).unwrap();
+    db.touch_sessions(&(3..max).collect::<Vec<_>>()).unwrap();
+    let gone = |id| {
+        let o = Origin {
+            session: id,
+            seq: 1,
+        };
+        let put = put(1, None);
+        let all = db.write_batch_from_at(&put.ops, &[Some(o)], None).unwrap();
+        matches!(all[0], Err(Error::SessionExpired))
+    };
+    for (i, id) in [2, 1, 0].into_iter().enumerate() {
+        db.register_session_at(max + i as u128, None).unwrap();
+        assert_eq!(db.sessions(), max as usize);
+        assert!(gone(id), "{id}");
+    }
+    assert!(!gone(3));
+}

@@ -290,6 +290,12 @@ impl Db {
         self.lock_writer().sessions.len()
     }
 
+    /// How often a session was registered or used: the more recently one was,
+    /// the later it is forgotten.
+    pub fn session_clock(&self) -> u64 {
+        self.lock_writer().sessions.clock
+    }
+
     /// Convenience: one op in its own commit.
     pub fn write(&self, op: WriteOp) -> Result<WriteOutcome> {
         self.write_batch(std::slice::from_ref(&op))?

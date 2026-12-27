@@ -9,8 +9,8 @@ use zeta_core::{Db, Error, OrderRow, Origin, Target, Txn, TxnOutcome, WriteOp, W
 use zeta_proto::{self as wire, ipb};
 
 use super::{
-    Answer, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names, Place, Queue,
-    State, To, Waiting,
+    Alone, Answer, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names, Place,
+    Queue, State, To, Waiting,
 };
 
 /// A group's records in the engine. A storage error is kept, and what is
@@ -18,6 +18,8 @@ use super::{
 /// comes of it.
 pub struct Engine {
     db: Arc<Db>,
+    /// Sessions whose requests came since they were last noted, in order.
+    sent: Vec<u128>,
     failed: OnceLock<Error>,
 }
 
@@ -107,8 +109,24 @@ impl State for Engine {
         self.or(self.db.replied(o), None)
     }
 
+    fn run(&mut self, all: &[Alone]) -> Vec<Result<Vec<WriteOutcome>, Failed>> {
+        let txns: Vec<_> = all
+            .iter()
+            .map(|a| (a.place.ts, &*a.part, a.origin))
+            .collect();
+        let ran = self.or(self.db.run_all(&txns), None);
+        let Some(ran) = ran else {
+            return super::run_each(self, all);
+        };
+        let ran = ran.into_iter().map(|o| match o {
+            TxnOutcome::Committed(o) => Ok(o),
+            TxnOutcome::Aborted(f) => Err(f),
+        });
+        ran.collect()
+    }
+
     fn sent(&mut self, o: Origin) {
-        self.or(self.db.touch_session(o.session), ());
+        self.sent.push(o.session);
     }
 
     fn remember(&mut self, o: Origin, outcome: &TxnOutcome) {
@@ -142,6 +160,7 @@ impl Ordered {
     pub fn open(db: Arc<Db>, group: u32, limits: Limits) -> io::Result<Ordered> {
         let state = Engine {
             db: db.clone(),
+            sent: Vec::new(),
             failed: OnceLock::new(),
         };
         let rows = db.order_rows().map_err(io_err)?;
@@ -164,6 +183,9 @@ impl Ordered {
 
     /// Store what changed, before anybody hears of it.
     pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
+        let state = &mut self.group.queue.state;
+        let sent = std::mem::take(&mut state.sent);
+        state.or(state.db.touch_sessions(&sent), ());
         if let Some(e) = self.group.queue.state.failed.get() {
             return Err(io_err(e));
         }
@@ -496,8 +518,12 @@ impl<S: State> Queue<S> {
         let mut rows = Vec::new();
         for id in std::mem::take(&mut self.changed) {
             let row = self.known.get(&id).map(|m| self.row(&id, m));
+            if row.is_none() && self.fresh.contains(&id) {
+                continue;
+            }
             rows.push((row_key(&id), row.map(|r| r.encode_to_vec())));
         }
+        self.fresh.clear();
         if std::mem::take(&mut self.marks_changed) {
             let marks = ipb::OrderMarks {
                 top: self.top,
