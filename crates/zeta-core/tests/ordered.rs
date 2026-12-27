@@ -2,9 +2,11 @@
 //! experiment (proposals/ordered-groups.md): the cases that the simulation
 //! in zeta-replica does not reach.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use zeta_core::limits::{MAX_BATCH_OPS, SESSION_WINDOW};
+use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
@@ -177,4 +179,121 @@ fn the_session_used_least_recently_is_forgotten() {
         assert!(gone(id), "{id}");
     }
     assert!(!gone(3));
+}
+
+/// Running transactions in one go leaves exactly what running them one by one
+/// leaves: change feed, markers, replies and expiries included.
+// spec: R-CDC-2, R-API-6, R-API-9 (an experiment)
+#[test]
+fn running_together_is_running_one_by_one() {
+    let (mut together, mut aborted, mut deleted) = (0, 0, 0);
+    for seed in 0..300 {
+        let mut rng = SimRng::new(seed);
+        let (a, b) = (open(), open());
+        for db in [&a, &b] {
+            db.register_session_at(9, None).unwrap();
+            db.begin_order(None).unwrap();
+        }
+        let mut now = 100;
+        let mut from = ChangesFrom::Beginning;
+        for round in 1..=12 {
+            // Each has two records of its own, and does up to four things.
+            let all: Vec<(u64, Txn, Option<Origin>)> = (0..rng.range(1, 6))
+                .map(|i| {
+                    now += rng.range(1, 20);
+                    let ops = (0..rng.range(1, 5)).map(|_| {
+                        let (keyspace, pk) = (KS.into(), tuple![2 * i + rng.range(0, 2)]);
+                        if rng.chance(2, 5) {
+                            return WriteOp::Delete {
+                                keyspace,
+                                pk,
+                                cond: None,
+                            };
+                        }
+                        WriteOp::Put {
+                            keyspace,
+                            pk,
+                            value: rng.bytes(1),
+                            keys: None,
+                            cond: rng.chance(1, 5).then_some(Condition::NotExists),
+                            ttl_ms: rng.chance(1, 10).then(|| rng.range(100, 900)),
+                        }
+                    });
+                    let txn = Txn {
+                        conditions: Vec::new(),
+                        ops: ops.collect(),
+                    };
+                    let seq = rng.range(0, 3 * SESSION_WINDOW);
+                    let origin = rng.chance(3, 10).then_some(Origin { session: 9, seq });
+                    (at(now), txn, origin)
+                })
+                .collect();
+            let refs: Vec<_> = all.iter().map(|(ts, txn, o)| (*ts, txn, *o)).collect();
+            let one_by_one = |db: &Db| -> Vec<TxnOutcome> {
+                let run = refs.iter().map(|(ts, txn, origin)| {
+                    let outcome = db.try_at(*ts, txn).unwrap();
+                    if let TxnOutcome::Committed(_) = outcome {
+                        let records = txn.ops.iter().map(|op| match op {
+                            WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. } => (KS, pk),
+                            op => unreachable!("{op:?}"),
+                        });
+                        db.run_at(*ts, txn, records).unwrap();
+                    }
+                    if let Some(o) = origin {
+                        db.remember(*o, &outcome).unwrap();
+                    }
+                    outcome
+                });
+                run.collect()
+            };
+            let want = one_by_one(&b);
+            let got = match a.run_all(&refs).unwrap() {
+                Some(got) => {
+                    together += refs.len();
+                    got
+                }
+                None => one_by_one(&a),
+            };
+            assert_eq!(got, want, "seed {seed}");
+            aborted += got
+                .iter()
+                .filter(|o| matches!(o, TxnOutcome::Aborted(_)))
+                .count();
+            for db in [&a, &b] {
+                db.settle(&[], at(now), Some(round)).unwrap();
+                db.check_changes().unwrap();
+                db.check_expiries().unwrap();
+            }
+            let ctx = format!("seed {seed}, round {round}");
+            let stored = [&a, &b].map(|db| {
+                let req = ScanRequest::prefix(KS, None, Tuple::default(), 1_000);
+                let records = db.scan(&req).unwrap().items;
+                let changes = db
+                    .changes(&ChangesRequest {
+                        keyspace: KS.into(),
+                        start: Bound::Unbounded,
+                        end: Bound::Unbounded,
+                        from: from.clone(),
+                        limit: 1_000,
+                        upto: None,
+                    })
+                    .unwrap();
+                let replies = refs.iter().filter_map(|(.., o)| *o);
+                let replies = replies.map(|o| format!("{:?}", db.replied(o)));
+                let replies: Vec<_> = replies.collect();
+                let size = db.export_snapshot().unwrap().1.len();
+                (records, changes, replies, size)
+            });
+            assert!(stored[0] == stored[1], "{ctx}: not the same is stored");
+            deleted += stored[0]
+                .1
+                .changes
+                .iter()
+                .filter(|c| c.record.is_none())
+                .count();
+            from = ChangesFrom::Cursor(stored[0].1.cursor.clone());
+        }
+    }
+    let enough = together > 1_000 && aborted > 100 && deleted > 100;
+    assert!(enough, "{together}, {aborted}, {deleted}");
 }

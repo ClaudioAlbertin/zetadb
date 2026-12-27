@@ -347,7 +347,7 @@ pub(super) fn apply(
 }
 
 /// Delete a record, `current`, with its index entries. `current_ts` is the
-/// commit timestamp of its version, `None` if this commit wrote it;
+/// commit timestamp of its version, `None` or `feed` if this commit wrote it;
 /// `feed` the timestamp to record the deletion at in the change feed.
 pub(super) fn delete_record(
     w: &mut WriteView,
@@ -362,7 +362,7 @@ pub(super) fn delete_record(
     update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
     move_expiry(w, ks.id, pk_enc, current.expires_at_ms, None, n)?;
     if let Some(ts) = feed {
-        if current_ts.is_none() && w.base().get(&rkey)?.is_none() {
+        if current_ts.is_none_or(|t| t == ts) && w.base().get(&rkey)?.is_none() {
             // Created by this commit and gone again: nothing changed, so
             // the feed stays as the commit found it.
             unnote_change(w, ks.id, pk_enc, ts)?;
