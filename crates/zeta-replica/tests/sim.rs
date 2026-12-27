@@ -1441,7 +1441,7 @@ impl Sim {
         let mut replies = Vec::new();
         r.handle_ready_with(
             Some(&mut |m| early.extend(m)),
-            Some(&mut |t, i, res| replies.push((t, i, res))),
+            Some(&mut |all| replies.append(all)),
         )
         .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
         // As the server's driver does after each ready (E-0104).

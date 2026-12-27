@@ -30,7 +30,7 @@ use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
-use crate::queue::{Answer, Input, ReplyTx, Times, Wakers};
+use crate::queue::{Answer, Input, ReplyTx, Times, Wakers, answer_all};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
 use crate::{fatal, metrics, unavailable};
@@ -251,7 +251,7 @@ fn send_order(
     for ((node, group), all) in by {
         match (node == clients.node, group) {
             (true, Some(g)) => wakers.send(Input::Order(g, all, None)),
-            (true, None) => clients.tell(all),
+            (true, None) => clients.tell_from_outside(all),
             (false, _) => {
                 if let Some(p) = peers.get(&node) {
                     p.send(PeerMsg::Order(group, all));
@@ -424,12 +424,11 @@ impl Driver {
                     x.order_as(r, crate::order::LIMITS)
                         .expect("open an ordered group");
                     let clients = ctx.order.clone();
-                    x.answer_orders(Arc::new(move |m| {
-                        if crate::order::node_of(&m) != Some(clients.node) {
-                            return Some(m);
-                        }
-                        clients.tell(vec![m]);
-                        None
+                    x.answer_orders(Arc::new(move |all| {
+                        let here = |m: &Message| crate::order::node_of(m) == Some(clients.node);
+                        let (here, rest) = all.into_iter().partition(here);
+                        clients.tell_from_outside(here);
+                        rest
                     }));
                 }
             }
@@ -1325,10 +1324,16 @@ impl Driver {
                     applied: Instant::now(),
                 },
             };
-            let mut reply = |t: Token, _: u64, r: Result<Reply, Error>| {
-                if let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) {
-                    let _ = tx.send(answer(r, taken));
-                }
+            let mut reply = |all: &mut Vec<(Token, u64, Result<Reply, Error>)>| {
+                let all = all.drain(..).filter_map(|(t, _, r)| {
+                    let Some(Waiter::Write(tx, taken)) = waiting.remove(&t) else {
+                        return None;
+                    };
+                    Some((tx, answer(r, taken)))
+                });
+                answer_all(all.collect(), |(tx, a): (ReplyTx, Answer)| {
+                    let _ = tx.send(a);
+                });
             };
             if let Err(e) = x.handle_ready_with(Some(&mut send), Some(&mut reply)) {
                 // Invariant: a replica whose storage failed must not continue

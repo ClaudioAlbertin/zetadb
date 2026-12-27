@@ -56,6 +56,21 @@ impl Drop for Working {
 /// Where a request's result goes.
 pub(crate) type ReplyTx = oneshot::Sender<Answer>;
 
+/// How many requests a thread outside the runtime wakes itself.
+const WAKE_HERE: usize = 2;
+
+/// Answer waiting requests from a thread outside the runtime. To wake one from
+/// there takes a lock that all of the runtime's threads share, so more than a
+/// few are left to a task: it wakes them from inside, mostly without that lock.
+/// `all` is what one log entry or one pass over a range has answers to.
+pub(crate) fn answer_all<T: Send + 'static>(all: Vec<T>, answer: impl Fn(T) + Send + 'static) {
+    if all.len() <= WAKE_HERE {
+        all.into_iter().for_each(answer);
+    } else {
+        tokio::spawn(async move { all.into_iter().for_each(answer) });
+    }
+}
+
 /// A replica thread's answer to a request.
 pub(crate) struct Answer {
     pub(crate) result: Result<Reply, Error>,

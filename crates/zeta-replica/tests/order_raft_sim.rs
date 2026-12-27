@@ -331,9 +331,9 @@ impl Sim {
             // Some answer as the server does, the others with the rest.
             if (seed >> 32 >> g).is_multiple_of(2) {
                 let early = self.early.clone();
-                r.answer_orders(Arc::new(move |m| {
-                    early.lock().unwrap().push(m);
-                    None
+                r.answer_orders(Arc::new(move |all| {
+                    early.lock().unwrap().extend(all);
+                    Vec::new()
                 }));
             }
         }

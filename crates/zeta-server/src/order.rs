@@ -17,7 +17,7 @@ use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names};
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
 use crate::net::PeerMsg;
-use crate::queue::{Input, submit};
+use crate::queue::{Input, answer_all, submit};
 use crate::trace::{self, Stage};
 
 pub(crate) fn on() -> bool {
@@ -100,15 +100,23 @@ impl Clients {
 
     /// Hand each message to the request it is for, if that still waits.
     pub(crate) fn tell(&self, all: Vec<Message>) {
-        for m in all {
-            let Some(id) = id_of(&m) else { continue };
+        self.find(all).for_each(deliver);
+    }
+
+    /// The same from a replica's thread. Who waits is looked up at once, so
+    /// that [`Clients::stop`] right after it takes no answer away.
+    pub(crate) fn tell_from_outside(&self, all: Vec<Message>) {
+        answer_all(self.find(all).collect(), deliver);
+    }
+
+    /// Those that still wait for one of these.
+    fn find(&self, all: Vec<Message>) -> impl Iterator<Item = (mpsc::Sender<Message>, Message)> {
+        all.into_iter().filter_map(|m| {
+            let nonce = id_of(&m)?.nonce;
             // Invariant: no code panics while holding this lock.
-            let shard = self.shard(id.nonce).lock().expect("order lock poisoned");
-            if let Some(tx) = shard.get(&id.nonce) {
-                // A full one has more than it needs, or is sent it again.
-                let _ = tx.try_send(m);
-            }
-        }
+            let shard = self.shard(nonce).lock().expect("order lock poisoned");
+            Some((shard.get(&nonce)?.clone(), m))
+        })
     }
 
     /// Nobody here is told anything any more: a thread of the node has ended.
@@ -128,6 +136,11 @@ impl Clients {
         shard.insert(nonce, tx);
         (Registered(self, nonce), rx)
     }
+}
+
+fn deliver((tx, m): (mpsc::Sender<Message>, Message)) {
+    // A full one has more than it needs, or is sent it again.
+    let _ = tx.try_send(m);
 }
 
 struct Registered<'a>(&'a Clients, u64);

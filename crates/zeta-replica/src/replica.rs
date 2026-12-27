@@ -247,9 +247,9 @@ pub struct AppliedEntry {
     pub data: Vec<u8>,
 }
 
-/// Takes a proposal's result: its token, the log index it was applied at
-/// (0 if it was not applied), and the result.
-pub type ReplySink<'a> = dyn FnMut(Token, u64, Result<Reply, Error>) + 'a;
+/// Takes the results of an entry's proposals out of the list: each one's token,
+/// the log index it was applied at (0 if it was not applied), and the result.
+pub type ReplySink<'a> = dyn FnMut(&mut Vec<(Token, u64, Result<Reply, Error>)>) + 'a;
 
 /// Everything the replica wants done after a call.
 #[derive(Default)]
@@ -332,9 +332,9 @@ enum Waiting {
     Admin(Token),
 }
 
-/// Takes a message for a client at once, or gives it back if the client is
-/// not of this node.
-pub type OrderAnswers = Arc<dyn Fn(order::Message) -> Option<order::Message> + Send + Sync>;
+/// Takes messages for clients at once, and gives those back whose client is not
+/// of this node.
+pub type OrderAnswers = Arc<dyn Fn(Vec<order::Message>) -> Vec<order::Message> + Send + Sync>;
 
 /// An entry this leader proposed for its ordered group.
 struct OurOrder {
@@ -2576,12 +2576,15 @@ impl Replica {
                 group.apply_ours(now, &o.entries, index)?;
                 // Those of the next entry need not wait for it.
                 if let Some(answer) = &self.order_answers {
-                    let to = |(to, m)| match to {
-                        order::To::Client => answer(m).map(|m| (to, m)),
-                        to => Some((to, m)),
-                    };
-                    let rest = group.take_messages().into_iter().filter_map(to);
-                    self.out.order.extend(rest);
+                    let mut answers = Vec::new();
+                    for (to, m) in group.take_messages() {
+                        match to {
+                            order::To::Client => answers.push(m),
+                            to => self.out.order.push((to, m)),
+                        }
+                    }
+                    let rest = answer(answers).into_iter();
+                    self.out.order.extend(rest.map(|m| (order::To::Client, m)));
                 }
                 Some(Applied::Admin(Ok(())))
             } else if let Some(b) = ours {
@@ -2619,9 +2622,7 @@ impl Replica {
                     let results = results.expect("our proposals are normal, non-empty entries");
                     self.deliver(index, p.waiting, results);
                     if let Some(reply) = reply.as_mut() {
-                        for (t, i, r) in self.out.replies.drain(..) {
-                            reply(t, i, r);
-                        }
+                        reply(&mut self.out.replies);
                     }
                 }
                 // Another leader's entry took this index: ours was lost and
