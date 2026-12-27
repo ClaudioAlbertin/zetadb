@@ -9285,3 +9285,35 @@ and those of the Go client pass with every range ordered, except two tests of lo
 
 **Known gaps:** the time from commit to apply is not a stage of its own (R-OBS-4). Behaviour under
 failures and at equal load has not been measured since.
+
+## E-0313 · 2026-12-27 · Experiment · Working an ordered transaction out only once gains almost nothing
+
+Affects: R-TXN-6, R-REPL-3; step 5 of [proposals/ordered-groups.md](proposals/ordered-groups.md). Only on the
+branch of the experiment, and only with `ZETA_ORDER`.
+
+A part of a transaction across ranges was run when it was checked and again once it was decided. What it would write is
+now kept in between and stored as it is, in one commit with others that are ready. Earlier profiles had shown about a third
+of a group's thread in the two runs, so this looked like the next thing to do.
+
+W8 on one node, natively on a laptop with its data in memory, six ranges, every range ordered, five rounds of 3 s in turn, medians:
+
+| At once | | Transactions/s | p99 | Server CPU per transaction |
+|---|---|---|---|---|
+| 64 | before | 22,315 | 6.2 ms | 209 µs |
+| 64 | after | 22,377 | 5.7 ms | 205 µs |
+| 2,048 | before | 26,224 | 118.7 ms | 197 µs |
+| 2,048 | after | 26,087 | 110.1 ms | 198 µs |
+
+All differences are within the spread of the rounds.
+
+- **The engine's share of the groups' threads fell only from 22% to 18%** with 64 at once, and from 21% to 19% with 2,048.
+  Checking still has to evaluate, and storing still has to write; what went away is evaluating again.
+- **The groups' threads were not what limits it.** With 64 at once they waited for work 42% of the time. With 2,048 it was
+  25%, and roughly another eighth went to locks that threads share, mostly for handing answers to clients and other groups. The
+  next step should start there and with the messages of each transaction, not with the engine.
+- **It stays,** as it costs little and does no harm, and larger transactions should gain more from it. That is not measured.
+- **A snapshot has to hide more than the newest version** of what it does not have (E-0312 has the first half). A replica that
+  is ahead runs its transactions again as of their own timestamps, where older versions were still visible. The larger commits
+  changed when memtables are written out, and one seed in about 1,000 then showed it; the mistake was there before.
+
+**Not measured:** several nodes, the SSD, and one range, where no transaction is run twice.
