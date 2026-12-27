@@ -23,7 +23,9 @@ use std::sync::Arc;
 use zeta_core::hlc;
 use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 
+mod line;
 mod store;
+use line::{Line, keys};
 pub use store::Engine;
 pub(crate) use store::{Ordered, now_ms};
 
@@ -61,7 +63,7 @@ pub struct Id {
 }
 
 /// Something two transactions can compete for: a record, or a unique key.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Name {
     pub keyspace: String,
     /// The unique index; `None` for a record.
@@ -71,17 +73,15 @@ pub struct Name {
 
 pub type Names = BTreeSet<Name>;
 
+/// A place, and the keys of the lines it is in.
+type InLine = (Place, Arc<[u64]>);
+
 /// Whether a part on any of these records may still be logged with a place
 /// before this one.
-type Unlogged<'a> = &'a dyn Fn(Place, &Names) -> bool;
+type Unlogged<'a> = &'a dyn Fn(Place, &[u64]) -> bool;
 
 /// What a part did when checked.
 type Ran = Result<Vec<WriteOutcome>, Failed>;
-
-fn meet(a: &Names, b: &Names) -> bool {
-    let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    few.iter().any(|n| many.contains(n))
-}
 
 /// Why a part did not work out, as in `TxnOutcome::Aborted`.
 pub type Failed = Vec<(TxnPart, Error)>;
@@ -280,7 +280,9 @@ struct Waiting {
     groups: Vec<u32>,
     part: Arc<Txn>,
     origin: Option<Origin>,
-    names: Names,
+    names: Arc<Names>,
+    /// Its names in the queue's line.
+    keys: Arc<[u64]>,
     /// What each group said, this one included.
     answers: BTreeMap<u32, Answer>,
     decided: Option<bool>,
@@ -311,7 +313,16 @@ pub struct Queue<S> {
     group: u32,
     pub state: S,
     waiting: BTreeMap<Place, Waiting>,
+    /// Those that wait, by record.
+    line: Line,
+    /// Those that may be able to go on, as something changed for them.
+    look: BTreeSet<Place>,
+    /// Those that found a record that others may change first. They are
+    /// looked at each time.
+    stuck: BTreeSet<Place>,
     known: BTreeMap<Id, Memory>,
+    /// Finished ones whose outcome the log does not have.
+    untold: BTreeSet<Id>,
     /// The highest place in the log.
     top: u64,
     closed: u64,
@@ -329,7 +340,11 @@ impl<S: State> Queue<S> {
             group,
             state,
             waiting: BTreeMap::new(),
+            line: Line::default(),
+            look: BTreeSet::new(),
+            stuck: BTreeSet::new(),
             known: BTreeMap::new(),
+            untold: BTreeSet::new(),
             top: 0,
             closed: 0,
             reserved: 0,
@@ -394,12 +409,10 @@ impl<S: State> Queue<S> {
                 }
                 assert!(id.birth > self.too_old, "a part logged after its time");
                 assert!(place.ts > self.closed, "a part logged in a closed past");
-                let names = self.state.names(part);
+                let names = Arc::new(self.state.names(part));
+                let keys = keys(&names);
                 assert!(
-                    !self
-                        .waiting
-                        .range(place..)
-                        .any(|(_, w)| meet(&w.names, &names)),
+                    !self.line.any_from(&keys, *place),
                     "parts on the same records are logged in order"
                 );
                 self.top = self.top.max(place.ts);
@@ -413,12 +426,12 @@ impl<S: State> Queue<S> {
                     part: part.clone(),
                     origin: *origin,
                     names,
+                    keys,
                     answers: BTreeMap::new(),
                     decided: None,
                     forgotten: false,
                 };
-                let other = self.waiting.insert(*place, w);
-                assert!(other.is_none(), "two transactions at one place");
+                self.wait(*place, w);
                 self.known.insert(
                     *id,
                     Memory {
@@ -455,8 +468,12 @@ impl<S: State> Queue<S> {
                             let w = self.waiting.get_mut(&p).expect("it waits");
                             assert!(w.decided.is_none_or(|d| d == *happened));
                             w.decided = Some(*happened);
+                            self.look.insert(p);
                         }
-                        Known::Finished { happened: h, .. } => assert_eq!(h, *happened),
+                        Known::Finished { happened: h, .. } => {
+                            assert_eq!(h, *happened);
+                            self.untold.remove(id);
+                        }
                         Known::Refused => panic!("a refused part has no outcome"),
                     }
                 }
@@ -467,16 +484,18 @@ impl<S: State> Queue<S> {
                 self.too_old = self.too_old.max(*ts);
                 // Nobody asks about a transaction of this group alone, and
                 // one that is too old cannot come again.
-                let changed = &mut self.changed;
-                self.known.retain(|id, m| {
-                    let keep = id.birth > *ts
-                        || m.groups.len() != 1
-                        || matches!(m.known, Known::Waiting(_));
-                    if !keep {
-                        changed.insert(*id);
-                    }
-                    keep
-                });
+                let upto = Id {
+                    birth: *ts,
+                    nonce: u64::MAX,
+                };
+                let old = self.known.range(..=upto);
+                let old = old
+                    .filter(|(_, m)| m.groups.len() == 1 && !matches!(m.known, Known::Waiting(_)));
+                let old: Vec<Id> = old.map(|(id, _)| *id).collect();
+                for id in &old {
+                    self.known.remove(id);
+                }
+                self.changed.extend(old);
             }
             Entry::Forgotten(ids) => {
                 for id in ids {
@@ -495,6 +514,14 @@ impl<S: State> Queue<S> {
         None
     }
 
+    /// Let a part wait for its turn.
+    fn wait(&mut self, p: Place, w: Waiting) {
+        self.line.join(&w.keys, p);
+        self.look.insert(p);
+        let other = self.waiting.insert(p, w);
+        assert!(other.is_none(), "two transactions at one place");
+    }
+
     fn heard(&mut self, id: Id, from: u32, answer: Answer) {
         if let Some(Known::Waiting(p)) = self.known.get(&id).map(|m| &m.known) {
             // Invariant: `known` and `waiting` agree.
@@ -504,6 +531,7 @@ impl<S: State> Queue<S> {
                 self.changed.insert(id);
             }
             Self::decide(*p, w);
+            self.look.insert(*p);
         }
     }
 
@@ -527,6 +555,7 @@ impl<S: State> Queue<S> {
     /// transactions this group has now answered.
     fn advance(&mut self, unlogged: Option<Unlogged<'_>>) -> Vec<Id> {
         let mut answered = Vec::new();
+        self.look.append(&mut self.stuck);
         while let Some((p, checked)) = self.next(unlogged) {
             // Invariant: `next` returns one that waits.
             let w = self.waiting.get_mut(&p).expect("it waits");
@@ -547,6 +576,8 @@ impl<S: State> Queue<S> {
             let Some(happened) = w.decided else { continue };
             let w = self.waiting.remove(&p).expect("it waits");
             self.changed.insert(w.id);
+            self.look.extend(self.line.leave(&w.keys, p));
+            self.look.append(&mut self.stuck);
             if happened {
                 self.state.apply(p, &w.part);
             }
@@ -568,7 +599,11 @@ impl<S: State> Queue<S> {
                 answered.push(w.id);
             }
             // Invariant: `known` and `waiting` agree.
-            self.known.get_mut(&w.id).expect("it is known").known = Known::Finished {
+            let m = self.known.get_mut(&w.id).expect("it is known");
+            if !m.logged {
+                self.untold.insert(w.id);
+            }
+            m.known = Known::Finished {
                 happened,
                 answer: answer.unwrap_or(Answer::Never),
             };
@@ -577,35 +612,40 @@ impl<S: State> Queue<S> {
     }
 
     /// The next to answer or to finish, and what it does if that is new.
-    fn next(&self, unlogged: Option<Unlogged<'_>>) -> Option<(Place, Option<Ran>)> {
-        for (p, w) in &self.waiting {
+    fn next(&mut self, unlogged: Option<Unlogged<'_>>) -> Option<(Place, Option<Ran>)> {
+        while let Some(p) = self.look.pop_first() {
+            // It may have finished since.
+            let Some(w) = self.waiting.get(&p) else {
+                continue;
+            };
             if w.decided == Some(false) {
-                return Some((*p, None));
+                return Some((p, None));
             }
-            let before =
-                |names: &Names| self.waiting.range(..p).any(|(_, e)| meet(&e.names, names));
-            if before(&w.names) {
+            if self.line.any_before(&w.keys, p) {
+                // Looked at again when it is first.
                 continue;
             }
             if w.answers.contains_key(&self.group) {
                 if w.decided.is_some() {
-                    return Some((*p, None));
+                    return Some((p, None));
                 }
                 continue;
             }
-            let found = self.state.found(*p, &w.names);
+            let found = self.state.found(p, &w.names);
             if !found.is_empty() {
                 // A record it found through a unique key: another part may
                 // name only the record, and so not have been held back. A
                 // logged outcome says that the leader has waited for it.
+                let found = keys(&found);
                 let settled = self.closed >= p.ts
                     || w.decided == Some(true)
-                    || unlogged.is_some_and(|f| !f(*p, &found));
-                if !settled || before(&found) {
+                    || unlogged.is_some_and(|f| !f(p, &found));
+                if !settled || self.line.any_before(&found, p) {
+                    self.stuck.insert(p);
                     continue;
                 }
             }
-            return Some((*p, Some(self.state.check(*p, &w.part))));
+            return Some((p, Some(self.state.check(p, &w.part))));
         }
         None
     }
@@ -616,7 +656,7 @@ struct Reserved {
     groups: Vec<u32>,
     part: Arc<Txn>,
     origin: Option<Origin>,
-    names: Names,
+    keys: Arc<[u64]>,
     own: Place,
     /// Its place, once agreed.
     place: Option<Place>,
@@ -652,6 +692,9 @@ struct Leader {
     /// Above every time given out, logged, heard of or read at.
     clock: u64,
     reserved: BTreeMap<Id, Reserved>,
+    /// Those by the earliest place each can get, also by record.
+    earliest: BTreeMap<Place, Id>,
+    reserved_line: Line,
     /// Parts that wait until the log reserves more time.
     held: Vec<Held>,
     /// The requests of sessions that have no reply yet, by which transaction
@@ -659,8 +702,11 @@ struct Leader {
     /// sees them all: whatever another one logs after it began is never
     /// committed. So no request gets into the log twice.
     sent: BTreeMap<Origin, (Id, Vec<Id>)>,
+    /// Those of `sent`, by transaction.
+    sent_as: BTreeMap<Id, Origin>,
     /// Proposed and not committed yet: parts with place and names.
-    logging: BTreeMap<Id, Option<(Place, Names)>>,
+    logging: BTreeMap<Id, Option<InLine>>,
+    logging_line: Line,
     /// Those of `logging` that are refused as their session is not known.
     expired: BTreeSet<Id>,
     early: BTreeMap<Id, Early>,
@@ -718,11 +764,19 @@ impl<S: State> Group<S> {
         let sent = sent.filter_map(|w| Some((w.origin?, (w.id, Vec::new()))));
         self.leader = Some(Leader {
             group: q.group,
+            sent_as: q
+                .waiting
+                .values()
+                .filter_map(|w| Some((w.id, w.origin?)))
+                .collect(),
             sent: sent.collect(),
             clock: q.top.max(q.closed).max(q.reserved),
             reserved: BTreeMap::new(),
+            earliest: BTreeMap::new(),
+            reserved_line: Line::default(),
             held: Vec::new(),
             logging: BTreeMap::new(),
+            logging_line: Line::default(),
             expired: BTreeSet::new(),
             early: BTreeMap::new(),
             asked: BTreeMap::new(),
@@ -771,7 +825,7 @@ impl<S: State> Group<S> {
             let Some(l) = &mut self.leader else { continue };
             match e {
                 Entry::Part { id, .. } => {
-                    l.logging.remove(id);
+                    l.logged(id);
                     if let Some(early) = l.early.remove(id) {
                         for (from, a) in early.answers {
                             self.queue.heard(*id, from, a);
@@ -779,7 +833,7 @@ impl<S: State> Group<S> {
                     }
                 }
                 Entry::Refused(id) => {
-                    l.logging.remove(id);
+                    l.logged(id);
                     l.early.remove(id);
                 }
                 Entry::Outcomes(all) => {
@@ -810,11 +864,8 @@ impl<S: State> Group<S> {
         };
         // Whatever this leader has not reserved gets a later place than any
         // in the log, and so does everything of later leaders.
-        let unlogged = |p: Place, names: &Names| {
-            let reserved = l.reserved.values();
-            let mut reserved = reserved.filter(|r| r.earliest() < p).map(|r| &r.names);
-            let mut logging = l.logging.values().flatten();
-            reserved.any(|n| meet(n, names)) || logging.any(|(at, n)| *at < p && meet(n, names))
+        let unlogged = |p: Place, keys: &[u64]| {
+            l.reserved_line.any_before(keys, p) || l.logging_line.any_before(keys, p)
         };
         let answered = self.queue.advance(Some(&unlogged));
         for id in answered {
@@ -855,13 +906,9 @@ impl<S: State> Group<S> {
     /// Tell the later copies of a session's request, if this is one.
     fn reply(&mut self, id: Id, answer: &Answer) {
         let Some(l) = &mut self.leader else { return };
-        let mut same = Vec::new();
-        l.sent.retain(|_, (first, again)| {
-            if *first == id {
-                same = std::mem::take(again);
-            }
-            *first != id
-        });
+        let origin = l.sent_as.remove(&id);
+        let sent = origin.and_then(|o| l.sent.remove(&o));
+        let same = sent.map_or(Vec::new(), |(_, again)| again);
         for id in same {
             let reply = match answer {
                 Answer::Yes { outcomes, .. } => Ok(TxnOutcome::Committed(outcomes.clone())),
@@ -984,8 +1031,7 @@ impl<S: State> Group<S> {
                 return;
             }
         }
-        let logging = l.logging.values().flatten().count();
-        let all = l.reserved.len() + l.held.len() + logging + q.waiting.len();
+        let all = l.reserved.len() + l.held.len() + l.logging.len() + q.waiting.len();
         if all >= limits.waiting || q.known.len() >= limits.remembered {
             if h.groups.len() == 1 {
                 self.send(To::Client, Message::Overloaded { id });
@@ -997,7 +1043,10 @@ impl<S: State> Group<S> {
             return;
         }
         if let Some(o) = h.origin {
-            l.sent.insert(o, (id, Vec::new()));
+            if let Some((first, _)) = l.sent.insert(o, (id, Vec::new())) {
+                l.sent_as.remove(&first);
+            }
+            l.sent_as.insert(id, o);
         }
         self.reserve(now_ms, h);
     }
@@ -1017,18 +1066,20 @@ impl<S: State> Group<S> {
             origin,
         } = h;
         let own = Place { ts, group: me };
-        let names = q.state.names(&part);
+        let keys = keys(&q.state.names(&part));
         let single = groups.len() == 1;
         let r = Reserved {
             groups,
             part,
             origin,
-            names,
+            keys,
             own,
             place: single.then_some(own),
             times: BTreeMap::from([(me, own)]),
             since: now_ms,
         };
+        l.earliest.insert(own, id);
+        l.reserved_line.join(&r.keys, own);
         l.reserved.insert(id, r);
         self.send_time(id);
         if let Some(l) = &mut self.leader
@@ -1038,7 +1089,7 @@ impl<S: State> Group<S> {
                 self.time(now_ms, id, from, place, logged);
             }
         }
-        self.log_ready();
+        self.log_ready(vec![id]);
     }
 
     fn send_time(&mut self, id: Id) {
@@ -1117,27 +1168,35 @@ impl<S: State> Group<S> {
         } else if r.times.len() == r.groups.len() {
             r.place = r.times.values().max().copied();
         }
-        self.log_ready();
+        let Some(place) = r.place else { return };
+        // It moves back in the line, and others may be first now.
+        let mut look = vec![id];
+        if place != r.own {
+            let (own, keys) = (r.own, r.keys.clone());
+            look.extend(l.left(own, &keys));
+            l.earliest.insert(place, id);
+            l.reserved_line.join(&keys, place);
+        }
+        self.log_ready(look);
     }
 
-    /// Log what has its place, in the order of places on each record.
-    fn log_ready(&mut self) {
+    /// Log those of `look` that have their place and are the first on all
+    /// their records, and then those behind them.
+    fn log_ready(&mut self, mut look: Vec<Id>) {
         let Some(l) = &mut self.leader else { return };
-        loop {
-            let ready = l.reserved.iter().find(|(id, r)| {
-                r.place.is_some_and(|p| {
-                    !l.reserved
-                        .iter()
-                        .any(|(o, e)| o != *id && e.earliest() < p && meet(&e.names, &r.names))
-                })
-            });
-            let Some(id) = ready.map(|(id, _)| *id) else {
-                break;
+        while let Some(id) = look.pop() {
+            let Some(r) = l.reserved.get(&id) else {
+                continue;
             };
-            // Invariant: just found, and with its place.
+            let Some(place) = r.place else { continue };
+            if l.reserved_line.any_before(&r.keys, place) {
+                continue;
+            }
+            // Invariant: just found.
             let r = l.reserved.remove(&id).expect("reserved");
-            let place = r.place.expect("agreed");
-            l.logging.insert(id, Some((place, r.names)));
+            look.extend(l.left(place, &r.keys));
+            l.logging_line.join(&r.keys, place);
+            l.logging.insert(id, Some((place, r.keys)));
             l.entries.push(Entry::Part {
                 id,
                 place,
@@ -1155,15 +1214,18 @@ impl<S: State> Group<S> {
         if q.known.contains_key(&id) || l.logging.contains_key(&id) {
             return;
         }
-        if l.logging.values().filter(|p| p.is_none()).count() >= limits.waiting {
+        if l.logging.len() >= limits.waiting
+            && l.logging.values().filter(|p| p.is_none()).count() >= limits.waiting
+        {
             // It is sent or asked for again.
             return;
         }
-        l.reserved.remove(&id);
+        let r = l.reserved.remove(&id);
+        let look = r.map_or(Vec::new(), |r| l.left(r.earliest(), &r.keys));
         l.held.retain(|h| h.id != id);
         l.logging.insert(id, None);
         l.entries.push(Entry::Refused(id));
-        self.log_ready();
+        self.log_ready(look);
         self.advance();
     }
 
@@ -1279,8 +1341,8 @@ impl<S: State> Group<S> {
         l.clock = l.clock.max(now.min(q.reserved));
         if now_ms.saturating_sub(l.closed_at) >= limits.close_ms {
             l.closed_at = now_ms;
-            let first = l.reserved.values().map(|r| r.earliest().ts).min();
-            let to = l.clock.min(first.map_or(u64::MAX, |ts| ts - 1));
+            let first = l.earliest.keys().next();
+            let to = l.clock.min(first.map_or(u64::MAX, |p| p.ts - 1));
             if to > l.closing {
                 l.closing = to;
                 l.entries.push(Entry::Closed(to));
@@ -1337,10 +1399,9 @@ impl<S: State> Group<S> {
 
     fn log_outcomes(&mut self) {
         let (l, q, limits) = self.lead_parts();
-        let new = q.known.iter().filter_map(|(id, m)| match m.known {
-            Known::Finished { happened, .. } if !m.logged && !l.telling.contains(id) => {
-                Some((*id, happened))
-            }
+        let new = q.untold.iter().filter(|id| !l.telling.contains(id));
+        let new = new.filter_map(|id| match q.known.get(id)?.known {
+            Known::Finished { happened, .. } => Some((*id, happened)),
             _ => None,
         });
         let new: Vec<(Id, bool)> = new.take(limits.batch).collect();
@@ -1356,8 +1417,9 @@ impl<S: State> Group<S> {
         let me = self.queue.group;
         let (l, q, limits) = self.lead_parts();
         let old = hlc::from_millis(now_ms.saturating_sub(limits.remember_ms));
-        // Never one that is on its way into the log.
-        let on_way = l.reserved.keys().chain(l.logging.keys());
+        // Never one that is on its way into the log. The first of each is the
+        // oldest.
+        let on_way = l.reserved.keys().take(1).chain(l.logging.keys().take(1));
         let on_way = on_way.chain(l.held.iter().map(|h| &h.id));
         let first = on_way.map(|id| id.birth).min();
         let old = old.min(first.map_or(u64::MAX, |b| b.saturating_sub(1)));
@@ -1424,10 +1486,9 @@ impl<S: State> Group<S> {
         let Some(l) = &self.leader else { return false };
         let end = after(ts);
         let settled = |names: &Names| {
-            let blocks = |p: Place, n: &Names| p < end && meet(n, names);
-            !l.reserved.values().any(|r| blocks(r.earliest(), &r.names))
-                && !l.logging.values().flatten().any(|(p, n)| blocks(*p, n))
-                && !self.queue.waiting.iter().any(|(p, w)| blocks(*p, &w.names))
+            let keys = keys(names);
+            let lines = [&l.reserved_line, &l.logging_line, &self.queue.line];
+            !lines.iter().any(|line| line.any_before(&keys, end))
         };
         let state = &self.queue.state;
         let known = self.queue.reserved >= ts && settled(names);
@@ -1436,6 +1497,21 @@ impl<S: State> Group<S> {
 }
 
 impl Leader {
+    /// One that was reserved for `p` has left that place. Those that are first
+    /// on one of its records now.
+    fn left(&mut self, p: Place, keys: &[u64]) -> Vec<Id> {
+        self.earliest.remove(&p);
+        let first = self.reserved_line.leave(keys, p);
+        first.iter().map(|p| self.earliest[p]).collect()
+    }
+
+    /// The entry for this transaction is committed.
+    fn logged(&mut self, id: &Id) {
+        if let Some(Some((p, keys))) = self.logging.remove(id) {
+            self.logging_line.leave(&keys, p);
+        }
+    }
+
     /// A new time, if there is one that the log lets this leader give out.
     /// It may be behind the clock on the wall: if the log is slow, that is
     /// always further than what is reserved.

@@ -453,17 +453,19 @@ impl<S: State> Queue<S> {
             let known = match row.part {
                 Some(p) => {
                     let (_, place, groups, part, origin) = part_from_pb(p)?;
+                    let names = Arc::new(self.state.names(&part));
                     let w = Waiting {
                         id,
                         groups,
-                        names: self.state.names(&part),
+                        keys: super::keys(&names),
+                        names,
                         part,
                         origin,
                         answers,
                         decided: row.decided.then_some(row.happened),
                         forgotten: row.forgotten,
                     };
-                    self.waiting.insert(place, w);
+                    self.wait(place, w);
                     Known::Waiting(place)
                 }
                 None if row.decided => Known::Finished {
@@ -474,6 +476,9 @@ impl<S: State> Queue<S> {
                 },
                 None => Known::Refused,
             };
+            if !row.logged && matches!(known, Known::Finished { .. }) {
+                self.untold.insert(id);
+            }
             let m = Memory {
                 known,
                 groups: row.groups,
