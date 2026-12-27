@@ -27,6 +27,7 @@ use crate::queue::{Input, Working};
 use crate::request::execute;
 use crate::trace::Trace;
 use crate::{metrics, trace};
+use zeta_replica::order::{Message, message_from_pb, message_to_pb};
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
@@ -35,6 +36,8 @@ pub(crate) enum PeerMsg {
     Leads(ipb::Leads),
     /// How far behind this node's storage is.
     Debt(ipb::NodeDebt),
+    /// For an ordered group, or else for requests of that node.
+    Order(Option<u32>, Vec<Message>),
 }
 
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -263,6 +266,13 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
         PeerMsg::Debt(d) => (0, Kind::Debt(d)),
+        PeerMsg::Order(to, all) => {
+            let order = ipb::OrderMessages {
+                messages: all.iter().map(message_to_pb).collect(),
+                to_client: to.is_none(),
+            };
+            (to.unwrap_or(0), Kind::Order(order))
+        }
     };
     let m = ipb::ReplicaMessage {
         range,
@@ -444,6 +454,17 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                     Some(Kind::Leads(l)) => {
                         ctx.announced.hear(l);
                         continue;
+                    }
+                    Some(Kind::Order(o)) => {
+                        let all = o.messages.into_iter().map(message_from_pb);
+                        let Ok(all) = all.collect::<Result<Vec<_>, _>>() else {
+                            break;
+                        };
+                        if o.to_client {
+                            ctx.order.tell(all);
+                            continue;
+                        }
+                        Some(Input::Order(range, all))
                     }
                     Some(Kind::Debt(d)) => {
                         ctx.debts.hear(&d, std::time::Instant::now());

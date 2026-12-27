@@ -35,7 +35,7 @@ start_zeta() { # nodes, extra server flags...
   for i in $(seq 1 "$n"); do peers="$peers${peers:+,}$i=zeta-n$i:7400"; done
   for i in $(seq 1 "$n"); do
     # shellcheck disable=SC2086 # ZETA_ARGS is a list of flags
-    node "zeta-n$i" -v "$(vol "zeta-n$i-data")":/data -v "$BIN":/bin/zeta:ro $IMG \
+    node "zeta-n$i" -e ZETA_ORDER="${ZETA_ORDER:-0}" -v "$(vol "zeta-n$i-data")":/data -v "$BIN":/bin/zeta:ro $IMG \
       /bin/zeta/zeta-server --listen 0.0.0.0:7400 --data /data --id "$i" --peers "$peers" --cache-mb 1024 \
       ${ZETA_ARGS:-} "$@"
   done

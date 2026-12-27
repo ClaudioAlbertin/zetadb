@@ -43,6 +43,7 @@ mod logs;
 mod logwriter;
 mod metrics;
 mod net;
+mod order;
 mod process;
 mod prometheus;
 mod queue;
@@ -280,6 +281,7 @@ impl Server {
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
             cross_recoveries: AtomicU64::new(0),
             coordinating: Semaphore::new(cross::MAX_COORDINATED),
+            order: Arc::new(crate::order::Clients::new(cfg.id)),
             lines: Default::default(),
             feed_reads: AtomicU64::new(0),
             hlc,

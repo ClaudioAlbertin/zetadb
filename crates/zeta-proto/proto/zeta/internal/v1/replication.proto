@@ -156,6 +156,8 @@ message ReplicaMessage {
     // For the whole node; `range` is unused.
     Leads leads = 5;
     NodeDebt debt = 6;
+    // For ordered group `range`, or for the requests of the node it is sent to.
+    OrderMessages order = 7;
   }
 }
 
@@ -351,4 +353,53 @@ message OrderMarks {
   uint64 closed = 2;
   uint64 reserved = 3;
   uint64 too_old = 4;
+}
+
+message OrderMessages {
+  repeated OrderMessage messages = 1;
+  bool to_client = 2;
+}
+
+message OrderMessage {
+  oneof message {
+    OrderPart part = 1;
+    OrderReplied replied = 2;
+    OrderTime time = 3;
+    OrderAnswered answer = 4;
+    OrderAsk ask = 5;
+    OrderId gone = 6;
+    OrderFrom may = 7;
+    OrderFrom done = 8;
+    OrderId overloaded = 9;
+    OrderFrom not_yet = 10;
+  }
+}
+
+message OrderReplied {
+  OrderId id = 1;
+  zeta.v1.TxnResponse outcome = 2;
+  zeta.v1.Error error = 3;
+}
+
+message OrderTime {
+  OrderId id = 1;
+  uint32 from = 2;
+  OrderPlace place = 3;
+  bool logged = 4;
+}
+
+message OrderAnswered {
+  OrderId id = 1;
+  OrderAnswer answer = 2;
+}
+
+message OrderAsk {
+  OrderId id = 1;
+  uint32 from = 2;
+  bool refuse = 3;
+}
+
+message OrderFrom {
+  OrderId id = 1;
+  uint32 from = 2;
 }

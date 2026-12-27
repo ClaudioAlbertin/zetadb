@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Acquire;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,6 +14,7 @@ use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
+use zeta_replica::order::Names;
 
 use crate::cross::{
     MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_gone, wait_turn,
@@ -20,6 +22,7 @@ use crate::cross::{
 use crate::ctx::Ctx;
 use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
+use crate::order;
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
 use crate::read::{
     Began, Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit,
@@ -452,6 +455,7 @@ impl Call<'_> {
     async fn read<T: Expiring>(
         self,
         cursor: Option<u64>,
+        names: Option<Names>,
         at: impl Fn(At<'_>) -> Result<T, Error>,
         strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
@@ -461,6 +465,10 @@ impl Call<'_> {
             // A scan's later pages read at their cursor's timestamp.
             Fresh::Strong if cursor.is_some() => {
                 strong_read(self.ctx, self.range, self.deadline, strong).await?
+            }
+            Fresh::Strong if self.ctx.status[self.range as usize].ordered.load(Acquire) => {
+                let ts = order::read_ts(self.ctx, self.range, names, self.deadline).await?;
+                trace::time(Stage::Read, || at(self.db.as_of(ts)?))?
             }
             Fresh::Strong => {
                 let (ctx, db) = (self.ctx, self.db);
@@ -480,6 +488,7 @@ impl Call<'_> {
         let db = self.db;
         self.read(
             None,
+            Some(order::name(&g.keyspace, None, &pk)),
             |at| Ok((at.get(&g.keyspace, &pk)?, at.ts())),
             || db.get_ts(&g.keyspace, &pk),
             record_response,
@@ -492,6 +501,7 @@ impl Call<'_> {
         let db = self.db;
         self.read(
             None,
+            Some(order::name(&g.keyspace, Some(&g.index), &key)),
             |at| Ok((at.get_by(&g.keyspace, &g.index, &key)?, at.ts())),
             || db.get_by_ts(&g.keyspace, &g.index, &key),
             record_response,
@@ -509,6 +519,8 @@ impl Call<'_> {
         // rest at the same timestamp (R-API-8).
         let budget = zeta_core::limits::MAX_SCAN_BYTES;
         let db = self.db;
+        let names = pks.iter().flat_map(|pk| order::name(&g.keyspace, None, pk));
+        let names = names.collect();
         let many = |(records, ts): (Vec<_>, u64)| Many {
             more: records.len() < pks.len(),
             records,
@@ -516,6 +528,7 @@ impl Call<'_> {
         };
         self.read(
             None,
+            Some(names),
             |at| Ok(many((at.get_many(&g.keyspace, &pks, budget)?, at.ts()))),
             || db.get_many_ts(&g.keyspace, &pks, budget).map(many),
             |Many { records, ts, .. }| {
@@ -552,6 +565,7 @@ impl Call<'_> {
         }
         self.read(
             cursor,
+            None,
             |at| at.scan(&req),
             || db.scan(&req),
             |page| {
@@ -675,6 +689,11 @@ impl Call<'_> {
         // leaders is better served by the anchor's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
         self.check_sizes(key, value, runs)?;
+        if parts.len() > 1 && order::takes(&parts) {
+            let (outcome, ts) = order::run(ctx, &parts, None, self.deadline).await?;
+            let outcome = wire::txn_outcome_to_pb(outcome);
+            return Ok(response(ts, pb::response::Result::Txn(outcome)));
+        }
         if parts.len() <= 1 {
             return self.write(BatchOp::Txn(txn), origin, bytes).await;
         }
@@ -741,11 +760,44 @@ impl Call<'_> {
         bytes: usize,
     ) -> Result<pb::Response, Error> {
         let (ctx, deadline) = (self.ctx, self.deadline);
-        let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
-        // They land behind it in the log, and it leaves no lock.
-        self.ahead.take();
-        let r = outcome(ctx, queued, deadline).await?;
-        Ok(self.done(r))
+        use zeta_core::{Txn, TxnOutcome};
+        let again = order::on().then(|| op.clone());
+        let mut ordered =
+            order::always(self.range) || ctx.status[self.range as usize].ordered.load(Acquire);
+        if !ordered {
+            let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
+            // They land behind it in the log, and it leaves no lock.
+            self.ahead.take();
+            match outcome(ctx, queued, deadline).await {
+                // It began to be ordered meanwhile.
+                Err(Error::InvalidArgument(e)) if order::on() && e.contains("ordered") => {
+                    ordered = true
+                }
+                r => return Ok(self.done(r?)),
+            }
+        }
+        assert!(ordered);
+        let (txn, one) = match again {
+            Some(BatchOp::Write(op)) => (
+                Txn {
+                    ops: vec![op],
+                    ..Default::default()
+                },
+                true,
+            ),
+            Some(BatchOp::Txn(t)) => (t, false),
+            _ => return Err(Error::InvalidArgument("not in an ordered group".into())),
+        };
+        let parts = coord::split(&txn, |_| self.range);
+        let (o, ts) = order::run(ctx, &parts, origin, deadline).await?;
+        let result = match (o, one) {
+            (TxnOutcome::Committed(mut o), true) => {
+                pb::response::Result::Write(wire::write_outcome_to_pb(o.remove(0)))
+            }
+            (TxnOutcome::Aborted(mut f), true) => return Err(f.remove(0).1),
+            (o, false) => pb::response::Result::Txn(wire::txn_outcome_to_pb(o)),
+        };
+        Ok(response(ts, result))
     }
 
     fn done(&self, r: Reply) -> pb::Response {

@@ -372,6 +372,114 @@ fn answer_from_pb(a: ipb::OrderAnswer) -> Result<(u32, Answer), Error> {
     Ok((a.group, answer))
 }
 
+/// A message, for another node.
+pub fn message_to_pb(m: &Message) -> ipb::OrderMessage {
+    use ipb::order_message::Message as M;
+    let from = |id: &Id, from: u32| ipb::OrderFrom {
+        id: Some(id_to_pb(id)),
+        from,
+    };
+    let m = match m {
+        Message::Part {
+            id,
+            groups,
+            part,
+            origin,
+        } => M::Part(ipb::OrderPart {
+            id: Some(id_to_pb(id)),
+            place: None,
+            groups: groups.clone(),
+            part: Some(wire::txn_to_pb(part)),
+            origin: origin.map(wire::origin_to_pb),
+        }),
+        Message::Replied { id, reply } => M::Replied(ipb::OrderReplied {
+            id: Some(id_to_pb(id)),
+            outcome: reply.clone().ok().map(wire::txn_outcome_to_pb),
+            error: reply.as_ref().err().map(wire::error_to_pb),
+        }),
+        Message::Time {
+            id,
+            from,
+            place,
+            logged,
+        } => M::Time(ipb::OrderTime {
+            id: Some(id_to_pb(id)),
+            from: *from,
+            place: Some(place_to_pb(*place)),
+            logged: *logged,
+        }),
+        Message::Answer { id, from, answer } => M::Answer(ipb::OrderAnswered {
+            id: Some(id_to_pb(id)),
+            answer: Some(answer_to_pb(*from, answer)),
+        }),
+        Message::Ask { id, from, refuse } => M::Ask(ipb::OrderAsk {
+            id: Some(id_to_pb(id)),
+            from: *from,
+            refuse: *refuse,
+        }),
+        Message::Gone { id } => M::Gone(id_to_pb(id)),
+        Message::May { id, from: f } => M::May(from(id, *f)),
+        Message::Done { id, from: f } => M::Done(from(id, *f)),
+        Message::Overloaded { id } => M::Overloaded(id_to_pb(id)),
+        Message::NotYet { id, from: f } => M::NotYet(from(id, *f)),
+    };
+    ipb::OrderMessage { message: Some(m) }
+}
+
+pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
+    use ipb::order_message::Message as M;
+    let id = |id: Option<ipb::OrderId>| id.map(id_from_pb).ok_or_else(|| bad("no id"));
+    Ok(match m.message.ok_or_else(|| bad("an empty message"))? {
+        M::Part(p) => Message::Part {
+            id: id(p.id)?,
+            groups: p.groups,
+            part: Arc::new(wire::txn_from_pb(p.part.ok_or_else(|| bad("no part"))?)?),
+            origin: wire::origin_from_pb(p.origin)?,
+        },
+        M::Replied(r) => Message::Replied {
+            id: id(r.id)?,
+            reply: match (r.outcome, r.error) {
+                (Some(o), _) => Ok(wire::txn_outcome_from_pb(o)?),
+                (None, Some(e)) => Err(wire::error_from_pb(e)),
+                (None, None) => return Err(bad("no reply")),
+            },
+        },
+        M::Time(t) => Message::Time {
+            id: id(t.id)?,
+            from: t.from,
+            place: place_from_pb(t.place)?,
+            logged: t.logged,
+        },
+        M::Answer(a) => {
+            let (from, answer) = answer_from_pb(a.answer.ok_or_else(|| bad("no answer"))?)?;
+            Message::Answer {
+                id: id(a.id)?,
+                from,
+                answer,
+            }
+        }
+        M::Ask(a) => Message::Ask {
+            id: id(a.id)?,
+            from: a.from,
+            refuse: a.refuse,
+        },
+        M::Gone(i) => Message::Gone { id: id_from_pb(i) },
+        M::May(f) => Message::May {
+            id: id(f.id)?,
+            from: f.from,
+        },
+        M::Done(f) => Message::Done {
+            id: id(f.id)?,
+            from: f.from,
+        },
+        M::Overloaded(i) => Message::Overloaded { id: id_from_pb(i) },
+        M::NotYet(f) => Message::NotYet {
+            id: id(f.id)?,
+            from: f.from,
+        },
+    })
+}
+
 fn row_key(id: &Id) -> Vec<u8> {
     [id.birth.to_be_bytes(), id.nonce.to_be_bytes()].concat()
 }

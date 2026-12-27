@@ -15,6 +15,7 @@ use zeta_core::{BatchOp, Error, IndexDef};
 use zeta_proto::{ipb, pb};
 use zeta_replica::Reply;
 use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
+use zeta_replica::order::{Message, Names};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
@@ -150,6 +151,11 @@ pub(crate) enum Input {
     /// Change the meta range's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
+    /// For the ordered group.
+    Order(u32, Vec<Message>),
+    /// When a strong read of an ordered group may read, of these records or,
+    /// with none given, of all: as of which timestamp.
+    OrderRead(u32, Option<Names>, oneshot::Sender<Result<u64, Error>>),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
@@ -229,6 +235,15 @@ impl Wakers {
         self.wake(|i, awaited| i == 0 || awaited.reached(done));
     }
 
+    /// Send it to the thread of its range. Dropped if that is full.
+    pub(crate) fn send(&self, i: Input) {
+        if let Some(q) = self.queues.upgrade()
+            && let Some(r) = i.range()
+        {
+            let _ = q[r as usize % q.len()].try_send(i);
+        }
+    }
+
     pub(crate) fn wake_all(&self) {
         self.wake(|_, _| true);
     }
@@ -264,6 +279,7 @@ impl Input {
     fn range(&self) -> Option<u32> {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
+            Input::Order(r, _) | Input::OrderRead(r, ..) => Some(*r),
             Input::Write(w, _) => Some(w.range),
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)
@@ -282,8 +298,10 @@ impl Input {
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
             | Input::Nodes(..)
+            | Input::OrderRead(..)
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)
+            | Input::Order(..)
             | Input::Peer(..)
             | Input::Shutdown(_)
             | Input::Kill

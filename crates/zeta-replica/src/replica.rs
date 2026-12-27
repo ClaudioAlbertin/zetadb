@@ -475,6 +475,8 @@ pub struct Replica {
     order: Option<Ordered>,
     /// The tick of the group's last regular work.
     order_ticked: u64,
+    /// It proposed entries since the last ready was handled.
+    order_unsent: bool,
     /// Whether reads at followers want this range resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
@@ -751,6 +753,7 @@ impl Replica {
             order_as: None,
             order: None,
             order_ticked: 0,
+            order_unsent: false,
             fresh_wanted: false,
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
@@ -2070,10 +2073,8 @@ impl Replica {
     /// experiment that only the simulator runs), if its log says that it is
     /// one. Call before anything else.
     pub fn order_as(&mut self, group: u32, limits: order::Limits) -> io::Result<()> {
-        if self.shared {
-            // A snapshot would not replace what a deposed leader ran.
-            return Err(io::Error::other("an ordered group with a shared engine"));
-        }
+        // On this branch also with a shared engine, where a snapshot does not
+        // replace what a deposed leader ran: a run that installs one is void.
         self.order_as = Some((group, limits));
         self.open_order()
     }
@@ -2097,6 +2098,21 @@ impl Replica {
         }))
     }
 
+    /// Whether [`Replica::handle_ready`] has more to do at once.
+    pub fn order_unsent(&self) -> bool {
+        self.order_unsent
+    }
+
+    /// Whether the ordered group can be asked to do something.
+    pub fn orders(&self) -> bool {
+        self.order.as_ref().is_some_and(|o| o.group.leads())
+    }
+
+    /// Whether it is an ordered group.
+    pub fn is_ordered(&self) -> bool {
+        self.order.is_some()
+    }
+
     /// The ordered group, once it is one.
     pub fn ordered(&mut self) -> Option<&mut order::Group<order::Engine>> {
         self.order.as_mut().map(|o| &mut o.group)
@@ -2105,11 +2121,18 @@ impl Replica {
     /// A message of another group or a client for the ordered group. What
     /// comes of it is in [`Output::order`] after [`Replica::handle_ready`].
     pub fn step_order(&mut self, m: order::Message) -> io::Result<()> {
+        self.step_orders([m])
+    }
+
+    /// [`Replica::step_order`] for several.
+    pub fn step_orders(&mut self, all: impl IntoIterator<Item = order::Message>) -> io::Result<()> {
         let now = order::now_ms(&self.hlc);
         let Some(o) = &mut self.order else {
             return Ok(());
         };
-        o.group.receive(now, m);
+        for m in all {
+            o.group.receive(now, m);
+        }
         // What ran and that it ran become durable together, so before
         // anything else is applied or a snapshot is taken.
         o.store(None)
@@ -2117,7 +2140,7 @@ impl Replica {
 
     /// Let the ordered group do what is due, log what it has to, and store
     /// what it learned before anybody hears of it.
-    fn run_order(&mut self) -> io::Result<()> {
+    pub fn run_order(&mut self) -> io::Result<()> {
         let term = self.is_leader().then(|| self.term());
         let last = self.last_index();
         let Some(o) = &mut self.order else {
@@ -2131,6 +2154,7 @@ impl Replica {
         o.store(None)?;
         self.out.order.extend(o.take_messages());
         for e in o.take_entries() {
+            self.order_unsent = true;
             if !self.propose_unawaited(ipb::command::Cmd::Order(e)) {
                 let last = self.last_index();
                 if let Some(o) = &mut self.order {
@@ -2197,6 +2221,7 @@ impl Replica {
             }
             return Ok(());
         }
+        self.order_unsent = false;
         self.try_install();
         self.start_read_round();
         loop {

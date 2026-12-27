@@ -28,6 +28,7 @@ mod store;
 use line::{Line, keys};
 pub use store::Engine;
 pub(crate) use store::{Ordered, now_ms};
+pub use store::{message_from_pb, message_to_pb};
 
 /// A transaction's place in the order. No two groups reserve the same, and
 /// neither do two leaders of one group, as each starts above the times that
@@ -216,6 +217,12 @@ pub enum Message {
     /// still run.
     Overloaded {
         id: Id,
+    },
+    /// To the client: this replica does not lead group `from`, or the group
+    /// is not ordered yet. It did nothing with the part.
+    NotYet {
+        id: Id,
+        from: u32,
     },
 }
 
@@ -955,7 +962,7 @@ impl<S: State> Group<S> {
                     l.done.entry(id).or_default().insert(from);
                 }
             }
-            Message::Overloaded { .. } | Message::Replied { .. } => {}
+            Message::Overloaded { .. } | Message::Replied { .. } | Message::NotYet { .. } => {}
         }
     }
 

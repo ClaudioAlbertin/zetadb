@@ -468,6 +468,8 @@ pub struct RangeStatus {
     /// read as a strong one because the range was not resolved far
     /// enough, in milliseconds of wall time; 0 if never (E-0154).
     pub stale_reads_at: AtomicU64,
+    /// Whether the range is an ordered group.
+    pub ordered: std::sync::atomic::AtomicBool,
     pub term: AtomicU64,
     pub commit: AtomicU64,
     pub applied: AtomicU64,

@@ -91,6 +91,41 @@ pub fn split(txn: &Txn, range_of: impl Fn(&str) -> u32) -> Vec<Part> {
     parts
 }
 
+/// The outcome of a transaction in ordered groups, from those of its parts,
+/// as [`Attempt`] would give it.
+pub fn merge(
+    parts: &[Part],
+    said: Vec<std::result::Result<Vec<WriteOutcome>, Vec<(TxnPart, Error)>>>,
+) -> TxnOutcome {
+    let (mut done, mut conds, mut ops) = (Vec::new(), Vec::new(), Vec::new());
+    for (p, s) in parts.iter().zip(said) {
+        match s {
+            Ok(o) => done.extend(p.ops.iter().copied().zip(o)),
+            Err(f) => {
+                for (part, e) in f {
+                    match part {
+                        TxnPart::Condition(i) => conds.push((p.conds[i], e)),
+                        TxnPart::Op(i) => ops.push((p.ops[i], e)),
+                    }
+                }
+            }
+        }
+    }
+    conds.sort_by_key(|(i, _)| *i);
+    ops.sort_by_key(|(i, _)| *i);
+    ops.truncate(1);
+    if !conds.is_empty() {
+        let all = conds.into_iter().map(|(i, e)| (TxnPart::Condition(i), e));
+        return TxnOutcome::Aborted(all.collect());
+    }
+    if !ops.is_empty() {
+        let all = ops.into_iter().map(|(i, e)| (TxnPart::Op(i), e));
+        return TxnOutcome::Aborted(all.collect());
+    }
+    done.sort_by_key(|(i, _)| *i);
+    TxnOutcome::Committed(done.into_iter().map(|(_, o)| o).collect())
+}
+
 /// What the caller does next for an [`Attempt`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
