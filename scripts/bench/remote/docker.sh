@@ -20,7 +20,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/ssh.sh"
 server_of() {
   local n=${1%-data} i
   case $n in
-    zeta-client | zeta-sqlite) host_ip client; return ;;
+    zeta-client) host_ip client; return ;;
   esac
   i=${n##*[!0-9]}
   host_ip "db${i:-1}"
@@ -48,11 +48,6 @@ cleanup() {
       c=\$(docker ps -aq --filter label=$TAG); [ -z \"\$c\" ] || docker rm -f \$c >/dev/null
       v=\$(docker volume ls -q --filter label=$TAG); [ -z \"\$v\" ] || docker volume rm -f \$v >/dev/null"
   done
-}
-
-# Results from targets that do not run zeta-bench join the others there.
-record() {
-  remote "$(host_ip client)" sh -c "cat >>'$PWD/$OUT'"
 }
 
 # The time a server's disk takes to append 4 KiB and sync them, as JSON
@@ -100,16 +95,9 @@ run_target() {
     after=$(cpu_ticks "$(host_ip "$role")")
     row=$(echo "${before[$i]} $after" |
       awk '{ all = $4 - $2; printf "\"steal_pct\":%.2f", (all > 0 ? 100 * ($3 - $1) / all : 0) }')
-    row="{\"run_target\":\"$target\",\"value_size\":$VALUE_SIZE,\"server\":\"$role\",${fsync[$i]},$row}"
+    row="{\"run_target\":\"$target\",\"round\":$round,\"connections\":$CONNECTIONS,\"inflight\":$INFLIGHT,\"value_size\":$VALUE_SIZE,\"server\":\"$role\",${fsync[$i]},$row}"
     echo "$row" >>"$out"
     echo "server: $row"
     i=$((i + 1))
   done
-}
-
-# The results file is on the load generator until do.sh copies it back.
-summary() {
-  docker run --rm -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")" || true
-  echo "results: $OUT; the servers' fsync latency and CPU steal: ${OUT%.jsonl}.servers.ndjson"
 }

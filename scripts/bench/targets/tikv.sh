@@ -67,6 +67,6 @@ run_tikv() {
 run_tikv3() {
   echo "== TiKV, 3 stores"
   start_tikv zeta-tikv1 zeta-tikv2 zeta-tikv3
-  run_bench tikv tikv-3store --url zeta-pd:2379
+  run_bench tikv tikv-3store --nodes 3 --url zeta-pd:2379
   stop zeta-tikv1 zeta-tikv2 zeta-tikv3 zeta-pd
 }

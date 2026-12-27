@@ -258,7 +258,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
-| `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, SQLite, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, at a fixed rate, or as a search for rated capacity within a p99 target (R-PERF-5, E-0160); `zeta-bench report` turns results into tables. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, rusqlite, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
+| `zeta-bench` | Load generator for W1–W8 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, or for tests of Zeta alone at a fixed rate (R-PERF-5, E-0306). It counts its TCP connections during a run (on Linux). `zeta-bench report` turns results into tables: the median and range of the rounds. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
 Inside `zeta-server`, a request passes through these files in order:
 
@@ -2083,7 +2083,7 @@ flowchart LR
 | Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire. Nodes that must know their address before they start take a port from `tests/ports`, below those the system gives out |
-| Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
+| Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
 
@@ -2235,18 +2235,20 @@ request cannot affect is skipped.
   a test that every `zeta_` metric it asks for exists.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
-- Benchmarks: `scripts/bench/run.sh [targets...]`, with `MODE`
-  (`closed`, `rate:N` or `slo:MS`), `DURATION`, `RECORDS`, `CONNECTIONS`,
-  `INFLIGHT` (requests out on each connection, default 1), `VALUE_SIZES` (run one after
-  another; `RECORDS` follows to keep the data near 200 MiB) and
-  `WORKLOADS` in the environment; each database's setup is a file in
-  `scripts/bench/targets/`. `ZETA_BIN` names a directory of prebuilt
-  binaries to run instead of building this checkout, to compare server
-  builds (local runs only). Each `zeta-bench` result names its build, in the
-  field `build`: the directory of the binaries and the start of
-  `zeta-server`'s SHA-256. `scripts/bench/test.sh`, in the quick tier,
-  checks both with a stand-in for Docker, and with one for SSH that a
-  remote run places every container and file on the right server.
+- Benchmarks: `scripts/bench/run.sh [targets...]` runs `SETUPS` (the four of
+  R-PERF-5 by default, or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
+  (default 3), in which the targets take turns. A target that fails is
+  reported at the end, and the others still run. `RATE` offers Zeta a fixed
+  rate instead, and `VARIANTS=1` adds Postgres's other ways of placing an order. Each database's setup is
+  a file in `scripts/bench/targets/`. `ZETA_BIN` names directories of prebuilt
+  binaries to run instead of building this checkout; several are compared
+  round by round (local runs only). Each `zeta-bench` result names its build,
+  in the field `build`: the directory of the binaries and the start of
+  `zeta-server`'s SHA-256. `scripts/test-perf.sh` has the tiers: `quick` and
+  `full` for Zeta alone, and `comparison`. `scripts/bench/test.sh`, in the
+  quick tier, checks which loads and binaries run with a stand-in for
+  Docker, and with one for SSH that a remote run places every container and
+  file on the right server.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
@@ -2258,8 +2260,7 @@ request cannot affect is skipped.
   servers form a Docker swarm whose overlay network carries the
   containers' traffic; `scripts/bench/remote/docker.sh` sends each Docker
   command to the server holding the container it names, so the target
-  scripts run unchanged. Every target runs remotely; SQLite runs inside
-  the load generator, on that server's disk. Before each target the run
+  scripts run unchanged. Every target runs remotely. Before each target the run
   measures every server's fsync latency, and across it the CPU steal
   (time the host gave to others), and writes both, once it finishes, to
   `bench-results/<time>.servers.ndjson`.

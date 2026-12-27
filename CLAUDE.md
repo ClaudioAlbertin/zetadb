@@ -198,14 +198,42 @@ the first release.
   quick tier passes. CI leaves out the scaled tests if the change cannot affect
   them.
 - **perf** (non-functional: benchmarks, comparisons, failover under load):
-  run only for a change that may affect performance, and only the
-  benchmarks it may affect (`scripts/test-perf.sh` lists them). Never as
-  routine testing.
+  run for a change that may affect performance, and only then. See
+  "Benchmarks".
 - **extended** (hours, including the soak test): **never run it unless the
   human explicitly asks.**
 
 Keep the quick tier fast. If a test pushes it over budget, move that check
 to full rather than slowing down iteration.
+
+## Benchmarks
+
+Every agent measures in the same way, so that results can be compared (SPEC
+R-PERF-5). CI runs no benchmarks: run these yourself. They are not the quick and
+full *test* tiers.
+
+| When | Command |
+|---|---|
+| While working on a change that may affect performance | `scripts/test-perf.sh quick AREA`: a few workloads, Zeta alone, minutes |
+| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 45 minutes |
+| Only when the human asks | `scripts/test-perf.sh comparison`: with the other databases, hours |
+
+- **What may affect performance:** the path of a read, write or transaction;
+  the storage engine; replication; the network and protocol; threads, queues
+  and caches; and dependencies on those paths. If in doubt, run `test-perf.sh quick`.
+- **Compare with the build before the change:** before you start, run
+  `scripts/build-linux.sh` and copy `target/linux/stripped` elsewhere. With
+  `BASE=<that copy>`, `test-perf.sh` runs both builds, taking turns. Give both numbers in the commit message.
+- **Always in Docker,** on every machine: servers and load generator, with the
+  limits the scripts set. Never compare a native run with one in Docker. A
+  profiler, a microbenchmark or `scripts/bench-engines.sh` (the storage engine
+  alone) may run natively, to find a cause, but its numbers decide nothing.
+- **On the SSD.** A RAM disk only serves to try something out while optimizing;
+  confirm it on the SSD.
+- **A closed loop** in the four setups: 32 connections with 1 or 64 requests in
+  flight. `RATE` is for Zeta's steadiness and overload, not for comparisons.
+- **One at a time.** Check that no other benchmark or heavy build runs on the
+  machine. Rented servers (`scripts/bench/do.sh`) only when the human asks.
 
 ## Definition of done
 
@@ -215,7 +243,7 @@ to full rather than slowing down iteration.
   them ("Client libraries").
 - At the end of a session, the **full** tier passes: in CI for a pull
   request, otherwise with `scripts/test-full.sh`. A change that may affect performance also runs
-  the perf-tier benchmarks it may affect.
+  `scripts/test-perf.sh full` ("Benchmarks").
 - To reproduce a randomized test failure, use `ZETA_SEED=<n>`. To scale up
   the seed count, use `ZETA_TEST_SCALE=<k>`.
 - SPEC.md and EVOLUTION.md are updated if they need to be, and so are

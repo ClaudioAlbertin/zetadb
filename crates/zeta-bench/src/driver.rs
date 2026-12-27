@@ -25,15 +25,16 @@ const SPIN: Duration = Duration::from_micros(100);
 /// Requests the pacer may hand out before the dispatcher takes them.
 const PACER_QUEUE: usize = 1024;
 
-/// Insert the `records` records, one per connection at a time.
+/// Insert the `records` records, with as many out at once as the run has.
 pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config) {
     let t0 = Instant::now();
     let next = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
-    for client in 0..cfg.connections {
+    for i in 0..cfg.connections * cfg.inflight {
+        let client = i / cfg.inflight;
         let (t, next, cfg) = (t.clone(), next.clone(), cfg.clone());
         tasks.push(tokio::spawn(async move {
-            let mut rng = SimRng::new(client as u64 + 1000);
+            let mut rng = SimRng::new(i as u64 + 1000);
             loop {
                 let id = next.fetch_add(1, Ordering::Relaxed);
                 if id >= cfg.records {
@@ -100,10 +101,45 @@ impl Tally {
     }
 }
 
+/// One tally per connection, shared by its requests: a tally per request
+/// out would take memory in proportion to --inflight.
+struct Tallies {
+    of: Vec<Mutex<Tally>>,
+    /// Errors printed so far.
+    shown: AtomicU64,
+}
+
+impl Tallies {
+    fn new(cfg: &Config) -> Tallies {
+        Tallies {
+            of: (0..cfg.connections)
+                .map(|_| Mutex::new(Tally::new()))
+                .collect(),
+            shown: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, client: usize, r: Result<(), String>, took: Duration, done: Instant) {
+        self.of[client]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(r, took, done, &self.shown);
+    }
+
+    fn merged(&self) -> Tally {
+        let mut all = Tally::new();
+        for tally in &self.of {
+            all.merge(&tally.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        all
+    }
+}
+
 /// The closed loop: each of a connection's `inflight` requests is
 /// followed by the next as soon as it is answered. Its throughput is the
-/// most the target serves with that many requests out; its latencies leave out the requests a stalled target kept the clients
-/// from sending (coordinated omission).
+/// most the target serves with that many requests out; its latencies leave
+/// out the requests a stalled target kept the clients from sending
+/// (coordinated omission).
 pub async fn closed<T: Target>(
     t: &Arc<T>,
     cfg: &Config,
@@ -112,24 +148,11 @@ pub async fn closed<T: Target>(
 ) -> Sample {
     let measure_from = Instant::now() + cfg.warmup;
     let end = measure_from + cfg.duration;
-    let shown = Arc::new(AtomicU64::new(0));
-    // One tally per connection, shared by its requests: a tally per
-    // request out would take memory in proportion to --inflight.
-    let tallies: Arc<Vec<Mutex<Tally>>> = Arc::new(
-        (0..cfg.connections)
-            .map(|_| Mutex::new(Tally::new()))
-            .collect(),
-    );
+    let tallies = Arc::new(Tallies::new(cfg));
     let mut tasks = Vec::new();
     for i in 0..cfg.connections * cfg.inflight {
         let client = i / cfg.inflight;
-        let (t, next_id, cfg, shown, tallies) = (
-            t.clone(),
-            next_id.clone(),
-            cfg.clone(),
-            shown.clone(),
-            tallies.clone(),
-        );
+        let (t, next_id, cfg, tallies) = (t.clone(), next_id.clone(), cfg.clone(), tallies.clone());
         tasks.push(tokio::spawn(async move {
             let mut rng = SimRng::new(i as u64 * 7919 + w.name().len() as u64);
             while Instant::now() < end {
@@ -139,10 +162,7 @@ pub async fn closed<T: Target>(
                 let r = t.run(client, &op, value).await;
                 if sent >= measure_from {
                     let done = Instant::now();
-                    tallies[client]
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .add(r, done - sent, done, &shown);
+                    tallies.add(client, r, done - sent, done);
                 }
             }
         }));
@@ -150,10 +170,7 @@ pub async fn closed<T: Target>(
     for task in tasks {
         task.await.expect("a client task panicked");
     }
-    let mut all = Tally::new();
-    for tally in tallies.iter() {
-        all.merge(&tally.lock().unwrap_or_else(PoisonError::into_inner));
-    }
+    let all = tallies.merged();
     Sample {
         errors: all.failed.len(),
         hist: all.ok,
@@ -251,14 +268,7 @@ pub async fn open<T: Target>(
     let permits = Arc::new(Semaphore::new(slots));
     // The slots not in use.
     let free = Arc::new(Mutex::new((0..slots).rev().collect::<Vec<_>>()));
-    // One tally per connection, shared by its slots: a tally per slot
-    // would take memory in proportion to --inflight.
-    let tallies: Arc<Vec<Mutex<Tally>>> = Arc::new(
-        (0..cfg.connections)
-            .map(|_| Mutex::new(Tally::new()))
-            .collect(),
-    );
-    let shown = Arc::new(AtomicU64::new(0));
+    let tallies = Arc::new(Tallies::new(cfg));
     let mut rng = SimRng::new(rate.to_bits() ^ w.name().len() as u64);
     let (mut late, mut wait) = (Duration::ZERO, Duration::ZERO);
     // The first request not yet sent.
@@ -298,16 +308,13 @@ pub async fn open<T: Target>(
         };
         let op = pick(w, &mut rng, cfg.records, next_id);
         let value = value_for(&op, &mut rng, cfg.value_size);
-        let (t, tallies, shown) = (t.clone(), tallies.clone(), shown.clone());
+        let (t, tallies) = (t.clone(), tallies.clone());
         let client = slot / cfg.inflight;
         tokio::spawn(async move {
             let r = t.run(client, &op, value).await;
             if measured {
                 let done = Instant::now();
-                tallies[client]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .add(r, done - due, done, &shown);
+                tallies.add(client, r, done - due, done);
             }
             drop(held);
         });
@@ -328,10 +335,7 @@ pub async fn open<T: Target>(
         // was measured is not known, so it counts as a measured failure.
         Err(_) => (slots - permits.available_permits()) as u64,
     };
-    let mut all = Tally::new();
-    for tally in tallies.iter() {
-        all.merge(&tally.lock().unwrap_or_else(PoisonError::into_inner));
-    }
+    let all = tallies.merged();
     // Throughput over the time the measured requests actually took: a
     // target slower than the rate finishes them after the window.
     let secs = all.last.map_or(0.0, |last| {
@@ -396,6 +400,12 @@ mod tests {
             }
             tokio::time::sleep(self.delay).await;
             Ok(())
+        }
+
+        async fn open_accounts(&self, _: u64) {}
+
+        async fn ledger(&self) -> crate::target::Ledger {
+            unreachable!("tests run no transfers")
         }
 
         async fn open_shop(&self) {}
@@ -475,7 +485,7 @@ mod tests {
         let (s, took) = at_rate(fake, "--duration 1 --connections 4", 1_000.0).await;
         assert!(took < Duration::from_secs(4), "took {took:?}");
         assert!(s.unsent > 500, "{} unsent", s.unsent);
-        assert!(s.error_rate() > 0.5, "error rate {}", s.error_rate());
+        assert!(s.errors > s.hist.len(), "{} errors", s.errors);
     }
 
     /// Requests in flight per connection multiply the requests out: the
