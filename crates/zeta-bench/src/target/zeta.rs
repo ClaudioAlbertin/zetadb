@@ -24,7 +24,7 @@ use zeta_client::{
 };
 
 use super::{Ledger, Shop, Target, kv};
-use crate::cli::Config;
+use crate::cli::{Config, Placement};
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
 };
@@ -41,6 +41,96 @@ const LINES: &str = "order_lines";
 pub struct Zeta {
     clients: Vec<Client>,
     keyspaces: u64,
+    ledgers: Option<Ledgers>,
+}
+
+/// W7 over several ledgers, each placed on purpose (`--placement`). Every
+/// placement spreads the ledgers over the ranges alike and runs the same
+/// kind of transfers, so that only what a transfer crosses differs. An
+/// account belongs to ledger `id % n`, and to one of its two halves in turn.
+#[derive(Clone, Copy)]
+struct Ledgers {
+    n: u64,
+    placement: Placement,
+}
+
+impl Ledgers {
+    /// The accounts of a transfer drawn as `debit` and `credit`: the credit
+    /// moves to the debit's ledger, and with `Split` to its other half.
+    fn accounts(self, debit: u64, credit: u64) -> (u64, u64) {
+        let (row, mut other) = (debit / self.n, credit / self.n);
+        let same_half = row % 2 == other % 2;
+        if row == other || (self.placement == Placement::Split && same_half) {
+            other ^= 1;
+        }
+        (debit, other * self.n + debit % self.n)
+    }
+
+    /// The keyspace of account `id`.
+    fn accounts_ks(self, id: u64) -> String {
+        match self.placement {
+            Placement::Split => format!("{ACCOUNTS}{}half{}", id % self.n, id / self.n % 2),
+            _ => format!("{ACCOUNTS}{}", id % self.n),
+        }
+    }
+
+    /// The keyspace of the transfers that debit account `id`.
+    fn transfers_ks(self, id: u64) -> String {
+        match self.placement {
+            Placement::Split => format!("{TRANSFERS}{}half{}", id % self.n, id / self.n % 2),
+            _ => format!("{TRANSFERS}{}", id % self.n),
+        }
+    }
+
+    /// Every keyspace, with the one of `ranges` ranges it belongs in.
+    fn keyspaces(self, ranges: u64) -> Vec<(String, u64)> {
+        let mut all = Vec::new();
+        for l in 0..self.n {
+            let (here, next) = (l % ranges, (l + 1) % ranges);
+            let halves = [(l, here), (l + self.n, next)];
+            match self.placement {
+                Placement::Together => {
+                    all.push((self.accounts_ks(l), here));
+                    all.push((self.transfers_ks(l), here));
+                }
+                Placement::Apart => {
+                    all.push((self.accounts_ks(l), here));
+                    all.push((self.transfers_ks(l), next));
+                }
+                Placement::Split => {
+                    for (id, range) in halves {
+                        all.push((self.accounts_ks(id), range));
+                        all.push((self.transfers_ks(id), range));
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// Create the keyspaces in an empty cluster of `ranges` ranges. A new
+    /// one goes to the range with the fewest, the lowest first (R-PART-6),
+    /// so an empty keyspace takes each turn that none of these wants.
+    async fn create(self, c: &Client, ranges: u64) {
+        for name in in_order(self.keyspaces(ranges), ranges) {
+            c.create_keyspace(name).await.expect("create keyspace");
+        }
+    }
+}
+
+/// The order in which to create `keyspaces`, each given with its range, so
+/// that they land there: with fillers where a range has none left to take.
+fn in_order(mut keyspaces: Vec<(String, u64)>, ranges: u64) -> Vec<String> {
+    let mut order = Vec::new();
+    while !keyspaces.is_empty() {
+        for range in 0..ranges {
+            match keyspaces.iter().position(|k| k.1 == range) {
+                Some(i) => order.push(keyspaces.remove(i).0),
+                None => order.push(format!("filler{}", order.len())),
+            }
+        }
+    }
+    order
 }
 
 /// The keyspace holding tenant `t`.
@@ -49,6 +139,14 @@ fn ks(keyspaces: u64, tenant: u64) -> String {
         1 => KS.to_string(),
         n => format!("{KS}{}", tenant % n),
     }
+}
+
+/// The ledgers of `--placement`, if given.
+fn ledgers(cfg: &Config) -> Option<Ledgers> {
+    cfg.placement.map(|placement| Ledgers {
+        n: cfg.ledgers,
+        placement,
+    })
 }
 
 fn addrs(cfg: &Config) -> Vec<String> {
@@ -60,6 +158,9 @@ impl Target for Zeta {
 
     async fn setup(cfg: &Config) {
         let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
+        if let Some(l) = ledgers(cfg) {
+            return l.create(&c, cfg.ranges).await;
+        }
         for t in 0..cfg.keyspaces {
             c.create_keyspace(ks(cfg.keyspaces, t))
                 .index("by_tenant")
@@ -93,6 +194,7 @@ impl Target for Zeta {
         Zeta {
             clients,
             keyspaces: cfg.keyspaces,
+            ledgers: ledgers(cfg),
         }
     }
 
@@ -126,7 +228,26 @@ impl Target for Zeta {
                 debit,
                 credit,
                 amount,
-            } => return transfer(c, id, debit, credit, amount).await,
+            } => {
+                let ((debit, credit), from, to, record) = match self.ledgers {
+                    None => (
+                        (debit, credit),
+                        ACCOUNTS.into(),
+                        ACCOUNTS.into(),
+                        TRANSFERS.into(),
+                    ),
+                    Some(l) => {
+                        let (d, c) = l.accounts(debit, credit);
+                        (
+                            (d, c),
+                            l.accounts_ks(d),
+                            l.accounts_ks(c),
+                            l.transfers_ks(d),
+                        )
+                    }
+                };
+                return transfer(c, [from, to, record], id, debit, credit, amount).await;
+            }
             Op::Order {
                 id,
                 customer,
@@ -141,6 +262,7 @@ impl Target for Zeta {
         // 16 at a time.
         const PER_TXN: u64 = 125;
         let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ledgers = self.ledgers;
         let mut tasks = Vec::new();
         for i in 0..16 {
             let (c, next) = (self.clients[i % self.clients.len()].clone(), next.clone());
@@ -149,6 +271,18 @@ impl Target for Zeta {
                     let from = next.fetch_add(PER_TXN, std::sync::atomic::Ordering::Relaxed);
                     if from >= records {
                         break;
+                    }
+                    if let Some(l) = ledgers {
+                        // A batch, as these lie in several ranges.
+                        let ids = from..(from + PER_TXN).min(records);
+                        let ops = ids.map(|id| {
+                            let balance = encode_number(OPENING_BALANCE as i64);
+                            BatchOp::from(Write::insert(l.accounts_ks(id), key![id], balance))
+                        });
+                        for r in c.batch().ops(ops).await {
+                            r.expect("load accounts");
+                        }
+                        continue;
                     }
                     let mut txn = c.txn();
                     for id in from..(from + PER_TXN).min(records) {
@@ -167,12 +301,24 @@ impl Target for Zeta {
     async fn ledger(&self) -> Ledger {
         let c = &self.clients[0];
         let (mut total, mut accounts, mut transfers) = (0u128, 0u64, 0u64);
-        each(c, ACCOUNTS, |v| {
-            total += number(v);
-            accounts += 1;
-        })
-        .await;
-        each(c, TRANSFERS, |_| transfers += 1).await;
+        let (of_accounts, of_transfers) = match self.ledgers {
+            None => (vec![ACCOUNTS.to_string()], vec![TRANSFERS.to_string()]),
+            Some(l) => l
+                .keyspaces(1)
+                .into_iter()
+                .map(|(name, _)| name)
+                .partition(|name| name.starts_with(ACCOUNTS)),
+        };
+        for ks in &of_accounts {
+            each(c, ks, |v| {
+                total += number(v);
+                accounts += 1;
+            })
+            .await;
+        }
+        for ks in &of_transfers {
+            each(c, ks, |_| transfers += 1).await;
+        }
         Ledger {
             accounts,
             total,
@@ -284,7 +430,14 @@ async fn order(c: &Client, id: u64, customer: u64, lines: &[(u64, u64)]) -> Resu
 /// transaction aborts and nothing changes, which is a valid outcome. No
 /// read and no version condition, so concurrent transfers on the same
 /// account never conflict and nothing is retried: one round trip.
-async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> Result<(), String> {
+async fn transfer(
+    c: &Client,
+    [from, to, transfers]: [String; 3],
+    id: u64,
+    debit: u64,
+    credit: u64,
+    amount: u64,
+) -> Result<(), String> {
     let delta = amount as i64;
     let record: Vec<u8> = [debit, credit, amount]
         .iter()
@@ -292,9 +445,9 @@ async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> 
         .collect();
     let txn = c
         .txn()
-        .op(Write::increment(ACCOUNTS, key![debit], -delta).min(0))
-        .op(Write::increment(ACCOUNTS, key![credit], delta))
-        .op(Write::insert(TRANSFERS, key![id], record));
+        .op(Write::increment(from, key![debit], -delta).min(0))
+        .op(Write::increment(to, key![credit], delta))
+        .op(Write::insert(transfers, key![id], record));
     match txn.await {
         Ok(_) => Ok(()),
         // Insufficient funds.
@@ -305,5 +458,46 @@ async fn transfer(c: &Client, id: u64, debit: u64, credit: u64, amount: u64) -> 
             Ok(())
         }
         Err(e) => Err(format!("transfer {id} failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: u64 = 12;
+    const RECORDS: u64 = 240;
+
+    /// What the server does with new keyspaces (R-PART-6): each to the
+    /// range with the fewest, the lowest first.
+    fn placed(order: &[String], ranges: u64) -> std::collections::HashMap<String, u64> {
+        let mut count = vec![0u64; ranges as usize];
+        let mut at = std::collections::HashMap::new();
+        for name in order {
+            let range = (0..ranges).min_by_key(|&r| (count[r as usize], r)).unwrap();
+            count[range as usize] += 1;
+            at.insert(name.clone(), range);
+        }
+        at
+    }
+
+    #[test]
+    fn each_placement_crosses_what_it_says() {
+        for ranges in [1, 2, 3, 6, 12] {
+            for placement in [Placement::Together, Placement::Apart, Placement::Split] {
+                let l = Ledgers { n: N, placement };
+                let at = placed(&in_order(l.keyspaces(ranges), ranges), ranges);
+                for (debit, credit) in (0..RECORDS).flat_map(|d| (0..RECORDS).map(move |c| (d, c)))
+                {
+                    let (d, c) = l.accounts(debit, credit);
+                    assert!(d != c && c < RECORDS && d % N == c % N, "{debit} {credit}");
+                    let from = at[&l.accounts_ks(d)];
+                    let (to, record) = (at[&l.accounts_ks(c)], at[&l.transfers_ks(d)]);
+                    let one = ranges == 1;
+                    assert_eq!(from == to, one || placement != Placement::Split);
+                    assert_eq!(from == record, one || placement != Placement::Apart);
+                }
+            }
+        }
     }
 }

@@ -81,7 +81,10 @@ async fn bench<T: Target>(cfg: &Config) {
     }
     let t = Arc::new(T::open(cfg).await);
     if cfg.load {
-        driver::fill(&t, cfg).await;
+        // Ledgers placed on purpose have no use for the records.
+        if cfg.placement.is_none() {
+            driver::fill(&t, cfg).await;
+        }
         if ledger {
             let t0 = Instant::now();
             t.open_accounts(cfg.records).await;

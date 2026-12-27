@@ -12,6 +12,14 @@
 # zeta1r   (on request) the same on one node, whose replica threads drive
 #          the ranges in parallel, one per core at most.
 #
+# zeta3p   (on request) three nodes, W7 and W7z only, over 12 ledgers placed on
+#          purpose (zeta-bench --help, --placement): what a transfer costs
+#          that crosses ranges, with the work spread alike. PLACEMENTS lists
+#          RANGES:PLACEMENT pairs, run in turn ROUNDS times (default 5), so
+#          that other load on the machine does not hit one of them alone.
+#          While each runs, the most locks held across ranges are noted;
+#          `together` must have none.
+#
 # zeta3mem (on request) three nodes with `--ack memory` (E-0185,
 #          E-0187): a write is acknowledged once two of the three have it
 #          in their page cache, and fsynced in the background.
@@ -70,3 +78,37 @@ run_ranged() { # nodes
 
 run_zeta1r() { run_ranged 1; }
 run_zeta3r() { run_ranged 3; }
+
+run_zeta3p() {
+  local round p r how nodes=(zeta-n1 zeta-n2 zeta-n3)
+  # A multiple of 24, so that each of 12 ledgers has two equal halves.
+  local RECORDS=${RECORDS_GIVEN:-240000} WORKLOADS=${WORKLOADS_GIVEN:-w7,w7z}
+  for round in $(seq 1 "${ROUNDS:-5}"); do
+    for p in ${PLACEMENTS:-1:together 3:together 3:apart 3:split 6:together 6:apart 6:split 12:together 12:apart 12:split}; do
+      r=${p%%:*} how=${p#*:}
+      echo "== Zeta, 3 nodes, $r range(s), $how, round $round"
+      start_zeta 3 --ranges "$r"
+      watch_locks &
+      local watch=$!
+      run_bench zeta "zeta-3node-${r}ranges-$how" --url "$ZETA3" --ranges "$r" --placement "$how"
+      wait "$watch" || true
+      stop "${nodes[@]}"
+    done
+  done
+}
+
+# Until the load generator is gone, look at how many keys are locked across
+# ranges, and print the most seen.
+watch_locks() {
+  # On rented servers the metrics are out of this machine's reach.
+  [ -z "${BENCH_REMOTE:-}" ] || return 0
+  local n=0 most=0 url
+  url=http://$(ip_of zeta-n1):8400/metrics
+  sleep 2
+  while docker inspect zeta-client >/dev/null 2>&1; do
+    n=$(curl -s --max-time 2 "$url" | awk '/^zeta_range_cross_locks/ { s += $2 } END { print s + 0 }')
+    [ "${n:-0}" -le "$most" ] || most=$n
+    sleep 1
+  done
+  echo "most keys locked across ranges at once, on one node: $most"
+}

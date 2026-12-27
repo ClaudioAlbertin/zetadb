@@ -51,6 +51,18 @@ OPTIONS:
     --label TEXT        a name for this setup in the results
     --build TEXT        the build measured, noted in each result
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
+    --placement P       zeta: W7 and W7z over several ledgers instead of one,
+                        each placed on purpose, to measure what crossing
+                        ranges costs (only W7 and W7z then run):
+                        together: a ledger's accounts and transfers in one
+                        range, so that no transfer crosses;
+                        apart: its transfers in the next range;
+                        split: half of its accounts in the next range, each
+                        transfer going from one half to the other and
+                        recorded with the debit
+    --ranges N          zeta: the ranges of the cluster (its own --ranges),
+                        which --placement places the keyspaces in
+    --ledgers N         zeta: ledgers with --placement (default 12)
     --order-style S     postgres, mariadb: how W8 places an order.
                         lock (default): an interactive transaction that
                         locks the rows it changes (SELECT ... FOR UPDATE);
@@ -86,6 +98,17 @@ pub enum Mode {
     Slo(f64),
 }
 
+/// Where W7 over several ledgers keeps each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Accounts and transfers in one range.
+    Together,
+    /// Transfers in another range than the accounts.
+    Apart,
+    /// The two accounts of a transfer in different ranges.
+    Split,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub target: String,
@@ -106,6 +129,10 @@ pub struct Config {
     /// `--build`, if given.
     pub build: Option<String>,
     pub keyspaces: u64,
+    /// `--placement`, if given.
+    pub placement: Option<Placement>,
+    pub ranges: u64,
+    pub ledgers: u64,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
     /// `--write-style`, if given.
@@ -151,6 +178,9 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         label: String::new(),
         build: None,
         keyspaces: 1,
+        placement: None,
+        ranges: 1,
+        ledgers: 12,
         order_style: None,
         write_style: None,
     };
@@ -191,6 +221,16 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--label" => c.label = v()?.to_string(),
             "--build" => c.build = Some(v()?.to_string()),
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
+            "--placement" => {
+                c.placement = Some(match v()? {
+                    "together" => Placement::Together,
+                    "apart" => Placement::Apart,
+                    "split" => Placement::Split,
+                    p => return Err(format!("unknown --placement {p}")),
+                })
+            }
+            "--ranges" => c.ranges = number(a, v()?)?,
+            "--ledgers" => c.ledgers = number(a, v()?)?,
             "--order-style" => c.order_style = Some(v()?.to_string()),
             "--write-style" => c.write_style = Some(v()?.to_string()),
             _ => return Err(format!("unknown argument {a}")),
@@ -213,6 +253,8 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         ("--inflight", c.inflight as u64),
         ("--records", c.records),
         ("--keyspaces", c.keyspaces),
+        ("--ranges", c.ranges),
+        ("--ledgers", c.ledgers),
     ] {
         if n == 0 {
             return Err(format!("{name} must be at least 1"));
@@ -220,6 +262,18 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     }
     if c.keyspaces > 1 && c.target != "zeta" {
         return Err("--keyspaces applies to zeta only".into());
+    }
+    if c.placement.is_some() {
+        if c.target != "zeta" {
+            return Err("--placement applies to zeta only".into());
+        }
+        if c.workloads.iter().any(|w| !w.is_ledger()) {
+            return Err("--placement runs only w7 and w7z".into());
+        }
+        // So that every account has a counterpart in the other half.
+        if !c.records.is_multiple_of(2 * c.ledgers) {
+            return Err("--records must be a multiple of twice --ledgers".into());
+        }
     }
     if let Some(style) = &c.order_style {
         match ORDER_STYLES.iter().find(|(s, _)| s == style) {
@@ -301,5 +355,10 @@ mod tests {
         assert!(parse(&args("--target zeta --connections 0")).is_err());
         assert!(parse(&args("--target zeta --inflight 0")).is_err());
         assert!(parse(&args("--target zeta --workload w6")).is_err());
+        let placed = "--target zeta --workload w7 --records 2400 --placement split";
+        assert!(parse(&args(placed)).is_ok());
+        assert!(parse(&args("--target zeta --records 2400 --placement split")).is_err());
+        assert!(parse(&args(&format!("{placed} --records 2500"))).is_err());
+        assert!(parse(&args(&format!("{placed} --ledgers 0"))).is_err());
     }
 }
