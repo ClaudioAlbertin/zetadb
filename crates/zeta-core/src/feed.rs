@@ -24,6 +24,7 @@ use crate::db::{Db, read_record};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::{EMPTY_ENTRY_BYTES, MAX_SCAN_BYTES};
+use crate::lsm::WriteView;
 use crate::tuple::Tuple;
 use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, Record, in_bounds};
 
@@ -345,7 +346,7 @@ pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
 /// stopped, so live records' entries are passed once. Whether that was all
 /// there is to purge.
 pub(crate) fn purge_markers(
-    w: &mut crate::lsm::WriteView,
+    w: &mut WriteView,
     sys: u32,
     cat: &crate::catalog::Catalog,
     cutoff: u64,
@@ -451,10 +452,12 @@ pub(crate) fn marker_minute(marker: &[u8]) -> Result<u64> {
 
 pub const MINUTE_MS: u64 = 60_000;
 
-/// At the end of a commit: note how much the delete markers it added and
-/// removed take, by the minute (R-CDC-5).
-pub(crate) fn count_markers(w: &mut crate::lsm::WriteView, sys: u32) -> Result<()> {
-    let mut change = std::collections::BTreeMap::<u64, i64>::new();
+/// How much more or less delete markers take, by the minute.
+pub(crate) type MarkerSizes = std::collections::BTreeMap<u64, i64>;
+
+/// Add what the delete markers written so far take, and what those removed
+/// took.
+pub(crate) fn count_markers(w: &WriteView, sys: u32, change: &mut MarkerSizes) -> Result<()> {
     for (k, new) in w.writes_under(&layout::prefix(sys, layout::DELETED_INDEX)) {
         let size = marker_size(k) as i64;
         if let Some(old) = w.base().get(k)? {
@@ -464,6 +467,18 @@ pub(crate) fn count_markers(w: &mut crate::lsm::WriteView, sys: u32) -> Result<(
             *change.entry(marker_minute(new)?).or_default() += size;
         }
     }
+    Ok(())
+}
+
+/// At the end of a commit: note how much the delete markers it added and
+/// removed take (R-CDC-5).
+pub(crate) fn note_markers(w: &mut WriteView, sys: u32) -> Result<()> {
+    let mut change = MarkerSizes::new();
+    count_markers(w, sys, &mut change)?;
+    store_markers(w, sys, change)
+}
+
+pub(crate) fn store_markers(w: &mut WriteView, sys: u32, change: MarkerSizes) -> Result<()> {
     for (minute, by) in change {
         if by == 0 {
             continue;

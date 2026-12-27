@@ -9317,3 +9317,49 @@ All differences are within the spread of the rounds.
   changed when memtables are written out, and one seed in about 1,000 then showed it; the mistake was there before.
 
 **Not measured:** several nodes, the SSD, and one range, where no transaction is run twice.
+
+## E-0314 · 2026-12-27 · Experiment · One batch for all that an ordered group has ready, on several cores
+
+Affects: R-PERF-4 (work within a range on several cores, which it leaves open), R-TXN-6; step 4 of
+[proposals/ordered-groups.md](proposals/ordered-groups.md). Only on the branch of the experiment, and only with `ZETA_ORDER`.
+
+**Why.** One group on every node instead of many ranges means that fewer transactions cross groups, but each group has more
+to do. Three nodes with 2 CPUs and 2 GiB each, in Docker on the SSD, before this change, every range ordered, five rounds of 4 s in turn, medians
+in transactions per second:
+
+| Load | At once | 1 group | 3 groups | 6 groups |
+|---|---|---|---|---|
+| W7 | 64 | 19,376 | 14,165 | 14,979 |
+| W7 | 2,048 | 56,652 | 42,503 | 39,896 |
+| W7z | 64 | 17,304 | 14,173 | 14,240 |
+| W7z | 2,048 | 52,402 | 38,757 | 33,796 |
+| W8 | 64 | 12,417 | 8,729 | 8,088 |
+| W8 | 2,048 | 23,272 | 16,030 | 13,597 |
+
+Three groups are better than six where there is much to do, but lose a quarter to a third against one, though they use the
+processors of all three nodes. What crossing costs weighs more than how many groups there are.
+
+**What.** A group used to run its own transactions, its checks of parts and what was decided one kind after another. All
+of it now runs as one batch and is stored in one commit, on up to four cores (ARCHITECTURE §3.5).
+
+One node with one range, natively on a laptop with its data in memory, every range ordered, three rounds of 2 s in turn, medians:
+
+| Load | At once | Before | After | p99 before | p99 after |
+|---|---|---|---|---|---|
+| W7 | 64 | 57,100 | 58,772 | 1.9 ms | 1.8 ms |
+| W7 | 2,048 | 77,190 | 83,620 | 44.2 ms | 40.4 ms |
+| W8 | 2,048 | 33,046 | 37,986 | 101.6 ms | 85.0 ms |
+
+Ranges with locks pay for the four trees with 1% to 3% of their plain writes (W3), which is within the spread, and scan 8% faster (W4).
+
+- **Half of the group's thread is free now,** but the server as a whole gains much less. About four and a half cores went to the network and to answering
+  requests, against about one to the two busiest replica threads together. A further gain has to come from there, or from doing less per transaction.
+- **A pool from a library was not better than a small one of our own.** With rayon, the replica thread spent 40%
+  of its time waiting for helpers that had yet to wake up, though they had little to do. In ours it does itself what nobody has
+  begun, which left 29%. It also spares us a dependency. The difference in throughput is within the spread.
+- **Filling the trees one by one is safe only where nobody reads yet.** A review found the exception: expired records are deleted as of the
+  moment they expired, where reads may be under way, and a read could find an index entry without its record. The
+  simulator could not find it, as it does not read in the middle of a commit. A test now does.
+
+**Not measured:** three nodes after the change, where 2 CPUs each leave no core to help; other numbers of trees, another least amount of work for a second core than 16 transactions, and larger
+servers. **A known gap:** operations that rewrite a record without carrying its value do not count towards the size of a batch.

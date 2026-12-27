@@ -4,18 +4,22 @@
 //!
 //! Ranges that share an engine write at once, each into its own part of the
 //! memtable. A storage key starts with its range's number, so the parts in
-//! order hold the keys in order, and the memtable is one to everybody else:
-//! it freezes and is flushed as a whole.
+//! order hold the keys in order. A part is several trees, and a key's hash says
+//! which it is in, so that several cores can write one range's changes at once
+//! (E-0307). The memtable is one to everybody else: it is read in the order of
+//! the keys, and it freezes and is flushed as a whole.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering as Order;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as MapEntry;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::{Bytes, BytesMut};
+
+use super::view::Written;
 
 /// A value, or `None` for a deletion (a tombstone).
 pub type Slot = Option<Vec<u8>>;
@@ -85,8 +89,9 @@ enum Versions {
 impl Versions {
     fn push(&mut self, v: Version) {
         let last = self.as_slice().last().map(|(s, t, _)| (*s, *t));
+        // One commit may write several, each at a timestamp of its own.
         assert!(
-            last.is_none_or(|(s, t)| s < v.0 && t <= v.1),
+            last.is_none_or(|(s, t)| (s < v.0 && t <= v.1) || (s == v.0 && t < v.1)),
             "a key's sequence numbers increase, and its timestamps never fall"
         );
         match self {
@@ -218,11 +223,140 @@ impl<'a> Borrow<dyn View + 'a> for Key {
     }
 }
 
+/// How many trees a part has: E-0307 saw little gain beyond four, and every
+/// scan looks into each.
+pub(super) const TREES: usize = 4;
+
+type Tree = BTreeMap<Key, Versions>;
+
 /// The keys that start with the same two bytes, those of a range
-/// ([`crate::layout::range_of`]).
+/// ([`crate::layout::range_of`]), in trees by their hash.
 #[derive(Default)]
 struct Part {
-    map: RwLock<BTreeMap<Key, Versions>>,
+    trees: [RwLock<Tree>; TREES],
+}
+
+impl Part {
+    fn read(&self) -> [RwLockReadGuard<'_, Tree>; TREES] {
+        // Invariant: no code panics while holding one of these locks.
+        let all = self.trees.each_ref().map(RwLock::read);
+        all.map(|t| t.expect("memtable lock poisoned"))
+    }
+}
+
+/// The tree that a key with this hash is in. The filter uses the highest and
+/// the lowest bits.
+fn tree_of(h: u64) -> usize {
+    (h >> 32) as usize % TREES
+}
+
+/// The entries of a part's trees in the order of their keys, or in reverse.
+struct Merged<'a, I: Iterator<Item = (&'a Key, &'a Versions)>> {
+    trees: [(I, Option<(&'a Key, &'a Versions)>); TREES],
+    reverse: bool,
+}
+
+impl<'a, I: Iterator<Item = (&'a Key, &'a Versions)>> Merged<'a, I> {
+    fn new(trees: [I; TREES], reverse: bool) -> Self {
+        let trees = trees.map(|mut t| {
+            let first = t.next();
+            (t, first)
+        });
+        Merged { trees, reverse }
+    }
+}
+
+impl<'a, I: Iterator<Item = (&'a Key, &'a Versions)>> Iterator for Merged<'a, I> {
+    type Item = (&'a Key, &'a Versions);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut first: Option<(usize, &Key)> = None;
+        for (i, (_, e)) in self.trees.iter().enumerate() {
+            let Some((k, _)) = e else { continue };
+            // No two are equal: a key is in one tree.
+            if first.is_none_or(|(_, f)| (*k < f) != self.reverse) {
+                first = Some((i, k));
+            }
+        }
+        let (rest, e) = &mut self.trees[first?.0];
+        std::mem::replace(e, rest.next())
+    }
+}
+
+/// A version to add, with its key's hash.
+struct Write {
+    h: u64,
+    key: Bytes,
+    ts: u64,
+    value: Option<Bytes>,
+}
+
+/// What one writer wrote at timestamps of its own, by tree, and the memory
+/// its chunk has taken for it.
+pub struct Sorted {
+    trees: [Vec<Write>; TREES],
+    /// What readers have to see all of or nothing.
+    pub at_once: BTreeMap<Bytes, Written>,
+    used: usize,
+}
+
+impl Sorted {
+    /// `writes`: a key's versions in the order of their timestamps. Deletions
+    /// at one of the times in `past` are to be seen at once: somebody may be
+    /// reading there. Not one of a key that was written before it here, at a
+    /// time when nobody reads yet, nor from there on.
+    pub fn new(
+        writes: impl Iterator<Item = (Bytes, Written)>,
+        past: &BTreeSet<u64>,
+        chunk: &mut Chunk,
+    ) -> Sorted {
+        let mut trees: [Vec<Write>; TREES] = Default::default();
+        let mut at_once = BTreeMap::new();
+        let mut later = HashSet::new();
+        for (key, w) in writes {
+            if !past.is_empty() {
+                let gone = w.value.is_none() && w.ts.is_some_and(|ts| past.contains(&ts));
+                if gone && !later.contains(&key) && !at_once.contains_key(&key) {
+                    at_once.insert(key, w);
+                    continue;
+                }
+                later.insert(key.clone());
+            }
+            let h = super::run::hash(&key);
+            trees[tree_of(h)].push(Write {
+                h,
+                key,
+                // Invariant: such a writer gives each write a timestamp.
+                ts: w.ts.expect("written at a timestamp"),
+                value: w.value,
+            });
+        }
+        let used = std::mem::take(&mut chunk.used);
+        Sorted {
+            trees,
+            at_once,
+            used,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.trees.iter().all(Vec::is_empty)
+    }
+}
+
+/// What several writers have for one tree of each part.
+pub struct ForTree(Vec<Vec<Write>>);
+
+impl ForTree {
+    pub fn of(all: Vec<Sorted>) -> [ForTree; TREES] {
+        let mut trees = [(); TREES].map(|()| ForTree(Vec::with_capacity(all.len())));
+        for s in all {
+            for (tree, writes) in trees.iter_mut().zip(s.trees) {
+                tree.0.push(writes);
+            }
+        }
+        trees
+    }
 }
 
 /// The number of a key's part. Parts are in the order of their keys.
@@ -298,64 +432,88 @@ impl Memtable {
         })
     }
 
-    fn lock(&self, n: u16) -> RwLockWriteGuard<'_, BTreeMap<Key, Versions>> {
+    fn lock(&self, n: u16, tree: usize) -> RwLockWriteGuard<'_, Tree> {
         let [hi, lo] = n.to_be_bytes().map(usize::from);
         let part = self.parts[hi].get_or_init(slots)[lo].get_or_init(Part::default);
         // Invariant: no code panics while holding this lock.
-        part.map.write().expect("memtable lock poisoned")
+        part.trees[tree].write().expect("memtable lock poisoned")
+    }
+
+    fn note(&self, h: u64) {
+        let (w, bits) = self.filter_bits(h);
+        self.filter[w].fetch_or(bits, Ordering::Relaxed);
     }
 
     /// Add one commit's writes, all at the sequence number after `last` and
-    /// at commit timestamp `ts`, but for the keys `ts_of` gives a timestamp of their
+    /// at commit timestamp `ts`, but for those with a timestamp of their
     /// own (no higher). They are slices of `chunk`, kept as they are, and
     /// the memory the chunk has taken since it was last applied counts
     /// towards this memtable.
     ///
     /// Commits to different parts go on at once. Each takes its sequence
-    /// number once it holds its parts' locks and the filter has its keys, so
+    /// number once it holds its trees' locks and the filter has its keys, so
     /// a reader that sees the number finds all of the commit: it waits for
     /// the lock until everything is there.
     pub fn apply(
         &self,
         last: &AtomicU64,
         ts: u64,
-        writes: BTreeMap<Bytes, Option<Bytes>>,
-        ts_of: &BTreeMap<Bytes, u64>,
+        writes: BTreeMap<Bytes, Written>,
         chunk: &mut Chunk,
     ) {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
+        let mut at = Vec::with_capacity(writes.len());
         for k in writes.keys() {
-            let (w, bits) = self.filter_bits(super::run::hash(k));
-            self.filter[w].fetch_or(bits, Ordering::Relaxed);
+            let h = super::run::hash(k);
+            self.note(h);
+            at.push((part_of(k), tree_of(h)));
         }
-        // In the order of the keys, so that commits never wait in a circle.
-        let mut parts: Vec<_> = Vec::with_capacity(1);
-        for n in writes.keys().map(|k| part_of(k)) {
-            if parts.last().is_none_or(|(m, _)| *m != n) {
-                parts.push((n, self.lock(n)));
-            }
-        }
+        // All in one order, so that commits never wait in a circle.
+        let mut trees = at.clone();
+        trees.sort_unstable();
+        trees.dedup();
+        let mut trees: Vec<_> = trees
+            .into_iter()
+            .map(|t| (t, self.lock(t.0, t.1)))
+            .collect();
         let seq = last.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut at = 0;
-        for (k, v) in writes {
-            while parts[at].0 != part_of(&k) {
-                at += 1;
-            }
-            let t = match ts_of.get(&k) {
-                Some(t) => {
-                    assert!(*t <= ts, "a write's timestamp is at most its commit's");
-                    *t
-                }
-                None => ts,
-            };
-            match parts[at].1.entry(Key::new(k)) {
-                MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
-                MapEntry::Vacant(e) => {
-                    e.insert(Versions::One((seq, t, v)));
-                }
-            }
+        for ((k, w), at) in writes.into_iter().zip(at) {
+            let t = w.ts.unwrap_or(ts);
+            assert!(t <= ts, "a write's timestamp is at most its commit's");
+            // Invariant: the locks are those of all the keys.
+            let i = trees
+                .binary_search_by_key(&at, |(t, _)| *t)
+                .expect("locked");
+            add(&mut trees[i].1, k, (seq, t, w.value));
         }
         self.bytes.fetch_add(added, Ordering::Relaxed);
+    }
+
+    /// Add what several writers have for one tree, as part of the commit
+    /// `seq`. No two have the same key. Readers may see some of the commit
+    /// before all of it is there, so nobody may read at the timestamps in it
+    /// until then.
+    pub fn apply_tree(&self, seq: u64, tree: usize, all: ForTree) {
+        let mut added = 0;
+        let mut locked: Option<(u16, RwLockWriteGuard<'_, Tree>)> = None;
+        for w in all.0.into_iter().flatten() {
+            self.note(w.h);
+            added += OVERHEAD;
+            let n = part_of(&w.key);
+            if locked.as_ref().is_none_or(|(m, _)| *m != n) {
+                // The one before goes first: a writer holds one at a time.
+                locked = None;
+            }
+            let (_, map) = locked.get_or_insert_with(|| (n, self.lock(n, tree)));
+            add(map, w.key, (seq, w.ts, w.value));
+        }
+        self.bytes.fetch_add(added, Ordering::Relaxed);
+    }
+
+    /// The memory that those writes have taken besides what each entry does.
+    pub fn count(&self, all: &[Sorted]) {
+        let used = all.iter().map(|s| s.used).sum();
+        self.bytes.fetch_add(used, Ordering::Relaxed);
     }
 
     /// `f` of the newest version of `key` visible at `seq` with a
@@ -374,9 +532,9 @@ impl Memtable {
         if self.filter[w].load(Ordering::Relaxed) & bits != bits {
             return None;
         }
-        let part = self.part(part_of(key))?;
+        let tree = &self.part(part_of(key))?.trees[tree_of(h)];
         // Invariant: no code panics while holding this lock.
-        let map = part.map.read().expect("memtable lock poisoned");
+        let map = tree.read().expect("memtable lock poisoned");
         let probe = Probe::new(key);
         let (_, t, v) = map
             .get(&probe as &dyn View)?
@@ -410,20 +568,23 @@ impl Memtable {
         let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
         let mut found = Vec::new();
         let mut visit = |part: &Part| {
-            // Invariant: no code panics while holding this lock.
-            let map = part.map.read().expect("memtable lock poisoned");
-            let range = map.range::<dyn View, _>((
-                lo.as_ref().map(|p| p as &dyn View),
-                hi.as_ref().map(|p| p as &dyn View),
-            ));
+            let trees = part.read();
+            let ranges = trees.each_ref().map(|t| {
+                t.range::<dyn View, _>((
+                    lo.as_ref().map(|p| p as &dyn View),
+                    hi.as_ref().map(|p| p as &dyn View),
+                ))
+            });
             let pick = |(k, vs): (&Key, &Versions)| {
                 visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
             };
             let left = max - found.len();
             if reverse {
-                found.extend(range.rev().filter_map(pick).take(left));
+                let all = Merged::new(ranges.map(Iterator::rev), true);
+                found.extend(all.filter_map(pick).take(left));
             } else {
-                found.extend(range.filter_map(pick).take(left));
+                let all = Merged::new(ranges, false);
+                found.extend(all.filter_map(pick).take(left));
             }
             found.len() < max
         };
@@ -446,8 +607,8 @@ impl Memtable {
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
         for part in self.parts(0, u16::MAX) {
-            // Invariant: no code panics while holding this lock.
-            for (k, vs) in part.map.read().expect("memtable lock poisoned").iter() {
+            let trees = part.read();
+            for (k, vs) in Merged::new(trees.each_ref().map(|t| t.iter()), false) {
                 let mut last = None;
                 for (_, t, v) in vs.as_slice().iter().rev() {
                     if last.is_some_and(|l| l == *t || l <= horizon) {
@@ -470,6 +631,15 @@ pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
         (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b))
         | (Bound::Excluded(a), Bound::Included(b)) => a >= b,
         _ => false,
+    }
+}
+
+fn add(map: &mut Tree, key: Bytes, v: Version) {
+    match map.entry(Key::new(key)) {
+        MapEntry::Occupied(e) => e.into_mut().push(v),
+        MapEntry::Vacant(e) => {
+            e.insert(Versions::One(v));
+        }
     }
 }
 
@@ -526,11 +696,12 @@ mod tests {
             let ks = keys(seed, 300);
             let m = Memtable::new();
             let mut chunk = Chunk::default();
-            let writes: BTreeMap<Bytes, Option<Bytes>> = ks
-                .iter()
-                .map(|k| (Bytes::from(k.clone()), Some(Bytes::from(k.clone()))))
-                .collect();
-            m.apply(&AtomicU64::new(0), 0, writes, &BTreeMap::new(), &mut chunk);
+            let write = |k: &Vec<u8>| Written {
+                value: Some(Bytes::from(k.clone())),
+                ts: None,
+            };
+            let writes = ks.iter().map(|k| (Bytes::from(k.clone()), write(k)));
+            m.apply(&AtomicU64::new(0), 0, writes.collect(), &mut chunk);
             let mut want = ks.clone();
             want.sort();
             want.dedup();

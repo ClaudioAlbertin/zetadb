@@ -1,6 +1,6 @@
 # Proposal: a few ordered logs instead of many ranges and locks
 
-Date: 2026-12-27. Status: **for the owner to decide**. On the branch of the experiment a server can order its ranges instead of locking (step 5, E-0312), only if told to with `ZETA_ORDER`. Steps 0 and 1 of the plan are measured (E-0307), and the order between groups runs in a simulator, on real Raft logs and the real storage engine (E-0308, E-0309). Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs, then compared with a second plan that Astra made without seeing this one, by two reviewers who were not told whose was whose. Both kept this plan and took two things from the other: a place is agreed **before** anything is logged, and a popular record is worked through in one pass (§4). The authors recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
+Date: 2026-12-27. Status: **for the owner to decide**. On the branch of the experiment a server can order its ranges instead of locking (step 5, E-0312) and runs what a group has ready in one batch on several cores (step 4, E-0314), only if told to with `ZETA_ORDER`. Steps 0 and 1 of the plan are measured (E-0307), and the order between groups runs in a simulator, on real Raft logs and the real storage engine (E-0308, E-0309). Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs, then compared with a second plan that Astra made without seeing this one, by two reviewers who were not told whose was whose. Both kept this plan and took two things from the other: a place is agreed **before** anything is logged, and a popular record is worked through in one pass (§4). The authors recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
 
 ## 1. In short
 
@@ -10,7 +10,7 @@ Three changes to what Zeta does today:
 
 1. **Few groups instead of many ranges.** Data in one group needs no coordination with other groups.
 2. **Order instead of locks** between groups. Popular records stop being limited by the log.
-3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. With fewer groups, each has to do more. It comes last, as a server mostly waits today (§4).
+3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. With fewer groups, each has to do more (§4).
 
 What stays: the operations and every guarantee, the format of storage files, raft-rs, the shared physical log and the simulator.
 
@@ -121,10 +121,12 @@ Fewer groups would leave cores idle if each ran its log on one thread, as today.
 
 Step 1 changed how the work is divided (E-0307). Handing whole transactions to workers stops helping when many share a record. **Load, decide, write** does not: workers load all records of a batch, one thread decides the transactions in order in memory, and workers write each changed record once. Deciding takes 0.03 µs of about 6 µs per transfer, so what must stay in order is almost nothing.
 
+Step 4 then built it in a simpler form (E-0314): **one batch does everything a group has ready.** Its own transactions, its parts of transactions across groups and those that are decided run together and are stored in one commit. A part that crosses is an ordinary member of the batch. Transactions with a record in common run one after another on one core, the others on several.
+
 - **What limits it is the memtable** that all writes of a node go into. With it shared, seven groups do 1.5 times as much as one; with one for each, 5 times. **So each group gets its own.** More memtables also mean more flushes, which step 1 did not measure.
-- **One group on several cores** needs its memtable divided too: four workers then do 2.6 to 2.8 times what one thread does today, and more add little. A few groups per node are simpler and gain more, so this comes second, for a group that is too busy alone.
+- **One group on several cores** needs its memtable divided too: in step 1, four workers then did 2.6 to 2.8 times what one thread does, and more added little. As the aim is one group led by each node, this comes first, not second. In a whole server it gains far less, as the network needs most of the processor time (E-0314).
 - **It is not urgent.** At the load of step 0 a server waits, and does far less than one thread can apply. What saves waiting comes first: placement, then order.
-- **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; and giving each core its own part of the storage files. Records with indexes were not part of step 1: which entries they replace is known once they are loaded, so they should fit, but step 4 must measure it.
+- **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; an order for the whole cluster, or anything else that makes all groups wait for the slowest; and giving each core its own part of the storage files.
 
 ### Two ideas left out
 
@@ -195,7 +197,8 @@ Grouping was to come before order between groups, because it changes how much st
 | 1, done | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only. With popular records, also one pass against one by one, and against a bare loop that only computes, as the ceiling | How to use many cores; what a popular record can reach; whether F is worth a thought |
 | 2, with step 6 | Separate span and group in the code, then let a group own several spans. How keyspaces that are used together end up in one group has to be decided first (§4). The locks stay for what still crosses | How much crossing is left |
 | 3, done but for moves | Order between groups in the simulator, starting with what the model left out (§5): the rules alone (E-0308), then on Raft and the engine with sessions and change feeds (E-0309). Moving spans comes with step 6, and one pass over popular records with step 4 | Whether the rules are safe, and what the scheduler has to do, one pass over popular records included |
-| 4 | Give each group its own memtable, load records early, and build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
+| 4, on the experiment's branch | Give each group its own memtable, and do everything a group has ready in one batch on several cores (E-0314). Then compare one group, one for each node, and many, with records in one group and across | How many groups by default. The aim is one led by each node, so three in a cluster of three |
+| 4b | Whatever two groups tell each other about one batch travels and is logged as one: places, parts, answers. No vote from parts that cannot refuse, and an answer to the client as soon as the outcome is certain | Whether a transaction across groups costs about the sum of its parts |
 | 5 | Order between groups in the server, against the locks on the same build, with #116 and #117 fixed in both. The deciding case is one popular account with partners in **other groups**. If order wins, then try choosing the order (§4) | Whether order replaces locks, and whether arrival order is good enough |
 | 6 | Move spans, use new nodes, then split automatically (M4) | Whether capacity grows with nodes |
 

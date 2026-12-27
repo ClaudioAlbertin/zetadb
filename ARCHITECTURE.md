@@ -109,6 +109,7 @@ flowchart LR
     RT["replica threads<br/>drive the ranges"]
     LW["log-writer thread<br/>writes and fsyncs"]
     STG["3 storage threads<br/>flush and compact"]
+    AW["apply threads<br/>help with large batches<br/>of ordered groups"]
     subgraph SHARED["shared by every range on the node"]
       LOG[("Raft log<br/>LogStore")]
       ENG[("LSM engine<br/>Lsm")]
@@ -122,6 +123,8 @@ flowchart LR
   RT -->|"log records"| LW
   LW --> LOG
   RT -->|"apply"| ENG
+  RT -.->|"pieces of a batch"| AW
+  AW --> ENG
   STG --> ENG
   RT -->|"Raft messages"| PT
   PT --> PEER
@@ -140,6 +143,7 @@ the snapshot is fresh enough (§3.4).
 | replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
+| apply threads | Half as many `zeta-apply` threads as cores, and none below four cores (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one range at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. Idle without `ZETA_ORDER`. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per range (§3.2). |
 | `Replica` | The raft-rs `RawNode` for one range, plus Zeta's read lease, proposal bookkeeping and apply. |
@@ -252,7 +256,7 @@ Arrows point from a crate to what it depends on.
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are an order between groups instead of locks (E-0308, E-0309, E-0312). A server uses it only with `ZETA_ORDER`: `1` makes a range an ordered group once a transaction across ranges reaches it, `2` every range from its first write. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
@@ -978,15 +982,18 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- Each range has its own part of the memtable, a B-tree with its own lock,
-  so ranges commit at once. A key starts with its range's number, so the
+- Each range has its own part of the memtable, so ranges commit at once. A
+  part is four B-trees, each with its own lock, and a hash of the key says
+  in which one it is, so several cores can write one large commit (below).
+  A scan merges the four. A key starts with its range's number, so the
   parts in order hold all keys in order, and the memtable freezes and is
   flushed as one. A commit takes its sequence number while it holds its
-  part's lock, once the filter has its keys, so a reader that sees the
-  number finds all of the commit (E-0311). Freezing the memtable, and
+  part's locks, once the filter has its keys, so a reader that sees the
+  number finds all of the commit (E-0311). A batch of an ordered group is
+  different (below). Freezing the memtable, and
   installing a range's snapshot until its manifest is on disk, keep every
   range from committing meanwhile.
-- A part's B-tree holds each key's first 16 bytes inline, as a
+- A B-tree holds each key's first 16 bytes inline, as a
   big-endian integer, beside the key: most comparisons end there without
   reading the key's bytes (E-0100).
 - A writer copies keys and values into 1 MiB chunks held under the write
@@ -1003,6 +1010,49 @@ flowchart TD
   it lacks skips its lock and tree (E-0169).
 - Beyond `max_frozen` frozen memtables, the writer flushes before its
   next commit (see background work below).
+
+#### A batch of an ordered group (E-0314, only with `ZETA_ORDER`)
+
+An ordered group takes everything that can run now: its own transactions,
+its parts of transactions across groups that have to be checked, and those
+that are decided. `Db::run_batch` runs them all and stores them in one
+commit, each at its own timestamp.
+
+```mermaid
+flowchart LR
+  Q["what can run now<br/>at most 1024"] --> D["divide: those with a key<br/>in common stay together,<br/>in their order"]
+  D --> L1["core 1<br/>runs its share"]
+  D --> L2["core 2<br/>runs its share"]
+  L1 --> S["sort all writes<br/>by B-tree"]
+  L2 --> S
+  S --> T1["core 1<br/>fills its trees"]
+  S --> T2["core 2<br/>fills its trees"]
+  T1 --> C["answers go out,<br/>what waited for them<br/>is the next batch"]
+  T2 --> C
+```
+
+- **The result does not depend on how a batch is divided,** nor on what is
+  in it: replicas have different batches and may have different numbers of
+  cores. Transactions that touch the same record, unique key or session
+  slot run one after another on one core.
+- **Which unique keys a transaction replaces is known only once its records
+  are read.** If one of those is touched by something already in the batch,
+  it waits for the next one.
+- **A key can get several versions in one commit,** one for each
+  transaction that writes it. The trees are filled one by one, without a
+  lock on all of them. That is safe because nobody reads at these timestamps
+  before all is there: the group has not published them.
+- **Expired records are the exception.** One that expired before a
+  transaction that depends on it is deleted as of the moment it expired,
+  and somebody may be reading there. These deletions therefore go in first,
+  in a commit that readers see all of or nothing.
+- The sizes of change-feed markers, which several cores may add to, are
+  added up and stored in a small commit after the batch.
+- A batch takes no more transactions once their values come to 4 MiB, and a
+  core keeps at most 4 MiB of what undecided ones would write; the rest is
+  worked out again. Operations that rewrite a record without carrying its
+  value, such as adding an index key, are not counted.
+- Fewer than 32 transactions run on the replica thread alone.
 
 #### Versions and the history horizon (MVCC, R-STOR-4, E-0124)
 
@@ -2059,7 +2109,8 @@ refuses or delays work instead of running out of memory.
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
 | Background transaction tasks | 4096 per node | — |
-| What undecided transactions of an ordered group would write (`Limits::kept`) | 16 MiB per group on each node | worked out again once decided |
+| What undecided transactions of an ordered group would write (`Limits::kept`) | 16 MiB per group on each node, and up to 4 MiB more for each core while a batch runs | worked out again once decided |
+| A batch of an ordered group (`MAX_BATCH`, `MAX_BATCH_BYTES`) | 1024 transactions, or 4 MiB of values and one transaction more | the rest in the next batch |
 
 ## 6. Testing architecture
 
@@ -2090,7 +2141,7 @@ flowchart LR
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
 | Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three nodes with three groups, keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
-| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked |
+| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |

@@ -382,6 +382,9 @@ pub(crate) fn spawn_threads(
 ) -> Result<(), Error> {
     let threads = inputs.len();
     let storage = Arc::new(StorageThreads::start(store.engine(), &ctx.gauges));
+    if let Some(cores) = crate::cores::Cores::start() {
+        store.engine().set_workers(Arc::new(cores));
+    }
     let stores = store.split(threads as u32);
     for (i, (store, input)) in stores.into_iter().zip(inputs).enumerate() {
         let driver = Driver::new(

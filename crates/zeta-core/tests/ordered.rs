@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use zeta_core::limits::{MAX_BATCH_OPS, SESSION_WINDOW};
 use zeta_core::lsm::Lsm;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
+use zeta_core::workers::{Piece, Workers};
 use zeta_core::*;
 
 const KS: &str = "k";
@@ -39,9 +41,47 @@ fn put(pk: u64, ttl_ms: Option<u64>) -> Txn {
 }
 
 fn run(db: &Db, ts: u64, pk: u64, ttl_ms: Option<u64>) {
-    let pks = [tuple![pk]];
-    let records = pks.iter().map(|pk| (KS, pk));
-    db.run_at(ts, &put(pk, ttl_ms), records).unwrap();
+    run_txn(db, ts, &put(pk, ttl_ms));
+}
+
+/// Alone, after whatever is on the same records.
+fn run_txn(db: &Db, ts: u64, txn: &Txn) {
+    let outcome = run_one(db, ts, txn, None);
+    assert!(matches!(outcome, TxnOutcome::Committed(_)), "{outcome:?}");
+}
+
+fn run_one(db: &Db, ts: u64, txn: &Txn, origin: Option<Origin>) -> TxnOutcome {
+    let job = Job {
+        ts,
+        txn: Arc::new(txn.clone()),
+        keys: [].into(),
+        todo: Todo::Run(origin),
+    };
+    match db.run_batch(vec![job]).unwrap().pop() {
+        Some(Did::Ran(o)) => o,
+        _ => panic!("it ran"),
+    }
+}
+
+/// Runs the pieces one after another, in any order.
+struct Shuffled(Mutex<SimRng>);
+
+impl Workers for Shuffled {
+    fn width(&self) -> usize {
+        4
+    }
+
+    fn least(&self) -> usize {
+        2
+    }
+
+    fn run(&self, mut all: Vec<Piece>) {
+        let mut rng = self.0.lock().unwrap();
+        while !all.is_empty() {
+            let i = rng.range(0, all.len() as u64) as usize;
+            all.swap_remove(i)();
+        }
+    }
 }
 
 // spec: R-API-9, R-LAT-3 (an experiment)
@@ -134,7 +174,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
         }],
     };
     let pk = tuple![1u64];
-    db.run_at(at(200), &gone, [(KS, &pk)].into_iter()).unwrap();
+    run_txn(&db, at(200), &gone);
     db.settle(&[], at(250), Some(6)).unwrap();
     // Nobody reads as of the deletion any more, so its trace may go.
     run(&db, at(300), 1, None);
@@ -248,10 +288,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     ];
     let run_them = |db: &Db| {
         for (ts, t) in &all {
-            let (outcome, _) = db.try_at(*ts, t).unwrap();
-            assert!(matches!(outcome, TxnOutcome::Committed(_)), "{outcome:?}");
-            let pks = [tuple![0u64], tuple![1u64], tuple![2u64]];
-            db.run_at(*ts, t, pks.iter().map(|pk| (KS, pk))).unwrap();
+            run_txn(db, *ts, t);
         }
     };
     let (from, to) = (&dbs[0], &dbs[1]);
@@ -338,8 +375,13 @@ fn a_run_counts_markers_whatever_comes_last() {
             ops: vec![op],
         };
         let all: Vec<_> = all.into_iter().map(|(ts, op)| (at(ts), txn(op))).collect();
-        let refs: Vec<_> = all.iter().map(|(ts, txn)| (*ts, txn, None)).collect();
-        db.run_all(&refs, &[]).unwrap().unwrap();
+        let jobs = all.iter().map(|(ts, txn)| Job {
+            ts: *ts,
+            txn: Arc::new(txn.clone()),
+            keys: [].into(),
+            todo: Todo::Run(None),
+        });
+        db.run_batch(jobs.collect()).unwrap();
     };
     run(vec![(100, put(1))]);
     run(vec![(110, delete(1))]);
@@ -349,113 +391,148 @@ fn a_run_counts_markers_whatever_comes_last() {
 }
 
 /// Running transactions in one go leaves exactly what running them one by one
-/// leaves: change feed, markers, replies and expiries included. So does storing
-/// what some of them came to when tried.
-// spec: R-CDC-2, R-API-6, R-API-9 (an experiment)
+/// leaves: change feed, markers, replies, expiries and history included. So does
+/// storing what some of them came to when tried. They may share records, and may
+/// be on several cores, in any order.
+// spec: R-CDC-2, R-API-6, R-API-9, R-PERF-4 (an experiment)
 #[test]
 fn running_together_is_running_one_by_one() {
-    let (mut together, mut aborted, mut deleted, mut kept) = (0, 0, 0, 0);
+    let (mut aborted, mut deleted, mut kept, mut shared, mut expired) = (0, 0, 0, 0, 0);
     for seed in 0..300 {
         let mut rng = SimRng::new(seed);
-        let (a, b) = (open(), open());
-        for db in [&a, &b] {
+        let open_at = |seed| {
+            let store = Arc::new(Lsm::open(
+                Arc::new(SimVfs::new()),
+                "s",
+                DbOptions::default(),
+            ));
+            let store = Arc::new(Arc::into_inner(store).unwrap().unwrap());
+            if let Some(seed) = seed {
+                store.set_workers(Arc::new(Shuffled(Mutex::new(SimRng::new(seed)))));
+            }
+            let db = Db::open_range(store, 1).unwrap();
+            db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
             db.register_session_at(9, None).unwrap();
             db.begin_order(None).unwrap();
-        }
+            db
+        };
+        let (a, b) = (open_at(Some(seed)), open_at(None));
+        let records = [4, 30, 200][rng.range(0, 3) as usize];
+        let most = [6, 150][rng.range(0, 2) as usize];
         let mut now = 100;
         let mut from = ChangesFrom::Beginning;
         for round in 1..=12 {
-            // Each has two records of its own, and does up to four things.
-            let all: Vec<(u64, Txn, Option<Origin>)> = (0..rng.range(1, 6))
-                .map(|i| {
-                    now += rng.range(1, 20);
-                    let ops = (0..rng.range(1, 5)).map(|_| {
-                        let (keyspace, pk) = (KS.into(), tuple![2 * i + rng.range(0, 2)]);
-                        if rng.chance(2, 5) {
-                            return WriteOp::Delete {
-                                keyspace,
-                                pk,
-                                cond: None,
-                            };
-                        }
-                        WriteOp::Put {
+            let mut all: Vec<(u64, Txn, Option<Origin>, Vec<u64>)> = Vec::new();
+            for _ in 0..rng.range(1, most) {
+                now += rng.range(1, 20);
+                let (mut keys, mut unique) = (Vec::new(), Vec::new());
+                let ops = (0..rng.range(1, 5)).map(|_| {
+                    let r = rng.range(0, records);
+                    keys.push(r);
+                    let (keyspace, pk) = (KS.into(), tuple![r]);
+                    if rng.chance(2, 5) {
+                        return WriteOp::Delete {
                             keyspace,
                             pk,
-                            value: rng.bytes(1),
-                            keys: rng.chance(1, 3).then(|| {
-                                let keys = 0..rng.range(0, 2);
-                                let key = |_| tuple![2 * i + rng.range(0, 2)];
-                                keys.map(key).map(|k| IndexKey::new("u", k)).collect()
-                            }),
-                            cond: rng.chance(1, 5).then_some(Condition::NotExists),
-                            ttl_ms: rng.chance(1, 10).then(|| rng.range(100, 900)),
-                        }
-                    });
-                    let txn = Txn {
-                        conditions: Vec::new(),
-                        ops: ops.collect(),
+                            cond: None,
+                        };
+                    }
+                    // Mostly its own, sometimes one that another has.
+                    let u = if rng.chance(1, 5) {
+                        rng.range(0, records)
+                    } else {
+                        r
                     };
-                    let seq = rng.range(0, 3 * SESSION_WINDOW);
-                    let origin = rng.chance(3, 10).then_some(Origin { session: 9, seq });
-                    (at(now), txn, origin)
+                    let index = rng.chance(1, 3);
+                    unique.extend(index.then_some(u));
+                    WriteOp::Put {
+                        keyspace,
+                        pk,
+                        value: rng.bytes(1),
+                        keys: index.then(|| vec![IndexKey::new("u", tuple![u])]),
+                        cond: rng.chance(1, 5).then_some(Condition::NotExists),
+                        ttl_ms: rng.chance(1, 10).then(|| rng.range(1, 900)),
+                    }
+                });
+                let txn = Txn {
+                    conditions: Vec::new(),
+                    ops: ops.collect(),
+                };
+                // As `zeta_replica::order` does: who has a unique key may be up
+                // to an earlier one on it or on that record, so it waits for
+                // the next batch.
+                for u in &unique {
+                    let found = b.holder_at(at(now), KS, "u", &tuple![*u]).unwrap();
+                    keys.extend(found.map(|pk| Tuple::first_u64(&pk.encode()).unwrap()));
+                    keys.push(1_000 + u);
+                }
+                let about = |k: &u64| all.iter().any(|(.., of)| of.contains(k));
+                if !unique.is_empty() && keys.iter().any(about) {
+                    continue;
+                }
+                let seq = rng.range(0, 3 * SESSION_WINDOW);
+                let origin = rng.chance(3, 10).then_some(Origin { session: 9, seq });
+                all.push((at(now), txn, origin, keys));
+            }
+            let mut seen = BTreeMap::new();
+            for (i, (.., keys)) in all.iter().enumerate() {
+                let before = keys.iter().filter_map(|k| seen.insert(*k, i));
+                shared += usize::from(before.filter(|b| *b != i).count() > 0);
+            }
+            let want: Vec<TxnOutcome> = all
+                .iter()
+                .map(|(ts, txn, origin, _)| run_one(&b, *ts, txn, *origin))
+                .collect();
+            // Some that share nothing are tried before, and stored with the
+            // others. Whether what they came to is still there varies.
+            let job = |i: usize, todo| {
+                let (ts, txn, _, keys): &(u64, Txn, Option<Origin>, Vec<u64>) = &all[i];
+                Job {
+                    ts: *ts,
+                    txn: Arc::new(txn.clone()),
+                    keys: keys[..].into(),
+                    todo,
+                }
+            };
+            let alone = |i: usize| {
+                let (.., origin, keys) = &all[i];
+                let mut others = all.iter().enumerate().filter(|(k, _)| *k != i);
+                origin.is_none() && !others.any(|(_, (.., o))| o.iter().any(|k| keys.contains(k)))
+            };
+            let first = (0..all.len()).filter(|i| alone(*i) && rng.chance(1, 2));
+            let first: Vec<usize> = first.collect();
+            let tried = a.run_batch(first.iter().map(|i| job(*i, Todo::Try)).collect());
+            let tried = first.iter().zip(tried.unwrap()).map(|(i, did)| match did {
+                Did::Tried(o, t) => (*i, (o, t.filter(|_| rng.chance(4, 5)))),
+                _ => panic!("it was tried"),
+            });
+            let mut tried: BTreeMap<usize, (TxnOutcome, Option<Tried>)> = tried.collect();
+            let todo = (0..all.len()).filter_map(|i| {
+                Some(match tried.get_mut(&i) {
+                    None => job(i, Todo::Run(all[i].2)),
+                    Some((TxnOutcome::Committed(_), t)) => {
+                        kept += usize::from(t.is_some());
+                        job(i, Todo::Do(t.take()))
+                    }
+                    Some(_) => return None,
+                })
+            });
+            let todo: Vec<Job> = todo.collect();
+            let mut ran = a.run_batch(todo).unwrap().into_iter();
+            let got: Vec<TxnOutcome> = (0..all.len())
+                .map(|i| match tried.get(&i) {
+                    Some((o, _)) => {
+                        if let TxnOutcome::Committed(_) = o {
+                            assert!(matches!(ran.next(), Some(Did::Done)));
+                        }
+                        o.clone()
+                    }
+                    None => match ran.next() {
+                        Some(Did::Ran(o)) => o,
+                        _ => panic!("it ran"),
+                    },
                 })
                 .collect();
-            let refs: Vec<_> = all.iter().map(|(ts, txn, o)| (*ts, txn, *o)).collect();
-            let one_by_one = |db: &Db, refs: &[(u64, &Txn, Option<Origin>)]| {
-                let run = refs.iter().map(|(ts, txn, origin)| {
-                    let (outcome, _) = db.try_at(*ts, txn).unwrap();
-                    if let TxnOutcome::Committed(_) = outcome {
-                        let mut records = Vec::new();
-                        for op in &txn.ops {
-                            let (pk, keys) = match op {
-                                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref()),
-                                WriteOp::Delete { pk, .. } => (pk, None),
-                                op => unreachable!("{op:?}"),
-                            };
-                            records.push(pk.clone());
-                            for k in keys.unwrap_or_default() {
-                                records.extend(db.holder_at(*ts, KS, "u", &k.key).unwrap());
-                            }
-                        }
-                        let records = records.iter().map(|pk| (KS, pk));
-                        db.run_at(*ts, txn, records).unwrap();
-                    }
-                    if let Some(o) = origin {
-                        db.remember(*o, &outcome).unwrap();
-                    }
-                    outcome
-                });
-                run.collect::<Vec<TxnOutcome>>()
-            };
-            let want = one_by_one(&b, &refs);
-            // Some are tried first, and only stored with the others.
-            let (mut got, mut tried) = (BTreeMap::new(), Vec::new());
-            for (ts, txn, origin) in &refs {
-                if origin.is_none()
-                    && rng.chance(1, 2)
-                    && let (outcome, Some(t)) = a.try_at(*ts, txn).unwrap()
-                {
-                    assert!(matches!(outcome, TxnOutcome::Committed(_)));
-                    got.insert(*ts, outcome);
-                    tried.push(t);
-                }
-            }
-            kept += tried.len();
-            let open = refs.iter().filter(|(ts, ..)| !got.contains_key(ts));
-            let open: Vec<_> = open.copied().collect();
-            let ran = match a.run_all(&open, &tried).unwrap() {
-                Some(ran) => {
-                    together += refs.len();
-                    ran
-                }
-                None => {
-                    // Nothing was done, so what was tried still holds.
-                    assert_eq!(a.run_all(&[], &tried).unwrap(), Some(Vec::new()));
-                    one_by_one(&a, &open)
-                }
-            };
-            got.extend(open.iter().map(|(ts, ..)| *ts).zip(ran));
-            let got: Vec<TxnOutcome> = got.into_values().collect();
             assert_eq!(got, want, "seed {seed}");
             aborted += got
                 .iter()
@@ -465,6 +542,17 @@ fn running_together_is_running_one_by_one() {
                 db.settle(&[], at(now), Some(round)).unwrap();
                 db.check_changes().unwrap();
                 db.check_expiries().unwrap();
+            }
+            // Every state in between is there to read (R-CONS-3).
+            for (ts, ..) in &all {
+                let ts = *ts - rng.range(0, 2);
+                let [x, y] = [&a, &b].map(|db| {
+                    let at = db.as_of(ts).unwrap();
+                    (0..records.min(30))
+                        .map(|r| at.get(KS, &tuple![r]).unwrap())
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(x, y, "seed {seed}, round {round} at {ts}");
             }
             let ctx = format!("seed {seed}, round {round}");
             let stored = [&a, &b].map(|db| {
@@ -480,7 +568,7 @@ fn running_together_is_running_one_by_one() {
                         upto: None,
                     })
                     .unwrap();
-                let replies = refs.iter().filter_map(|(.., o)| *o);
+                let replies = all.iter().filter_map(|(_, _, o, _)| *o);
                 let replies = replies.map(|o| format!("{:?}", db.replied(o)));
                 let replies: Vec<_> = replies.collect();
                 let size = db.export_snapshot().unwrap().1.len();
@@ -495,7 +583,82 @@ fn running_together_is_running_one_by_one() {
                 .count();
             from = ChangesFrom::Cursor(stored[0].1.cursor.clone());
         }
+        expired += a.expired_records();
     }
-    let enough = together > 1_000 && aborted > 100 && deleted > 100 && kept > 500;
-    assert!(enough, "{together}, {aborted}, {deleted}, {kept}");
+    let enough = shared > 1_000 && aborted > 100 && deleted > 100 && kept > 500 && expired > 100;
+    assert!(enough, "{shared}, {aborted}, {deleted}, {kept}, {expired}");
+}
+
+/// Looks at the database after each piece.
+struct Watched {
+    db: Arc<Db>,
+    ts: u64,
+    looked: AtomicUsize,
+}
+
+impl Workers for Watched {
+    fn width(&self) -> usize {
+        4
+    }
+
+    fn least(&self) -> usize {
+        1
+    }
+
+    fn run(&self, all: Vec<Piece>) {
+        for piece in all {
+            piece();
+            for pk in 0..8u64 {
+                let now = self.db.as_of(self.ts).unwrap();
+                let found = now.get_by(KS, "u", &tuple![pk]).unwrap();
+                assert_eq!(found, None, "it has expired");
+            }
+            self.looked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A read after a record expired may be under way while a later transaction
+/// deletes it, as of when it expired. It finds the record gone, never its
+/// index entry alone.
+// spec: R-CONS-1, R-API-9 (an experiment)
+#[test]
+fn a_read_sees_all_or_nothing_of_an_expired_record() {
+    let keyed = |pk: u64, ttl_ms| {
+        let mut txn = put(pk, ttl_ms);
+        let WriteOp::Put { keys, .. } = &mut txn.ops[0] else {
+            unreachable!()
+        };
+        *keys = Some(vec![IndexKey::new("u", tuple![pk])]);
+        txn
+    };
+    // The pieces come in one order here, so try several places of the keys.
+    for round in 0..8 {
+        let store = Lsm::open(Arc::new(SimVfs::new()), "s", DbOptions::default());
+        let store = Arc::new(store.unwrap());
+        let db = Arc::new(Db::open_range(store.clone(), 1).unwrap());
+        db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
+        db.begin_order(None).unwrap();
+        for pk in 0..8 {
+            run_txn(&db, at(100 + pk), &keyed(pk, Some(50 + round)));
+        }
+        db.settle(&[], at(110), Some(1)).unwrap();
+        let before = db.as_of(at(120)).unwrap();
+        let found = before.get_by(KS, "u", &tuple![3u64]).unwrap();
+        assert!(found.is_some());
+        let watched = Arc::new(Watched {
+            db: db.clone(),
+            ts: at(300),
+            looked: AtomicUsize::new(0),
+        });
+        store.set_workers(watched.clone());
+        let jobs = (0..8).map(|pk| Job {
+            ts: at(400 + pk),
+            txn: Arc::new(put(pk, None)),
+            keys: [pk].into(),
+            todo: Todo::Run(None),
+        });
+        db.run_batch(jobs.collect()).unwrap();
+        assert!(watched.looked.load(Ordering::Relaxed) >= 8);
+    }
 }

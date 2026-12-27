@@ -23,6 +23,7 @@ use crate::types::IndexDef;
 use crate::vfs::Vfs;
 use crate::{layout, session};
 
+mod batch;
 mod changes;
 mod expiry;
 mod meta;
@@ -33,6 +34,7 @@ mod placement;
 mod read;
 mod snapshot;
 mod write;
+pub use batch::{Did, Job, Todo, Tried};
 pub(crate) use changes::{ChangeAt, note_change};
 pub(crate) use expiry::{expired, released};
 pub use meta::{CatalogInstall, Directory};
@@ -40,7 +42,7 @@ use meta::{load_catalog_version, load_directory, validate_keyspace};
 use nodes::load_nodes;
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo, Nodes};
 pub(crate) use ops::{Counters, txn_in};
-pub use order::{OrderRow, Tried};
+pub use order::OrderRow;
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
@@ -293,13 +295,17 @@ impl Db {
     /// keys are its own, and its writes are serialized by `writer` or by
     /// the one thread applying it.
     fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
-        self.commits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.count_commit();
         if self.shared {
             self.store.write_disjoint(ts, f)
         } else {
             self.store.write_at(ts, f)
         }
+    }
+
+    fn count_commit(&self) {
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// This range's keys in the engine: `[lo, hi)`, or to the end.

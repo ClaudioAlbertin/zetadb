@@ -17,7 +17,8 @@ use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::*;
 use zeta_replica::order::{
-    Answer, Body, Entry, Failed, Group, Id, Limits, Message, Name, Names, Place, Queue, State, To,
+    Answer, Body, Entry, Group, Id, Job, Limits, Message, Name, Names, Place, Queue, Ran, State,
+    To, Todo,
 };
 
 mod orders;
@@ -153,7 +154,27 @@ impl State for History {
         found.map(|(_, r)| r.clone()).collect()
     }
 
-    fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed> {
+    fn run(&mut self, all: &[Job]) -> Vec<Option<Ran>> {
+        let mut last = BTreeMap::new();
+        let ran = all.iter().map(|j| {
+            for k in &*j.keys {
+                let before = last.insert(*k, j.place);
+                assert!(before.is_none_or(|p| p <= j.place), "out of order");
+            }
+            let ran = self.check(j.place, &j.part);
+            match j.todo {
+                Todo::Try => {}
+                Todo::Run(_) if ran.is_err() => {}
+                Todo::Run(_) | Todo::Do => self.apply(j.place, &j.part),
+            }
+            (!matches!(j.todo, Todo::Do)).then_some(ran)
+        });
+        ran.collect()
+    }
+}
+
+impl History {
+    fn check(&self, place: Place, part: &Txn) -> Ran {
         match run(&mut self.before(place).clone(), place, part) {
             TxnOutcome::Committed(o) => Ok(o),
             TxnOutcome::Aborted(f) => Err(f),

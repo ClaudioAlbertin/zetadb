@@ -32,7 +32,7 @@ pub(super) fn record_key(keyspace: &str, key: &Tuple) -> u64 {
 
 /// What it is given is a hash already.
 #[derive(Default)]
-struct Same(u64);
+pub(super) struct Same(u64);
 
 impl Hasher for Same {
     fn finish(&self) -> u64 {

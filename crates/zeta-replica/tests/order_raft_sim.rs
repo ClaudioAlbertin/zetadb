@@ -22,6 +22,7 @@ use prost::Message as _;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
+use zeta_core::workers::{Piece, Workers};
 use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
@@ -46,6 +47,30 @@ const CALM_MS: u64 = 10_000;
 const REQUESTS: usize = 240;
 /// Two of them share each client session.
 const SENDERS: usize = 4;
+
+/// Several cores, whose work gets done in any order.
+struct Cores {
+    rng: Mutex<SimRng>,
+    width: usize,
+}
+
+impl Workers for Cores {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn least(&self) -> usize {
+        1
+    }
+
+    fn run(&self, mut all: Vec<Piece>) {
+        let mut rng = self.rng.lock().unwrap();
+        while !all.is_empty() {
+            let i = rng.range(0, all.len() as u64) as usize;
+            all.swap_remove(i)();
+        }
+    }
+}
 
 /// Log writes completed when the simulation says so; lost in a crash.
 #[derive(Default)]
@@ -325,6 +350,10 @@ impl Sim {
         let ranges: Vec<_> = (0..RANGES).map(|r| (r, cfg.members.clone())).collect();
         let store = Store::open(&cfg, &ranges, vfs.clone(), vfs, n.writer.clone());
         let store = store.unwrap_or_else(|e| panic!("node {node}: {e}"));
+        store.engine().set_workers(Arc::new(Cores {
+            rng: Mutex::new(SimRng::new(seed)),
+            width: 1 + (seed >> 16) as usize % 4,
+        }));
         for g in 0..GROUPS {
             let mut r = store.replica(g + 1).unwrap();
             r.order_as(g, limits).unwrap();

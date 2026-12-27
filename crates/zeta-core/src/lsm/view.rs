@@ -241,28 +241,41 @@ impl ReadView {
     }
 }
 
+/// What a write has for a key: `None` is a removal. `ts` is the commit
+/// timestamp of that version, `None` for the commit's own.
+#[derive(Clone)]
+pub struct Written {
+    pub value: Option<Bytes>,
+    pub ts: Option<u64>,
+}
+
 /// A write in progress: reads see its own writes.
 pub struct WriteView {
     pub(super) base: ReadView,
-    pub(super) writes: BTreeMap<Bytes, Option<Bytes>>,
+    pub(super) writes: BTreeMap<Bytes, Written>,
+    /// Whether a key keeps a version for each timestamp it is written at
+    /// ([`super::Lsm::lane`]). Those that `writes` no longer has are in
+    /// `older`, a key's in the order of their timestamps.
+    pub(super) each: bool,
+    pub(super) older: Vec<(Bytes, Written)>,
     /// Where keys and values are copied; the memtable keeps them there.
     pub(super) chunk: memtable::Chunk,
     /// While a savepoint is open (`undoing`): each write's key with what
     /// `writes` held for it before (`None`: nothing), newest last. Kept
     /// between savepoints, so a batch of transactions allocates it once.
-    /// The third field is the timestamp `ts_of` held for the key before.
-    pub(super) undo: Vec<(Bytes, Option<Option<Bytes>>, Option<u64>)>,
-    pub(super) undoing: bool,
+    undo: Vec<(Bytes, Option<Written>)>,
+    undoing: bool,
+    /// How many `older` had as the savepoint was opened.
+    undo_older: usize,
     /// While on: every key read, for the locks of a cross-range
     /// transaction (R-TXN-6). Off on the common path.
-    pub(super) reads: Option<std::cell::RefCell<Vec<Vec<u8>>>>,
+    reads: Option<std::cell::RefCell<Vec<Vec<u8>>>>,
     /// While set ([`WriteView::write_ts`]), the commit timestamp of the
-    /// writes made, kept in `ts_of` for each key whose last write it is.
-    pub(super) write_ts: Option<u64>,
-    pub(super) ts_of: BTreeMap<Bytes, u64>,
+    /// writes made.
+    write_ts: Option<u64>,
     /// Bytes read and written since the last savepoint was opened,
     /// replaced writes included: a rollback needs them.
-    pub(super) work: std::cell::Cell<Work>,
+    work: std::cell::Cell<Work>,
 }
 
 /// What a write that did not commit wrote, by key; `None` is a removal. It
@@ -273,8 +286,8 @@ pub struct Writes {
 }
 
 impl Writes {
-    pub(super) fn of(writes: &BTreeMap<Bytes, Option<Bytes>>) -> Writes {
-        let size = |(k, v): (&Bytes, &Option<Bytes>)| k.len() + v.as_ref().map_or(0, Bytes::len);
+    fn of(writes: &[(Bytes, Option<Bytes>)]) -> Writes {
+        let size = |(k, v): &(Bytes, Option<Bytes>)| k.len() + v.as_ref().map_or(0, Bytes::len);
         let len = writes.iter().map(size).sum();
         let mut buf = Vec::with_capacity(len);
         for (k, v) in writes {
@@ -312,12 +325,14 @@ impl WriteView {
         WriteView {
             base,
             writes: BTreeMap::new(),
+            each: false,
+            older: Vec::new(),
             chunk,
             undo: Vec::new(),
             undoing: false,
+            undo_older: 0,
             reads: None,
             write_ts: None,
-            ts_of: BTreeMap::new(),
             work: Default::default(),
         }
     }
@@ -355,7 +370,7 @@ impl WriteView {
             f(v)
         };
         match self.writes.get(key) {
-            Some(s) => Ok(f(s.as_deref().map(|v| (self.ts_of.get(key).copied(), v)))),
+            Some(w) => Ok(f(w.value.as_deref().map(|v| (w.ts, v)))),
             None => self
                 .base
                 .get_ts_with(key, |v| f(v.map(|(t, v)| (Some(t), v)))),
@@ -369,7 +384,7 @@ impl WriteView {
         Ok(())
     }
 
-    /// Write what [`super::Lsm::try_out`] returned.
+    /// Write what another write came to ([`WriteView::take_back`]).
     pub fn adopt(&mut self, writes: &Writes) {
         self.chunk.count(writes.len);
         for (k, v) in &writes.all {
@@ -385,18 +400,28 @@ impl WriteView {
     fn put(&mut self, k: Bytes, v: Option<Bytes>) {
         // Each entry takes some memory besides its bytes.
         self.work.get_mut().written += k.len() + v.as_ref().map_or(0, Bytes::len) + 64;
-        let ts_before = match self.write_ts {
-            Some(t) => self.ts_of.insert(k.clone(), t),
-            None if !self.ts_of.is_empty() => self.ts_of.remove(&k),
-            None => None,
+        let w = Written {
+            value: v,
+            ts: self.write_ts,
         };
+        self.set(k, Some(w));
+    }
+
+    /// Let `writes` have this for `k`, or nothing.
+    fn set(&mut self, k: Bytes, w: Option<Written>) {
+        let ts = w.as_ref().map(|w| w.ts);
+        let before = match w {
+            Some(w) => self.writes.insert(k.clone(), w),
+            None => self.writes.remove(&k),
+        };
+        if self.each
+            && let Some(b) = &before
+            && ts.is_some_and(|ts| ts != b.ts)
+        {
+            self.older.push((k.clone(), b.clone()));
+        }
         if self.undoing {
-            // A rollback restores the key's timestamp too: a part written
-            // at its transaction's timestamp stays there (R-TXN-10).
-            let before = self.writes.insert(k.clone(), v);
-            self.undo.push((k, before, ts_before));
-        } else {
-            self.writes.insert(k, v);
+            self.undo.push((k, before));
         }
     }
 
@@ -417,6 +442,7 @@ impl WriteView {
         assert!(!self.undoing, "one savepoint at a time");
         self.undoing = true;
         self.undo.clear();
+        self.undo_older = self.older.len();
         self.work.set(Work::default());
         Savepoint(())
     }
@@ -425,24 +451,29 @@ impl WriteView {
     pub fn rollback(&mut self, _: Savepoint) {
         assert!(self.undoing, "a savepoint is open");
         self.undoing = false;
-        while let Some((k, before, ts_before)) = self.undo.pop() {
-            match ts_before {
-                Some(t) => {
-                    self.ts_of.insert(k.clone(), t);
-                }
-                None => {
-                    self.ts_of.remove(&k);
-                }
-            }
+        self.older.truncate(self.undo_older);
+        while let Some((k, before)) = self.undo.pop() {
             match before {
-                Some(v) => {
-                    self.writes.insert(k, v);
-                }
-                None => {
-                    self.writes.remove(&k);
-                }
-            }
+                Some(w) => self.writes.insert(k, w),
+                None => self.writes.remove(&k),
+            };
         }
+    }
+
+    /// As [`WriteView::rollback`], and return what is undone, for a later
+    /// write to take over ([`WriteView::adopt`]). Only for writes at a timestamp
+    /// that none before the savepoint had.
+    pub fn take_back(&mut self, sp: Savepoint) -> Writes {
+        // Not what it wrote and then reverted.
+        let own = |k: &Bytes| self.writes.get(k).filter(|w| w.ts == self.write_ts);
+        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, _)| k).collect();
+        let keys = keys.into_iter();
+        let writes: Vec<_> = keys
+            .filter_map(|k| Some((k.clone(), own(k)?.value.clone())))
+            .collect();
+        let writes = Writes::of(&writes);
+        self.rollback(sp);
+        writes
     }
 
     /// Keep the writes made since the savepoint, and close it.
@@ -457,18 +488,43 @@ impl WriteView {
         Ok(())
     }
 
-    /// Forget this commit's write of `key`, if any, so the state the
-    /// commit started from shows through again. A rollback undoes it like
-    /// a write.
+    /// What this write found: the state that the commit started from or, if
+    /// it keeps each timestamp's version, that the savepoint did.
+    fn found(&self, key: &[u8]) -> Option<&Written> {
+        if !self.each {
+            return None;
+        }
+        match self.undo.iter().find(|(k, _)| k == key) {
+            Some((_, before)) if self.undoing => before.as_ref(),
+            _ => self.writes.get(key),
+        }
+    }
+
+    /// The value of `key` in the state this write found.
+    pub fn get_found(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.found(key) {
+            Some(w) => Ok(w.value.as_deref().map(<[u8]>::to_vec)),
+            None => self.base.get(key),
+        }
+    }
+
+    /// Forget this write's own of `key`, if any, so the state that it found
+    /// shows through again. A rollback undoes it like a write.
     pub fn revert(&mut self, key: &[u8]) {
-        let ts_before = self.ts_of.remove(key);
-        let entry = self.writes.remove_entry(key);
-        if self.undoing && (entry.is_some() || ts_before.is_some()) {
-            let (k, before) = match entry {
-                Some((k, v)) => (k, Some(v)),
-                None => (self.chunk.copy(key), None),
-            };
-            self.undo.push((k, before, ts_before));
+        let found = self.found(key).cloned();
+        let Some((k, _)) = self.writes.get_key_value(key) else {
+            return;
+        };
+        let k = k.clone();
+        // It is the latest again, and what replaced it since is not kept.
+        let each = std::mem::replace(&mut self.each, false);
+        self.set(k, found);
+        self.each = each;
+        let since = &self.older[self.undo_older.min(self.older.len())..];
+        if self.undoing
+            && let Some(i) = since.iter().rposition(|(k, _)| k == key)
+        {
+            self.older.remove(self.undo_older + i);
         }
     }
 
@@ -488,7 +544,7 @@ impl WriteView {
     /// Read `key` without recording it (a lock table lookup).
     pub fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match self.writes.get(key) {
-            Some(s) => Ok(s.as_deref().map(<[u8]>::to_vec)),
+            Some(w) => Ok(w.value.as_deref().map(<[u8]>::to_vec)),
             None => self.base.get(key),
         }
     }
@@ -499,7 +555,7 @@ impl WriteView {
         assert!(self.undoing, "a savepoint is open");
         let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, ..)| k).collect();
         keys.into_iter()
-            .map(|k| (k.clone(), self.writes.get(k).cloned().flatten()))
+            .map(|k| (k.clone(), self.writes.get(k).and_then(|w| w.value.clone())))
             .collect()
     }
 
@@ -515,7 +571,7 @@ impl WriteView {
         self.writes
             .range::<[u8], _>(from)
             .take_while(move |(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k, v.as_ref()))
+            .map(|(k, w)| (k, w.value.as_ref()))
     }
 
     /// The state this write started from, without its own writes.

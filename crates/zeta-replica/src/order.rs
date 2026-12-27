@@ -16,7 +16,8 @@
 //! both. It does no I/O: messages and entries go in and come out, and the
 //! caller says what time it is (R-EXEC-3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
@@ -28,7 +29,7 @@ use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 mod line;
 mod reads;
 mod store;
-use line::{Line, keys};
+use line::{Line, Same, keys};
 use reads::Busy;
 pub use reads::Reads;
 pub use store::Engine;
@@ -120,8 +121,8 @@ struct Mine {
 /// before this one.
 type Unlogged<'a> = &'a dyn Fn(Place, &[u64]) -> bool;
 
-/// What a part did when checked.
-type Ran = Result<Vec<WriteOutcome>, Failed>;
+/// What a part did, or would do.
+pub type Ran = Result<Vec<WriteOutcome>, Failed>;
 
 /// As much of `part`, which fails for `unfit` in any case, as may fail before
 /// that: its other conditions and, if none is among `unfit`, the operations up
@@ -168,28 +169,6 @@ fn why(unfit: &Failed, ran: Ran) -> Failed {
     failed
 }
 
-/// [`State::run`], one after another.
-fn run_each<S: State>(state: &mut S, all: &[&Alone]) -> Vec<Ran> {
-    let run = all.iter().map(|a| {
-        let ran = state.check(a.place, &a.part);
-        if ran.is_ok() {
-            state.apply(a.place, &a.part);
-        }
-        if let Some(o) = a.origin {
-            state.remember(o, &outcome(&ran));
-        }
-        ran
-    });
-    run.collect()
-}
-
-fn outcome(ran: &Ran) -> TxnOutcome {
-    match ran {
-        Ok(outcomes) => TxnOutcome::Committed(outcomes.clone()),
-        Err(failed) => TxnOutcome::Aborted(failed.clone()),
-    }
-}
-
 /// What a transaction does in one group.
 #[derive(Debug)]
 pub struct Body {
@@ -223,28 +202,46 @@ impl std::ops::Deref for Body {
     }
 }
 
+impl AsRef<Txn> for Body {
+    fn as_ref(&self) -> &Txn {
+        &self.txn
+    }
+}
+
 impl PartialEq for Body {
     fn eq(&self, other: &Self) -> bool {
         self.txn == other.txn
     }
 }
 
-/// A transaction that waits for nothing any more: of one group, whose turn has
-/// come, or one that has happened.
-#[derive(Clone)]
-pub struct Alone {
+/// A part whose turn has come.
+pub struct Job {
     pub place: Place,
     pub part: Arc<Body>,
-    pub origin: Option<Origin>,
-    /// It has happened, and somebody else sees to its answer.
-    pub decided: bool,
+    /// What stands for all it depends on or changes. Two with one in common
+    /// must run in their order.
+    pub keys: Arc<[u64]>,
+    pub todo: Todo,
     id: Id,
     /// Dropped once it has run.
     _busy: Busy,
 }
 
-/// Most transactions to run in one go.
-const MAX_ALONE: usize = 256;
+#[derive(Clone, Copy)]
+pub enum Todo {
+    /// Decide it, as no other group has a say in it, do it if it works out,
+    /// and keep the reply if a client session sent it.
+    Run(Option<Origin>),
+    /// Say what it would do.
+    Try,
+    /// It has happened: do it. It worked out when tried.
+    Do,
+}
+
+/// Most to run in one go.
+const MAX_BATCH: usize = 1024;
+/// It takes no more once the values it carries are this long.
+const MAX_BATCH_BYTES: usize = 4 << 20;
 
 /// What [`Queue::advance`] answered.
 #[derive(Default)]
@@ -253,16 +250,6 @@ struct Answered {
     /// Those of this group alone, which it forgets at once: each is sent to
     /// it once, so nothing can ask about it again.
     alone: Vec<(Id, Answer)>,
-}
-
-/// What comes next in a queue.
-enum Next {
-    /// Its answer or its outcome is there.
-    Go(Place),
-    /// This is its answer.
-    Ran(Place, Ran),
-    /// It waits for nobody.
-    Alone(Place),
 }
 
 /// Why a part did not work out, as in `TxnOutcome::Aborted`.
@@ -289,31 +276,15 @@ pub trait State {
     fn unfit(&self, _: &Txn) -> Option<Failed> {
         None
     }
-    /// What `part` would do as of `place`, whatever later ones have done.
-    fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed>;
-    /// Do it. It worked out when checked.
-    fn apply(&mut self, place: Place, part: &Txn);
-    /// Whether [`State::check`] kept what the one at `place` would do, so
-    /// that [`State::run`] can do it along with others.
-    fn kept(&self, _: Place) -> bool {
-        false
-    }
-    /// The one at `place` did not happen.
+    /// Do these, each as of its place, whatever later ones have done. Those
+    /// with a key in common are in the order of their places. Returns what
+    /// came of each, but of those that are only done.
+    fn run(&mut self, all: &[Job]) -> Vec<Option<Ran>>;
+    /// The one at `place`, which was tried, did not happen.
     fn drop_kept(&mut self, _: Place) {}
-    /// Whether any is kept.
+    /// Whether it still has what any came to when tried.
     fn keeps_any(&self) -> bool {
         false
-    }
-    /// Decide each of these and do it if it works out, and keep the replies
-    /// to the requests among them: no other group has a say in them. Those that
-    /// are decided already were kept, and are only done. No two name the same
-    /// record or unique key, and only decided ones name any unique key.
-    /// Returns what came of the others.
-    fn run(&mut self, all: &[Alone]) -> Vec<Ran>
-    where
-        Self: Sized,
-    {
-        run_each(self, &all.iter().collect::<Vec<_>>())
     }
     /// What a request sent in a client session gets instead of being run, if
     /// it was run before or cannot be (R-API-6).
@@ -522,6 +493,8 @@ struct Waiting {
     /// what is left to look at ([`before_unfit`]).
     unfit: Option<Failed>,
     decided: Option<bool>,
+    /// It is in the batch that runs next.
+    trying: bool,
     /// To be forgotten as soon as it has run.
     forgotten: bool,
 }
@@ -559,12 +532,6 @@ pub struct Queue<S> {
     known: BTreeMap<Id, Memory>,
     /// Finished ones whose outcome the log does not have.
     untold: BTreeSet<Id>,
-    /// Those to run in one go. They share no record.
-    alone: Vec<Alone>,
-    /// The keys of their records.
-    alone_keys: BTreeSet<u64>,
-    /// What came of those that ran, for [`Queue::advance`] to tell.
-    ran: Vec<(Id, Answer)>,
     /// Known since the rows were last taken: nothing is stored of them.
     fresh: BTreeSet<Id>,
     /// The highest place in the log.
@@ -589,9 +556,6 @@ impl<S: State> Queue<S> {
             stuck: BTreeSet::new(),
             known: BTreeMap::new(),
             untold: BTreeSet::new(),
-            alone: Vec::new(),
-            alone_keys: BTreeSet::new(),
-            ran: Vec::new(),
             fresh: BTreeSet::new(),
             top: 0,
             closed: 0,
@@ -692,6 +656,7 @@ impl<S: State> Queue<S> {
                     answers: BTreeMap::new(),
                     unfit,
                     decided: None,
+                    trying: false,
                     forgotten: false,
                 };
                 self.wait(*place, w);
@@ -806,105 +771,195 @@ impl<S: State> Queue<S> {
     fn advance(&mut self, unlogged: Option<Unlogged<'_>>) -> Answered {
         let mut answered = Answered::default();
         self.look.append(&mut self.stuck);
-        while let Some(next) = self.next(unlogged) {
-            let told = matches!(next, Next::Ran(..));
-            let p = match next {
-                Next::Go(p) => p,
-                Next::Alone(p) => {
-                    // Its outcome follows.
-                    let w = self.leave(p);
-                    let a = Alone {
-                        place: p,
-                        part: w.part,
-                        origin: w.origin,
-                        decided: false,
-                        id: w.id,
-                        _busy: w.busy,
-                    };
-                    self.run_soon(a, &w.named.keys);
-                    continue;
-                }
-                Next::Ran(p, ran) => {
-                    let answer = match ran {
-                        Ok(outcomes) => Answer::Yes { place: p, outcomes },
-                        Err(failed) => Answer::No { place: p, failed },
-                    };
-                    // Invariant: `next` returns one that waits.
-                    let w = self.waiting.get_mut(&p).expect("it waits");
-                    assert!(
-                        w.decided != Some(true) || matches!(answer, Answer::Yes { .. }),
-                        "it happened, so this group said yes"
-                    );
-                    w.answers.insert(self.group, answer);
-                    Self::decide(p, w);
-                    if w.groups.len() > 1 {
-                        answered.ids.push(w.id);
-                    }
-                    self.changed.insert(w.id);
-                    p
-                }
-            };
-            // Invariant: as above.
-            let Some(happened) = self.waiting[&p].decided else {
-                continue;
-            };
-            let mut w = self.leave(p);
-            if !happened {
-                self.state.drop_kept(p);
-            } else if self.state.kept(p) {
-                let a = Alone {
-                    place: p,
-                    part: w.part.clone(),
-                    origin: None,
-                    decided: true,
-                    id: w.id,
-                    _busy: std::mem::take(&mut w.busy),
-                };
-                self.run_soon(a, &w.named.keys);
-            } else {
-                self.run_alone();
-                self.state.apply(p, &w.part);
+        loop {
+            // What runs lets others go on.
+            let jobs = self.ready(unlogged, &mut answered);
+            if jobs.is_empty() {
+                break;
             }
-            let answer = w.answers.get(&self.group).cloned();
-            if w.groups.len() == 1 {
-                let answer = answer.unwrap_or(Answer::Never);
-                if let Some(o) = w.origin {
-                    let outcome = match &answer {
-                        Answer::Yes { outcomes, .. } => TxnOutcome::Committed(outcomes.clone()),
-                        Answer::No { failed, .. } => TxnOutcome::Aborted(failed.clone()),
-                        a => unreachable!("invariant: the only group answers itself, not {a:?}"),
-                    };
-                    self.state.remember(o, &outcome);
-                }
-                self.known.remove(&w.id);
-                self.ran.push((w.id, answer));
-                continue;
-            }
-            if w.forgotten {
-                self.known.remove(&w.id);
-                continue;
-            }
-            if !told && !matches!(answer, Some(Answer::Yes { .. })) {
-                // Decided before its turn came.
-                answered.ids.push(w.id);
-            }
-            // Invariant: `known` and `waiting` agree.
-            let m = self.known.get_mut(&w.id).expect("it is known");
-            if !m.logged {
-                self.untold.insert(w.id);
-            }
-            m.known = Known::Finished {
-                happened,
-                answer: answer.unwrap_or(Answer::Never),
-            };
+            self.run(jobs, &mut answered);
         }
-        self.run_alone();
         assert!(
             !self.waiting.is_empty() || !self.state.keeps_any(),
             "only what waits is kept"
         );
-        answered.alone = std::mem::take(&mut self.ran);
         answered
+    }
+
+    /// What can run now, in one go.
+    fn ready(&mut self, unlogged: Option<Unlogged<'_>>, answered: &mut Answered) -> Vec<Job> {
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut bytes = 0;
+        // What the jobs are about.
+        let mut about: HashSet<u64, BuildHasherDefault<Same>> = HashSet::default();
+        while let Some(p) = self.look.pop_first() {
+            // It may have finished since.
+            let Some(w) = self.waiting.get(&p) else {
+                continue;
+            };
+            if w.trying {
+                continue;
+            }
+            if jobs.len() >= MAX_BATCH || bytes >= MAX_BATCH_BYTES {
+                self.look.insert(p);
+                break;
+            }
+            // If another said no, this group still says in its turn whether its
+            // own conditions hold: the client is told of all that do not
+            // (R-TXN-8). Not if nobody asks for its reasons.
+            let same = |a: &Answer| matches!(a, Answer::Yes { place, .. } | Answer::No { place, .. } if *place == p);
+            let own = w.answers.contains_key(&self.group);
+            if w.decided == Some(false) && (own || !w.answers.values().all(same)) {
+                self.finish(p, answered);
+                continue;
+            }
+            if self.line.any_before(&w.named.keys, p) {
+                // Looked at again when it is first.
+                continue;
+            }
+            if own {
+                if w.decided.is_some() {
+                    let job = self.finish(p, answered);
+                    about.extend(job.iter().flat_map(|j| &*j.keys));
+                    bytes += job.iter().map(|j| j.part.values_len()).sum::<usize>();
+                    jobs.extend(job);
+                }
+                continue;
+            }
+            let mut all = w.named.keys.clone();
+            if let Some(names) = &w.named.unique {
+                // A record it finds through a unique key: another part may
+                // name only the record, and so not have been held back. A
+                // logged outcome says that the leader has waited for it.
+                let found = keys(&self.state.found(p, names));
+                if !found.is_empty() {
+                    let settled = self.closed >= p.ts
+                        || w.decided == Some(true)
+                        || unlogged.is_some_and(|f| !f(p, &found));
+                    if !settled || self.line.any_before(&found, p) {
+                        self.stuck.insert(p);
+                        continue;
+                    }
+                    all = all.iter().chain(&*found).copied().collect();
+                }
+                // Which record has a unique key may be up to a job on either.
+                if all.iter().any(|k| about.contains(k)) {
+                    self.look.insert(p);
+                    break;
+                }
+            }
+            about.extend(&*all);
+            let (id, part) = (w.id, w.part.clone());
+            bytes += part.values_len();
+            let alone = w.groups.len() == 1 && w.unfit.is_none();
+            let (todo, busy) = if alone {
+                // Its outcome follows, and those behind it may run with it.
+                let w = self.leave(p);
+                (Todo::Run(w.origin), w.busy)
+            } else {
+                // Invariant: as above.
+                self.waiting.get_mut(&p).expect("it waits").trying = true;
+                (Todo::Try, Busy::default())
+            };
+            jobs.push(Job {
+                place: p,
+                part,
+                keys: all,
+                todo,
+                id,
+                _busy: busy,
+            });
+        }
+        jobs
+    }
+
+    fn run(&mut self, jobs: Vec<Job>, answered: &mut Answered) {
+        let ran = self.state.run(&jobs);
+        assert_eq!(ran.len(), jobs.len(), "each is done");
+        for (j, ran) in jobs.iter().zip(ran) {
+            let place = j.place;
+            let Some(ran) = ran else { continue };
+            if let Todo::Run(_) = j.todo {
+                self.known.remove(&j.id);
+                answered.alone.push((j.id, answer(place, ran)));
+                continue;
+            }
+            // Invariant: one that is tried waits until it is decided.
+            let w = self.waiting.get_mut(&place).expect("it waits");
+            w.trying = false;
+            let ran = match &w.unfit {
+                None => ran,
+                Some(unfit) => Err(why(unfit, ran)),
+            };
+            let answer = answer(place, ran);
+            assert!(
+                w.decided != Some(true)
+                    || matches!(answer, Answer::Yes { .. })
+                    || !self.state.sound(),
+                "it happened, so this group said yes"
+            );
+            w.answers.insert(self.group, answer);
+            Self::decide(place, w);
+            if w.groups.len() > 1 {
+                answered.ids.push(w.id);
+            }
+            if w.decided.is_some() {
+                self.look.insert(place);
+            }
+            self.changed.insert(w.id);
+        }
+    }
+
+    /// The one at `p` is decided, and its turn has come if it happened: then
+    /// this returns what to do.
+    fn finish(&mut self, p: Place, answered: &mut Answered) -> Option<Job> {
+        let mut w = self.leave(p);
+        // Invariant: the caller saw it.
+        let happened = w.decided.expect("it is decided");
+        let job = happened.then(|| Job {
+            place: p,
+            part: w.part.clone(),
+            keys: w.named.keys.clone(),
+            todo: Todo::Do,
+            id: w.id,
+            _busy: std::mem::take(&mut w.busy),
+        });
+        if !happened {
+            self.state.drop_kept(p);
+        }
+        let answer = w.answers.remove(&self.group);
+        if w.groups.len() == 1 {
+            let answer = answer.unwrap_or(Answer::Never);
+            if let Some(o) = w.origin {
+                let outcome = match &answer {
+                    Answer::Yes { outcomes, .. } => TxnOutcome::Committed(outcomes.clone()),
+                    Answer::No { failed, .. } => TxnOutcome::Aborted(failed.clone()),
+                    a => unreachable!("invariant: the only group answers itself, not {a:?}"),
+                };
+                self.state.remember(o, &outcome);
+            }
+            self.known.remove(&w.id);
+            answered.alone.push((w.id, answer));
+            return job;
+        }
+        if w.forgotten {
+            self.known.remove(&w.id);
+            return job;
+        }
+        if answer.is_none() {
+            // Decided before its turn came.
+            answered.ids.push(w.id);
+        }
+        // Invariant: `known` and `waiting` agree.
+        let m = self.known.get_mut(&w.id).expect("it is known");
+        if !m.logged {
+            self.untold.insert(w.id);
+        }
+        m.known = Known::Finished {
+            happened,
+            answer: answer.unwrap_or(Answer::Never),
+        };
+        job
     }
 
     /// It no longer waits, and those behind it are looked at again.
@@ -916,99 +971,13 @@ impl<S: State> Queue<S> {
         self.look.append(&mut self.stuck);
         w
     }
+}
 
-    /// Run this one with the others that wait for nothing.
-    fn run_soon(&mut self, a: Alone, keys: &[u64]) {
-        if self.alone.len() >= MAX_ALONE || self.is_about(keys) {
-            self.run_alone();
-        }
-        self.alone_keys.extend(keys);
-        self.alone.push(a);
-    }
-
-    /// Whether one of those to run soon names any of these.
-    fn is_about(&self, keys: &[u64]) -> bool {
-        keys.iter().any(|k| self.alone_keys.contains(k))
-    }
-
-    /// Run those that wait for nothing.
-    fn run_alone(&mut self) {
-        if self.alone.is_empty() {
-            return;
-        }
-        let all = std::mem::take(&mut self.alone);
-        self.alone_keys.clear();
-        let ran = self.state.run(&all);
-        let open = all.iter().filter(|a| !a.decided);
-        for (a, ran) in open.zip(ran) {
-            let place = a.place;
-            let answer = match ran {
-                Ok(outcomes) => Answer::Yes { place, outcomes },
-                Err(failed) => Answer::No { place, failed },
-            };
-            self.known.remove(&a.id);
-            self.ran.push((a.id, answer));
-        }
-    }
-
-    /// The next to answer or to finish.
-    fn next(&mut self, unlogged: Option<Unlogged<'_>>) -> Option<Next> {
-        while let Some(p) = self.look.pop_first() {
-            // It may have finished since.
-            let Some(w) = self.waiting.get(&p) else {
-                continue;
-            };
-            // If another said no, this group still says in its turn whether its
-            // own conditions hold: the client is told of all that do not
-            // (R-TXN-8). Not if nobody asks for its reasons.
-            let same = |a: &Answer| matches!(a, Answer::Yes { place, .. } | Answer::No { place, .. } if *place == p);
-            let own = w.answers.contains_key(&self.group);
-            if w.decided == Some(false) && (own || !w.answers.values().all(same)) {
-                return Some(Next::Go(p));
-            }
-            if self.line.any_before(&w.named.keys, p) {
-                // Looked at again when it is first.
-                continue;
-            }
-            if w.answers.contains_key(&self.group) {
-                if w.decided.is_some() {
-                    return Some(Next::Go(p));
-                }
-                continue;
-            }
-            if w.groups.len() == 1 && w.named.unique.is_none() && w.unfit.is_none() {
-                return Some(Next::Alone(p));
-            }
-            // It reads what those before it did. Which record has a unique key
-            // may be up to any of them, also if it does not name the key.
-            if w.named.unique.is_some() || self.is_about(&w.named.keys) {
-                self.run_alone();
-            }
-            // Invariant: that takes none away.
-            let w = &self.waiting[&p];
-            let names = w.named.unique.as_deref();
-            let found = names.map_or(Names::new(), |n| self.state.found(p, n));
-            if !found.is_empty() {
-                // A record it found through a unique key: another part may
-                // name only the record, and so not have been held back. A
-                // logged outcome says that the leader has waited for it.
-                let found = keys(&found);
-                let settled = self.closed >= p.ts
-                    || w.decided == Some(true)
-                    || unlogged.is_some_and(|f| !f(p, &found));
-                if !settled || self.line.any_before(&found, p) {
-                    self.stuck.insert(p);
-                    continue;
-                }
-            }
-            let ran = self.state.check(p, &w.part);
-            let ran = match &w.unfit {
-                None => ran,
-                Some(unfit) => Err(why(unfit, ran)),
-            };
-            return Some(Next::Ran(p, ran));
-        }
-        None
+/// What a part that ran at `place` lets its group say.
+fn answer(place: Place, ran: Ran) -> Answer {
+    match ran {
+        Ok(outcomes) => Answer::Yes { place, outcomes },
+        Err(failed) => Answer::No { place, failed },
     }
 }
 

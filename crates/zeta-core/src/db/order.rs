@@ -14,14 +14,14 @@ use std::ops::Bound;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
-use crate::lsm::{ReadView, WriteView, Writes};
+use crate::lsm::{ReadView, WriteView};
 use crate::record::StoredRecord;
 use crate::session::{self, Admission, Remembered};
 use crate::tuple::Tuple;
-use crate::types::{Origin, Txn, TxnOutcome};
+use crate::types::{Origin, TxnOutcome};
 
-use super::expiry::{EXPIRE_WHEN_IDLE, expired, first_expiry, scan_expiries};
-use super::ops::{Counters, delete_record, encode_key, txn_in};
+use super::expiry::{EXPIRE_WHEN_IDLE, first_expiry, scan_expiries};
+use super::ops::delete_record;
 use super::{At, Db, ORDERED, SESSION_CLOCK, WriterState, record_applied};
 
 /// An expired record that is still stored.
@@ -45,23 +45,8 @@ impl Due {
 /// A caller's row of [`Db::order_rows`], and what it is now.
 pub type OrderRow = (Vec<u8>, Option<Vec<u8>>);
 
-/// What a transaction that works out would write ([`Db::try_at`]).
-pub struct Tried {
-    ts: u64,
-    writes: Writes,
-    /// When the first of its records expires, `u64::MAX` if none does.
-    next_expiry_ms: u64,
-}
-
-impl Tried {
-    /// About how much memory it takes.
-    pub fn bytes(&self) -> usize {
-        self.writes.bytes()
-    }
-}
-
 impl Db {
-    /// From here on the group's changes go through [`Db::run_at`] and its
+    /// From here on the group's changes go through [`Db::run_batch`] and its
     /// commit timestamp through [`Db::settle`], as the command at log index
     /// `at`. Every place must be above the commit timestamp now. Not while a
     /// record is stored that expired before that, as it can no longer be
@@ -106,146 +91,6 @@ impl Db {
         Ok(rows)
     }
 
-    /// What `txn` would do as of `ts`. If it works out, also what it would
-    /// write, for [`Db::run_all`] to do so without working it out again. Not
-    /// if it came across a record that has expired: that has to be deleted
-    /// at the moment it expired, which [`Db::run_at`] sees to.
-    pub fn try_at(&self, ts: u64, txn: &Txn) -> Result<(TxnOutcome, Option<Tried>)> {
-        let g = self.lock_writer();
-        let mut n = Counters {
-            next_expiry_ms: u64::MAX,
-            ..placed(&g, ts)
-        };
-        let (outcome, writes) = self.store.try_out(|w| {
-            w.read_as_of(ts);
-            txn_in(w, &self.catalog(), txn, &mut n, ts, true)
-        })?;
-        let whole = matches!(outcome, TxnOutcome::Committed(_)) && !n.met_expired;
-        let tried = whole.then_some(Tried {
-            ts,
-            writes,
-            next_expiry_ms: n.next_expiry_ms,
-        });
-        Ok((outcome, tried))
-    }
-
-    /// Run `txn` as of `ts`, above the commit timestamp. It committed when
-    /// tried, and whatever ran since changed none of what it depends on.
-    /// `records`, by keyspace and primary key, are those it names and those
-    /// that hold a unique key it names.
-    pub fn run_at<'a>(
-        &self,
-        ts: u64,
-        txn: &Txn,
-        records: impl Iterator<Item = (&'a str, &'a Tuple)>,
-    ) -> Result<()> {
-        let mut g = self.lock_writer();
-        assert!(ts > g.commit_ts, "nothing changes at {ts} any more");
-        let cat = self.catalog();
-        self.store.make_room()?;
-        // Those that have expired go first, so that they are gone from the
-        // moment they expired on, not from this transaction on.
-        let view = self.store.read().at(ts);
-        let mut due = Vec::new();
-        for (keyspace, pk) in records {
-            // One that names nothing there is does not commit.
-            let (Ok(ks), Ok(pk_enc)) = (cat.get(keyspace), encode_key(pk)) else {
-                continue;
-            };
-            let found = stored(&view, ks.id, pk_enc)?;
-            due.extend(found.filter(|d| expired(d.record.expires_at_ms, ts)));
-        }
-        self.delete_due(&mut g, &due)?;
-        let mut n = placed(&g, ts);
-        let settled = g.commit_ts;
-        self.commit(ts, |w| {
-            w.read_as_of(ts);
-            match txn_in(w, &cat, txn, &mut n, ts, true)? {
-                TxnOutcome::Committed(_) => {}
-                TxnOutcome::Aborted(why) => {
-                    let m = format!("a transaction no longer works out at {ts}: {why:?}");
-                    return Err(Error::Corruption(m));
-                }
-            }
-            w.write_ts(Some(settled));
-            crate::feed::count_markers(w, self.sys)
-        })?;
-        g.next_expiry_ms = n.next_expiry_ms;
-        Ok(())
-    }
-
-    /// Decide and run transactions that nobody else has a say in, each at its
-    /// timestamp as [`Db::try_at`] and [`Db::run_at`] would, in one commit,
-    /// and keep the replies to those that a session sent. No two may name the
-    /// same record, or the later one would replace the version of the other,
-    /// and none may name a unique key. `None`, with nothing done, if a record
-    /// may have expired by then, which takes more care.
-    ///
-    /// Those `tried` before, and decided since, are written along with them.
-    /// None of them may share a record or a unique key with another one here,
-    /// and whatever ran since they were tried changed none of what they depend
-    /// on.
-    pub fn run_all(
-        &self,
-        all: &[(u64, &Txn, Option<Origin>)],
-        tried: &[Tried],
-    ) -> Result<Option<Vec<TxnOutcome>>> {
-        let mut g = self.lock_writer();
-        let last = all.iter().map(|(ts, ..)| *ts).max().unwrap_or(0);
-        let settled = g.commit_ts;
-        if !all.is_empty() && g.next_expiry_ms <= crate::hlc::millis(last) {
-            return Ok(None);
-        }
-        let places = all.iter().map(|(ts, ..)| *ts);
-        let mut places = places.chain(tried.iter().map(|t| t.ts));
-        assert!(
-            places.all(|ts| ts > settled),
-            "nothing changes in the settled past"
-        );
-        let last = tried.iter().map(|t| t.ts).fold(last, u64::max);
-        let cat = self.catalog();
-        self.store.make_room()?;
-        let mut next = g.next_expiry_ms;
-        let outcomes = self.commit(last.max(settled), |w| {
-            let mut outcomes = Vec::with_capacity(all.len());
-            for t in tried {
-                w.write_ts(Some(t.ts));
-                w.adopt(&t.writes);
-                next = next.min(t.next_expiry_ms);
-            }
-            for (ts, txn, origin) in all {
-                w.read_as_of(*ts);
-                w.write_ts(Some(*ts));
-                let mut n = Counters {
-                    next_expiry_ms: next,
-                    ..placed(&g, *ts)
-                };
-                let sp = w.savepoint();
-                let outcome = txn_in(w, &cat, txn, &mut n, *ts, true)?;
-                match outcome {
-                    TxnOutcome::Committed(_) => {
-                        w.release(sp);
-                        next = n.next_expiry_ms;
-                    }
-                    TxnOutcome::Aborted(_) => w.rollback(sp),
-                }
-                w.write_ts(Some(settled));
-                if let Some(o) = origin.filter(|o| g.sessions.contains(o.session)) {
-                    self.remember_in(w, o, &outcome)?;
-                }
-                outcomes.push(outcome);
-            }
-            // The last one here need not have the highest place, and those
-            // before it may have changed markers above its own.
-            w.read_as_of(last);
-            w.write_ts(Some(settled));
-            crate::feed::count_markers(w, self.sys)?;
-            Ok(outcomes)
-        })?;
-        g.next_expiry_ms = next;
-        Ok(Some(outcomes))
-    }
-
     /// Delete expired records, each at the moment it expired: nothing before
     /// that can still concern it.
     fn delete_due(&self, g: &mut WriterState, due: &[Due]) -> Result<()> {
@@ -266,7 +111,7 @@ impl Db {
                 delete_record(w, ks, &d.pk_enc, &d.record, Some(d.at), feed, &mut n)?;
             }
             w.write_ts(Some(settled));
-            crate::feed::count_markers(w, self.sys)
+            crate::feed::note_markers(w, self.sys)
         })?;
         self.count_expired(due.len() as u64);
         Ok(())
@@ -434,27 +279,23 @@ impl Db {
         if !g.sessions.contains(o.session) {
             return Ok(());
         }
-        self.commit(g.commit_ts, |w| self.remember_in(w, o, outcome))
-    }
-
-    fn remember_in(&self, w: &mut WriteView, o: Origin, outcome: &TxnOutcome) -> Result<()> {
-        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
-        let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
-        if has.is_some_and(|seq| seq > o.seq) {
-            return Ok(());
-        }
-        let reply = Remembered::Txn(Ok(outcome.clone()));
-        w.insert(&key, &session::encode_reply(o.seq, &reply))
+        self.commit(g.commit_ts, |w| remember_in(w, self.sys, o, outcome))
     }
 }
 
-/// What a transaction at `ts` counts on from: its place is its version.
-fn placed(g: &WriterState, ts: u64) -> Counters {
-    Counters {
-        version: ts,
-        step: 0,
-        ..g.counters()
+pub(super) fn remember_in(
+    w: &mut WriteView,
+    sys: u32,
+    o: Origin,
+    outcome: &TxnOutcome,
+) -> Result<()> {
+    let key = layout::reply_key(sys, o.session, session::slot(o.seq));
+    let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
+    if has.is_some_and(|seq| seq > o.seq) {
+        return Ok(());
     }
+    let reply = Remembered::Txn(Ok(outcome.clone()));
+    w.insert(&key, &session::encode_reply(o.seq, &reply))
 }
 
 fn stored(view: &ReadView, ks: u32, pk_enc: Vec<u8>) -> Result<Option<Due>> {

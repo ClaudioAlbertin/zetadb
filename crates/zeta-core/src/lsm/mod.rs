@@ -41,17 +41,18 @@ mod run;
 mod stats;
 mod view;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::error::{Error, Result};
 use crate::vfs::Vfs;
+use crate::workers::{Caller, Workers, each};
 use compaction::Unclaim;
 pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
-use memtable::Memtable;
+use memtable::{Memtable, Sorted};
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
 pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView, Writes};
@@ -205,6 +206,13 @@ fn key_range(runs: &[Arc<Run>]) -> (Vec<u8>, Vec<u8>) {
     (lo.to_vec(), hi.to_vec())
 }
 
+/// What a lane wrote ([`Lsm::end_lane`]).
+pub(crate) struct Lane {
+    /// The memtable it read.
+    mem: Arc<Memtable>,
+    writes: Sorted,
+}
+
 /// What compactions in progress hold.
 #[derive(Default)]
 struct Claims {
@@ -237,6 +245,8 @@ pub struct Lsm {
     /// write lock: one per writer building at once, so as many as threads
     /// that write.
     chunks: Mutex<Vec<memtable::Chunk>>,
+    /// See [`Lsm::set_workers`].
+    workers: OnceLock<Arc<dyn Workers>>,
     /// The memtables that flushes in progress have claimed. Up to
     /// [`MAX_FLUSHES`] run at once, and they install in the order the
     /// memtables were frozen (E-0059).
@@ -458,6 +468,7 @@ impl Lsm {
             write: Mutex::new(memtable::Chunk::default()),
             swap: RwLock::new(()),
             chunks: Mutex::new(Vec::new()),
+            workers: OnceLock::new(),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
             retired: Mutex::new(Vec::new()),
@@ -618,21 +629,90 @@ impl Lsm {
             view.base
                 .version
                 .mem
-                .apply(&self.seq, ts, view.writes, &view.ts_of, &mut w);
+                .apply(&self.seq, ts, view.writes, &mut w);
         }
         Ok(out)
     }
 
-    /// See what a write would do. Returns what `f` wrote, for a later commit
-    /// to take over ([`WriteView::adopt`]).
-    pub fn try_out<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<(T, Writes)> {
+    /// Let these do what can be done on several cores, for all ranges that
+    /// share this engine. Until then each does its own. Only the first counts.
+    pub fn set_workers(&self, workers: Arc<dyn Workers>) {
+        let _ = self.workers.set(workers);
+    }
+
+    pub(crate) fn workers(&self) -> &dyn Workers {
+        self.workers.get().map_or(&Caller, |w| &**w)
+    }
+
+    /// A view to build part of a commit in, apart from its other parts
+    /// ([`Lsm::commit_lanes`]). Each write needs a timestamp
+    /// ([`WriteView::write_ts`]), and a key keeps a version for each it is
+    /// written at.
+    pub(crate) fn lane(&self) -> WriteView {
         let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
         let mut view = WriteView::new(self.read(), chunk.unwrap_or_default());
-        let out = f(&mut view);
-        let WriteView { writes, chunk, .. } = view;
-        let out = out.map(|t| (t, Writes::of(&writes)));
+        view.each = true;
+        view
+    }
+
+    /// End a lane's writes. Best on the core that made them. In `past` are the
+    /// timestamps of deletions at which somebody may be reading.
+    pub(crate) fn end_lane(&self, view: WriteView, past: &BTreeSet<u64>) -> Lane {
+        let WriteView {
+            base,
+            writes,
+            older,
+            mut chunk,
+            ..
+        } = view;
+        let writes = Sorted::new(older.into_iter().chain(writes), past, &mut chunk);
         self.chunks.lock().expect("chunk lock poisoned").push(chunk);
-        out
+        Lane {
+            mem: base.version.mem.clone(),
+            writes,
+        }
+    }
+
+    /// Commit what lanes wrote, as one. No two may have written the same key,
+    /// and nobody may read at the timestamps they wrote at until this returns,
+    /// but for deletions in the past ([`Lsm::end_lane`]). Otherwise as
+    /// [`Lsm::write_disjoint`].
+    pub(crate) fn commit_lanes(&self, lanes: Vec<Lane>) {
+        let _s = self.swap.read().expect("swap lock poisoned");
+        let mem = self.version().mem.clone();
+        let several = lanes.len() > 1;
+        let mut all: Vec<Sorted> = lanes
+            .into_iter()
+            .map(|l| {
+                // Invariant: as for a disjoint write.
+                assert!(
+                    Arc::ptr_eq(&mem, &l.mem),
+                    "the memtable froze during a disjoint write"
+                );
+                l.writes
+            })
+            .collect();
+        mem.count(&all);
+        // They come first, so a key's timestamps still only rise.
+        let mut at_once = BTreeMap::new();
+        all.iter_mut().for_each(|s| at_once.append(&mut s.at_once));
+        if !at_once.is_empty() {
+            let mut counted = memtable::Chunk::default();
+            mem.apply(&self.seq, u64::MAX, at_once, &mut counted);
+        }
+        if all.iter().all(Sorted::is_empty) {
+            return;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let trees = memtable::ForTree::of(all).into_iter().enumerate();
+        let apply = trees.map(|(i, writes)| {
+            let mem = mem.clone();
+            move || mem.apply_tree(seq, i, writes)
+        });
+        match several {
+            true => drop(each(self.workers(), apply.collect())),
+            false => apply.for_each(|f| f()),
+        }
     }
 
     /// As [`Lsm::write`], but without the write lock, so writers on several
@@ -653,7 +733,6 @@ impl Lsm {
         let WriteView {
             base,
             writes,
-            ts_of,
             mut chunk,
             ..
         } = view;
@@ -666,7 +745,7 @@ impl Lsm {
                 Arc::ptr_eq(&mem, &base.version.mem),
                 "the memtable froze during a disjoint write"
             );
-            mem.apply(&self.seq, ts, writes, &ts_of, &mut chunk);
+            mem.apply(&self.seq, ts, writes, &mut chunk);
         }
         // What an aborted write copied stays in the chunk, counted by the
         // next commit that uses it.
@@ -1324,32 +1403,23 @@ impl Lsm {
         tag: u64,
         f: impl FnOnce(&mut WriteView) -> Result<()>,
     ) -> Result<()> {
-        let mut view = WriteView {
-            base: ReadView {
-                version: Arc::new(Version {
-                    // Never written: the smallest filter.
-                    mem: Arc::new(Memtable::sized(0)),
-                    frozen: Vec::new(),
-                    l0: Vec::new(),
-                    levels: Vec::new(),
-                    durable_tag: 0,
-                }),
-                seq: 0,
-                ts: u64::MAX,
-            },
-            writes: BTreeMap::new(),
-            chunk: memtable::Chunk::default(),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
+        let nothing = ReadView {
+            version: Arc::new(Version {
+                // Never written: the smallest filter.
+                mem: Arc::new(Memtable::sized(0)),
+                frozen: Vec::new(),
+                l0: Vec::new(),
+                levels: Vec::new(),
+                durable_tag: 0,
+            }),
+            seq: 0,
+            ts: u64::MAX,
         };
+        let mut view = WriteView::new(nothing, memtable::Chunk::default());
         f(&mut view)?;
         let mut sink = self.run_sink();
-        for (k, v) in &view.writes {
-            if let Some(v) = v {
+        for (k, w) in &view.writes {
+            if let Some(v) = &w.value {
                 self.sink_put(&mut sink, k, 0, v)?;
             }
         }

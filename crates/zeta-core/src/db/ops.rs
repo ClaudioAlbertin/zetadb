@@ -365,9 +365,9 @@ pub(super) fn delete_record(
     update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
     move_expiry(w, ks.id, pk_enc, current.expires_at_ms, None, n)?;
     if let Some(ts) = feed {
-        if current_ts.is_none_or(|t| t == ts) && w.base().get(&rkey)?.is_none() {
-            // Created by this commit and gone again: nothing changed, so
-            // the feed stays as the commit found it.
+        if current_ts.is_none_or(|t| t == ts) && w.get_found(&rkey)?.is_none() {
+            // Created by this write and gone again: nothing changed, so
+            // the feed stays as the write found it.
             unnote_change(w, ks.id, pk_enc, ts)?;
         } else {
             let prev = Some(current_ts.unwrap_or(ts));

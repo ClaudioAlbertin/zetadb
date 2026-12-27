@@ -8,8 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use zeta_core::catalog::Catalog;
 use zeta_core::{
-    Db, Error, IndexKey, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, WriteOp,
-    WriteOutcome, hlc,
+    Db, Did, Error, IndexKey, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, hlc,
 };
 use zeta_proto::{self as wire, ipb};
 
@@ -17,8 +16,8 @@ use super::line::record_key;
 use prost::Message as _;
 
 use super::{
-    Alone, Answer, Body, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names,
-    Place, Queue, Reads, State, To, Waiting,
+    Answer, Body, Entry, Failed, Group, Id, Job, Known, Limits, Memory, Message, Name, Names,
+    Place, Queue, Ran, Reads, State, To, Todo, Waiting,
 };
 
 /// How many sessions to know the latest request of.
@@ -63,7 +62,7 @@ pub struct Engine {
     /// all its replies, so a new leader, which knows none, does one with
     /// each run and not all at once (R-LAT-3).
     look_up: Cell<bool>,
-    kept: RefCell<Kept>,
+    kept: Kept,
     failed: OnceLock<Error>,
 }
 
@@ -96,26 +95,6 @@ fn may_be_unique(cat: &Catalog, keyspace: &str, index: &str) -> bool {
     index.map_or(true, |i| i.unique)
 }
 
-fn pk_of(op: &WriteOp) -> &zeta_core::Tuple {
-    match op {
-        WriteOp::Put { pk, .. }
-        | WriteOp::AddKeys { pk, .. }
-        | WriteOp::RemoveKeys { pk, .. }
-        | WriteOp::Delete { pk, .. }
-        | WriteOp::Add { pk, .. }
-        | WriteOp::SetTtl { pk, .. } => pk,
-    }
-}
-
-/// The index keys that an operation names.
-fn keys_of(op: &WriteOp) -> &[IndexKey] {
-    match op {
-        WriteOp::Put { keys, .. } => keys.as_deref().unwrap_or_default(),
-        WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => keys,
-        WriteOp::Delete { .. } | WriteOp::Add { .. } | WriteOp::SetTtl { .. } => &[],
-    }
-}
-
 impl State for Engine {
     fn names(&self, part: &Txn) -> Names {
         let cat = self.db.catalog();
@@ -133,8 +112,11 @@ impl State for Engine {
         }
         for op in &part.ops {
             let keyspace = op.keyspace();
-            names.insert(record(keyspace, pk_of(op)));
-            let keys = keys_of(op).iter().filter(|k| unique(keyspace, &k.index));
+            names.insert(record(keyspace, op.pk()));
+            let keys = op
+                .index_keys()
+                .iter()
+                .filter(|k| unique(keyspace, &k.index));
             names.extend(keys.map(|k| entry(keyspace, &k.index, &k.key)));
         }
         names
@@ -152,10 +134,10 @@ impl State for Engine {
         for op in &part.ops {
             let keyspace = op.keyspace();
             let unique = |k: &IndexKey| may_be_unique(&cat, keyspace, &k.index);
-            if keys_of(op).iter().any(unique) {
+            if op.index_keys().iter().any(unique) {
                 return None;
             }
-            keys.push(record_key(keyspace, pk_of(op)));
+            keys.push(record_key(keyspace, op.pk()));
         }
         keys.sort_unstable();
         keys.dedup();
@@ -180,7 +162,7 @@ impl State for Engine {
         }
         if failed.is_empty() {
             let first = part.ops.iter().enumerate().find_map(|(i, op)| {
-                let keys = keys_of(op).iter().map(|k| Some(k.index.as_str()));
+                let keys = op.index_keys().iter().map(|k| Some(k.index.as_str()));
                 let mut all = std::iter::once(None).chain(keys);
                 let e = all.find_map(|index| missing(op.keyspace(), index))?;
                 Some((TxnPart::Op(i), e))
@@ -203,40 +185,12 @@ impl State for Engine {
         found
     }
 
-    fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed> {
-        let aborted = TxnOutcome::Aborted(Vec::new());
-        let (outcome, tried) = self.or(self.db.try_at(place.ts, part), (aborted, None));
-        if let Some(t) = tried {
-            self.kept.borrow_mut().put(place, t);
-        }
-        match outcome {
-            TxnOutcome::Committed(o) => Ok(o),
-            TxnOutcome::Aborted(f) => Err(f),
-        }
-    }
-
-    fn kept(&self, place: Place) -> bool {
-        self.kept.borrow().all.contains_key(&place)
-    }
-
     fn drop_kept(&mut self, place: Place) {
-        self.kept.get_mut().take(place);
+        self.kept.take(place);
     }
 
     fn keeps_any(&self) -> bool {
-        !self.kept.borrow().all.is_empty()
-    }
-
-    fn apply(&mut self, place: Place, part: &Txn) {
-        if let Some(t) = self.kept.get_mut().take(place) {
-            self.or(self.db.run_all(&[], &[t]), None);
-            return;
-        }
-        let mut names = self.names(part);
-        names.extend(self.found(place, &names));
-        let records = names.iter().filter(|n| n.index.is_none());
-        let records = records.map(|n| (n.keyspace.as_str(), &n.key));
-        self.or(self.db.run_at(place.ts, part, records), ());
+        !self.kept.all.is_empty()
     }
 
     fn replied(&self, o: Origin) -> Option<Result<TxnOutcome, Error>> {
@@ -254,32 +208,49 @@ impl State for Engine {
         self.or(self.db.replied(o), None)
     }
 
-    fn run(&mut self, all: &[Alone]) -> Vec<Result<Vec<WriteOutcome>, Failed>> {
-        let (decided, open): (Vec<&Alone>, Vec<&Alone>) = all.iter().partition(|a| a.decided);
-        let kept = self.kept.get_mut();
-        // Invariant: only those kept are decided here ([`State::kept`]).
-        let tried = decided.iter().map(|a| kept.take(a.place).expect("kept"));
-        let tried: Vec<Tried> = tried.collect();
-        let txns: Vec<_> = open
-            .iter()
-            .map(|a| (a.place.ts, &**a.part, a.origin))
-            .collect();
-        for o in open.iter().filter_map(|a| a.origin) {
-            self.answered(o);
+    fn run(&mut self, all: &[Job]) -> Vec<Option<Ran>> {
+        let mut jobs = Vec::with_capacity(all.len());
+        for j in all {
+            let todo = match j.todo {
+                Todo::Run(origin) => {
+                    origin.into_iter().for_each(|o| self.answered(o));
+                    zeta_core::Todo::Run(origin)
+                }
+                Todo::Try => zeta_core::Todo::Try,
+                Todo::Do => zeta_core::Todo::Do(self.kept.take(j.place)),
+            };
+            jobs.push(zeta_core::Job {
+                ts: j.place.ts,
+                txn: j.part.clone(),
+                keys: j.keys.clone(),
+                todo,
+            });
         }
         self.look_up.set(true);
-        let ran = self.or(self.db.run_all(&txns, &tried), None);
-        let Some(ran) = ran else {
-            if !tried.is_empty() {
-                self.or(self.db.run_all(&[], &tried), None);
+        let did = match self.db.run_batch(jobs) {
+            Ok(did) => did,
+            Err(e) => {
+                let _ = self.failed.set(e);
+                // It means nothing, but is one for each.
+                let nothing = |j: &Job| (!matches!(j.todo, Todo::Do)).then(|| Err(Failed::new()));
+                return all.iter().map(nothing).collect();
             }
-            return super::run_each(self, &open);
         };
-        let ran = ran.into_iter().map(|o| match o {
+        let ran = |o| match o {
             TxnOutcome::Committed(o) => Ok(o),
             TxnOutcome::Aborted(f) => Err(f),
+        };
+        let did = did.into_iter().zip(all).map(|(d, j)| match d {
+            Did::Ran(o) => Some(ran(o)),
+            Did::Tried(o, tried) => {
+                if let Some(t) = tried {
+                    self.kept.put(j.place, t);
+                }
+                Some(ran(o))
+            }
+            Did::Done => None,
         });
-        ran.collect()
+        did.collect()
     }
 
     fn sent(&mut self, o: Origin) {
@@ -325,11 +296,11 @@ impl Ordered {
             sent: Vec::new(),
             newest: RefCell::default(),
             look_up: Cell::new(true),
-            kept: RefCell::new(Kept {
+            kept: Kept {
                 all: BTreeMap::new(),
                 bytes: 0,
                 most: limits.kept,
-            }),
+            },
             failed: OnceLock::new(),
         };
         let rows = db.order_rows().map_err(io_err)?;
@@ -793,6 +764,7 @@ impl<S: State> Queue<S> {
                             Some(_) => return Err(bad("what failed")),
                         },
                         decided: row.decided.then_some(row.happened),
+                        trying: false,
                         forgotten: row.forgotten,
                     };
                     self.wait(place, w);

@@ -331,6 +331,22 @@ pub fn apply_add(
     }
 }
 
+/// So that whoever has one in something else can lend it.
+impl AsRef<Txn> for Txn {
+    fn as_ref(&self) -> &Txn {
+        self
+    }
+}
+
+impl Txn {
+    /// About how long the values in it are, to write or to compare.
+    pub fn values_len(&self) -> usize {
+        let ops = self.ops.iter().map(WriteOp::longest_value);
+        let conditions = self.conditions.iter().map(|c| c.cond.value_len());
+        ops.chain(conditions).sum()
+    }
+}
+
 impl WriteOp {
     pub fn keyspace(&self) -> &str {
         match self {
@@ -340,6 +356,27 @@ impl WriteOp {
             | WriteOp::Delete { keyspace, .. }
             | WriteOp::Add { keyspace, .. }
             | WriteOp::SetTtl { keyspace, .. } => keyspace,
+        }
+    }
+
+    /// The record it names.
+    pub fn pk(&self) -> &Tuple {
+        match self {
+            WriteOp::Put { pk, .. }
+            | WriteOp::AddKeys { pk, .. }
+            | WriteOp::RemoveKeys { pk, .. }
+            | WriteOp::Delete { pk, .. }
+            | WriteOp::Add { pk, .. }
+            | WriteOp::SetTtl { pk, .. } => pk,
+        }
+    }
+
+    /// The index keys it names.
+    pub fn index_keys(&self) -> &[IndexKey] {
+        match self {
+            WriteOp::Put { keys, .. } => keys.as_deref().unwrap_or_default(),
+            WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => keys,
+            WriteOp::Delete { .. } | WriteOp::Add { .. } | WriteOp::SetTtl { .. } => &[],
         }
     }
 

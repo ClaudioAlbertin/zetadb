@@ -29,6 +29,7 @@
 
 mod admin;
 mod config;
+mod cores;
 mod cross;
 mod ctx;
 mod datadir;

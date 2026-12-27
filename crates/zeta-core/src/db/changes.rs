@@ -49,7 +49,7 @@ impl Db {
             let key = layout::meta_key(self.sys, PURGE_BEHIND);
             w.insert(&key, &u64::from(left).to_be_bytes())?;
         }
-        crate::feed::count_markers(w, self.sys)?;
+        crate::feed::note_markers(w, self.sys)?;
         Ok(left)
     }
 
@@ -207,13 +207,13 @@ pub(crate) struct ChangeAt {
 }
 
 /// Put the change feed of keyspace `ks`'s record `pk_enc` back as the
-/// commit at `ts` found it, the record having been created and deleted in
+/// write at `ts` found it, the record having been created and deleted in
 /// it: drop the entry at `ts`, and keep any older delete marker.
 pub(super) fn unnote_change(w: &mut WriteView, ks: u32, pk_enc: &[u8], ts: u64) -> Result<()> {
     w.revert(&layout::change_key(ks, ts, pk_enc));
     let dk = layout::deleted_key(ks, pk_enc);
     w.revert(&dk);
-    if let Some(m) = w.base().get(&dk)? {
+    if let Some(m) = w.get_found(&dk)? {
         let t = m
             .as_slice()
             .try_into()
