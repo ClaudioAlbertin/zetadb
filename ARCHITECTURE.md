@@ -1015,7 +1015,8 @@ flowchart TD
 - `Db` raises the horizon to 30 s (`--history`) behind each commit it applies, but never
   past a snapshot a scan holds (`Lsm::pin`, E-0152). The horizon only
   grows, and the manifest (format 4) records it.
-- Range snapshots (format 2) carry each key's commit timestamp, and an
+- Range snapshots (format 3) carry each key's commit timestamp (and every
+  version above the range's own, which only ordered groups have, E-0309), and an
   install writes keys at them; a key it deletes takes the timestamp of the
   version it hides (E-0125).
 - A batch with no operations, which only records a new leader's empty
@@ -2012,7 +2013,7 @@ refuses or delays work instead of running out of memory.
 | Key size, primary or index, for keys to store | 1 KiB encoded (`--max-key-size`, up to 65,535 bytes), checked like the value size | `LimitExceeded` |
 | Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_sizes`), never as the log is applied | `LimitExceeded` |
 | Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the range goes on to the leader (`Conn::takes`) | connection closed |
-| Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record | connection closed |
+| Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record (in an ordered group, plus all of its versions that have not settled, E-0309) | connection closed |
 | Requests in flight per connection | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |

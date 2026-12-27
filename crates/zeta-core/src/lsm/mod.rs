@@ -598,17 +598,7 @@ impl Lsm {
     /// timestamps never go down from one commit to the next.
     pub fn write_at<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
-        let mut view = WriteView {
-            base: self.read(),
-            writes: BTreeMap::new(),
-            chunk: std::mem::take(&mut *w),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
-        };
+        let mut view = WriteView::new(self.read(), std::mem::take(&mut *w));
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
         // next commit.
@@ -625,6 +615,11 @@ impl Lsm {
         Ok(out)
     }
 
+    /// A write that is never committed: to see what one would do.
+    pub fn trial(&self) -> WriteView {
+        WriteView::new(self.read(), Default::default())
+    }
+
     /// As [`Lsm::write`], but `f` runs outside the write lock, which is
     /// held only to commit what it wrote, so writers on several threads
     /// build their writes at once (R-PERF-4). The caller guarantees that
@@ -638,17 +633,7 @@ impl Lsm {
         f: impl FnOnce(&mut WriteView) -> Result<T>,
     ) -> Result<T> {
         let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
-        let mut view = WriteView {
-            base: self.read(),
-            writes: BTreeMap::new(),
-            chunk: chunk.unwrap_or_default(),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
-        };
+        let mut view = WriteView::new(self.read(), chunk.unwrap_or_default());
         let out = f(&mut view);
         let WriteView {
             base,
@@ -1368,6 +1353,7 @@ impl Lsm {
             done: Vec::new(),
             created: Vec::new(),
             last: None,
+            last_ts: 0,
             split: true,
         }
     }
@@ -1382,16 +1368,16 @@ impl Lsm {
     }
 
     /// Add a live entry to `sink` at commit timestamp `ts`; keys must come
-    /// in strictly increasing order. Each key's timestamp must be at least
-    /// that of every version of it the sink replaces, and at most that of
-    /// every later write of it (E-0125).
+    /// in increasing order, and the versions of one from the newest down.
+    /// Each key's timestamp must be at least that of every version of it the
+    /// sink replaces, and at most that of every later write of it (E-0125).
     pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], ts: u64, value: &[u8]) -> Result<()> {
         self.sink_add(sink, key, ts, Some(value))
     }
 
-    /// Add a deletion to `sink` at commit timestamp `ts` (for
-    /// [`Lsm::install_range`]: a key the span no longer has); keys must
-    /// come in strictly increasing order.
+    /// Add a deletion to `sink` at commit timestamp `ts`, in order as
+    /// [`Lsm::sink_put`]: a key that the span no longer has
+    /// ([`Lsm::install_range`]), or a version of one.
     pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8], ts: u64) -> Result<()> {
         self.sink_add(sink, key, ts, None)
     }
@@ -1403,8 +1389,21 @@ impl Lsm {
         ts: u64,
         value: Option<&[u8]>,
     ) -> Result<()> {
-        if sink.last.as_deref().is_some_and(|l| l >= key) {
-            return Err(Error::Corruption("entries out of order".into()));
+        let again = match sink.last.as_deref().map(|l| l.cmp(key)) {
+            Some(std::cmp::Ordering::Greater) => {
+                return Err(Error::Corruption("entries out of order".into()));
+            }
+            Some(std::cmp::Ordering::Equal) if sink.last_ts <= ts => {
+                return Err(Error::Corruption("versions out of order".into()));
+            }
+            o => o == Some(std::cmp::Ordering::Equal),
+        };
+        // The versions of a key stay in one run.
+        if sink.split
+            && !again
+            && let Some(w) = sink.open.take_if(|w| w.bytes() >= self.file_bytes())
+        {
+            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
         if sink.open.is_none() {
             let num = self.new_file();
@@ -1414,10 +1413,7 @@ impl Lsm {
         }
         let w = sink.open.as_mut().expect("a run is open");
         w.add(key, ts, value)?;
-        if sink.split && w.bytes() >= self.file_bytes() {
-            let w = sink.open.take().expect("a run is open");
-            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
-        }
+        sink.last_ts = ts;
         match &mut sink.last {
             Some(l) => {
                 l.clear();

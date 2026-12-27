@@ -50,34 +50,88 @@ impl ReadView {
         key: &[u8],
         mut g: impl FnMut(Option<(u64, &[u8])>) -> R,
     ) -> Result<R> {
-        let mut f = |t: u64, v: Option<&[u8]>| g(v.map(|v| (t, v)));
+        match self.find(key, &mut |t, v| g(v.map(|v| (t, v))))? {
+            Some(r) => Ok(r),
+            None => Ok(g(None)),
+        }
+    }
+
+    /// `f` of the timestamp and value of `key`'s version, `None` if that is
+    /// a deletion. Not called if there is no version.
+    fn find<R>(
+        &self,
+        key: &[u8],
+        f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
+    ) -> Result<Option<R>> {
         let v = &self.version;
         // A key's versions are newer in each source than in the next, so
         // the first source with one at or below `ts` has the newest.
         let h = run::hash(key);
-        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, &mut f) {
-            return Ok(r);
+        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, f) {
+            return Ok(Some(r));
         }
         for Frozen { mem: m, .. } in &v.frozen {
-            if let Some(r) = m.get_with(key, h, self.seq, self.ts, &mut f) {
-                return Ok(r);
+            if let Some(r) = m.get_with(key, h, self.seq, self.ts, f) {
+                return Ok(Some(r));
             }
         }
         for r in &v.l0 {
-            if let Some(r) = r.get_with(key, h, self.ts, &mut f)? {
-                return Ok(r);
+            if let Some(r) = r.get_with(key, h, self.ts, f)? {
+                return Ok(Some(r));
             }
         }
         // At most one run per level can hold the key.
         for level in &v.levels {
             let i = level.partition_point(|r| r.last_key() < key);
             if let Some(r) = level.get(i).filter(|r| r.first_key() <= key)
-                && let Some(r) = r.get_with(key, h, self.ts, &mut f)?
+                && let Some(r) = r.get_with(key, h, self.ts, f)?
             {
-                return Ok(r);
+                return Ok(Some(r));
             }
         }
-        Ok(g(None))
+        Ok(None)
+    }
+
+    /// The newest version of `key`, a deletion included, and its commit
+    /// timestamp.
+    fn newest(&self, key: &[u8]) -> Result<Option<(u64, Option<Vec<u8>>)>> {
+        let found = std::cell::Cell::new(None);
+        self.find(key, &mut |t, v| found.set(Some((t, v.map(<[u8]>::to_vec)))))?;
+        Ok(found.into_inner())
+    }
+
+    /// Visit the keys within the bounds in order until `f` returns
+    /// `Ok(false)`, each with its versions, newest first: those above
+    /// `floor`, deletions included, and the newest at or below it unless
+    /// that is a deletion. A key without any is left out.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_versions(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        floor: u64,
+        mut f: impl FnMut(&[u8], &[(u64, Option<Vec<u8>>)]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut versions = Vec::new();
+        self.scan_newest(lo, hi, false, |k, mut ts, v| {
+            versions.clear();
+            versions.push((ts, v.map(<[u8]>::to_vec)));
+            while ts > floor {
+                // Invariant: above `floor`, so not 0.
+                match self.at(self.ts.min(ts - 1)).newest(k)? {
+                    Some((t, v)) => {
+                        versions.push((t, v));
+                        ts = t;
+                    }
+                    None => break,
+                }
+            }
+            versions.pop_if(|(t, v)| *t <= floor && v.is_none());
+            if versions.is_empty() {
+                return Ok(true);
+            }
+            f(k, &versions)
+        })
     }
 
     /// Visit entries within the bounds in order (or reverse order) until
@@ -99,6 +153,20 @@ impl ReadView {
         hi: Bound<&[u8]>,
         reverse: bool,
         mut f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_newest(lo, hi, reverse, |k, ts, v| match v {
+            Some(v) => f(k, ts, v),
+            None => Ok(true),
+        })
+    }
+
+    /// As [`ReadView::scan_ts`], deletions included.
+    fn scan_newest(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> Result<bool>,
     ) -> Result<()> {
         let owned = |b: Bound<&[u8]>| b.map(|x| x.to_vec());
         let (lo, hi) = (owned(lo), owned(hi));
@@ -139,10 +207,7 @@ impl ReadView {
             )));
         }
         let mut merge = Merge::new(sources, reverse, false)?;
-        while let Some(go) = merge.next_with(|k, ts, v| match v {
-            Some(v) => f(k, ts, v),
-            None => Ok(true),
-        })? {
+        while let Some(go) = merge.next_with(&mut f)? {
             if !go? {
                 break;
             }
@@ -187,6 +252,26 @@ pub struct Work {
 pub struct Savepoint(());
 
 impl WriteView {
+    pub(super) fn new(base: ReadView, chunk: memtable::Chunk) -> WriteView {
+        WriteView {
+            base,
+            writes: BTreeMap::new(),
+            chunk,
+            undo: Vec::new(),
+            undoing: false,
+            reads: None,
+            write_ts: None,
+            ts_of: BTreeMap::new(),
+            work: Default::default(),
+        }
+    }
+
+    /// Read the state as of timestamp `ts` from here on, besides this
+    /// write's own.
+    pub fn read_as_of(&mut self, ts: u64) {
+        self.base = self.base.at(ts);
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with(key, |v| v.map(<[u8]>::to_vec))
     }

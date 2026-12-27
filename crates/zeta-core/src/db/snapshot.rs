@@ -34,6 +34,41 @@ impl Db {
         view.scan_ts(lo, hi, false, f)
     }
 
+    /// Append this range's entries in `view` after key `after` to `out`:
+    /// every key with the newest version at or below the range's commit
+    /// timestamp and, in an ordered group ([`Db::begin_order`]), those above
+    /// it. Ends before a key once there are `max_bytes`. Returns the last key
+    /// and whether that was all.
+    fn copy_span(
+        &self,
+        view: &ReadView,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(Option<Vec<u8>>, bool)> {
+        let (lo, hi) = self.span();
+        // `after` may come from a peer: never below the range.
+        let lo = match after {
+            Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
+            _ => Bound::Included(lo.as_slice()),
+        };
+        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let floor = meta_u64_in(view, self.sys, COMMIT_TS)?;
+        let (from, mut last, mut done) = (out.len(), None, true);
+        view.scan_versions(lo, hi, floor, |k, versions| {
+            if out.len() > from && out.len() - from >= max_bytes {
+                done = false;
+                return Ok(false);
+            }
+            for (ts, v) in versions {
+                push_pair(out, k, *ts, v.as_deref());
+            }
+            last = Some(k.to_vec());
+            Ok(true)
+        })?;
+        Ok((last, done))
+    }
+
     /// Pin the state as of the last applied index for a snapshot that
     /// followers fetch in chunks ([`Db::snapshot_chunk`]), and return that
     /// index. A pinned state at `min_index` or later is reused, so a
@@ -84,17 +119,7 @@ impl Db {
             }
         };
         let mut data = Vec::new();
-        let mut last: Option<Vec<u8>> = None;
-        let mut done = true;
-        self.scan_span(&view, after, |k, ts, v| {
-            if !data.is_empty() && data.len() >= max_bytes {
-                done = false;
-                return Ok(false);
-            }
-            push_pair(&mut data, k, ts, v);
-            last = Some(k.to_vec());
-            Ok(true)
-        })?;
+        let (last, done) = self.copy_span(&view, after, max_bytes, &mut data)?;
         Ok(Some(SnapshotChunk { data, last, done }))
     }
 
@@ -126,7 +151,10 @@ impl Db {
             } else {
                 self.store.run_sink()
             },
-            ts: self.commit_ts(),
+            // Nothing old is left to hide in an engine of its own. There an
+            // ordered group's commit timestamp may be above the snapshot's,
+            // and what is written after it must not be hidden either.
+            ts: if self.shared { self.commit_ts() } else { 0 },
             commit_ts: 0,
             old: self.shared.then(|| self.store.read()),
             begun: self.shared.then(|| self.write_mark()),
@@ -171,7 +199,7 @@ impl Db {
         // The few keys before and between these go with them.
         while !stage.overrides.is_empty() {
             let (k, v) = stage.take_override();
-            self.stage_put(stage, Some(&k), own, &v)?;
+            self.stage_put(stage, Some(&k), own, Some(&v))?;
         }
         let Some(old) = &stage.old else {
             return Err(Error::InvalidArgument("not a stage to delete".into()));
@@ -195,7 +223,8 @@ impl Db {
         Ok(stage.done)
     }
 
-    /// Add a snapshot entry, committed at `ts`, to the stage's sink. With a
+    /// Add a snapshot entry, committed at `ts`, to the stage's sink: a
+    /// deletion if there is no `v`. With a
     /// shared engine, it first deletes this range's old keys between the
     /// previous entry and `key`, or up to the end of the range if `key` is
     /// `None`.
@@ -210,11 +239,13 @@ impl Db {
         stage: &mut SnapshotStage,
         key: Option<&[u8]>,
         ts: u64,
-        v: &[u8],
+        v: Option<&[u8]>,
     ) -> Result<()> {
-        if let Some(old) = &stage.old {
+        let from = stage.sink.last().map(<[u8]>::to_vec);
+        if let Some(old) = &stage.old
+            && (key.is_none() || from.as_deref() != key)
+        {
             let (lo, hi) = self.span();
-            let from = stage.sink.last().map(<[u8]>::to_vec);
             let lo = from
                 .as_deref()
                 .map_or(Bound::Included(lo.as_slice()), Bound::Excluded);
@@ -228,15 +259,16 @@ impl Db {
                 Ok(true)
             })?;
         }
-        match key {
-            Some(k) => self.store.sink_put(&mut stage.sink, k, ts, v),
-            None => Ok(()),
+        match (key, v) {
+            (Some(k), Some(v)) => self.store.sink_put(&mut stage.sink, k, ts, v),
+            (Some(k), None) => self.store.sink_delete(&mut stage.sink, k, ts),
+            (None, _) => Ok(()),
         }
     }
 
     /// Append the next chunk of a snapshot to `stage`; `last` says the
-    /// snapshot ends with it. Malformed entries, or keys not strictly after
-    /// those already received, are refused as corruption before anything
+    /// snapshot ends with it. Malformed entries, or versions not strictly
+    /// after those already received, are refused as corruption before anything
     /// is written.
     pub fn append_snapshot_chunk(
         &self,
@@ -247,16 +279,17 @@ impl Db {
         if stage.done {
             return Err(Error::InvalidArgument("the snapshot is complete".into()));
         }
-        let mut prev: Option<&[u8]> = stage.after();
+        // The versions of a key come in one chunk.
+        let mut prev = stage.after().map(|k| (k, 0));
         let (lo, hi) = self.span();
-        for_each_pair(data, |k, _, _| {
-            if prev.is_some_and(|p| p >= k) {
+        for_each_pair(data, |k, ts, _| {
+            if prev.is_some_and(|(p, at)| p > k || p == k && at <= ts) {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
             }
             if k < lo.as_slice() || hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
                 return Err(Error::Corruption("snapshot entry outside the range".into()));
             }
-            prev = Some(k);
+            prev = Some((k, ts));
             Ok(())
         })?;
         // Once checked, a write failure leaves the stage unusable: the
@@ -269,6 +302,7 @@ impl Db {
         let commit_key = layout::meta_key(self.sys, COMMIT_TS);
         for_each_pair(data, |k, ts, v| {
             if k == commit_key.as_slice() {
+                let v = v.unwrap_or_default();
                 stage.commit_ts = u64::from_be_bytes(
                     v.try_into()
                         .map_err(|_| Error::Corruption("bad snapshot commit_ts".into()))?,
@@ -280,7 +314,7 @@ impl Db {
                 .is_some_and(|(ok, _)| ok.as_slice() < k)
             {
                 let (ok, ov) = stage.take_override();
-                self.stage_put(stage, Some(&ok), own, &ov)?;
+                self.stage_put(stage, Some(&ok), own, Some(&ov))?;
             }
             if stage
                 .overrides
@@ -288,7 +322,7 @@ impl Db {
                 .is_some_and(|(ok, _)| ok.as_slice() == k)
             {
                 let (ok, ov) = stage.take_override();
-                self.stage_put(stage, Some(&ok), ts.max(own), &ov)
+                self.stage_put(stage, Some(&ok), ts.max(own), Some(&ov))
             } else {
                 self.stage_put(stage, Some(k), ts, v)
             }
@@ -296,9 +330,9 @@ impl Db {
         if last {
             while !stage.overrides.is_empty() {
                 let (ok, ov) = stage.take_override();
-                self.stage_put(stage, Some(&ok), own, &ov)?;
+                self.stage_put(stage, Some(&ok), own, Some(&ov))?;
             }
-            self.stage_put(stage, None, 0, &[])?;
+            self.stage_put(stage, None, 0, None)?;
         }
         stage.bytes += data.len() as u64;
         stage.done = last;
@@ -395,10 +429,7 @@ impl Db {
         let view = self.store.read();
         let applied = view_applied(self.sys, &view)?;
         let mut out = vec![SNAPSHOT_FORMAT];
-        self.scan_span(&view, None, |k, ts, v| {
-            push_pair(&mut out, k, ts, v);
-            Ok(true)
-        })?;
+        self.copy_span(&view, None, usize::MAX, &mut out)?;
         Ok((applied, out))
     }
 
@@ -432,14 +463,15 @@ impl Db {
     }
 }
 
-/// Format 2 gives each entry its commit timestamp (E-0125).
-const SNAPSHOT_FORMAT: u8 = 2;
+/// Format 2 gives each entry its commit timestamp (E-0125), format 3 a key
+/// more than one, and deletions.
+const SNAPSHOT_FORMAT: u8 = 3;
 
 const SNAPSHOT: &str = "snapshot";
 
 /// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
-/// encoded as `u32` length and key, then `u32` length and value, the last
-/// key, and whether the snapshot ends here.
+/// encoded as `u32` length and key, commit timestamp, then `u32` length and
+/// value ([`DELETED`] and none for a deletion), the last key, and whether the snapshot ends here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotChunk {
     pub data: Vec<u8>,
@@ -502,32 +534,37 @@ impl SnapshotStage {
     }
 }
 
-fn push_pair(out: &mut Vec<u8>, k: &[u8], ts: u64, v: &[u8]) {
+/// The length of a deletion's value.
+const DELETED: u32 = u32::MAX;
+
+fn push_pair(out: &mut Vec<u8>, k: &[u8], ts: u64, v: Option<&[u8]>) {
     out.extend_from_slice(&(k.len() as u32).to_le_bytes());
     out.extend_from_slice(k);
     out.extend_from_slice(&ts.to_le_bytes());
-    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-    out.extend_from_slice(v);
+    let len = v.map_or(DELETED, |v| v.len() as u32);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(v.unwrap_or_default());
 }
 
-/// Call `f` on each (key, commit timestamp, value) of snapshot data,
+/// Call `f` on each (key, commit timestamp, value unless deleted) of snapshot data,
 /// refusing malformed data.
 fn for_each_pair<'a>(
     mut data: &'a [u8],
-    mut f: impl FnMut(&'a [u8], u64, &'a [u8]) -> Result<()>,
+    mut f: impl FnMut(&'a [u8], u64, Option<&'a [u8]>) -> Result<()>,
 ) -> Result<()> {
     fn bad() -> Error {
         Error::Corruption("malformed snapshot".into())
     }
-    fn take<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    fn take<'a>(data: &mut &'a [u8]) -> Result<Option<&'a [u8]>> {
         let (l, r) = data.split_at_checked(4).ok_or_else(bad)?;
-        let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?) as usize;
-        let (v, r) = r.split_at_checked(l).ok_or_else(bad)?;
+        let l = u32::from_le_bytes(l.try_into().map_err(|_| bad())?);
+        let len = if l == DELETED { 0 } else { l as usize };
+        let (v, r) = r.split_at_checked(len).ok_or_else(bad)?;
         *data = r;
-        Ok(v)
+        Ok((l != DELETED).then_some(v))
     }
     while !data.is_empty() {
-        let k = take(&mut data)?;
+        let k = take(&mut data)?.ok_or_else(bad)?;
         let (ts, r) = data.split_first_chunk::<8>().ok_or_else(bad)?;
         data = r;
         let v = take(&mut data)?;

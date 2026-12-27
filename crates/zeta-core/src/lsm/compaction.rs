@@ -65,6 +65,7 @@ pub struct RunSink {
     pub(super) done: Vec<Arc<Run>>,
     pub(super) created: Vec<u64>,
     pub(super) last: Option<Vec<u8>>,
+    pub(super) last_ts: u64,
     /// Whether to cut runs at the engine's file size.
     pub(super) split: bool,
 }
