@@ -185,14 +185,14 @@ The same two accounts are slower because each transfer waits for the other group
 
 ## 7. The plan
 
-Grouping comes before order between groups, because it changes how much still crosses, and so what order is worth.
+Grouping was to come before order between groups, because it changes how much still crosses. The owner decided on 2026-12-27 to leave placement as it is for now. Without it, separating span and group gains nothing until something moves, so step 2 waits and is built together with step 6. Order comes next, over today's ranges, each of which is one log and so can stand for a group.
 
 | Step | What | Decides |
 |---|---|---|
 | 0, done | Measure 1, 3, 6 and 12 ranges on one build, with W7's two keyspaces together and apart, and a new case with accounts in different ranges (#52) | What crossing costs, and roughly how many groups |
 | 1, done | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only. With popular records, also one pass against one by one, and against a bare loop that only computes, as the ceiling | How to use many cores; what a popular record can reach; whether F is worth a thought |
-| 2 | Separate span and group in the code, then let a group own several spans. How keyspaces that are used together end up in one group has to be decided first (§4). The locks stay for what still crosses | How much crossing is left |
-| 3 | At the same time: order between groups in the simulator, starting with what the model left out (§5) | Whether the rules are safe, and what the scheduler has to do, one pass over popular records included |
+| 2, with step 6 | Separate span and group in the code, then let a group own several spans. How keyspaces that are used together end up in one group has to be decided first (§4). The locks stay for what still crosses | How much crossing is left |
+| 3, next | Order between groups in the simulator, starting with what the model left out (§5) | Whether the rules are safe, and what the scheduler has to do, one pass over popular records included |
 | 4 | Give each group its own memtable, load records early, and build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
 | 5 | Order between groups in the server, against the locks on the same build, with #116 and #117 fixed in both. The deciding case is one popular account with partners in **other groups**. If order wins, then try choosing the order (§4) | Whether order replaces locks, and whether arrival order is good enough |
 | 6 | Move spans, use new nodes, then split automatically (M4) | Whether capacity grows with nodes |
