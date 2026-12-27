@@ -72,6 +72,7 @@ use zeta_proto::{self as wire, ipb};
 
 use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
 use crate::membership::Members;
+use crate::order::{self, Ordered};
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -264,6 +265,8 @@ pub struct Output {
     pub applied: Vec<AppliedEntry>,
     /// Snapshot fetch messages to send to other replicas.
     pub peer_messages: Vec<ipb::PeerMessage>,
+    /// What the ordered group tells others and its clients.
+    pub order: Vec<(order::To, order::Message)>,
 }
 
 /// Election timeouts a leader holds a range before it hands the range to
@@ -466,6 +469,12 @@ pub struct Replica {
     /// The change feed retention this replica writes into the entries it
     /// proposes as leader; 0 for the default (R-CDC-5).
     cdc_retention_ms: u64,
+    /// Which ordered group this is, if it may be one ([`Replica::order_as`]),
+    /// and the group once its log says so.
+    order_as: Option<(u32, order::Limits)>,
+    order: Option<Ordered>,
+    /// The tick of the group's last regular work.
+    order_ticked: u64,
     /// Whether reads at followers want this range resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
@@ -739,6 +748,9 @@ impl Replica {
             pin_used: 0,
             advanced_at: 0,
             cdc_retention_ms: 0,
+            order_as: None,
+            order: None,
+            order_ticked: 0,
             fresh_wanted: false,
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
@@ -1648,7 +1660,7 @@ impl Replica {
     /// may delete, it does so every tick, because applying the entry deletes
     /// more (R-API-9, R-CDC-5).
     fn advance_if_idle(&mut self) {
-        if !self.is_leader() || self.paused() {
+        if !self.is_leader() || self.paused() || self.order.is_some() {
             return;
         }
         let after = zeta_core::hlc::from_millis(if self.fresh_wanted {
@@ -1916,6 +1928,11 @@ impl Replica {
     /// Propose a command. Replies arrive in [`Output::replies`].
     pub fn propose(&mut self, p: Proposal) {
         let (cmd, waiting, ranges) = match p {
+            Proposal::Write(ops) if self.order.is_some() => {
+                let e = Error::InvalidArgument("an ordered group".into());
+                self.fail(Waiting::Write(ops.into_iter().map(|(t, _)| t).collect()), e);
+                return;
+            }
             Proposal::Write(ops) => {
                 if !self.is_leader() {
                     let tokens = ops.into_iter().map(|(t, _)| t).collect();
@@ -2047,6 +2064,82 @@ impl Replica {
             }
         }
         self.fix_election_timeout();
+    }
+
+    /// This is the replica of ordered group `group` (`crate::order`, an
+    /// experiment that only the simulator runs), if its log says that it is
+    /// one. Call before anything else.
+    pub fn order_as(&mut self, group: u32, limits: order::Limits) -> io::Result<()> {
+        if self.shared {
+            // A snapshot would not replace what a deposed leader ran.
+            return Err(io::Error::other("an ordered group with a shared engine"));
+        }
+        self.order_as = Some((group, limits));
+        self.open_order()
+    }
+
+    fn open_order(&mut self) -> io::Result<()> {
+        self.order = match self.order_as {
+            Some((group, limits)) if self.db.ordered() => {
+                Some(Ordered::open(self.db.clone(), group, limits)?)
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// As leader, begin to order the group's transactions: its keyspaces are
+    /// there, and nothing else writes from now on. Whether it was proposed.
+    pub fn propose_order(&mut self) -> bool {
+        self.propose_unawaited(ipb::command::Cmd::Order(ipb::Order {
+            begin: true,
+            entries: Vec::new(),
+        }))
+    }
+
+    /// The ordered group, once it is one.
+    pub fn ordered(&mut self) -> Option<&mut order::Group<order::Engine>> {
+        self.order.as_mut().map(|o| &mut o.group)
+    }
+
+    /// A message of another group or a client for the ordered group. What
+    /// comes of it is in [`Output::order`] after [`Replica::handle_ready`].
+    pub fn step_order(&mut self, m: order::Message) -> io::Result<()> {
+        let now = order::now_ms(&self.hlc);
+        let Some(o) = &mut self.order else {
+            return Ok(());
+        };
+        o.group.receive(now, m);
+        // What ran and that it ran become durable together, so before
+        // anything else is applied or a snapshot is taken.
+        o.store(None)
+    }
+
+    /// Let the ordered group do what is due, log what it has to, and store
+    /// what it learned before anybody hears of it.
+    fn run_order(&mut self) -> io::Result<()> {
+        let term = self.is_leader().then(|| self.term());
+        let last = self.last_index();
+        let Some(o) = &mut self.order else {
+            return Ok(());
+        };
+        o.role(term, last, self.applied);
+        if self.order_ticked != self.ticks {
+            self.order_ticked = self.ticks;
+            o.group.tick(order::now_ms(&self.hlc));
+        }
+        o.store(None)?;
+        self.out.order.extend(o.take_messages());
+        for e in o.take_entries() {
+            if !self.propose_unawaited(ipb::command::Cmd::Order(e)) {
+                let last = self.last_index();
+                if let Some(o) = &mut self.order {
+                    o.dropped(last);
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Ask to serve a strong read. Its permission arrives in
@@ -2191,6 +2284,7 @@ impl Replica {
         for to in std::mem::take(&mut self.snapshots_sent) {
             self.node.report_snapshot(to, SnapshotStatus::Finish);
         }
+        self.run_order()?;
         self.release_reads();
         self.check_role();
         self.maybe_checkpoint()?;
@@ -2315,6 +2409,7 @@ impl Replica {
         }
         self.applied = index;
         self.applied_bytes = 0;
+        self.open_order()?;
         Ok(())
     }
 
@@ -2588,6 +2683,22 @@ impl Replica {
         // A storage error while applying a committed entry cannot be
         // skipped: it is fatal for this replica.
         let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
+        if self.db.ordered() {
+            use ipb::command::Cmd;
+            // The others have no place in the order, and replicas may run a
+            // transaction before or after them.
+            let placed = |c: &Cmd| {
+                matches!(
+                    c,
+                    Cmd::Order(_) | Cmd::RegisterSession(_) | Cmd::Advance(_) | Cmd::Write(_)
+                )
+            };
+            if !cmd.cmd.as_ref().is_some_and(placed) {
+                self.db.write_batch_at(&[], at).map_err(io_err)?;
+                let e = Error::InvalidArgument("the group is ordered".into());
+                return Ok(Applied::Admin(Err(e)));
+            }
+        }
         Ok(match cmd.cmd {
             Some(ipb::command::Cmd::Write(b)) => {
                 let b = batch_from_pb(index, b, cmd.ts, cmd.cdc_retention_ms)?;
@@ -2678,6 +2789,21 @@ impl Replica {
                     return Err(io_err(e));
                 }
                 Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::Order(o)) => {
+                if o.begin {
+                    if self.db.ordered() {
+                        self.db.write_batch_at(&[], at).map_err(io_err)?;
+                    } else if self.db.begin_order(at).map_err(io_err)? {
+                        self.open_order()?;
+                    }
+                    return Ok(Applied::Admin(Ok(())));
+                }
+                let now = order::now_ms(&self.hlc);
+                let group = self.order.as_mut();
+                let group = group.ok_or_else(|| bad(format!("not an ordered group at {index}")))?;
+                group.apply(now, o, index)?;
+                Applied::Admin(Ok(()))
             }
             // Written by older versions: one transaction per entry.
             Some(ipb::command::Cmd::Txn(t)) => {

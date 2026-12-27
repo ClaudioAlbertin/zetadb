@@ -2328,7 +2328,9 @@ fn replay(
             ipb::command::Cmd::RegisterSession(r) => {
                 model.register_session(wire::session_from_pb(&r.session).unwrap());
             }
-            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::InstallCatalog(_) => {
+            ipb::command::Cmd::CreateIndex(_)
+            | ipb::command::Cmd::InstallCatalog(_)
+            | ipb::command::Cmd::Order(_) => {
                 unreachable!("not used here")
             }
         }

@@ -9127,7 +9127,7 @@ trait.
 What a replica thread does with the queue, but for the check of the deadline,
 is still the simulation's own version of `driver.rs`.
 
-## E-0306 · 2026-12-27 · Experiment · What crossing ranges costs, and how a range could use many cores
+## E-0307 · 2026-12-27 · Experiment · What crossing ranges costs, and how a range could use many cores
 
 Affects: R-TXN-6, R-PART-6, R-PERF-4 (#52); steps 0 and 1 of
 [proposals/ordered-groups.md](proposals/ordered-groups.md).
@@ -9179,7 +9179,7 @@ below what one thread applies, so waiting limits it and not the cores. Handing w
 its best, as they spun while they waited. The cost of flushing more memtables was not measured. One account in all
 transfers varied most with a divided memtable, from 312 k to 652 k with four threads.
 
-## E-0307 · 2026-12-27 · Experiment · An order between groups instead of locks holds in a simulation
+## E-0308 · 2026-12-27 · Experiment · An order between groups instead of locks holds in a simulation
 
 Affects: R-TXN-6, R-TXN-10, R-CONS-1; step 3 of
 [proposals/ordered-groups.md](proposals/ordered-groups.md). The server is unchanged.
@@ -9213,3 +9213,41 @@ the order of their places. Reads and follower snapshots matched too, and nothing
 
 **Not covered:** real Raft and the engine, sessions, change feeds, moving spans, and speed. No run has a clock so far
 ahead that others refuse its times. Transactions without a common group are not checked against real time.
+
+## E-0309 · 2026-12-27 · Experiment · The order between groups holds on real Raft and the real engine
+
+Affects: R-TXN-6, R-TXN-10, R-API-6, R-API-9, R-CDC-3, R-DATA-11; step 3 of
+[proposals/ordered-groups.md](proposals/ordered-groups.md). The server is unchanged: nothing in it begins
+to order a group.
+
+The rules of E-0308 now run in `Replica`, their entries in the Raft log and their records in `Db`. `order_raft_sim.rs` runs
+three groups on three nodes with crashes, power loss, slow logs, nodes cut off, leaders handing over,
+snapshots, sessions that send again, strong reads and change feeds. 20,000 seeds ended as if the transactions
+had run one by one in the order of their places.
+
+- **A transaction's place serves as commit timestamp and as version.** Groups never share one, because
+  a place's lowest bits name its group. That answers the question of versions in the proposal.
+- **What can be read at a follower is what has settled:** the commit timestamp stands still before the first
+  undecided transaction. Change feeds and reads in the past needed nothing new. One stuck transaction holds
+  all of them up, as locks do today.
+- **A snapshot has to carry what has not settled,** deletions too. A replica cannot work it out again, as the
+  log before it is gone.
+- **What ran and that it ran must become durable together.** Answers of other groups arrive between log entries, and an
+  unrelated entry could make one durable without the other. The transaction then ran twice after a crash. A review found it.
+- **A deposed leader must not say that a session has expired:** it may not have heard of the session. It now says so
+  only once its log has the refusal. A remembered reply is final, so any leader may give it.
+- **A new leader may run a request that the others have finished and forgotten.** It tells nobody then, so it must not
+  take the request for one still on its way: retries would never be answered. One seed in 8,000 showed it.
+- **Changing indexes needs a place in the order too.** Replicas run a transaction at different points of
+  the log, so an index that appears in between makes them differ. Until it has a place, an ordered group refuses such changes.
+- **Expired records have to be gone before a group begins,** as each is deleted at the moment
+  it expired, which would lie in the settled past.
+- **A part waiting for a free time was forgotten in two places.** It could be logged too late, or block its group
+  for good after it was refused. Both were in E-0308 already and showed in about one of 115 and one of 6,000 seeds here.
+- **Planted mistakes:** of 32 different ones, 23 were noticed, most within 300 seeds; one needed 989. Direct tests of the engine
+  cover three of the rest. The others change nothing that can be seen or need a rare sequence.
+
+**Left for the server:** ranges there share an engine, where installing a snapshot would not remove what a deposed leader
+ran, so `Replica` refuses to order such a range. A snapshot sends all unsettled versions of a record at once,
+which nothing bounds. Neither moving spans nor speed is covered, and each transaction now writes some
+rows of its own to the engine.

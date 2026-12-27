@@ -1,0 +1,492 @@
+//! An ordered group on a real log and a real engine: how its entries are
+//! encoded, what of it is stored, and its records in a [`Db`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::{Arc, OnceLock};
+
+use zeta_core::{Db, Error, OrderRow, Origin, Target, Txn, TxnOutcome, WriteOp, WriteOutcome, hlc};
+use zeta_proto::{self as wire, ipb};
+
+use super::{
+    Answer, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names, Place, Queue,
+    State, To, Waiting,
+};
+
+/// A group's records in the engine. A storage error is kept, and what is
+/// returned instead means nothing: [`Ordered`] looks for one before anything
+/// comes of it.
+pub struct Engine {
+    db: Arc<Db>,
+    failed: OnceLock<Error>,
+}
+
+impl Engine {
+    fn or<T>(&self, r: Result<T, Error>, instead: T) -> T {
+        r.unwrap_or_else(|e| {
+            let _ = self.failed.set(e);
+            instead
+        })
+    }
+}
+
+fn record(keyspace: &str, key: &zeta_core::Tuple) -> Name {
+    Name {
+        keyspace: keyspace.into(),
+        index: None,
+        key: key.clone(),
+    }
+}
+
+impl State for Engine {
+    fn names(&self, part: &Txn) -> Names {
+        let cat = self.db.catalog();
+        let unique = |keyspace: &str, index: &str| {
+            let ks = cat.get(keyspace);
+            ks.is_ok_and(|ks| ks.index(index).is_ok_and(|i| i.unique))
+        };
+        let entry = |keyspace: &str, index: &str, key: &zeta_core::Tuple| Name {
+            index: Some(index.into()),
+            ..record(keyspace, key)
+        };
+        let mut names = Names::new();
+        for c in &part.conditions {
+            names.insert(match &c.target {
+                Target::Pk(pk) => record(&c.keyspace, pk),
+                Target::Unique { index, key } => entry(&c.keyspace, index, key),
+            });
+        }
+        for op in &part.ops {
+            let keyspace = op.keyspace();
+            let (pk, keys) = match op {
+                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
+                WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
+                    (pk, &keys[..])
+                }
+                WriteOp::Delete { pk, .. }
+                | WriteOp::Add { pk, .. }
+                | WriteOp::SetTtl { pk, .. } => (pk, &[][..]),
+            };
+            names.insert(record(keyspace, pk));
+            let keys = keys.iter().filter(|k| unique(keyspace, &k.index));
+            names.extend(keys.map(|k| entry(keyspace, &k.index, &k.key)));
+        }
+        names
+    }
+
+    fn found(&self, place: Place, names: &Names) -> Names {
+        let mut found = Names::new();
+        for n in names {
+            let Some(index) = &n.index else { continue };
+            // Before the place: nothing else is at the same timestamp.
+            let holder = self
+                .db
+                .holder_at(place.ts.saturating_sub(1), &n.keyspace, index, &n.key);
+            found.extend(self.or(holder, None).map(|pk| record(&n.keyspace, &pk)));
+        }
+        found
+    }
+
+    fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed> {
+        let aborted = TxnOutcome::Aborted(Vec::new());
+        match self.or(self.db.try_at(place.ts, part), aborted) {
+            TxnOutcome::Committed(o) => Ok(o),
+            TxnOutcome::Aborted(f) => Err(f),
+        }
+    }
+
+    fn apply(&mut self, place: Place, part: &Txn) {
+        let mut names = self.names(part);
+        names.extend(self.found(place, &names));
+        let records = names.iter().filter(|n| n.index.is_none());
+        let records = records.map(|n| (n.keyspace.as_str(), &n.key));
+        self.or(self.db.run_at(place.ts, part, records), ());
+    }
+
+    fn replied(&self, o: Origin) -> Option<Result<TxnOutcome, Error>> {
+        self.or(self.db.replied(o), None)
+    }
+
+    fn sent(&mut self, o: Origin) {
+        self.or(self.db.touch_session(o.session), ());
+    }
+
+    fn remember(&mut self, o: Origin, outcome: &TxnOutcome) {
+        self.or(self.db.remember(o, outcome), ());
+    }
+
+    fn sound(&self) -> bool {
+        self.failed.get().is_none()
+    }
+}
+
+/// One replica of a group, stored in its engine.
+pub(crate) struct Ordered {
+    pub group: Group<Engine>,
+    db: Arc<Db>,
+    /// While its replica leads: the term, and the log index up to which there
+    /// may be entries that this leader did not log or lost sight of. It gives
+    /// out times once those are applied.
+    leads: Option<(u64, u64)>,
+}
+
+/// The most bytes of entries in one of the log's.
+const MAX_ENTRY_BYTES: usize = 1 << 20;
+
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+impl Ordered {
+    /// As the engine has it, which is ordered.
+    pub fn open(db: Arc<Db>, group: u32, limits: Limits) -> io::Result<Ordered> {
+        let state = Engine {
+            db: db.clone(),
+            failed: OnceLock::new(),
+        };
+        let rows = db.order_rows().map_err(io_err)?;
+        let mut queue = Queue::after(group, state, db.commit_ts());
+        queue.load(rows).map_err(io_err)?;
+        Ok(Ordered {
+            group: Group::new(queue, limits),
+            db,
+            leads: None,
+        })
+    }
+
+    /// Apply the log's entry at `at`.
+    pub fn apply(&mut self, now_ms: u64, o: ipb::Order, at: u64) -> io::Result<()> {
+        let entries = o.entries.into_iter().map(entry_from_pb);
+        let entries = entries.collect::<Result<Vec<_>, _>>().map_err(io_err)?;
+        self.group.committed(now_ms, &entries);
+        self.store(Some(at))
+    }
+
+    /// Store what changed, before anybody hears of it.
+    pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
+        if let Some(e) = self.group.queue.state.failed.get() {
+            return Err(io_err(e));
+        }
+        let rows = self.group.queue.take_rows();
+        let resolved = self.group.queue.resolved();
+        self.db.settle(&rows, resolved, at).map_err(io_err)
+    }
+
+    /// Follow whoever leads the log: `term` if this replica does, whose log
+    /// ends at `last` and is applied up to `applied`.
+    pub fn role(&mut self, term: Option<u64>, last: u64, applied: u64) {
+        let Some(term) = term else {
+            self.group.follow();
+            self.leads = None;
+            return;
+        };
+        let from = match self.leads {
+            Some((t, from)) if t == term => from,
+            _ => {
+                self.group.follow();
+                self.leads = Some((term, last));
+                last
+            }
+        };
+        if !self.group.leads() && applied >= from {
+            self.group.lead();
+        }
+    }
+
+    /// Entries were not logged, those before them up to `last` may be: begin
+    /// again as a new leader would.
+    pub fn dropped(&mut self, last: u64) {
+        self.group.follow();
+        if let Some((_, from)) = &mut self.leads {
+            *from = last;
+        }
+    }
+
+    /// What to log, in parts that fit in one entry of the log.
+    pub fn take_entries(&mut self) -> Vec<ipb::Order> {
+        use prost::Message as _;
+        let mut out: Vec<ipb::Order> = Vec::new();
+        let mut size = 0;
+        for e in self.group.take_entries() {
+            let e = entry_to_pb(&e);
+            let len = e.encoded_len();
+            if out.is_empty() || size + len > MAX_ENTRY_BYTES {
+                out.push(ipb::Order::default());
+                size = 0;
+            }
+            size += len;
+            // Invariant: just pushed, if there was none.
+            out.last_mut().expect("one").entries.push(e);
+        }
+        out
+    }
+
+    pub fn take_messages(&mut self) -> Vec<(To, Message)> {
+        self.group.take_messages()
+    }
+}
+
+fn bad(what: &str) -> Error {
+    Error::Corruption(format!("order: {what}"))
+}
+
+fn id_to_pb(id: &Id) -> ipb::OrderId {
+    ipb::OrderId {
+        birth: id.birth,
+        nonce: id.nonce,
+    }
+}
+
+fn id_from_pb(id: ipb::OrderId) -> Id {
+    Id {
+        birth: id.birth,
+        nonce: id.nonce,
+    }
+}
+
+fn place_to_pb(p: Place) -> ipb::OrderPlace {
+    ipb::OrderPlace {
+        ts: p.ts,
+        group: p.group,
+    }
+}
+
+fn place_from_pb(p: Option<ipb::OrderPlace>) -> Result<Place, Error> {
+    let p = p.ok_or_else(|| bad("no place"))?;
+    Ok(Place {
+        ts: p.ts,
+        group: p.group,
+    })
+}
+
+fn part_to_pb(
+    id: &Id,
+    place: Place,
+    groups: &[u32],
+    part: &Txn,
+    origin: Option<Origin>,
+) -> ipb::OrderPart {
+    ipb::OrderPart {
+        id: Some(id_to_pb(id)),
+        place: Some(place_to_pb(place)),
+        groups: groups.to_vec(),
+        part: Some(wire::txn_to_pb(part)),
+        origin: origin.map(wire::origin_to_pb),
+    }
+}
+
+/// A part with its id, its place and where a session sent it.
+type Part = (Id, Place, Vec<u32>, Arc<Txn>, Option<Origin>);
+
+fn part_from_pb(p: ipb::OrderPart) -> Result<Part, Error> {
+    Ok((
+        id_from_pb(p.id.ok_or_else(|| bad("a part without an id"))?),
+        place_from_pb(p.place)?,
+        p.groups,
+        Arc::new(wire::txn_from_pb(p.part.ok_or_else(|| bad("no part"))?)?),
+        wire::origin_from_pb(p.origin)?,
+    ))
+}
+
+fn entry_to_pb(e: &Entry) -> ipb::OrderEntry {
+    use ipb::order_entry::Entry as E;
+    let ids = |all: &[(Id, bool)], is: bool| {
+        let of = all.iter().filter(|(_, happened)| *happened == is);
+        of.map(|(id, _)| id_to_pb(id)).collect()
+    };
+    let e = match e {
+        Entry::Part {
+            id,
+            place,
+            groups,
+            part,
+            origin,
+        } => E::Part(part_to_pb(id, *place, groups, part, *origin)),
+        Entry::Refused(id) => E::Refused(id_to_pb(id)),
+        Entry::Outcomes(all) => E::Outcomes(ipb::OrderOutcomes {
+            happened: ids(all, true),
+            not: ids(all, false),
+        }),
+        Entry::Closed(ts) => E::Closed(*ts),
+        Entry::Reserved(ts) => E::Reserved(*ts),
+        Entry::TooOld(ts) => E::TooOld(*ts),
+        Entry::Forgotten(ids) => E::Forgotten(ipb::OrderIds {
+            ids: ids.iter().map(id_to_pb).collect(),
+        }),
+    };
+    ipb::OrderEntry { entry: Some(e) }
+}
+
+fn entry_from_pb(e: ipb::OrderEntry) -> Result<Entry, Error> {
+    use ipb::order_entry::Entry as E;
+    Ok(match e.entry.ok_or_else(|| bad("an empty entry"))? {
+        E::Part(p) => {
+            let (id, place, groups, part, origin) = part_from_pb(p)?;
+            Entry::Part {
+                id,
+                place,
+                groups,
+                part,
+                origin,
+            }
+        }
+        E::Refused(id) => Entry::Refused(id_from_pb(id)),
+        E::Outcomes(o) => {
+            let happened = o.happened.into_iter().map(|id| (id_from_pb(id), true));
+            let not = o.not.into_iter().map(|id| (id_from_pb(id), false));
+            Entry::Outcomes(happened.chain(not).collect())
+        }
+        E::Closed(ts) => Entry::Closed(ts),
+        E::Reserved(ts) => Entry::Reserved(ts),
+        E::TooOld(ts) => Entry::TooOld(ts),
+        E::Forgotten(f) => Entry::Forgotten(f.ids.into_iter().map(id_from_pb).collect()),
+    })
+}
+
+fn answer_to_pb(group: u32, a: &Answer) -> ipb::OrderAnswer {
+    let (place, outcome) = match a {
+        Answer::Yes { place, outcomes } => {
+            (Some(*place), Some(TxnOutcome::Committed(outcomes.clone())))
+        }
+        Answer::No { place, failed } => (Some(*place), Some(TxnOutcome::Aborted(failed.clone()))),
+        Answer::Never => (None, None),
+    };
+    ipb::OrderAnswer {
+        group,
+        place: place.map(place_to_pb),
+        outcome: outcome.map(wire::txn_outcome_to_pb),
+    }
+}
+
+fn answer_from_pb(a: ipb::OrderAnswer) -> Result<(u32, Answer), Error> {
+    let answer = match a.outcome {
+        None => Answer::Never,
+        Some(o) => {
+            let place = place_from_pb(a.place)?;
+            match wire::txn_outcome_from_pb(o)? {
+                TxnOutcome::Committed(outcomes) => Answer::Yes { place, outcomes },
+                TxnOutcome::Aborted(failed) => Answer::No { place, failed },
+            }
+        }
+    };
+    Ok((a.group, answer))
+}
+
+fn row_key(id: &Id) -> Vec<u8> {
+    [id.birth.to_be_bytes(), id.nonce.to_be_bytes()].concat()
+}
+
+/// The row of what is of no one transaction. The others have longer keys.
+const MARKS: &[u8] = &[];
+
+impl<S: State> Queue<S> {
+    /// What to store: the rows that changed since the last call.
+    pub fn take_rows(&mut self) -> Vec<OrderRow> {
+        use prost::Message as _;
+        let mut rows = Vec::new();
+        for id in std::mem::take(&mut self.changed) {
+            let row = self.known.get(&id).map(|m| self.row(&id, m));
+            rows.push((row_key(&id), row.map(|r| r.encode_to_vec())));
+        }
+        if std::mem::take(&mut self.marks_changed) {
+            let marks = ipb::OrderMarks {
+                top: self.top,
+                closed: self.closed,
+                reserved: self.reserved,
+                too_old: self.too_old,
+            };
+            rows.push((MARKS.to_vec(), Some(marks.encode_to_vec())));
+        }
+        rows
+    }
+
+    fn row(&self, id: &Id, m: &Memory) -> ipb::OrderRow {
+        let row = ipb::OrderRow {
+            groups: m.groups.clone(),
+            logged: m.logged,
+            ..Default::default()
+        };
+        match &m.known {
+            Known::Refused => row,
+            Known::Finished { happened, answer } => ipb::OrderRow {
+                answers: vec![answer_to_pb(self.group, answer)],
+                decided: true,
+                happened: *happened,
+                ..row
+            },
+            Known::Waiting(p) => {
+                // Invariant: `known` and `waiting` agree.
+                let w = &self.waiting[p];
+                ipb::OrderRow {
+                    part: Some(part_to_pb(id, *p, &w.groups, &w.part, w.origin)),
+                    answers: w.answers.iter().map(|(g, a)| answer_to_pb(*g, a)).collect(),
+                    decided: w.decided.is_some(),
+                    happened: w.decided == Some(true),
+                    forgotten: w.forgotten,
+                    ..row
+                }
+            }
+        }
+    }
+
+    /// Take in the rows that were stored.
+    fn load(&mut self, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), Error> {
+        use prost::Message as _;
+        for (k, v) in rows {
+            if k == MARKS {
+                let m = ipb::OrderMarks::decode(&v[..]).map_err(|_| bad("marks"))?;
+                self.top = m.top;
+                self.closed = m.closed;
+                self.reserved = m.reserved;
+                self.too_old = m.too_old;
+                continue;
+            }
+            let k: [u8; 16] = k.try_into().map_err(|_| bad("a row's key"))?;
+            let k = u128::from_be_bytes(k);
+            let id = Id {
+                birth: (k >> 64) as u64,
+                nonce: k as u64,
+            };
+            let row = ipb::OrderRow::decode(&v[..]).map_err(|_| bad("a row"))?;
+            let answers = row.answers.into_iter().map(answer_from_pb);
+            let mut answers = answers.collect::<Result<BTreeMap<_, _>, _>>()?;
+            let known = match row.part {
+                Some(p) => {
+                    let (_, place, groups, part, origin) = part_from_pb(p)?;
+                    let w = Waiting {
+                        id,
+                        groups,
+                        names: self.state.names(&part),
+                        part,
+                        origin,
+                        answers,
+                        decided: row.decided.then_some(row.happened),
+                        forgotten: row.forgotten,
+                    };
+                    self.waiting.insert(place, w);
+                    Known::Waiting(place)
+                }
+                None if row.decided => Known::Finished {
+                    happened: row.happened,
+                    answer: answers
+                        .remove(&self.group)
+                        .ok_or_else(|| bad("no answer"))?,
+                },
+                None => Known::Refused,
+            };
+            let m = Memory {
+                known,
+                groups: row.groups,
+                logged: row.logged,
+            };
+            self.known.insert(id, m);
+        }
+        self.changed = BTreeSet::new();
+        Ok(())
+    }
+}
+
+/// A timestamp's millisecond, for [`Group`].
+pub(crate) fn now_ms(clock: &hlc::Hlc) -> u64 {
+    hlc::millis(clock.wall())
+}

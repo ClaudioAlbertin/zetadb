@@ -30,6 +30,9 @@ message Command {
     NodeChange nodes = 8;
     // A change to the meta range's table of placements (R-PART-7).
     PlacementChange placement = 9;
+    // Of an ordered group (zeta_replica::order), an experiment that only the
+    // simulator runs.
+    Order order = 14;
   }
   // The transaction's place in its client session, if sent in one.
   zeta.v1.Origin origin = 10;
@@ -273,4 +276,79 @@ message SnapshotChunk {
   optional bytes last = 3;
   bool done = 4;
   bool gone = 5;
+}
+
+// What an ordered group logs (zeta_replica::order).
+message Order {
+  // The first one: from here on the group is ordered. No entries with it.
+  bool begin = 1;
+  repeated OrderEntry entries = 2;
+}
+
+message OrderEntry {
+  oneof entry {
+    OrderPart part = 1;
+    OrderId refused = 2;
+    OrderOutcomes outcomes = 3;
+    uint64 closed = 4;
+    uint64 reserved = 5;
+    uint64 too_old = 6;
+    OrderIds forgotten = 7;
+  }
+}
+
+message OrderId {
+  fixed64 birth = 1;
+  fixed64 nonce = 2;
+}
+
+message OrderIds {
+  repeated OrderId ids = 1;
+}
+
+message OrderPlace {
+  fixed64 ts = 1;
+  uint32 group = 2;
+}
+
+message OrderPart {
+  OrderId id = 1;
+  OrderPlace place = 2;
+  repeated uint32 groups = 3;
+  zeta.v1.TxnRequest part = 4;
+  zeta.v1.Origin origin = 5;
+}
+
+message OrderOutcomes {
+  repeated OrderId happened = 1;
+  repeated OrderId not = 2;
+}
+
+message OrderAnswer {
+  uint32 group = 1;
+  // Both unset if it never happened, whatever its own conditions say.
+  OrderPlace place = 2;
+  zeta.v1.TxnResponse outcome = 3;
+}
+
+// What a replica of an ordered group keeps of a transaction in its log, by
+// id (layout::ORDER_INDEX).
+message OrderRow {
+  // While it waits.
+  OrderPart part = 1;
+  // What the groups said; once finished, only what this one did.
+  repeated OrderAnswer answers = 2;
+  repeated uint32 groups = 3;
+  bool decided = 4;
+  bool happened = 5;
+  bool logged = 6;
+  bool forgotten = 7;
+}
+
+// How far its log is.
+message OrderMarks {
+  uint64 top = 1;
+  uint64 closed = 2;
+  uint64 reserved = 3;
+  uint64 too_old = 4;
 }

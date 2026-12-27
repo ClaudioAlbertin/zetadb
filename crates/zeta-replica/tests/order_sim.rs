@@ -20,22 +20,15 @@ use zeta_replica::order::{
     Answer, Entry, Failed, Group, Id, Limits, Message, Name, Names, Place, Queue, State, To,
 };
 
+mod orders;
+use orders::{dump, env, indexes, keyspace, part, seeds};
+
 const GROUPS: u32 = 3;
 const REPLICAS: usize = 3;
 /// When requests, crashes and losses end, and when all must be settled.
 const LOAD_MS: u64 = 600;
 const CALM_MS: u64 = 700;
 const END_MS: u64 = 2_600;
-
-fn env(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|s| s.parse().ok())
-}
-
-fn seeds(n: u64) -> Vec<u64> {
-    let base = env("ZETA_SEED_BASE").unwrap_or(0);
-    let count = n * env("ZETA_TEST_SCALE").unwrap_or(1);
-    env("ZETA_SEED").map_or_else(|| (base..base + count).collect(), |s| vec![s])
-}
 
 /// A group's records as the reference model has them after each
 /// transaction, in the order of places (R-VER-1).
@@ -92,8 +85,7 @@ fn run(m: &mut Model, place: Place, part: &Txn) -> TxnOutcome {
 impl History {
     fn new(group: u32) -> History {
         let mut start = Model::new();
-        let indexes = [IndexDef::new("u", true), IndexDef::new("n", false)];
-        start.create_keyspace(&keyspace(group), &indexes).unwrap();
+        start.create_keyspace(&keyspace(group), &indexes()).unwrap();
         // Above every version that a place gives.
         start.reserve_versions(1 << 62);
         History {
@@ -193,17 +185,6 @@ impl State for History {
         let twice = self.done.insert(place, (part.clone(), outcomes, m));
         assert!(twice.is_none(), "applied twice at {place:?}");
     }
-}
-
-fn keyspace(group: u32) -> String {
-    format!("k{group}")
-}
-
-/// Everything in a model, to compare.
-fn dump(m: &Model, group: u32) -> Vec<Record> {
-    let req = ScanRequest::prefix(keyspace(group), None, Tuple::default(), 1);
-    let items = m.scan_all(&req).unwrap().into_iter();
-    items.map(|i| i.record).collect()
 }
 
 struct Replica {
@@ -469,91 +450,6 @@ impl Sim {
         self.collect(g);
     }
 
-    fn part(&mut self, group: u32) -> Txn {
-        let rng = &mut self.rng;
-        let ks = keyspace(group);
-        let pk = |rng: &mut SimRng| tuple![rng.range(0, 3)];
-        let keys = |rng: &mut SimRng| {
-            let mut keys = Vec::new();
-            if rng.chance(1, 2) {
-                keys.push(IndexKey::new("u", tuple![rng.range(0, 3)]));
-            }
-            if rng.chance(1, 4) {
-                keys.push(IndexKey::new("n", tuple![rng.range(0, 2)]));
-            }
-            keys
-        };
-        let ttl = |rng: &mut SimRng| rng.chance(1, 4).then(|| rng.range(1, 200));
-        let mut t = Txn::default();
-        if rng.chance(1, 6) {
-            let target = if rng.chance(1, 2) {
-                Target::Pk(pk(rng))
-            } else {
-                Target::Unique {
-                    index: "u".into(),
-                    key: tuple![rng.range(0, 2)],
-                }
-            };
-            let cond = match rng.below(3) {
-                0 => Condition::NotExists,
-                1 => Condition::ValueIs(encode_number(rng.range(0, 4) as i64).to_vec()),
-                _ => Condition::Exists,
-            };
-            t.conditions.push(TxnCondition {
-                keyspace: ks.clone(),
-                target,
-                cond,
-            });
-        }
-        for _ in 0..rng.range(1, 3) {
-            let (keyspace, pk) = (ks.clone(), pk(rng));
-            let exists = rng.chance(1, 6).then_some(Condition::Exists);
-            t.ops.push(match rng.below(12) {
-                0..=4 => WriteOp::Add {
-                    keyspace,
-                    pk,
-                    delta: rng.range(0, 7) as i64 - 3,
-                    min: rng.chance(1, 2).then_some(0),
-                    max: None,
-                    cond: exists,
-                    ttl_ms: ttl(rng),
-                },
-                5..=7 => WriteOp::Put {
-                    keyspace,
-                    pk,
-                    value: encode_number(rng.range(0, 6) as i64).to_vec(),
-                    keys: rng.chance(3, 4).then(|| keys(rng)),
-                    cond: rng.chance(1, 4).then_some(Condition::NotExists),
-                    ttl_ms: ttl(rng),
-                },
-                8 => WriteOp::AddKeys {
-                    keyspace,
-                    pk,
-                    keys: keys(rng),
-                    cond: None,
-                },
-                9 => WriteOp::RemoveKeys {
-                    keyspace,
-                    pk,
-                    keys: keys(rng),
-                    cond: None,
-                },
-                10 => WriteOp::SetTtl {
-                    keyspace,
-                    pk,
-                    ttl_ms: ttl(rng),
-                    cond: None,
-                },
-                _ => WriteOp::Delete {
-                    keyspace,
-                    pk,
-                    cond: None,
-                },
-            });
-        }
-        t
-    }
-
     fn start(&mut self) {
         if self.rng.chance(1, 4) {
             return self.start_read();
@@ -574,7 +470,7 @@ impl Sim {
         };
         let parts: BTreeMap<u32, Arc<Txn>> = groups
             .iter()
-            .map(|g| (*g, Arc::new(self.part(*g))))
+            .map(|g| (*g, Arc::new(part(&mut self.rng, *g))))
             .collect();
         let groups: Vec<u32> = groups.into_iter().collect();
         for (g, part) in &parts {
@@ -582,6 +478,7 @@ impl Sim {
                 id,
                 groups: groups.clone(),
                 part: part.clone(),
+                origin: None,
             };
             if groups.len() == 1 {
                 // Over one connection and never again, as a refusal for
