@@ -1,0 +1,321 @@
+1 bin4 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2302 ops/s  p50    1.68ms  p99  155.39ms  p99.9  194.30ms  max  201.85ms  errors 0
+1 bin4 order=0 zeta1r ranges=6 at=64 W8: 11810 orders add up; 0 transactions retried
+1 bin4 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-120513.jsonl
+1 bin6 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2546 ops/s  p50    1.54ms  p99  101.44ms  p99.9  111.61ms  max  115.01ms  errors 0
+1 bin6 order=0 zeta1r ranges=6 at=64 W8: 13009 orders add up; 0 transactions retried
+1 bin6 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-120524.jsonl
+1 bin4 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       13492 ops/s  p50    4.39ms  p99   11.34ms  p99.9   29.17ms  max   31.70ms  errors 0
+1 bin4 order=1 zeta1r ranges=6 at=64 W8: 67035 orders add up; 0 transactions retried
+1 bin4 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-120534.jsonl
+1 bin6 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       15177 ops/s  p50    3.74ms  p99   13.38ms  p99.9   37.18ms  max   42.62ms  errors 0
+1 bin6 order=1 zeta1r ranges=6 at=64 W8: 75340 orders add up; 0 transactions retried
+1 bin6 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-120545.jsonl
+1 bin4 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2352 ops/s  p50  453.89ms  p99 2308.09ms  p99.9 2355.20ms  max 2367.49ms  errors 0
+1 bin4 order=0 zeta1r ranges=6 at=2048 W8: 14646 orders add up; 0 transactions retried
+1 bin4 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-120555.jsonl
+1 bin6 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2235 ops/s  p50  479.74ms  p99 2373.63ms  p99.9 2414.59ms  max 2426.88ms  errors 0
+1 bin6 order=0 zeta1r ranges=6 at=2048 W8: 14112 orders add up; 0 transactions retried
+1 bin6 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-120608.jsonl
+1 bin4 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       13858 ops/s  p50  150.53ms  p99  229.89ms  p99.9  252.41ms  max  265.21ms  errors 0
+1 bin4 order=1 zeta1r ranges=6 at=2048 W8: 72403 orders add up; 0 transactions retried
+1 bin4 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-120620.jsonl
+1 bin6 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       14510 ops/s  p50  144.25ms  p99  208.38ms  p99.9  246.27ms  max  253.57ms  errors 0
+1 bin6 order=1 zeta1r ranges=6 at=2048 W8: 75294 orders add up; 0 transactions retried
+1 bin6 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-120631.jsonl
+1 bin4 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1258 ops/s  p50    3.23ms  p99  225.28ms  p99.9  246.66ms  max  263.68ms  errors 0
+1 bin4 order=0 zeta3r ranges=6 at=64 W8: 6100 orders add up; 0 transactions retried
+1 bin4 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-120641.jsonl
+1 bin6 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1257 ops/s  p50    3.17ms  p99  209.92ms  p99.9  220.80ms  max  234.24ms  errors 0
+1 bin6 order=0 zeta3r ranges=6 at=64 W8: 6542 orders add up; 0 transactions retried
+1 bin6 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-120652.jsonl
+1 bin4 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        8336 ops/s  p50    6.55ms  p99   23.44ms  p99.9   27.09ms  max   30.27ms  errors 0
+1 bin4 order=1 zeta3r ranges=6 at=64 W8: 37534 orders add up; 0 transactions retried
+1 bin4 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-120703.jsonl
+1 bin6 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7644 ops/s  p50    7.83ms  p99   16.67ms  p99.9   18.54ms  max   20.78ms  errors 0
+1 bin6 order=1 zeta3r ranges=6 at=64 W8: 34462 orders add up; 0 transactions retried
+1 bin6 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-120714.jsonl
+1 bin4 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed         871 ops/s  p50 1296.38ms  p99 5627.90ms  p99.9 5869.57ms  max 5931.01ms  errors 0
+1 bin4 order=0 zeta3r ranges=6 at=2048 W8: 7420 orders add up; 0 transactions retried
+1 bin4 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-120725.jsonl
+1 bin6 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed         991 ops/s  p50 1112.06ms  p99 5459.97ms  p99.9 5627.90ms  max 5677.06ms  errors 0
+1 bin6 order=0 zeta3r ranges=6 at=2048 W8: 8254 orders add up; 0 transactions retried
+1 bin6 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-120740.jsonl
+1 bin4 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       14989 ops/s  p50  142.46ms  p99  195.46ms  p99.9  208.13ms  max  213.38ms  errors 0
+1 bin4 order=1 zeta3r ranges=6 at=2048 W8: 73466 orders add up; 0 transactions retried
+1 bin4 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin4 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-120755.jsonl
+1 bin6 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       16471 ops/s  p50  117.76ms  p99  205.18ms  p99.9  220.93ms  max  233.85ms  errors 0
+1 bin6 order=1 zeta3r ranges=6 at=2048 W8: 77929 orders add up; 0 transactions retried
+1 bin6 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+1 bin6 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-120806.jsonl
+2 bin4 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2519 ops/s  p50    1.57ms  p99  104.96ms  p99.9  122.11ms  max  130.88ms  errors 0
+2 bin4 order=0 zeta1r ranges=6 at=64 W8: 12829 orders add up; 0 transactions retried
+2 bin4 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-120818.jsonl
+2 bin6 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2528 ops/s  p50    1.56ms  p99  107.71ms  p99.9  127.68ms  max  149.38ms  errors 0
+2 bin6 order=0 zeta1r ranges=6 at=64 W8: 12863 orders add up; 0 transactions retried
+2 bin6 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-120828.jsonl
+2 bin4 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       14015 ops/s  p50    4.26ms  p99   10.04ms  p99.9   27.38ms  max   30.38ms  errors 0
+2 bin4 order=1 zeta1r ranges=6 at=64 W8: 68518 orders add up; 0 transactions retried
+2 bin4 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-120839.jsonl
+2 bin6 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       14959 ops/s  p50    3.83ms  p99   13.00ms  p99.9   34.46ms  max   38.75ms  errors 0
+2 bin6 order=1 zeta1r ranges=6 at=64 W8: 72904 orders add up; 0 transactions retried
+2 bin6 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-120849.jsonl
+2 bin4 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2252 ops/s  p50  471.04ms  p99 2414.59ms  p99.9 2439.17ms  max 2453.50ms  errors 0
+2 bin4 order=0 zeta1r ranges=6 at=2048 W8: 14437 orders add up; 0 transactions retried
+2 bin4 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-120859.jsonl
+2 bin6 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2338 ops/s  p50  451.33ms  p99 2301.95ms  p99.9 2349.05ms  max 2379.78ms  errors 0
+2 bin6 order=0 zeta1r ranges=6 at=2048 W8: 14703 orders add up; 0 transactions retried
+2 bin6 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-120912.jsonl
+2 bin4 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       13989 ops/s  p50  150.66ms  p99  225.66ms  p99.9  260.74ms  max  273.66ms  errors 0
+2 bin4 order=1 zeta1r ranges=6 at=2048 W8: 72605 orders add up; 0 transactions retried
+2 bin4 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-120924.jsonl
+2 bin6 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       14273 ops/s  p50  146.56ms  p99  215.81ms  p99.9  260.99ms  max  265.98ms  errors 0
+2 bin6 order=1 zeta1r ranges=6 at=2048 W8: 74307 orders add up; 0 transactions retried
+2 bin6 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-120935.jsonl
+2 bin4 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1236 ops/s  p50    3.28ms  p99  221.06ms  p99.9  236.93ms  max  245.89ms  errors 0
+2 bin4 order=0 zeta3r ranges=6 at=64 W8: 6360 orders add up; 0 transactions retried
+2 bin4 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-120946.jsonl
+2 bin6 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1236 ops/s  p50    3.30ms  p99  223.87ms  p99.9  249.73ms  max  256.25ms  errors 0
+2 bin6 order=0 zeta3r ranges=6 at=64 W8: 6502 orders add up; 0 transactions retried
+2 bin6 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-120956.jsonl
+2 bin4 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7683 ops/s  p50    7.46ms  p99   19.47ms  p99.9   22.62ms  max   23.92ms  errors 0
+2 bin4 order=1 zeta3r ranges=6 at=64 W8: 36075 orders add up; 0 transactions retried
+2 bin4 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121007.jsonl
+2 bin6 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7778 ops/s  p50    7.43ms  p99   19.02ms  p99.9   21.70ms  max   22.54ms  errors 0
+2 bin6 order=1 zeta3r ranges=6 at=64 W8: 35151 orders add up; 0 transactions retried
+2 bin6 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121018.jsonl
+2 bin4 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1372 ops/s  p50  821.25ms  p99 4743.17ms  p99.9 5021.69ms  max 5029.89ms  errors 0
+2 bin4 order=0 zeta3r ranges=6 at=2048 W8: 9575 orders add up; 0 transactions retried
+2 bin4 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121029.jsonl
+2 bin6 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1196 ops/s  p50  931.84ms  p99 5365.76ms  p99.9 5677.06ms  max 5758.98ms  errors 0
+2 bin6 order=0 zeta3r ranges=6 at=2048 W8: 9060 orders add up; 0 transactions retried
+2 bin6 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121044.jsonl
+2 bin4 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       14572 ops/s  p50  140.16ms  p99  249.85ms  p99.9  261.89ms  max  274.43ms  errors 0
+2 bin4 order=1 zeta3r ranges=6 at=2048 W8: 72507 orders add up; 0 transactions retried
+2 bin4 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin4 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121058.jsonl
+2 bin6 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       16632 ops/s  p50  127.30ms  p99  195.58ms  p99.9  212.48ms  max  215.68ms  errors 0
+2 bin6 order=1 zeta3r ranges=6 at=2048 W8: 79589 orders add up; 0 transactions retried
+2 bin6 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+2 bin6 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121110.jsonl
+3 bin4 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2488 ops/s  p50    1.60ms  p99  110.21ms  p99.9  137.60ms  max  145.79ms  errors 0
+3 bin4 order=0 zeta1r ranges=6 at=64 W8: 12770 orders add up; 0 transactions retried
+3 bin4 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121121.jsonl
+3 bin6 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2537 ops/s  p50    1.58ms  p99  101.82ms  p99.9  108.93ms  max  117.44ms  errors 0
+3 bin6 order=0 zeta1r ranges=6 at=64 W8: 12903 orders add up; 0 transactions retried
+3 bin6 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121131.jsonl
+3 bin4 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       14009 ops/s  p50    4.28ms  p99    9.45ms  p99.9   33.76ms  max   40.16ms  errors 0
+3 bin4 order=1 zeta1r ranges=6 at=64 W8: 68431 orders add up; 0 transactions retried
+3 bin4 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121142.jsonl
+3 bin6 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       15186 ops/s  p50    3.80ms  p99   12.54ms  p99.9   26.85ms  max   31.07ms  errors 0
+3 bin6 order=1 zeta1r ranges=6 at=64 W8: 74882 orders add up; 0 transactions retried
+3 bin6 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121152.jsonl
+3 bin4 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2216 ops/s  p50  500.22ms  p99 2699.26ms  p99.9 2738.18ms  max 2750.46ms  errors 0
+3 bin4 order=0 zeta1r ranges=6 at=2048 W8: 14072 orders add up; 0 transactions retried
+3 bin4 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121203.jsonl
+3 bin6 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2405 ops/s  p50  447.49ms  p99 2217.98ms  p99.9 2228.22ms  max 2254.85ms  errors 0
+3 bin6 order=0 zeta1r ranges=6 at=2048 W8: 14987 orders add up; 0 transactions retried
+3 bin6 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121215.jsonl
+3 bin4 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       13773 ops/s  p50  151.29ms  p99  247.04ms  p99.9  271.10ms  max  281.09ms  errors 0
+3 bin4 order=1 zeta1r ranges=6 at=2048 W8: 72140 orders add up; 0 transactions retried
+3 bin4 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121228.jsonl
+3 bin6 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       14420 ops/s  p50  143.87ms  p99  211.58ms  p99.9  245.76ms  max  263.68ms  errors 0
+3 bin6 order=1 zeta1r ranges=6 at=2048 W8: 74663 orders add up; 0 transactions retried
+3 bin6 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121238.jsonl
+3 bin4 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1224 ops/s  p50    3.31ms  p99  218.75ms  p99.9  231.17ms  max  236.93ms  errors 0
+3 bin4 order=0 zeta3r ranges=6 at=64 W8: 6217 orders add up; 0 transactions retried
+3 bin4 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121249.jsonl
+3 bin6 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1248 ops/s  p50    3.23ms  p99  215.17ms  p99.9  234.24ms  max  251.39ms  errors 0
+3 bin6 order=0 zeta3r ranges=6 at=64 W8: 6406 orders add up; 0 transactions retried
+3 bin6 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121300.jsonl
+3 bin4 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        6777 ops/s  p50    7.75ms  p99   20.88ms  p99.9  183.42ms  max  187.65ms  errors 0
+3 bin4 order=1 zeta3r ranges=6 at=64 W8: 32579 orders add up; 0 transactions retried
+3 bin4 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121311.jsonl
+3 bin6 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        8554 ops/s  p50    6.67ms  p99   17.84ms  p99.9   24.32ms  max   25.68ms  errors 0
+3 bin6 order=1 zeta3r ranges=6 at=64 W8: 39177 orders add up; 0 transactions retried
+3 bin6 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121322.jsonl
+3 bin4 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1162 ops/s  p50  921.09ms  p99 5394.43ms  p99.9 5701.63ms  max 5709.82ms  errors 0
+3 bin4 order=0 zeta3r ranges=6 at=2048 W8: 8882 orders add up; 0 transactions retried
+3 bin4 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121333.jsonl
+3 bin6 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1148 ops/s  p50  973.82ms  p99 5476.35ms  p99.9 5902.34ms  max 5943.30ms  errors 0
+3 bin6 order=0 zeta3r ranges=6 at=2048 W8: 8820 orders add up; 0 transactions retried
+3 bin6 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121348.jsonl
+3 bin4 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       14570 ops/s  p50  145.92ms  p99  212.99ms  p99.9  227.46ms  max  231.42ms  errors 0
+3 bin4 order=1 zeta3r ranges=6 at=2048 W8: 71174 orders add up; 0 transactions retried
+3 bin4 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin4 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121403.jsonl
+3 bin6 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       15023 ops/s  p50  136.32ms  p99  205.06ms  p99.9  237.95ms  max  248.96ms  errors 0
+3 bin6 order=1 zeta3r ranges=6 at=2048 W8: 73227 orders add up; 0 transactions retried
+3 bin6 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+3 bin6 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121414.jsonl
+4 bin4 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2560 ops/s  p50    1.58ms  p99  102.40ms  p99.9  132.35ms  max  136.57ms  errors 0
+4 bin4 order=0 zeta1r ranges=6 at=64 W8: 12943 orders add up; 0 transactions retried
+4 bin4 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121425.jsonl
+4 bin6 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2553 ops/s  p50    1.59ms  p99  101.63ms  p99.9  111.30ms  max  120.38ms  errors 0
+4 bin6 order=0 zeta1r ranges=6 at=64 W8: 12942 orders add up; 0 transactions retried
+4 bin6 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121436.jsonl
+4 bin4 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       13849 ops/s  p50    4.33ms  p99    9.38ms  p99.9   39.30ms  max   45.12ms  errors 0
+4 bin4 order=1 zeta1r ranges=6 at=64 W8: 68087 orders add up; 0 transactions retried
+4 bin4 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121446.jsonl
+4 bin6 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       15145 ops/s  p50    3.85ms  p99   10.70ms  p99.9   42.02ms  max   45.05ms  errors 0
+4 bin6 order=1 zeta1r ranges=6 at=64 W8: 74481 orders add up; 0 transactions retried
+4 bin6 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121456.jsonl
+4 bin4 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2289 ops/s  p50  470.27ms  p99 2629.63ms  p99.9 2646.01ms  max 2654.21ms  errors 0
+4 bin4 order=0 zeta1r ranges=6 at=2048 W8: 14507 orders add up; 0 transactions retried
+4 bin4 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121507.jsonl
+4 bin6 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2420 ops/s  p50  432.64ms  p99 2119.68ms  p99.9 2136.06ms  max 2144.26ms  errors 0
+4 bin6 order=0 zeta1r ranges=6 at=2048 W8: 14886 orders add up; 0 transactions retried
+4 bin6 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121519.jsonl
+4 bin4 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       13911 ops/s  p50  151.29ms  p99  248.32ms  p99.9  264.19ms  max  272.13ms  errors 0
+4 bin4 order=1 zeta1r ranges=6 at=2048 W8: 72177 orders add up; 0 transactions retried
+4 bin4 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121531.jsonl
+4 bin6 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       14498 ops/s  p50  145.02ms  p99  207.36ms  p99.9  239.87ms  max  256.13ms  errors 0
+4 bin6 order=1 zeta1r ranges=6 at=2048 W8: 75590 orders add up; 0 transactions retried
+4 bin6 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121542.jsonl
+4 bin4 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1343 ops/s  p50    3.17ms  p99  200.45ms  p99.9  217.85ms  max  274.69ms  errors 0
+4 bin4 order=0 zeta3r ranges=6 at=64 W8: 6612 orders add up; 0 transactions retried
+4 bin4 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121553.jsonl
+4 bin6 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1263 ops/s  p50    3.28ms  p99  214.78ms  p99.9  226.56ms  max  238.72ms  errors 0
+4 bin6 order=0 zeta3r ranges=6 at=64 W8: 6049 orders add up; 0 transactions retried
+4 bin6 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121604.jsonl
+4 bin4 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7496 ops/s  p50    7.59ms  p99   20.62ms  p99.9   28.93ms  max   30.25ms  errors 0
+4 bin4 order=1 zeta3r ranges=6 at=64 W8: 34473 orders add up; 0 transactions retried
+4 bin4 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121615.jsonl
+4 bin6 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7747 ops/s  p50    7.54ms  p99   17.90ms  p99.9   28.48ms  max   29.92ms  errors 0
+4 bin6 order=1 zeta3r ranges=6 at=64 W8: 35638 orders add up; 0 transactions retried
+4 bin6 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121626.jsonl
+4 bin4 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1376 ops/s  p50  806.91ms  p99 4653.06ms  p99.9 4907.01ms  max 4923.39ms  errors 0
+4 bin4 order=0 zeta3r ranges=6 at=2048 W8: 9556 orders add up; 0 transactions retried
+4 bin4 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121637.jsonl
+4 bin6 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1419 ops/s  p50  790.01ms  p99 4431.87ms  p99.9 4587.52ms  max 4595.71ms  errors 0
+4 bin6 order=0 zeta3r ranges=6 at=2048 W8: 9661 orders add up; 0 transactions retried
+4 bin6 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121652.jsonl
+4 bin4 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       14450 ops/s  p50  146.94ms  p99  224.25ms  p99.9  241.41ms  max  255.62ms  errors 0
+4 bin4 order=1 zeta3r ranges=6 at=2048 W8: 70317 orders add up; 0 transactions retried
+4 bin4 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin4 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121706.jsonl
+4 bin6 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       16454 ops/s  p50  117.63ms  p99  350.21ms  p99.9  389.89ms  max  415.49ms  errors 0
+4 bin6 order=1 zeta3r ranges=6 at=2048 W8: 78633 orders add up; 0 transactions retried
+4 bin6 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+4 bin6 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-121718.jsonl
+5 bin4 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2484 ops/s  p50    1.62ms  p99  106.37ms  p99.9  116.29ms  max  122.62ms  errors 0
+5 bin4 order=0 zeta1r ranges=6 at=64 W8: 12535 orders add up; 0 transactions retried
+5 bin4 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121730.jsonl
+5 bin6 order=0 zeta1r ranges=6 at=64 zeta      w8   closed        2475 ops/s  p50    1.59ms  p99  105.60ms  p99.9  117.50ms  max  132.99ms  errors 0
+5 bin6 order=0 zeta1r ranges=6 at=64 W8: 12490 orders add up; 0 transactions retried
+5 bin6 order=0 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=0 zeta1r ranges=6 at=64 results: bench-results/20261227-121740.jsonl
+5 bin4 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       14046 ops/s  p50    4.24ms  p99    9.75ms  p99.9   31.58ms  max   34.34ms  errors 0
+5 bin4 order=1 zeta1r ranges=6 at=64 W8: 69111 orders add up; 0 transactions retried
+5 bin4 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121750.jsonl
+5 bin6 order=1 zeta1r ranges=6 at=64 zeta      w8   closed       15149 ops/s  p50    3.84ms  p99   12.24ms  p99.9   48.41ms  max   50.98ms  errors 0
+5 bin6 order=1 zeta1r ranges=6 at=64 W8: 74032 orders add up; 0 transactions retried
+5 bin6 order=1 zeta1r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=1 zeta1r ranges=6 at=64 results: bench-results/20261227-121801.jsonl
+5 bin4 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2242 ops/s  p50  479.49ms  p99 2379.78ms  p99.9 2392.06ms  max 2443.26ms  errors 0
+5 bin4 order=0 zeta1r ranges=6 at=2048 W8: 14010 orders add up; 0 transactions retried
+5 bin4 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121811.jsonl
+5 bin6 order=0 zeta1r ranges=6 at=2048 zeta      w8   closed        2421 ops/s  p50  437.76ms  p99 2293.76ms  p99.9 2314.24ms  max 2328.57ms  errors 0
+5 bin6 order=0 zeta1r ranges=6 at=2048 W8: 15049 orders add up; 0 transactions retried
+5 bin6 order=0 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=0 zeta1r ranges=6 at=2048 results: bench-results/20261227-121823.jsonl
+5 bin4 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       13969 ops/s  p50  150.01ms  p99  213.63ms  p99.9  252.03ms  max  268.29ms  errors 0
+5 bin4 order=1 zeta1r ranges=6 at=2048 W8: 72214 orders add up; 0 transactions retried
+5 bin4 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121836.jsonl
+5 bin6 order=1 zeta1r ranges=6 at=2048 zeta      w8   closed       14252 ops/s  p50  148.86ms  p99  210.05ms  p99.9  260.22ms  max  264.70ms  errors 0
+5 bin6 order=1 zeta1r ranges=6 at=2048 W8: 73990 orders add up; 0 transactions retried
+5 bin6 order=1 zeta1r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=1 zeta1r ranges=6 at=2048 results: bench-results/20261227-121846.jsonl
+5 bin4 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1324 ops/s  p50    3.20ms  p99  202.75ms  p99.9  215.29ms  max  233.85ms  errors 0
+5 bin4 order=0 zeta3r ranges=6 at=64 W8: 6806 orders add up; 0 transactions retried
+5 bin4 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121857.jsonl
+5 bin6 order=0 zeta3r ranges=6 at=64 zeta      w8   closed        1232 ops/s  p50    3.35ms  p99  228.99ms  p99.9  258.30ms  max  263.94ms  errors 0
+5 bin6 order=0 zeta3r ranges=6 at=64 W8: 6030 orders add up; 0 transactions retried
+5 bin6 order=0 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=0 zeta3r ranges=6 at=64 results: bench-results/20261227-121908.jsonl
+5 bin4 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7314 ops/s  p50    7.85ms  p99   19.33ms  p99.9   23.77ms  max   25.18ms  errors 0
+5 bin4 order=1 zeta3r ranges=6 at=64 W8: 32815 orders add up; 0 transactions retried
+5 bin4 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121918.jsonl
+5 bin6 order=1 zeta3r ranges=6 at=64 zeta      w8   closed        7807 ops/s  p50    7.45ms  p99   17.41ms  p99.9   20.88ms  max   22.93ms  errors 0
+5 bin6 order=1 zeta3r ranges=6 at=64 W8: 36712 orders add up; 0 transactions retried
+5 bin6 order=1 zeta3r ranges=6 at=64   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=1 zeta3r ranges=6 at=64 results: bench-results/20261227-121930.jsonl
+5 bin4 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1453 ops/s  p50  751.10ms  p99 4685.82ms  p99.9 5021.69ms  max 5058.56ms  errors 0
+5 bin4 order=0 zeta3r ranges=6 at=2048 W8: 9992 orders add up; 0 transactions retried
+5 bin4 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121941.jsonl
+5 bin6 order=0 zeta3r ranges=6 at=2048 zeta      w8   closed        1395 ops/s  p50  810.50ms  p99 4509.69ms  p99.9 4628.48ms  max 4640.77ms  errors 0
+5 bin6 order=0 zeta3r ranges=6 at=2048 W8: 9910 orders add up; 0 transactions retried
+5 bin6 order=0 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=0 zeta3r ranges=6 at=2048 results: bench-results/20261227-121955.jsonl
+5 bin4 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       15417 ops/s  p50  134.40ms  p99  216.32ms  p99.9  245.12ms  max  262.01ms  errors 0
+5 bin4 order=1 zeta3r ranges=6 at=2048 W8: 73878 orders add up; 0 transactions retried
+5 bin4 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin4 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-122010.jsonl
+5 bin6 order=1 zeta3r ranges=6 at=2048 zeta      w8   closed       15070 ops/s  p50  129.02ms  p99  319.49ms  p99.9  365.57ms  max  579.07ms  errors 0
+5 bin6 order=1 zeta3r ranges=6 at=2048 W8: 75554 orders add up; 0 transactions retried
+5 bin6 order=1 zeta3r ranges=6 at=2048   setup                         value mode         ops/s    p50 ms    p99 ms  p99.9 ms  errors
+5 bin6 order=1 zeta3r ranges=6 at=2048 results: bench-results/20261227-122021.jsonl
+done
