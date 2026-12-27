@@ -219,7 +219,7 @@ async fn attempts(
                 Some(Message::Answer { from, answer, .. }) => {
                     said.insert(from, answer);
                 }
-                Some(Message::Replied { reply, .. }) => return reply.map(|o| (o, 0)),
+                Some(Message::Replied { reply, ts, .. }) => return reply.map(|o| (o, ts)),
                 Some(Message::Overloaded { .. }) => {
                     return Err(ctx.gauges.refuse(Refused::Transactions, None));
                 }

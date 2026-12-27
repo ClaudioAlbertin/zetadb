@@ -392,7 +392,8 @@ pub fn message_to_pb(m: &Message) -> ipb::OrderMessage {
             part: Some(wire::txn_to_pb(part)),
             origin: origin.map(wire::origin_to_pb),
         }),
-        Message::Replied { id, reply } => M::Replied(ipb::OrderReplied {
+        Message::Replied { id, reply, ts } => M::Replied(ipb::OrderReplied {
+            ts: *ts,
             id: Some(id_to_pb(id)),
             outcome: reply.clone().ok().map(wire::txn_outcome_to_pb),
             error: reply.as_ref().err().map(wire::error_to_pb),
@@ -438,6 +439,7 @@ pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
         },
         M::Replied(r) => Message::Replied {
             id: id(r.id)?,
+            ts: r.ts,
             reply: match (r.outcome, r.error) {
                 (Some(o), _) => Ok(wire::txn_outcome_from_pb(o)?),
                 (None, Some(e)) => Err(wire::error_from_pb(e)),

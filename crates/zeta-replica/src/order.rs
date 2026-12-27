@@ -175,6 +175,8 @@ pub enum Message {
     Replied {
         id: Id,
         reply: Result<TxnOutcome, Error>,
+        /// Not before its place, if it was run.
+        ts: u64,
     },
     /// The time `from` reserved, or the place its log has if `logged`.
     Time {
@@ -824,7 +826,8 @@ impl<S: State> Group<S> {
             {
                 if l.expired.remove(&id) {
                     let reply = Err(Error::SessionExpired);
-                    self.send(To::Client, Message::Replied { id, reply });
+                    let ts = self.queue.top;
+                    self.send(To::Client, Message::Replied { id, reply, ts });
                 } else {
                     self.say(id, Answer::Never);
                 }
@@ -922,7 +925,8 @@ impl<S: State> Group<S> {
                 Answer::No { failed, .. } => Ok(TxnOutcome::Aborted(failed.clone())),
                 Answer::Never => unreachable!("invariant: a session's request has one group"),
             };
-            self.send(To::Client, Message::Replied { id, reply });
+            let ts = self.queue.top;
+            self.send(To::Client, Message::Replied { id, reply, ts });
         }
     }
 
@@ -1034,7 +1038,8 @@ impl<S: State> Group<S> {
                 return;
             }
             if let Some(reply) = reply {
-                self.send(To::Client, Message::Replied { id, reply });
+                let ts = self.queue.top;
+                self.send(To::Client, Message::Replied { id, reply, ts });
                 return;
             }
         }

@@ -709,7 +709,7 @@ impl Sim {
                 }
                 return;
             }
-            Message::Replied { id, reply } => {
+            Message::Replied { id, reply, .. } => {
                 self.stat("deduplicated");
                 let tx = self.txns.get_mut(&id).unwrap();
                 let o = tx.origin.expect("sent in a session");
