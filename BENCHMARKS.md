@@ -122,6 +122,40 @@ below); whether the build or the host moved it is not known (T-078).
 This is one run, and write cells on this host move by up to 40%
 between runs.
 
+## Transfers within one range and across ranges (2026-12-27, #52)
+
+W7 over 12 ledgers of 20,000 accounts each, on three nodes sharing one Mac,
+with 1, 3, 6 and 12 ranges. The ledgers are spread over the ranges alike in
+every case. Only what a transfer crosses differs: nothing (**together**), the
+range of its own record (**apart**), or the range of its other account
+(**split**). `scripts/bench/run.sh zeta3p` at 9d5c32a, with 128 requests in
+flight, 4 s per workload and 1 s of warm-up. Medians of five rounds, in which
+all cases took turns; p99 in ms in brackets. There were no errors, and every
+ledger added up. `bench-results/20261227-*.jsonl`.
+
+| Ranges | W7 together | W7 apart | W7 split | W7z together | W7z apart | W7z split |
+|---|---|---|---|---|---|---|
+| 1 | 26.1 k (11) | | | 28.0 k (10) | | |
+| 3 | 29.6 k (10) | 14.1 k (19) | 14.6 k (18) | 28.7 k (11) | 3.4 k (417) | 3.2 k (474) |
+| 6 | 28.7 k (11) | 14.7 k (18) | 15.4 k (18) | 28.8 k (11) | 3.2 k (439) | 3.2 k (466) |
+| 12 | 28.1 k (11) | 15.0 k (19) | 14.9 k (19) | 29.3 k (10) | 3.3 k (426) | 3.0 k (496) |
+
+- **Crossing halves random transfers** and doubles their median latency, from
+  about 4 to 8 ms.
+- **It makes transfers between popular accounts about nine times slower,** with
+  a p99 about 40 times as long. Within one range popular accounts cost nothing.
+- **What crosses does not matter,** only that something does.
+- **Nor does the number of ranges,** at this load. One range does 7% to 12%
+  less than several in W7, within the spread of the runs.
+
+These are not the most Zeta can do: with 128 requests in flight, throughput
+follows from latency. How many ranges a node needs at full load is still
+open. The Mac ran on battery, with one core taken by a system service.
+Single rounds dipped far below the rest: 12 ranges apart once to 1.0 k and
+0.6 k, one range once to 9.8 k, 3 apart once to 8.4 k and 12 together once
+to 17.9 k. The cause is not known; as it also hit cases that cross nothing,
+other work on the machine is likely.
+
 ## Zeta alone, three days later (2026-12-24)
 
 Zeta only, at 4d05307, to see what moved since the headline above

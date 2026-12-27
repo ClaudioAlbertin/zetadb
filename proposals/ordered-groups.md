@@ -1,6 +1,6 @@
 # Proposal: a few ordered logs instead of many ranges and locks
 
-Date: 2026-12-27. Status: **for the owner to decide**; nothing is built. Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs, then compared with a second plan that Astra made without seeing this one, by two reviewers who were not told whose was whose. Both kept this plan and took two things from the other: a place is agreed **before** anything is logged, and a popular record is worked through in one pass (§4). The authors recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
+Date: 2026-12-27. Status: **for the owner to decide**; nothing is built. Steps 0 and 1 of the plan are measured (E-0306). Worked out by Claude Opus 5.6 and GPT-6.3 Astra in four rounds, in which each attacked the other's designs, then compared with a second plan that Astra made without seeing this one, by two reviewers who were not told whose was whose. Both kept this plan and took two things from the other: a place is agreed **before** anything is logged, and a popular record is worked through in one pass (§4). The authors recommend this direction. All of it is **[analysis]** unless a source is given. It builds on [deterministic-databases.md](../research/deterministic-databases.md) §9a and [oceanbase.md](../research/oceanbase.md).
 
 ## 1. In short
 
@@ -18,7 +18,7 @@ What stays: the operations and every guarantee, the format of storage files, raf
 
 - **A range does two jobs.** It says where data lives and what is ordered together. So every division of data makes more transactions cross. A new keyspace even goes to the range with the fewest (R-PART-6), so two created one after the other always land apart, with 12 ranges or with 3. Fewer groups help only together with deliberate placement. Splits (M4) would make crossing more common, which is why this comes first.
 - **A crossing transaction costs a lot.** A W7 transfer over two ranges makes 12 extra storage writes for locks, intents and markers, counted in `cross.rs`, beside its 3 records and their change-feed entries, and 4 log entries instead of 1.
-- **A popular record is held through a log write.** Even with today's early hand-over (E-0299), its next user waits for one round of the log plus messages. No tuning removes that. On three nodes on one Mac, W7 does 20.8k transfers a second between random accounts and 4.4k between popular ones (E-0299). There the accounts share a range and only the transfer's own record is elsewhere, so placing the two keyspaces together would already remove the crossing. Transfers between accounts in different ranges have not been measured.
+- **A popular record is held through a log write.** Even with today's early hand-over (E-0299), its next user waits for one round of the log plus messages. No tuning removes that. On three nodes on one Mac, W7 does 20.8k transfers a second between random accounts and 4.4k between popular ones (E-0299). There the accounts share a range and only the transfer's own record is elsewhere, so placing the two keyspaces together already removes the crossing: step 0 measured 29k for both kinds then. Once anything crosses, random transfers drop to half and popular ones to a ninth, whether it is the record or the other account (E-0306).
 - **Zeta barely uses its best property:** transactions arrive complete (R-TXN-1), so their order can be fixed before they run.
 
 ## 3. The alternatives
@@ -32,7 +32,7 @@ How radical could this be? Nothing is released, so everything but the API and it
 | C. One log | A small cluster is one replicated database | Simplest and fast, but a failover stops all writes, and one node leads everything (against R-PART-3). A trial, to learn the ceiling |
 | D. Order apart from data | Any log takes any transaction, and every node merges the logs by time and works out the rest (Calvin). The most radical form | Everything waits for the slowest log, and one lost leader stops the cluster |
 | E. A transaction layer | Sequencer, conflict checkers, logs and storage as separate roles (FoundationDB) | Popular records cause retries; many roles; a central sequencer |
-| F. Replicate results | The leader runs transactions, followers copy their writes | Saves followers CPU, but the leader has the same problem as before. Step 1 measures cheaply whether it is worth more thought |
+| F. Replicate results | The leader runs transactions, followers copy their writes | Followers apply 1.6 to 1.8 times as fast (step 1), but the leader has the same problem as before, and a divided memtable gains more. Not worth more thought |
 | Escrow | Reserve amounts instead of records | Excluded by the owner |
 
 ## 4. How it works
@@ -117,11 +117,14 @@ Zeta's transactions arrive whole and never wait for a client. The design rests o
 
 ### Using all cores
 
-Fewer groups would leave cores idle if each ran its log on one thread, as today. The place in the order solves this as well: **a transaction can run as soon as everything before it on the same records is done**. That is the rule for transactions across groups already, so one scheduler serves both. It hands transactions to workers, each of which runs one whole, and publishes the results in order. Until a transaction is published, nobody sees it.
+Fewer groups would leave cores idle if each ran its log on one thread, as today. The place in the order solves this as well: **a transaction can run as soon as everything before it on the same records is done**. That is the rule for transactions across groups already, so one scheduler serves both. Until a transaction is published, nobody sees it.
 
-- **What limits it** is the part that stays serial. If running transactions is 60% of the work, 8 cores give at most 2.1 times as much; at 80%, 3.3 times. Step 1 measures this share before anything is built.
-- **Installing the results** is the next limit, as all writes of a node go into one memtable. A memtable for each group is the likely answer, but more memtables also mean more flushes, so step 1 decides.
-- **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; splitting one transaction over several cores, which needs several hand-overs to replace a record with three indexes; and giving each core its own part of the storage. Step 1 can change this if the simple scheduler or shared storage falls short.
+Step 1 changed how the work is divided (E-0306). Handing whole transactions to workers stops helping when many share a record. **Load, decide, write** does not: workers load all records of a batch, one thread decides the transactions in order in memory, and workers write each changed record once. Deciding takes 0.03 µs of about 6 µs per transfer, so what must stay in order is almost nothing.
+
+- **What limits it is the memtable** that all writes of a node go into. With it shared, seven groups do 1.5 times as much as one; with one for each, 6.5 times. **So each group gets its own.** More memtables also mean more flushes, which step 1 did not measure.
+- **One group on several cores** needs its memtable divided too: four workers then do 2.6 to 2.8 times what one thread does today, and more add little. A few groups per node are simpler and gain more, so this comes second, for a group that is too busy alone.
+- **It is not urgent.** At the load of step 0 a server waits, and does far less than one thread can apply. What saves waiting comes first: placement, then order.
+- **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; and giving each core its own part of the storage files. Records with indexes were not part of step 1: which entries they replace is known once they are loaded, so they should fit, but step 4 must measure it.
 
 ### Two ideas left out
 
@@ -161,11 +164,18 @@ Three earlier versions were dropped: one where the coordinator picks the place, 
 | Always between the same two accounts | 830/s | 10,000/s |
 | Between accounts of which some are popular | 5,500/s | not limited by waiting |
 
-The same two accounts are slower because each transfer waits for the other group's answer to the one before. For random transfers, waiting limits neither. How much one pass over a popular record gains is a matter of CPU, which this leaves out; step 1 measures it. **No part of this was measured in Zeta.**
+The same two accounts are slower because each transfer waits for the other group's answer to the one before. For random transfers, waiting limits neither. How much one pass over a popular record gains is a matter of CPU, which this leaves out.
+
+**Steps 0 and 1 are measured in Zeta** (E-0306), and the order between groups is not.
+
+- **Crossing costs half of random transfers and eight ninths of popular ones,** and the number of ranges hardly matters. That speaks for placing data together first (step 2). For what still crosses, popular records are where order has most to gain.
+- **A popular record can be the fastest case.** One account in every transfer does 233k a second in the engine as today, 267k in one pass, and 595k with four workers and a divided memtable.
+- **Loading early** makes accounts that are not in memory about ten times faster.
+- **How many groups a node needs at full load** is still open, as step 0 was limited by waiting.
 
 ## 6. What could go wrong
 
-- **It may not be needed.** If placing data together removes most crossings, order between groups gains little. Steps 0, 2 and 5 decide.
+- **It may not be needed.** If placing data together removes most crossings, order between groups gains little. Step 0 shows how much placing gains; steps 2 and 5 decide.
 - **A group without a leader** holds up transactions elsewhere that follow its own on the same records, as locks do today. It can also hold back follower reads and change feeds of the groups it shares transactions with. The queue needs a limit, and so does the wait of a read: R-TXN-7 (decided) promises one round of the log, which a chain of undecided transactions can exceed.
 - **A slow partner holds things up earlier than locks do:** until a place is agreed, nothing later on the same records can even be logged. The wait has a limit, after which the group refuses the transaction. A failover also loses the reservations its leader held, and those transactions start again.
 - **Recovery is subtle.** It is the main reason to build it in the simulator first.
@@ -179,11 +189,11 @@ Grouping comes before order between groups, because it changes how much still cr
 
 | Step | What | Decides |
 |---|---|---|
-| 0 | Measure 1, 3, 6 and 12 ranges on one build, with W7's two keyspaces together and apart, and a new case with accounts in different ranges (#52) | What crossing costs, and roughly how many groups |
-| 1 | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only. With popular records, also one pass against one by one, and against a bare loop that only computes, as the ceiling | How to use many cores; what a popular record can reach; whether F is worth a thought |
+| 0, done | Measure 1, 3, 6 and 12 ranges on one build, with W7's two keyspaces together and apart, and a new case with accounts in different ranges (#52) | What crossing costs, and roughly how many groups |
+| 1, done | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only. With popular records, also one pass against one by one, and against a bare loop that only computes, as the ceiling | How to use many cores; what a popular record can reach; whether F is worth a thought |
 | 2 | Separate span and group in the code, then let a group own several spans and place keyspaces together. The locks stay for what still crosses | How much crossing is left |
 | 3 | At the same time: order between groups in the simulator, starting with what the model left out (§5) | Whether the rules are safe, and what the scheduler has to do, one pass over popular records included |
-| 4 | Build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
+| 4 | Give each group its own memtable, load records early, and build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
 | 5 | Order between groups in the server, against the locks on the same build, with #116 and #117 fixed in both. The deciding case is one popular account with partners in **other groups**. If order wins, then try choosing the order (§4) | Whether order replaces locks, and whether arrival order is good enough |
 | 6 | Move spans, use new nodes, then split automatically (M4) | Whether capacity grows with nodes |
 

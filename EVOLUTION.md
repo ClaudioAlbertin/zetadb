@@ -9126,3 +9126,51 @@ trait.
 
 What a replica thread does with the queue, but for the check of the deadline,
 is still the simulation's own version of `driver.rs`.
+
+## E-0306 · 2026-12-27 · Experiment · What crossing ranges costs, and how a range could use many cores
+
+Affects: R-TXN-6, R-PART-6, R-PERF-4 (#52); steps 0 and 1 of
+[proposals/ordered-groups.md](proposals/ordered-groups.md).
+
+**Crossing.** On three nodes, a transfer that touches two ranges halves throughput, and between
+popular accounts it is about nine times slower. The number of ranges makes little difference
+(BENCHMARKS.md, "Transfers within one range and across ranges"). So where data is placed matters more than
+how many ranges there are, and R-PART-6 places it badly for this: two keyspaces created one after
+the other always land apart.
+
+**Many cores.** Batches of 128 W7 transfers were applied straight to the engine: no network, no log,
+files in memory, and flushes not timed. Medians of five interleaved runs in a container, in transfers per
+second. All ways ended with the same data and refused the same transfers. The code is on the local branch
+`experiment/replay-transfers`.
+
+| Groups on one node, one thread each | 1 | 2 | 4 | 7 |
+|---|---|---|---|---|
+| One memtable for all, as today | 153 k | 192 k | 220 k | 234 k |
+| A memtable for each, the same memory in all | 155 k | 309 k | 611 k | 1,002 k |
+
+| One group | Random accounts | Some popular | One account in all |
+|---|---|---|---|
+| As today | 147 k | 191 k | 233 k |
+| Transactions without a common record on 4 threads | 211 k | 287 k | 229 k |
+| Load, decide, write: 1 thread | 157 k | 234 k | 267 k |
+| The same on 4 threads | 202 k | 317 k | 366 k |
+| The same, with the memtable in 4 parts by key | 401 k | 535 k | 595 k |
+
+"Load, decide, write" loads each record of a batch once, decides all transactions in order in memory, and
+writes each changed record once. Only finding, deciding and the hand-overs are on one thread.
+
+- **The shared memtable is the limit,** more than running the transactions. Fewer ranges with
+  one thread each gain nothing until it is divided. E-0305 saw the same with two threads.
+- **Deciding is almost free:** 0.03 µs of about 6 µs per transfer. The bare arithmetic does more than 200 M/s.
+  So a popular record need not be slower than others.
+- **Six threads gain little over four** in one group.
+- **Followers that copy results** apply 233 k/s instead of 145 k/s with random accounts, and 415 k/s
+  instead of 227 k/s with one account in all. A divided memtable gains more, and helps leaders too.
+- **The record of a client's last requests** (R-API-6) costs about a quarter: 113 k/s instead of 147 k/s.
+- **Loading early,** with 1.3 reads of about 0.1 ms per transfer and one thread applying: 61 k/s instead of
+  6 k/s. Measured on macOS, as a container's timer cannot wait that briefly: there 80 µs became 2 ms.
+
+**Not shown:** a server gaining any of this. With 128 requests in flight, W7 does under 30 k/s on three nodes, far
+below what one thread applies, so waiting limits it and not the cores. Handing work to threads was measured at
+its best, as they spun while they waited. The cost of flushing more memtables was not measured. One account in all
+transfers varied most with a divided memtable, from 312 k to 652 k.
