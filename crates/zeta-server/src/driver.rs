@@ -15,14 +15,13 @@ use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
 use zeta_proto::pb::{self, nodes_request::Action};
 use zeta_replica::intake::Admission;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
-use zeta_replica::order::{Message, Names, To};
+use zeta_replica::order::{Limits, Message, Names, To};
 use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
-use zeta_replica::{MemberChange, Prepared, Proposal, Replica, Reply, Token};
+use zeta_replica::{MemberChange, Proposal, Replica, Reply, Token};
 
 use crate::config::Config;
-use crate::cross::now_ms;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::Recovery;
 use crate::debts::Debts;
@@ -30,10 +29,11 @@ use crate::join::ANNOUNCE_TTL;
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
+use crate::order::LIMITS;
 use crate::queue::{Answer, Input, ReplyTx, Times, Wakers, answer_all};
 use crate::read::FRESH_WANTED_FOR_MS;
 use crate::request::INSTALL_RETRY;
-use crate::{fatal, metrics, unavailable};
+use crate::{fatal, metrics, now_ms, unavailable};
 
 /// Owns the node's ranges; runs on its own thread.
 struct Driver {
@@ -104,15 +104,12 @@ struct Driver {
     cfg: Config,
     waiting: HashMap<Token, Waiter>,
     next_token: Token,
-    /// Each range's writes waiting to be proposed together, and their
-    /// bytes.
-    batches: Vec<(Batch, usize)>,
-    /// Whether any of `batches` may hold a write.
-    batched: bool,
     /// Messages for this thread's ordered groups, by range.
     orders: BTreeMap<u32, Vec<Message>>,
     /// Strong reads of them that wait.
     order_reads: Vec<OrderRead>,
+    /// Those that may be given a timestamp now.
+    permitted: Vec<AskedRead>,
     /// When it last proposed to begin to order a range.
     begun: HashMap<u32, Instant>,
     order_clients: Arc<crate::order::Clients>,
@@ -227,6 +224,15 @@ fn follow_table(
     }
 }
 
+/// The same before it has one: of these records, or all, and as of which
+/// timestamp, if an earlier read says that.
+type AskedRead = (
+    u32,
+    Option<Names>,
+    Option<u64>,
+    oneshot::Sender<Result<u64, Error>>,
+);
+
 type OrderRead = (u32, u64, Option<Names>, oneshot::Sender<Result<u64, Error>>);
 
 /// Send what ordered groups say to where it goes, each destination's in one.
@@ -250,7 +256,7 @@ fn send_order(
     }
     for ((node, group), all) in by {
         match (node == clients.node, group) {
-            (true, Some(g)) => wakers.send(Input::Order(g, all, None)),
+            (true, Some(g)) => wakers.send(Input::Order(g, all)),
             (true, None) => clients.tell_from_outside(all),
             (false, _) => {
                 if let Some(p) = peers.get(&node) {
@@ -261,13 +267,11 @@ fn send_order(
     }
 }
 
-/// Writes proposed together in one log entry.
-type Batch = Vec<(Token, Prepared)>;
-
 enum Waiter {
     /// Taken from the queue at this time.
     Write(ReplyTx, Instant),
     Read(oneshot::Sender<Result<(), Error>>),
+    OrderRead(AskedRead),
 }
 
 /// Threads running the storage engine's background work: two can flush
@@ -421,19 +425,21 @@ impl Driver {
     ) -> Driver {
         let cfg = ctx.cfg.clone();
         let mut store = store;
-        if crate::order::on() {
-            for (r, mut x) in store.replicas_mut() {
-                if r != layout::META_RANGE {
-                    x.order_as(r, crate::order::LIMITS)
-                        .expect("open an ordered group");
-                    let clients = ctx.order.clone();
-                    x.answer_orders(Arc::new(move |all| {
-                        let here = |m: &Message| crate::order::node_of(m) == Some(clients.node);
-                        let (here, rest) = all.into_iter().partition(here);
-                        clients.tell_from_outside(here);
-                        rest
-                    }));
-                }
+        let election = cfg.tick * cfg.tuning.election_ticks as u32;
+        let limits = Limits {
+            reserve_ms: LIMITS.reserve_ms.min(election.as_millis() as u64),
+            ..LIMITS
+        };
+        for (r, mut x) in store.replicas_mut() {
+            if r != layout::META_RANGE {
+                x.order_as(r, limits).expect("open an ordered group");
+                let clients = ctx.order.clone();
+                x.answer_orders(Arc::new(move |all| {
+                    let here = |m: &Message| crate::order::node_of(m) == Some(clients.node);
+                    let (here, rest) = all.into_iter().partition(here);
+                    clients.tell_from_outside(here);
+                    rest
+                }));
             }
         }
         Driver {
@@ -472,10 +478,9 @@ impl Driver {
             single,
             waiting: HashMap::new(),
             next_token: 1,
-            batches: (0..cfg.all_ranges()).map(|_| (Vec::new(), 0)).collect(),
-            batched: false,
             orders: BTreeMap::new(),
             order_reads: Vec::new(),
+            permitted: Vec::new(),
             begun: HashMap::new(),
             order_clients: ctx.order.clone(),
             unsent: false,
@@ -512,7 +517,7 @@ impl Driver {
         }
         let mut shutdown: Option<(smpsc::Sender<()>, Instant)> = None;
         loop {
-            let wait = if self.log_is_ready() || self.unsent {
+            let wait = if self.log_is_ready() || self.unsent || !self.permitted.is_empty() {
                 Duration::ZERO
             } else {
                 self.next_tick.saturating_duration_since(Instant::now())
@@ -543,8 +548,6 @@ impl Driver {
                 Err(smpsc::RecvTimeoutError::Timeout) => {}
                 Err(smpsc::RecvTimeoutError::Disconnected) => return,
             }
-            self.flush_batches();
-            self.catch_up_clock();
             self.step_orders();
             if shutdown.is_some() {
                 self.hand_off();
@@ -775,15 +778,28 @@ impl Driver {
         }
     }
 
-    /// In each range this node leads, install what the meta range's
-    /// directory holds for it and its catalog lacks (R-PART-6). One
-    /// install in flight per range: another follows once it applied, or
-    /// after [`INSTALL_RETRY`] if it was lost.
+    /// In each range this node leads, begin to order it, then install what
+    /// the meta range's directory holds for it and its catalog lacks
+    /// (R-PART-6). One of these in flight per range: another follows once it
+    /// applied, or after [`INSTALL_RETRY`] if it was lost.
     fn install_catalogs(&mut self) {
         let dir = self.meta.directory();
         let now = Instant::now();
         for (range, mut x) in self.store.replicas_mut() {
-            if !x.is_leader() || dir.version <= x.db().catalog_version() {
+            if !x.is_leader() {
+                continue;
+            }
+            // Ordered before it has any keyspace, and so any request.
+            if range != layout::META_RANGE && !x.is_ordered() {
+                let last = self.begun.get(&range);
+                if last.is_none_or(|at| now.duration_since(*at) >= INSTALL_RETRY)
+                    && x.propose_order()
+                {
+                    self.begun.insert(range, now);
+                }
+                continue;
+            }
+            if dir.version <= x.db().catalog_version() {
                 continue;
             }
             let after = x.db().catalog_installs();
@@ -910,14 +926,6 @@ impl Driver {
                     x.step_peer(m);
                 }
             }
-            Input::Write(w, reply) => {
-                let now = Instant::now();
-                if let Err(e) = w.in_time(now.duration_since(self.epoch).as_nanos() as u64) {
-                    let _ = reply.send(Answer::refused(e, now));
-                    return None;
-                }
-                self.batch(w.range, w.op, w.bytes, Waiter::Write(reply, now));
-            }
             Input::CreateKeyspace(range, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 let ranges = self.cfg.all_ranges();
@@ -964,40 +972,25 @@ impl Driver {
                 let t = self.token(Waiter::Read(reply));
                 self.replica(range).read(t);
             }
-            Input::Order(range, all, taken) => {
-                if let Some(taken) = taken {
-                    let _ = taken.set(Instant::now());
+            Input::Order(range, all) => self.orders.entry(range).or_default().extend(all),
+            Input::Part(range, part, turn) => {
+                if turn.take() {
+                    self.orders.entry(range).or_default().push(part);
                 }
-                self.orders.entry(range).or_default().extend(all);
             }
             Input::OrderRead(range, names, at, reply) => {
                 // Only a leader that surely still leads knows of everything
-                // that was answered before now.
+                // that was answered before now. Without a lease it asks the
+                // others first (R-HA-2).
                 self.catch_up_clock();
-                let now = zeta_core::hlc::millis(self.hlc.wall());
-                let mut x = self.replica(range);
-                let ts = match x.orders() && x.lease_ticks_left() > 0 {
-                    true => {
-                        let clock = x.order_reads().clock();
-                        let now_ts = zeta_core::hlc::from_millis(now);
-                        if at.is_some_and(|at| at > clock.max(now_ts)) {
-                            // Nothing was read there, and a request must not
-                            // move the clock.
-                            let resolved = x.db().commit_ts();
-                            Err(Error::NotResolved { resolved })
-                        } else {
-                            let ts = x.ordered().and_then(|o| o.read_at(now, at));
-                            ts.ok_or(Error::NotLeader { leader: None })
-                        }
-                    }
-                    false => Err(Error::NotLeader { leader: None }),
-                };
-                drop(x);
-                match ts {
-                    Ok(ts) => self.order_reads.push((range, ts, names, reply)),
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
+                let x = self.replica(range);
+                if x.is_leader() && x.lease_ticks_left() == 0 {
+                    drop(x);
+                    let t = self.token(Waiter::OrderRead((range, names, at, reply)));
+                    self.replica(range).read(t);
+                } else {
+                    drop(x);
+                    self.order_read((range, names, at, reply));
                 }
             }
             Input::Kill => unreachable!("handled by the loop"),
@@ -1011,8 +1004,40 @@ impl Driver {
         None
     }
 
+    /// A strong read of an ordered group, which this replica surely led after
+    /// it came: take the timestamp to read at.
+    fn order_read(&mut self, (range, names, at, reply): AskedRead) {
+        let now = zeta_core::hlc::millis(self.hlc.wall());
+        let mut x = self.replica(range);
+        let ts = match x.orders() {
+            true => {
+                let clock = x.order_reads().clock();
+                if at.is_some_and(|at| at > clock.max(zeta_core::hlc::from_millis(now))) {
+                    // Nothing was read there, and a request must not move the
+                    // clock.
+                    let resolved = x.db().commit_ts();
+                    Err(Error::NotResolved { resolved })
+                } else {
+                    let ts = x.ordered().and_then(|o| o.read_at(now, at));
+                    ts.ok_or(Error::NotLeader { leader: None })
+                }
+            }
+            false => Err(Error::NotLeader { leader: None }),
+        };
+        drop(x);
+        match ts {
+            Ok(ts) => self.order_reads.push((range, ts, names, reply)),
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
     /// Hand the ordered groups what came for them.
     fn step_orders(&mut self) {
+        for r in std::mem::take(&mut self.permitted) {
+            self.order_read(r);
+        }
         for (range, all) in std::mem::take(&mut self.orders) {
             let Some(mut x) = self.store.replica_mut(range) else {
                 continue;
@@ -1023,12 +1048,6 @@ impl Driver {
                     std::process::abort();
                 }
                 continue;
-            }
-            let now = Instant::now();
-            let due = |at: &Instant| now.duration_since(*at) >= Duration::from_millis(100);
-            if !x.is_ordered() && x.is_leader() && self.begun.get(&range).is_none_or(due) {
-                x.propose_order();
-                self.begun.insert(range, now);
             }
             drop(x);
             for m in all {
@@ -1221,10 +1240,7 @@ impl Driver {
         t
     }
 
-    /// Propose something that is not a batched write in `range`, after
-    /// the range's writes queued before it.
     fn propose(&mut self, range: u32, p: Proposal) {
-        self.flush_batch(range);
         self.replica(range).propose(p);
     }
 
@@ -1236,38 +1252,6 @@ impl Driver {
         self.store
             .replica_mut(range)
             .expect("requests name ranges the store holds")
-    }
-
-    /// Queue a write or a transaction for the range's next entry, which
-    /// the pass proposes once it has drained its inputs (group commit).
-    fn batch(&mut self, range: u32, op: Prepared, bytes: usize, waiter: Waiter) {
-        let (batch, batch_bytes) = &self.batches[range as usize];
-        if batch.len() >= self.cfg.max_batch || batch_bytes + bytes > self.cfg.max_batch_bytes {
-            self.flush_batch(range);
-        }
-        let t = self.token(waiter);
-        let (batch, batch_bytes) = &mut self.batches[range as usize];
-        batch.push((t, op));
-        self.batched = true;
-        *batch_bytes += bytes;
-    }
-
-    fn flush_batch(&mut self, range: u32) {
-        let (batch, bytes) = &mut self.batches[range as usize];
-        if !batch.is_empty() {
-            *bytes = 0;
-            let p = Proposal::Write(std::mem::take(batch));
-            self.replica(range).propose(p);
-        }
-    }
-
-    fn flush_batches(&mut self) {
-        if !std::mem::take(&mut self.batched) {
-            return;
-        }
-        for r in 0..self.batches.len() as u32 {
-            self.flush_batch(r);
-        }
     }
 
     fn leads_any(&self) -> bool {
@@ -1298,6 +1282,7 @@ impl Driver {
             order_reads,
             order_clients,
             unsent,
+            permitted,
             ..
         } = self;
         *first_job = None;
@@ -1405,10 +1390,8 @@ impl Driver {
                 send_order(wakers, peers, order_clients, leader, out.order);
             }
             *unsent |= x.order_unsent();
-            if x.is_ordered() && !s.ordered.load(Ordering::Acquire) {
+            if x.is_ordered() && s.order_reads.get().is_none() {
                 let _ = s.order_reads.set(x.order_reads().clone());
-                s.ordered.store(true, Ordering::Release);
-                tracing::info!(range, "a range is ordered");
             }
             if order_reads.iter().any(|r| r.0 == range) {
                 let leads = x.orders();
@@ -1432,8 +1415,11 @@ impl Driver {
                 }
             }
             for (t, r) in out.reads {
-                if let Some(Waiter::Read(tx)) = waiting.remove(&t) {
-                    let _ = tx.send(r);
+                match (waiting.remove(&t), r) {
+                    (Some(Waiter::Read(tx)), r) => drop(tx.send(r)),
+                    (Some(Waiter::OrderRead(read)), Ok(())) => permitted.push(read),
+                    (Some(Waiter::OrderRead((.., tx))), Err(e)) => drop(tx.send(Err(e))),
+                    _ => {}
                 }
             }
         }

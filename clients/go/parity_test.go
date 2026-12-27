@@ -189,7 +189,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"Error":                  "code message current_version value retry_after_ms",
 		"Response": "ts id error ok write get scan txn topology cross changes nodes get_many " +
 			"batch delete_range timing",
-		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us lock_us " +
+		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us order_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
 		"Span":  "name start_us took_us range sent_to node within",
 		"Tuple": "components", "UniqueKey": "index key", "Frame": "request response", "Empty": "",

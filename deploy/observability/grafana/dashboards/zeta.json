@@ -1431,7 +1431,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "lock"
+       "options": "order"
       },
       "properties": [
        {
@@ -1646,7 +1646,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "lock"
+       "options": "order"
       },
       "properties": [
        {
@@ -6080,7 +6080,7 @@
    "id": 42,
    "type": "timeseries",
    "title": "Txn Retries",
-   "description": "Across ranges: after a conflict, or to recover one whose outcome was unknown.",
+   "description": "Across ranges: started again, as a range did not answer in time.",
    "gridPos": {
     "x": 0,
     "y": 55,
@@ -6094,17 +6094,8 @@
    "targets": [
     {
      "expr": "sum(rate(zeta_cross_retries_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval]))",
-     "legendFormat": "conflict",
+     "legendFormat": "retries",
      "refId": "A",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     }
-    },
-    {
-     "expr": "sum(rate(zeta_cross_recoveries_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval]))",
-     "legendFormat": "recovery",
-     "refId": "B",
      "datasource": {
       "type": "prometheus",
       "uid": "prometheus"
@@ -6139,7 +6130,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "conflict"
+       "options": "retries"
       },
       "properties": [
        {
@@ -6147,21 +6138,6 @@
         "value": {
          "mode": "fixed",
          "fixedColor": "#338ced"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "recovery"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#e76624"
         }
        }
       ]
@@ -6184,196 +6160,10 @@
   {
    "id": 43,
    "type": "timeseries",
-   "title": "Locks Held",
-   "description": "Keys locked by transactions across ranges. Near 0 between bursts.",
-   "gridPos": {
-    "x": 6,
-    "y": 55,
-    "w": 6,
-    "h": 6
-   },
-   "datasource": {
-    "type": "prometheus",
-    "uid": "prometheus"
-   },
-   "targets": [
-    {
-     "expr": "max by (range) (zeta_range_cross_locks{job=\"$job\",instance=~\"$node\"})",
-     "legendFormat": "range {{range}}",
-     "refId": "A",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prometheus"
-     }
-    }
-   ],
-   "fieldConfig": {
-    "defaults": {
-     "unit": "short",
-     "min": 0,
-     "noValue": "none",
-     "color": {
-      "mode": "palette-classic"
-     },
-     "custom": {
-      "drawStyle": "line",
-      "lineWidth": 1,
-      "fillOpacity": 10,
-      "stacking": {
-       "mode": "none",
-       "group": "A"
-      },
-      "lineInterpolation": "linear",
-      "showPoints": "never",
-      "spanNulls": 30000,
-      "axisBorderShow": false,
-      "axisColorMode": "text",
-      "axisSoftMax": 1
-     }
-    },
-    "overrides": [
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)0(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#338ced"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)1(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#e76624"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)2(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#00a888"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)3(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#d28e05"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)4(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#e24d8b"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)5(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#0aac23"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)6(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#9887ef"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byRegexp",
-       "options": "/(^|\\D)7(:\\d+)?$/"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#eb6263"
-        }
-       }
-      ]
-     }
-    ]
-   },
-   "options": {
-    "legend": {
-     "displayMode": "list",
-     "placement": "bottom",
-     "showLegend": true
-    },
-    "tooltip": {
-     "mode": "multi",
-     "sort": "desc",
-     "hideZeros": true
-    }
-   }
-  },
-  {
-   "id": 44,
-   "type": "timeseries",
    "title": "CDC Lag",
    "description": "Of change feeds and follower reads behind the clock. Normally up to a second.",
    "gridPos": {
-    "x": 12,
+    "x": 6,
     "y": 55,
     "w": 6,
     "h": 6
@@ -6553,12 +6343,12 @@
    }
   },
   {
-   "id": 45,
+   "id": 44,
    "type": "timeseries",
    "title": "TTL Expirations",
    "description": "Records deleted on one replica. All delete the same.",
    "gridPos": {
-    "x": 18,
+    "x": 12,
     "y": 55,
     "w": 6,
     "h": 6
@@ -6739,7 +6529,7 @@
    }
   },
   {
-   "id": 46,
+   "id": 45,
    "type": "row",
    "title": "Traces & Logs",
    "description": "",
@@ -6755,7 +6545,7 @@
    "panels": []
   },
   {
-   "id": 47,
+   "id": 46,
    "type": "table",
    "title": "Slow Traces",
    "description": "100 ms or more. Open one for its stages on each node.",
@@ -6841,7 +6631,7 @@
    }
   },
   {
-   "id": 48,
+   "id": 47,
    "type": "table",
    "title": "Sampled Traces",
    "description": "A few each second, to compare with.",
@@ -6927,7 +6717,7 @@
    }
   },
   {
-   "id": 49,
+   "id": 48,
    "type": "logs",
    "title": "Warnings & Errors",
    "description": "ERROR needs you. WARN: look into it if it lasts.",
@@ -6961,7 +6751,7 @@
    }
   },
   {
-   "id": 50,
+   "id": 49,
    "type": "logs",
    "title": "All Logs",
    "description": "What the nodes did. A `slow request` line links to its trace: it needs `--log-level debug`.",

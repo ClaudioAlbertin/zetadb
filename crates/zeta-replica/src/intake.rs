@@ -49,7 +49,10 @@ pub trait Shell: Sync {
 
     /// The error for a request over `limit`, which is counted.
     fn refuse(&self, limit: Limit, retry_after_ms: Option<u32>) -> Error;
+}
 
+/// One whose replica thread takes writes that nothing orders.
+pub trait Unordered: Shell {
     /// Hand a write to the replica thread, without waiting.
     fn send(&self, w: Write) -> Result<Self::Answer, NotSent>;
 }
@@ -211,7 +214,7 @@ pub async fn admit<S: Shell>(
 /// Queue a write of `bytes` for this node's replica of `range`, once storage
 /// can take it. Its bytes count against the node's budget while it waits.
 /// Its result is the [`outcome`] of what this returns.
-pub async fn enqueue<S: Shell>(
+pub async fn enqueue<S: Unordered>(
     s: &S,
     range: u32,
     op: BatchOp,

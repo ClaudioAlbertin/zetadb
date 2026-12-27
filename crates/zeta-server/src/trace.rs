@@ -47,8 +47,9 @@ pub(crate) enum Stage {
     /// Until this node is sure that it still leads, for a strong read
     /// without a lease (R-HA-2).
     Lease,
-    /// Until a cross-range transaction lets go of a key (R-TXN-6).
-    Lock,
+    /// Until the transactions that come before a strong read, and concern
+    /// what it reads, are decided (R-TXN-6).
+    Order,
     /// Until the timestamp asked for is resolved (R-CONS-5): the reader
     /// asked for that.
     Resolve,
@@ -60,7 +61,7 @@ pub(crate) enum Stage {
 
 /// The `stage` label of each [`Stage`], in its order.
 pub(crate) const STAGES: [&str; 10] = [
-    "pacing", "queue", "commit", "apply", "read", "lease", "lock", "resolve", "install", "network",
+    "pacing", "queue", "commit", "apply", "read", "lease", "order", "resolve", "install", "network",
 ];
 
 /// Nanoseconds spent in each stage.
@@ -98,7 +99,7 @@ impl Spent {
             apply_us,
             read_us,
             lease_us,
-            lock_us,
+            order_us,
             resolve_us,
             install_us,
             network_us,
@@ -111,7 +112,7 @@ impl Spent {
             apply_us,
             read_us,
             lease_us,
-            lock_us,
+            order_us,
             resolve_us,
             install_us,
             network_us,
@@ -127,7 +128,7 @@ impl Spent {
             t.apply_us,
             t.read_us,
             t.lease_us,
-            t.lock_us,
+            t.order_us,
             t.resolve_us,
             t.install_us,
             t.network_us,
@@ -703,12 +704,12 @@ mod tests {
             let ((_, a), (_, b)) = tokio::join!(part(Stage::Queue, 5), part(Stage::Commit, 30));
             part_done("prepare", Some(1), a);
             part_done("prepare", Some(2), b);
-            part_done("recover", Some(2), part(Stage::Lock, 10).await.1);
+            part_done("forget", Some(2), part(Stage::Order, 10).await.1);
             unanswered(3);
         })
         .await;
         let all: Vec<_> = r.path.stages().map(|(i, d)| (STAGES[i], d)).collect();
-        assert_eq!(all, [("commit", 30 * MS), ("lock", 10 * MS)]);
+        assert_eq!(all, [("commit", 30 * MS), ("order", 10 * MS)]);
         assert_eq!(r.unanswered, Some(3));
     }
 

@@ -7,26 +7,18 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use prost::Message;
 use zeta_core::{
-    At, BatchOp, Db, Error, Holder, Moment, Origin, Record, ScanRequest, coord, layout,
+    At, Db, Error, Origin, Record, ScanRequest, Txn, TxnOutcome, WriteOp, coord, layout,
 };
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
-use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 use zeta_replica::order::Names;
 
-use crate::cross::{
-    MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_gone, wait_turn,
-};
 use crate::ctx::Ctx;
-use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
 use crate::order;
-use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
-use crate::read::{
-    Began, Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit,
-    redirect, strong_read,
-};
+use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
+use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect};
 use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
 
@@ -54,11 +46,10 @@ pub(crate) async fn execute(
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
-/// Run a request; one that meets a cross-range transaction's lock did
-/// nothing: wait for the lock and run it again, from `again` (R-TXN-6).
-/// A read at a timestamp this replica has not resolved yet waits for it
-/// the same way (R-CONS-5), and so does a request for a keyspace its
-/// range has not installed yet (R-PART-6).
+/// Run a request; one that its range cannot serve yet did nothing: run it
+/// again, from `again`, once it can. That is a read at a timestamp not
+/// resolved yet (R-CONS-5), and a request for a keyspace the range has not
+/// installed yet (R-PART-6).
 async fn run_waiting(
     ctx: &Arc<Ctx>,
     req: pb::Request,
@@ -99,45 +90,14 @@ async fn run_waiting(
             }
         }
     }
-    let writes = {
-        use pb::request::Op::*;
-        !matches!(
-            req.op,
-            Some(Get(_) | GetBy(_) | GetMany(_) | Scan(_) | Changes(_) | DeleteRange(_))
-        )
-    };
     let mut req = Some(req);
-    let mut waiting = None;
-    let mut me = None;
-    let mut ahead = None;
-    let mut began = None;
     let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, no_forward, deadline, ahead.take(), &mut began).await {
-            // A read need not queue: it waits for those that hold locks now,
-            // and not for whoever comes after them.
-            Err(Error::Locked(lock)) if !writes => {
-                if began.is_none() {
-                    began = Some(Began {
-                        moment: ctx.dbs[range as usize].moment()?,
-                        current: false,
-                    });
-                }
-                wait_gone(ctx, range, lock, &mut waiting, deadline).await?;
-            }
-            Err(Error::Locked(lock)) => {
-                let me = *me.get_or_insert_with(|| Holder {
-                    age: now_ms(),
-                    id: new_txn_id(ctx),
-                    anchor: range,
-                });
-                let turn = wait_turn(ctx, range, lock, me, &mut waiting, deadline);
-                ahead = Some(turn.await?);
-            }
+        match run(ctx, req, no_forward, deadline).await {
             Err(Error::NotResolved { .. }) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -145,7 +105,7 @@ async fn run_waiting(
                 }
                 let pause = tokio::time::sleep(unresolved.min(deadline - now));
                 trace::wait(Stage::Resolve, pause).await;
-                unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
+                unresolved = (unresolved * 2).min(MAX_RESOLVE_PAUSE);
             }
             Err(Error::KeyspaceNotFound(k)) if ctx.locate(&k).is_some() => {
                 // Created, but its range has not installed it yet: that
@@ -172,6 +132,9 @@ async fn run_waiting(
         }
     }
 }
+
+/// The longest pause between two looks at whether a timestamp is resolved.
+const MAX_RESOLVE_PAUSE: Duration = Duration::from_millis(8);
 
 /// How long a range's leader waits for an install it proposed before it
 /// proposes another.
@@ -278,16 +241,11 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
 }
 
 /// Run one request on this node, or forward it to the leader of its range.
-/// If a write had to wait for a lock, those behind it in line are `ahead`'s
-/// to call: they go on once it is queued. A read that had to wait reads as
-/// of when it `began` to.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     no_forward: bool,
     deadline: Instant,
-    ahead: Option<Ahead<'_>>,
-    began: &mut Option<Began>,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
@@ -303,7 +261,6 @@ pub(crate) async fn run(
     {
         let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
         if let Some(addr) = ctx.leader_addr(range) {
-            drop(ahead);
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
     }
@@ -334,6 +291,13 @@ pub(crate) async fn run(
         ));
     }
     let range = wire::request_range(&op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
+    // No keyspace is in the meta range: it is nowhere, or this node learned
+    // only just now where.
+    if range == layout::META_RANGE
+        && let Some(k) = wire::request_keyspace(&op)
+    {
+        return Err(Error::KeyspaceNotFound(k.to_string()));
+    }
     let call = Call {
         ctx,
         db: &ctx.dbs[range as usize],
@@ -342,8 +306,6 @@ pub(crate) async fn run(
         original,
         no_forward,
         deadline,
-        ahead,
-        began,
     };
     match op {
         Op::Topology(t) => topology(ctx, t, deadline).await,
@@ -365,12 +327,7 @@ pub(crate) async fn run(
             Ok(response(ts, pb::response::Result::Batch(results)))
         }
         Op::DeleteRange(d) => call.delete_range(d).await,
-        Op::Cross(c) => {
-            let only_wait = c.only_wait;
-            let (_, op) = wire::cross_from_pb(c)?;
-            let r = run_step(ctx, range, op, only_wait, deadline).await?;
-            Ok(call.done(r))
-        }
+        Op::Cross(_) => Err(Error::InvalidArgument("not a request of clients".into())),
         Op::CreateKeyspace(c) => call.create_keyspace(c).await,
         Op::CreateIndex(c) => call.create_index(c).await,
         Op::RegisterSession(r) => {
@@ -383,7 +340,7 @@ pub(crate) async fn run(
             let bytes = write.encoded_len() + WRITE_COST;
             let op = wire::write_op_from_pb(write)?;
             call.check_sizes(op.longest_key(), op.longest_value(), call.leads())?;
-            call.write(BatchOp::Write(op), origin, bytes).await
+            call.write(op, origin, bytes).await
         }
     }
 }
@@ -403,10 +360,6 @@ struct Call<'a> {
     original: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
-    /// Has who waits behind this request in line go on, when dropped.
-    ahead: Option<Ahead<'a>>,
-    /// When a strong read met a lock, if it did.
-    began: &'a mut Option<Began>,
 }
 
 impl Call<'_> {
@@ -447,61 +400,43 @@ impl Call<'_> {
         .await
     }
 
-    /// Read in the request's mode: with `at` from a snapshot this replica
-    /// has, or that a read which met a lock goes on with, or `strong` from its latest state once that is allowed; or
-    /// send the request to the leader. `cursor` is the timestamp a scan
-    /// goes on at.
-    async fn read<T: Expiring>(
+    /// Read in the request's mode with `at`, from a snapshot this replica has,
+    /// or send the request to the leader. A strong read is of the records in
+    /// `names`, or of any, and `cursor` is the timestamp a scan goes on at.
+    async fn read<T>(
         self,
         cursor: Option<u64>,
         names: Option<Names>,
         at: impl Fn(At<'_>) -> Result<T, Error>,
-        strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
-        let ordered = order::is(self.ctx, self.range);
         let exact = cursor.or(match self.mode {
             Some(Mode::AsOf(t)) => Some(t),
             _ => None,
         });
         let served = match fresh(self.ctx, self.db, self.range, self.mode, cursor) {
-            // The leader of an ordered group knows when nothing can change
-            // there any more before its log says so.
-            Err(Error::NotResolved { .. }) if ordered && self.leads() => Fresh::Strong,
+            // The leader knows when nothing can change there any more before
+            // its log says so.
+            Err(Error::NotResolved { .. }) if self.leads() => Fresh::Strong,
             r => r?,
         };
-        let read = match served {
-            Fresh::At(snapshot) => trace::time(Stage::Read, || at(snapshot))?,
-            Fresh::Strong if ordered => {
-                let (ctx, range) = (self.ctx, self.range);
-                let ts = order::read_ts(ctx, range, names, exact, self.deadline).await?;
-                trace::time(Stage::Read, || at(self.db.as_of(ts)?))?
-            }
-            // A scan's later pages read at their cursor's timestamp.
-            Fresh::Strong if cursor.is_some() => {
-                strong_read(self.ctx, self.range, self.deadline, strong).await?
-            }
+        let snapshot = match served {
+            Fresh::At(snapshot) => snapshot,
             Fresh::Strong => {
-                let (ctx, db) = (self.ctx, self.db);
-                let read = |began: Option<&Moment>| match began {
-                    Some(m) => at(db.since(m)?),
-                    None => strong(),
-                };
-                current_read(ctx, db, self.range, self.deadline, self.began, read).await?
+                let ts = order::read_ts(self.ctx, self.range, names, exact, self.deadline).await?;
+                self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return self.redirect().await,
         };
-        Ok(respond(read))
+        Ok(respond(trace::time(Stage::Read, || at(snapshot))?))
     }
 
     async fn get(self, g: pb::GetRequest) -> Result<pb::Response, Error> {
         let pk = wire::tuple_from_pb(g.pk)?;
-        let db = self.db;
         self.read(
             None,
             Some(order::name(&g.keyspace, None, &pk)),
             |at| Ok((at.get(&g.keyspace, &pk)?, at.ts())),
-            || db.get_ts(&g.keyspace, &pk),
             record_response,
         )
         .await
@@ -509,12 +444,10 @@ impl Call<'_> {
 
     async fn get_by(self, g: pb::GetByRequest) -> Result<pb::Response, Error> {
         let key = wire::tuple_from_pb(g.key)?;
-        let db = self.db;
         self.read(
             None,
             Some(order::name(&g.keyspace, Some(&g.index), &key)),
             |at| Ok((at.get_by(&g.keyspace, &g.index, &key)?, at.ts())),
-            || db.get_by_ts(&g.keyspace, &g.index, &key),
             record_response,
         )
         .await
@@ -529,20 +462,13 @@ impl Call<'_> {
         // Well within a frame, keys included: the client asks for the
         // rest at the same timestamp (R-API-8).
         let budget = zeta_core::limits::MAX_SCAN_BYTES;
-        let db = self.db;
         let names = pks.iter().flat_map(|pk| order::name(&g.keyspace, None, pk));
         let names = names.collect();
-        let many = |(records, ts): (Vec<_>, u64)| Many {
-            more: records.len() < pks.len(),
-            records,
-            ts,
-        };
         self.read(
             None,
             Some(names),
-            |at| Ok(many((at.get_many(&g.keyspace, &pks, budget)?, at.ts()))),
-            || db.get_many_ts(&g.keyspace, &pks, budget).map(many),
-            |Many { records, ts, .. }| {
+            |at| Ok((at.get_many(&g.keyspace, &pks, budget)?, at.ts())),
+            |(records, ts)| {
                 let records = records
                     .into_iter()
                     .map(|r| pb::GetResponse {
@@ -578,7 +504,6 @@ impl Call<'_> {
             cursor,
             None,
             |at| at.scan(&req),
-            || db.scan(&req),
             |page| {
                 if page.cursor.is_some() && cursor.is_none() {
                     db.hold_snapshot(page.ts, hlc.now());
@@ -617,9 +542,7 @@ impl Call<'_> {
             )),
             // Behind the cursor or the round's end: the leader waits for
             // it; any other replica sends it there.
-            Err(Error::NotResolved { .. } | Error::Locked(_)) if !self.leads() => {
-                self.redirect().await
-            }
+            Err(Error::NotResolved { .. }) if !self.leads() => self.redirect().await,
             Err(e) => Err(e),
         }
     }
@@ -643,18 +566,8 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let db = self.db;
-        let began = self.began.as_ref();
-        let scan = || match began {
-            Some(b) => db.since(&b.moment)?.scan(&req),
-            None => db.scan(&req),
-        };
-        let page = if order::is(self.ctx, self.range) {
-            let ts = order::read_ts(self.ctx, self.range, None, None, self.deadline).await?;
-            db.as_of(ts)?.scan(&req)?
-        } else {
-            strong_read(self.ctx, self.range, self.deadline, scan).await?
-        };
+        let ts = order::read_ts(self.ctx, self.range, None, None, self.deadline).await?;
+        let page = self.db.as_of(ts)?.scan(&req)?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -700,44 +613,14 @@ impl Call<'_> {
         let written = txn.ops.iter().map(|op| op.longest_value());
         let value = compared.chain(written).max().unwrap_or(0);
         let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
-        let ordered = order::on();
-        // What names a keyspace that is nowhere goes with another part, whose
+        // What names a keyspace that is nowhere goes with the first part, whose
         // range does not have it either: it says so in its turn.
-        let keyspaces = txn.conditions.iter().map(|c| c.keyspace.as_str());
-        let mut keyspaces = keyspaces.chain(txn.ops.iter().map(coord::op_keyspace));
-        let lost = match ordered {
-            true => keyspaces.find_map(|k| ctx.locate(k)),
-            false => None,
-        };
-        let lost = lost.unwrap_or(layout::META_RANGE);
-        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(lost));
+        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(self.range));
         // One across ranges runs on any node, but a client that follows
-        // leaders is better served by the anchor's.
+        // leaders is better served by the first one's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
         self.check_sizes(key, value, runs)?;
-        if ordered && (parts.len() > 1 || parts[0].range != self.range) {
-            let (outcome, ts) = order::run(ctx, &parts, None, bytes, self.deadline).await?;
-            // Created, but its range had not installed it, or it was nowhere
-            // when the parts were made: again (R-PART-6).
-            if let zeta_core::TxnOutcome::Aborted(failed) = &outcome {
-                for (_, e) in failed {
-                    if let Error::KeyspaceNotFound(k) = e
-                        && ctx.locate(k).is_some()
-                    {
-                        return Err(e.clone());
-                    }
-                }
-            }
-            let outcome = wire::txn_outcome_to_pb(outcome);
-            return Ok(response(ts, pb::response::Result::Txn(outcome)));
-        }
-        if parts.len() <= 1 {
-            return self.write(BatchOp::Txn(txn), origin, bytes).await;
-        }
-        // Across ranges: this node coordinates (R-TXN-6). The origin is
-        // not used: such a transaction is not yet deduplicated by its
-        // session (T-059).
-        let (outcome, ts) = coordinate(ctx, parts, self.deadline).await?;
+        let (outcome, ts) = self.order(&parts, origin, bytes).await?;
         let outcome = wire::txn_outcome_to_pb(outcome);
         Ok(response(ts, pb::response::Result::Txn(outcome)))
     }
@@ -750,9 +633,9 @@ impl Call<'_> {
         let changes = c.changes.unwrap_or(self.ctx.cfg.changes);
         let range = self.range;
         let input = |tx| Input::CreateKeyspace(range, c.name, indexes, changes, tx);
-        let r = ask(self.ctx, self.deadline, input).await?;
+        ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
-        Ok(self.done(r))
+        Ok(self.done())
     }
 
     async fn create_index(self, c: pb::CreateIndexRequest) -> Result<pb::Response, Error> {
@@ -763,9 +646,9 @@ impl Call<'_> {
             .ok_or_else(|| Error::InvalidArgument("missing index".into()))?;
         let range = self.range;
         let input = |tx| Input::CreateIndex(range, c.keyspace, index, tx);
-        let r = ask(self.ctx, self.deadline, input).await?;
+        ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
-        Ok(self.done(r))
+        Ok(self.done())
     }
 
     /// List the nodes, or change one and answer with the list.
@@ -785,77 +668,71 @@ impl Call<'_> {
 
     /// Have the replica thread do something, and answer with its result.
     async fn ask(self, input: impl FnOnce(ReplyTx) -> Input) -> Result<pb::Response, Error> {
-        let r = ask(self.ctx, self.deadline, input).await?;
-        Ok(self.done(r))
+        ask(self.ctx, self.deadline, input).await?;
+        Ok(self.done())
     }
 
     /// Run a write of `bytes`, and answer with its result.
     async fn write(
-        mut self,
-        op: BatchOp,
+        self,
+        op: WriteOp,
         origin: Option<Origin>,
         bytes: usize,
     ) -> Result<pb::Response, Error> {
-        let (ctx, deadline) = (self.ctx, self.deadline);
-        use zeta_core::{Txn, TxnOutcome};
-        let again = order::on().then(|| op.clone());
-        let mut ordered = order::always(self.range) || order::is(ctx, self.range);
-        if !ordered {
-            let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
-            // They land behind it in the log, and it leaves no lock.
-            self.ahead.take();
-            match outcome(ctx, queued, deadline).await {
-                // It began to be ordered meanwhile.
-                Err(Error::InvalidArgument(e)) if order::on() && e.contains("ordered") => {
-                    ordered = true
-                }
-                r => return Ok(self.done(r?)),
-            }
-        }
-        assert!(ordered);
-        let (txn, one) = match again {
-            Some(BatchOp::Write(op)) => (
-                Txn {
-                    ops: vec![op],
-                    ..Default::default()
-                },
-                true,
-            ),
-            Some(BatchOp::Txn(t)) => (t, false),
-            _ => return Err(Error::InvalidArgument("not in an ordered group".into())),
+        let txn = Txn {
+            ops: vec![op],
+            ..Default::default()
         };
-        if !ctx.leads(self.range) {
+        let parts = coord::split(&txn, |_| self.range);
+        match self.order(&parts, origin, bytes).await? {
+            (TxnOutcome::Committed(mut o), ts) => {
+                let o = wire::write_outcome_to_pb(o.remove(0));
+                Ok(response(ts, pb::response::Result::Write(o)))
+            }
+            (TxnOutcome::Aborted(mut failed), _) => Err(failed.remove(0).1),
+        }
+    }
+
+    /// Run the parts of a transaction of `bytes`, and return its commit
+    /// timestamp too.
+    async fn order(
+        &self,
+        parts: &[coord::Part],
+        origin: Option<Origin>,
+        bytes: usize,
+    ) -> Result<(TxnOutcome, u64), Error> {
+        let ctx = self.ctx;
+        let here = matches!(parts, [p] if p.range == self.range);
+        if here && !self.leads() {
             // Before any of it is sent, so that whoever asked can go elsewhere.
             return Err(Error::NotLeader {
                 leader: ctx.leader_addr(self.range),
             });
         }
-        let parts = coord::split(&txn, |_| self.range);
-        let (o, ts) = order::run(ctx, &parts, origin, bytes, deadline).await?;
-        let result = match (o, one) {
-            (TxnOutcome::Committed(mut o), true) => {
-                pb::response::Result::Write(wire::write_outcome_to_pb(o.remove(0)))
+        // One across ranges is not yet deduplicated by its session (T-059).
+        let origin = origin.filter(|_| here);
+        let (outcome, ts) = order::run(ctx, parts, origin, bytes, self.deadline).await?;
+        // Created, but its range had not installed it, or it was nowhere when
+        // the parts were made: again (R-PART-6).
+        if let TxnOutcome::Aborted(failed) = &outcome {
+            for (_, e) in failed {
+                if let Error::KeyspaceNotFound(k) = e
+                    && ctx.locate(k).is_some()
+                {
+                    return Err(e.clone());
+                }
             }
-            (TxnOutcome::Aborted(mut f), true) => return Err(f.remove(0).1),
-            (o, false) => pb::response::Result::Txn(wire::txn_outcome_to_pb(o)),
-        };
-        Ok(response(ts, result))
+        }
+        Ok((outcome, ts))
     }
 
-    fn done(&self, r: Reply) -> pb::Response {
-        use pb::response::Result as R;
-        // The write's commit timestamp, or a later one: enough for a
-        // session to read its writes (R-CONS-6). The write is in: a
+    fn done(&self) -> pb::Response {
+        // The change's commit timestamp, or a later one: enough for a
+        // session to read its writes (R-CONS-6). The change is in: a
         // failure to read the timestamp only leaves the session's as it
         // was.
         let ts = self.db.applied_ts().unwrap_or(0);
-        let result = match r {
-            Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
-            Reply::Ok => R::Ok(pb::Empty {}),
-            Reply::Txn(o) => R::Txn(wire::txn_outcome_to_pb(o)),
-            Reply::Cross(o) => R::Cross(wire::cross_outcome_to_pb(o)),
-        };
-        response(ts, result)
+        response(ts, pb::response::Result::Ok(pb::Empty {}))
     }
 }
 
@@ -960,7 +837,7 @@ async fn batch_inner(
     let trace = trace::current();
     for (i, op) in ops.into_iter().enumerate() {
         let ctx = ctx.clone();
-        // As a request of its own: it waits for locks and installs too.
+        // As a request of its own: it waits for an install too.
         set.spawn(async move {
             let what = metrics::OPS[metrics::op_index(op.op.as_ref())];
             let again = op.clone();

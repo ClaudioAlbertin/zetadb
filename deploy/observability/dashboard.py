@@ -57,7 +57,7 @@ def colored(*names):
 
 OPERATIONS = colored("get", "put", "scan", "txn", "cross", "get_many", "batch", "changes")
 STAGES = colored(
-    "commit", "queue", "read", "apply", "lock", "network", "pacing", "lease", "resolve", "install"
+    "commit", "queue", "read", "apply", "order", "network", "pacing", "lease", "resolve", "install"
 )
 # Errors that say what the data is, or where to ask next: nothing went wrong
 # (crates/zeta-server/src/export.rs).
@@ -543,17 +543,9 @@ nodes(
 row("Transactions & CDC")
 chart(
     "Txn Retries",
-    "Across ranges: after a conflict, or to recover one whose outcome was unknown.",
-    [
-        (f"sum({rate('zeta_cross_retries_total')})", "conflict"),
-        (f"sum({rate('zeta_cross_recoveries_total')})", "recovery"),
-    ],
+    "Across ranges: started again, as a range did not answer in time.",
+    [(f"sum({rate('zeta_cross_retries_total')})", "retries")],
     RATE,
-)
-ranges(
-    "Locks Held",
-    "Keys locked by transactions across ranges. Near 0 between bursts.",
-    of("zeta_range_cross_locks"),
 )
 ranges(
     "CDC Lag",

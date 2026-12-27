@@ -378,6 +378,17 @@ impl Ordered {
         }
     }
 
+    /// What to log before another replica is asked to lead
+    /// ([`Group::hand_over`]). Follow it with [`Ordered::dropped`].
+    pub fn hand_over(&mut self) -> Option<(ipb::Order, Vec<Entry>)> {
+        let e = self.group.hand_over()?;
+        let order = ipb::Order {
+            entries: vec![entry_to_pb(&e)],
+            ..Default::default()
+        };
+        Some((order, vec![e]))
+    }
+
     /// These entries were not logged, those before up to `last` may be: begin
     /// again as a new leader would.
     pub fn dropped(&mut self, last: u64, entries: &[Entry]) {

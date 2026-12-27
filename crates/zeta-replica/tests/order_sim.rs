@@ -1018,6 +1018,37 @@ fn a_record_lives_as_long_as_asked_in_an_idle_group() {
     assert!(at >= now, "{at}, at {now}");
 }
 
+/// Who sent a part that a leader has not logged when it hands over learns that
+/// nothing came of it, however often this replica begins again before it says
+/// so: it can send it again, instead of not knowing what came of it.
+// spec: R-API-5, R-HA-4
+#[test]
+fn a_leader_that_hands_over_says_what_it_did_not_log() {
+    let mut g = Group::new(Queue::new(0, History::new(0)), Limits::default());
+    g.lead();
+    g.tick(10_000);
+    commit(&mut g, 10_000);
+    let id = Id {
+        birth: hlc::from_millis(10_000),
+        nonce: 1,
+    };
+    // It waits for the time that the other group reserves.
+    let part = Message::Part {
+        id,
+        groups: vec![0, 1],
+        part: Arc::new(Txn::default().into()),
+        origin: None,
+    };
+    g.receive(10_000, part);
+    commit(&mut g, 10_000);
+    assert!(g.hand_over().is_some());
+    g.follow();
+    g.lead();
+    let said = g.take_messages();
+    let not_yet = |m: &Message| matches!(m, Message::NotYet { id: i, from: 0 } if *i == id);
+    assert!(said.iter().any(|(_, m)| not_yet(m)), "{said:?}");
+}
+
 // spec: R-TXN-1, R-VER-2 (an experiment: proposals/ordered-groups.md)
 #[test]
 fn transactions_run_in_one_order() {

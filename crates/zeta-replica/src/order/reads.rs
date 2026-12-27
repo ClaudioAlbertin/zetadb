@@ -92,7 +92,7 @@ impl Reads {
     }
 
     pub(super) fn reserve(&self, ts: u64) {
-        self.reserved.fetch_max(ts, SeqCst);
+        self.reserved.store(ts, SeqCst);
     }
 
     /// Everything that has not finished is counted.

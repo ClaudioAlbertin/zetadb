@@ -9414,3 +9414,27 @@ values of 1 KiB, runs of 3 to 12 s, one or two of each. The rates are about 80% 
   worked on. The owner decided to take the locks out on the experiment's branch all the same, as one mechanism is simpler than two.
 - **The tool must load each workload's own data.** Reusing data loaded for another workload (`--no-load`) made every transfer fail for lack of
   an account, quickly and without an error in the results. Only the check of the ledger at the end told. Such runs are not in the table.
+
+## E-0317 · 2026-12-27 · Reversal · Ranges order transactions, and the locks go
+
+Affects: R-TXN-2, R-TXN-6, R-TXN-7, R-TXN-9, R-TXN-10, R-DATA-11, R-API-9, R-LAT-4, R-CONS-3; reverses the locks of E-0117 and what was built on them
+(E-0118, E-0204, E-0210, E-0212, E-0298 to E-0301). Only on the branch of the experiment, as the owner decided: the main branch keeps its locks until
+this is approved there.
+
+The server no longer has a second way to run transactions. Every range but the meta range orders them, from its first log entry on. What the locks needed
+around them goes too: lines, recovery of what a coordinator left behind, strong reads that commit an entry to see what has expired, and batches of
+writes put together by the server, with `--max-batch`.
+
+- **The meta range stays out of the order.** It holds no client's data, and it has to work before any range has begun.
+- **A leader's clock could run ahead of real time.** A leader reserves up to 500 ms in its log, and the next one began at the end of that, also after a
+  planned handover. What a replica had resolved then looked up to half a second fresher than it was, so a `bounded` read at a follower could
+  get data older than it asked for. An end-to-end test that existed for locks found it, in 9 of 12 runs. Now a leader that hands over logs how far it really got,
+  and none reserves for longer than an election takes, after which real time has caught up. The simulator had not found it, as it did not compare freshness
+  with real time across a handover.
+- **History has to wait for each range.** Flushes and merges dropped old versions by one horizon for the whole engine. A range that waits
+  for an undecided transaction has already run later ones on other records, and once the horizon was past those, what was there before them
+  could be dropped. A read at the range's resolved timestamp then missed a record, and a transaction with an earlier place could find
+  a unique key free on one replica and taken on another. It takes a range that stands still for longer than the history, or a replica that catches up after as long. No test had that:
+  the question of a review whether a test for locks still had a counterpart led to it. Each range now holds what it needs.
+- **Correction to E-0316.** The p99 of 282 ms of W7 on three ranges did not come back: three more runs had 11, 13 and 19 ms, against 41 ms with
+  locks.

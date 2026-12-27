@@ -10,7 +10,7 @@
 //! 2. That task (`request`) finds the range of its keyspace. If another
 //!    node leads it, the request is forwarded there (`forward`, R-WIRE-2)
 //!    or, if it asks for that, answered `NotLeader`. A transaction over
-//!    several ranges is coordinated here (`cross`).
+//!    several ranges is coordinated here (`order`).
 //! 3. A read runs on the same task against a snapshot, once the leader's
 //!    lease or a quorum allows it (`read`, R-HA-2).
 //! 4. A write waits until storage can take it (R-LAT-4), then enters the
@@ -30,7 +30,6 @@
 mod admin;
 mod config;
 mod cores;
-mod cross;
 mod ctx;
 mod datadir;
 mod debts;
@@ -39,7 +38,6 @@ mod export;
 mod forward;
 mod join;
 mod leads;
-mod lines;
 mod logs;
 mod logwriter;
 mod metrics;
@@ -70,7 +68,6 @@ use zeta_replica::intake::Admission;
 use zeta_replica::membership::{Members, founding_members};
 use zeta_replica::store::Store;
 
-use crate::cross::sweep_stale;
 use crate::ctx::Ctx;
 use crate::datadir::{
     CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
@@ -108,11 +105,17 @@ pub struct Server {
     leads: tokio::task::JoinHandle<()>,
     debt_report: tokio::task::JoinHandle<()>,
     deletions: tokio::task::JoinHandle<()>,
-    stale_sweep: tokio::task::JoinHandle<()>,
-    order_watch: Option<tokio::task::JoinHandle<()>>,
+    order_watch: tokio::task::JoinHandle<()>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
     /// and say so.
     clean_stop: Option<CleanStop>,
+}
+
+/// Milliseconds of wall-clock time.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn unavailable(e: impl std::fmt::Display) -> Error {
@@ -281,10 +284,8 @@ impl Server {
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
-            cross_recoveries: AtomicU64::new(0),
-            coordinating: Semaphore::new(cross::MAX_COORDINATED),
+            coordinating: Semaphore::new(order::MAX_COORDINATED),
             order: Arc::new(crate::order::Clients::new(cfg.id)),
-            lines: Default::default(),
             feed_reads: AtomicU64::new(0),
             hlc,
             dbs,
@@ -311,7 +312,7 @@ impl Server {
             deletion_bytes: AtomicU64::new(0),
             deletion_age: AtomicU64::new(0),
             started: Instant::now(),
-            started_ms: cross::now_ms(),
+            started_ms: now_ms(),
             id,
             members: Arc::default(),
             formed: AtomicBool::new(formed),
@@ -335,8 +336,7 @@ impl Server {
         let leads = tokio::spawn(announce_leads(ctx.clone()));
         let debt_report = tokio::spawn(report_debt(ctx.clone()));
         let deletions = tokio::spawn(limit_deletions(ctx.clone()));
-        let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
-        let order_watch = order::on().then(|| tokio::spawn(order::watch(ctx.clone())));
+        let order_watch = tokio::spawn(order::watch(ctx.clone()));
         let zone_report = ctx
             .cfg
             .zone
@@ -370,7 +370,6 @@ impl Server {
             leads,
             debt_report,
             deletions,
-            stale_sweep,
             order_watch,
         })
     }
@@ -430,14 +429,13 @@ impl Server {
             &self.announce,
             &self.zone_report,
             &self.removal_check,
-            &self.order_watch,
         ];
         for task in [
             &self.accept,
             &self.leads,
             &self.debt_report,
             &self.deletions,
-            &self.stale_sweep,
+            &self.order_watch,
         ]
         .into_iter()
         .chain(optional.into_iter().flatten())

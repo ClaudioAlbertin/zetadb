@@ -209,13 +209,11 @@ Still to do:
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
-  - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
-    done, with recovery of a lost coordinator (E-0118..E-0120), of
-    transactions abandoned with a part prepared, in the background
-    (E-0197), retries of steps refused as overloaded (E-0199), a limit on
-    how many a node coordinates at once (E-0298), and lines to wait in for
-    each other's locks (E-0299 to E-0301). Still to do: deduplicating retries by
-    session (T-059), forgetting markers and peer-only steps (T-060).
+  - One order that all ranges agree on before a transaction runs, instead of
+    locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else,
+    on the branch of the experiment (E-0317). Still to do: taking the locks out
+    of the engine and the protocol, a lower median within one range (E-0316),
+    and deduplicating retries across ranges by session (T-059).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a

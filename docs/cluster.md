@@ -123,7 +123,6 @@ clusters; nodes may differ while you change them with a rolling restart:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-connections N` | 4096 | Client connections. A client keeps one to each node it talks to. A further one is told `Overloaded` and closed. Connections between nodes do not count. |
-| `--max-batch N` | 1024 | How many writes a range puts in one log entry at most. |
 | `--max-requests N` | 16384 | Client requests the node works on at once; further ones fail at once with `Overloaded`. Each takes about 300 bytes of memory per CPU core, reserved at the start. |
 | `--max-requests-per-connection N` | 1024 | Requests of one connection the node works on at once; it reads no more from the connection until one is answered. |
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
@@ -279,18 +278,17 @@ a node that cannot keep up.
 
 `zeta_request_stage_duration_seconds{stage}` is a histogram of the time that
 requests spent in each stage. A request counts only in the stages it went
-through. The writes of a batch, and the steps of a transaction across ranges,
-count one by one.
+through. The writes of a batch count one by one.
 
 | Stage | The request waits |
 |---|---|
 | `pacing` | until storage or a queue keeps up, as writes are slowed before they are refused, or for its turn: a node runs 1024 transactions across ranges at once. |
 | `queue` | for a replica thread to take it. |
-| `commit` | for a majority of nodes to have it on disk, this one included. |
-| `apply` | for its entry, and those before it, to be applied. |
+| `commit` | for a majority of nodes to have it on disk, for the transactions before it on the same records, for the other ranges it concerns, and to be applied. |
+| `apply` | for its entry, and those before it, to be applied, if it changes no record: creating a keyspace or a session. |
 | `read` | for the read itself, from memory and disk. |
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
-| `lock` | for a transaction across ranges to let go of a key. |
+| `order` | for the transactions before it, on the records it reads, to be decided. |
 | `resolve` | for the timestamp that the read asked for to be reached here. |
 | `install` | for a keyspace just created to reach its range. |
 | `network` | for the trip to another node and back, without what that node spent. |
@@ -363,9 +361,7 @@ allows.
 | `zeta_change_feed_deletion_bytes`, `zeta_change_feed_deletion_max_bytes`, `zeta_change_feed_oldest_deletion_seconds` | What the deletions kept for change feeds take, what they may take (with `--cdc-retention-size`), and how old the oldest is. |
 | `zeta_range_expiry_lag_seconds{range}` | How long the range's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the range has no leader. Records that a cross-range transaction holds locked do not count. |
 | `zeta_range_expired_records_total{range}` | Expired records this node deleted. Every replica deletes the same ones. |
-| `zeta_range_cross_locks{range}` | Keys locked for cross-range transactions not yet resolved. Normally near zero between bursts. A count that stays up for more than a few seconds means transactions whose coordinator vanished, which the node recovers in the background. |
-| `zeta_cross_retries_total` | Cross-range transactions started again, as each gave way to an older one that wanted the same keys. Each waits for that one first, so it seldom takes many tries. |
-| `zeta_cross_recoveries_total` | Recoveries of cross-range transactions this node started: after a step whose outcome it could not learn, for a transaction one gave way to, or for a lock whose holder seemed gone. A steady rise means contention between such transactions on the same keys, or coordinators losing touch with ranges. |
+| `zeta_cross_retries_total` | Transactions across ranges started again, as one of the ranges could not agree on a place for them in time. Rare: a steady rise means that ranges lose touch with each other. |
 | `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
 | `zeta_trace_spans_exported_total` | Spans of [traces](#traces) sent to the collector. |
 | `zeta_trace_spans_dropped_total{reason}` | Spans dropped: `queue_full` as 16,384 waited already, `collector` as it could not be reached or refused them, which the log explains. |

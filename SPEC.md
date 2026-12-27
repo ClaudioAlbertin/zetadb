@@ -200,10 +200,10 @@ conflict, the goal order in §1.2 settles it.
   in primary-key order.
 
 - **R-DATA-11** [PROPOSED] **Versions.** Every successful `put`, `add_keys`
-  and `remove_keys` assigns the record a new version from **one counter per
-  database**, so versions also order writes across records. Deletes, expiries,
-  `set_ttl` and failed operations do not consume a version. (From stage 3, the commit timestamp
-  takes this role; see R-TXN-7.)
+  and `remove_keys` gives the record a new version: the commit timestamp of the
+  transaction it is part of (R-TXN-10). So versions also order writes across
+  records and ranges, and records that a transaction writes together have the
+  same. Deletes, expiries, `set_ttl` and failed operations give none.
 
 There is no need to declare which keys are exact and which are range. Every
 index is ordered and supports both. What the client chooses is the **order of
@@ -434,9 +434,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   locks, caches, idempotency keys and counters over a window.
   - **Setting it.** `put`, `increment` and `set_ttl` take an optional time to live in
     milliseconds. The record's expiry is the wall-clock part of the
-    timestamp of the log entry that executes the write, plus the time to
-    live: its commit timestamp, or in a cross-range transaction the
-    timestamp at which the record's range prepared (R-TXN-10). A time to
+    write's commit timestamp (R-TXN-10), plus the time to live. A time to
     live of zero is an invalid argument; one that ends after the last
     timestamp there is never ends.
   - **Changing it.** `put` replaces the expiry along with the value:
@@ -451,45 +449,21 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `increment` starts from zero, and its unique keys are free. The timestamp is
     the one the operation takes effect at, never a replica's own clock, so
     every replica and every retry agrees:
-    - for a write or transaction, the commit timestamp of its log entry;
-    - for a cross-range transaction, its commit timestamp (below);
-    - for a read at a timestamp (`session`, `bounded`, `as_of`, a scan's
-      later pages), that timestamp;
-    - for a `strong` read, the range's last commit timestamp, or that of the
-      earlier state it reads if it had to wait for an intent (R-TXN-6).
-  - **Strong reads are up to date.** A `strong` read that would return a
-    record which has expired by the leader's HLC, but not yet by the last
-    commit timestamp, first has the leader commit an entry, and reads
-    again. So does one that the client goes on reading at the same
-    timestamp, a scan's first page or the first part of a `get_many`, if
-    any record of the range has so expired. So once a record's expiry has
-    passed on the leader's clock, no `strong` read that begins then
-    returns it, and none ever returns it again, whichever node leads next,
-    but for one that began before and had to wait for an intent (R-TXN-6).
-    Only such a read pays for the consensus round. Clocks that disagree
+    - for a write or transaction, across ranges too, its commit timestamp;
+    - for any read, the timestamp it reads at.
+  - **Strong reads are up to date.** A `strong` read is at a timestamp no
+    earlier than the leader's clock (R-TXN-7), so once a record's expiry has
+    passed there, no `strong` read that begins then returns it, and none
+    ever returns it again, whichever node leads next. Clocks that disagree
     between nodes can shift an expiry by as much.
-  - **Cross-range transactions** (R-TXN-6). A range evaluates its part at
-    its prepare's timestamp, which can be below the commit timestamp. Each
-    part reports the earliest expiry of the records it found. If the
-    commit timestamp would reach any part's, the transaction aborts, and
-    is retried as after a conflict: at its commit timestamp, what it found
-    would no longer be true.
-  - **Deletion follows in the background** (R-LAT-3). Each log entry that
-    carries writes, or nothing but a timestamp, first deletes the range's
-    records that have expired by its commit timestamp, the earliest first,
-    and a write deletes an expired record in its way. Such a deletion is a
-    `delete` in every way. It changes no answer; it frees the space, and
-    change feeds report it (R-CDC-2). An entry deletes at most 16 *(tbd)*,
-    plus one for each operation it carries, so that deletion keeps up with
-    any rate of writes; one that carries nothing but a timestamp deletes
-    at most 1000 *(tbd)*. Either stops once it has read 4 MiB *(tbd)* of
-    them, keys included. While more had expired by the last entry than it
-    could delete, the leader of a range with nothing else in flight
-    proposes an entry every 100 ms *(tbd)*.
-  - **Locked records.** A record locked by a cross-range transaction
-    (R-TXN-6) is left until an entry after the lock is released. Until
-    then it counts towards no limit, holds up no other record, and has no
-    entries proposed for it.
+  - **Deletion follows in the background** (R-LAT-3). As a range's resolved
+    timestamp (R-TXN-10) moves up, the records that expired by then are
+    deleted, the earliest first, and a transaction deletes the expired records in its
+    way. Such a deletion is a `delete` in every way, at the moment the record
+    expired. It changes no answer; it frees the space, and change feeds
+    report it (R-CDC-2). At most 1000 *(tbd)* are deleted at once, or 4 MiB
+    *(tbd)*, keys included. The resolved timestamp does not pass a record that
+    is yet to be deleted, so it lags while more expire than that.
   - **Scans** pass over expired records not yet deleted. A page ends after
     passing 1000 of them, so it can hold fewer records than asked for, or
     none, and still have a cursor: only a page without one is the last.
@@ -618,9 +592,11 @@ keeps the guarantee of R-CONS-1.
   primary key or unique-index key) and a list of **operations** (put,
   add_keys, remove_keys, delete, add, set_ttl) across any keyspaces and partitions. It
   commits all or nothing.
-- **R-TXN-2** No lock or intent outlives one transaction's commit protocol.
-  Locks are never held while waiting for a client. This removes the main cause
-  of lock-wait tail latency in interactive databases.
+- **R-TXN-2** Nothing ever waits for a client in the middle of a transaction,
+  as each arrives whole (R-TXN-1), and no transaction is refused or started
+  again because it competes with another one. This removes the main cause of
+  tail latency in interactive databases. A transaction waits only for those
+  ordered before it on the same records (R-TXN-6).
 - **R-TXN-3** A transaction whose records all live in one partition commits in
   **one consensus round**. A cross-partition transaction SHOULD also commit in
   one consensus round on the fast path (§6.3), and MUST commit within a bounded
@@ -931,10 +907,8 @@ Latency targets, measured at the server and excluding the client's network hop:
   stop. A write that cannot be admitted in time to commit before its
   deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
   R-API-5), and a rejected write does not delay later ones. A transaction
-  across ranges is paced as each range prepares its part, before the part
-  locks anything there; a part rejected this way is tried again while the
-  deadline allows (R-TXN-6). The steps that end it, which release locks,
-  never wait. The hard
+  across ranges is paced once, by the node that coordinates it, before any
+  range hears of it (R-TXN-6). The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
   The present policy does not reach this under every load: with far more
@@ -1106,14 +1080,13 @@ The system tolerates, with no data loss:
     keyspaces it names, and the largest request the node takes (§2.3), with
     a topology request, and caches the keyspaces' ranges.
   - **Transactions.** A transaction whose keyspaces lie in different
-    ranges goes to its anchor's range, the range of its first condition or
-    else of its first operation, and the node that receives it coordinates
+    ranges goes to the range of its first condition or else of its first
+    operation, and the node that receives it coordinates
     it across the ranges (R-TXN-6). Until T-059 it is not deduplicated by
     its session, so a client does not send it again once it may have run.
   - **Sessions and versions.** Each range keeps its own client sessions
     (R-API-6): a client registers a session in each range it writes to.
-    Versions are unique and increasing per record (R-DATA-2), counted per
-    range, and not comparable across ranges.
+    Versions are commit timestamps (R-DATA-11), comparable across ranges.
   - **Leaders.** A range's preferred leader is the first replica that the
     table of placements names for it and that votes, and the table makes every
     node that of about as many ranges (R-PART-3, R-PART-7). The meta range's is
@@ -1353,103 +1326,73 @@ The system tolerates, with no data loss:
     still holds after the read. The lease is withdrawn before a leadership
     transfer sends anything. This relies on a write being acknowledged only
     after the leader applied it.
-- **R-TXN-6** **Cross-range commit.** A transaction that spans ranges uses
-  two-phase commit run in parallel with the consensus round, as in CockroachDB's
-  "parallel commits". Every key is known upfront (R-TXN-1), so the
-  coordinator writes intents and the transaction record to every participant
-  range at once. The client is acknowledged as soon as all of those writes are
-  durable: **one consensus round on the fast path**. Intents are resolved
-  asynchronously, on a budget (R-LAT-3).
-  - [PROPOSED] **Locks order it.** Each participant checks its share of the
-    conditions and, if they hold, lays an intent on every key the
-    transaction **reads or writes** on that range, all or none, in one log
-    entry. Intents are locks held until the outcome is resolved: strict
-    two-phase locking, so the transaction takes effect at one instant
-    between its last intent and its first resolve, and needs no timestamp.
-  - [PROPOSED] **Record.** The range of the transaction's first key (the
-    anchor) writes the transaction record, `STAGING`, listing the
-    participants, in the same log entry as its intents. It is keyed by the
-    session and sequence number (R-API-6), so a retry finds the outcome.
-    The transaction committed once every participant has prepared with no
-    condition failed, and aborted once any refused. (R-API-9) It also
-    aborts if a record that a participant found expires by the commit
-    timestamp; a recovery decides the same from the prepared parts.
-  - [PROPOSED] **Conflicts.** A write or prepare that meets an intent
-    waits for it, by wait-die: an older transaction (by its first attempt)
-    waits; a younger one aborts with a retryable conflict and is retried,
-    keeping its age. Those that wait for an intent do so in one line, in the
-    memory of the range's leader. A transaction that gave way tries again once the lock it met is
-    released, rather than after a guessed pause: it waits at the leader of
-    that range, holding nothing, so it cannot cause a deadlock. After
-    its second attempt it also pauses first, as the leader cannot foresee
-    every lock, such as one on an index key. Of
-    those in line, transactions that may hold other locks go first, the
-    youngest before older ones, so that wait-die still holds; then whatever
-    holds none, single-range writes included, the oldest first, so
-    that these get their turn on a key that is always wanted. The next one goes as
-    soon as the release is on its way to the log. The line only saves work. It may be wrong, as after a
-    failover; the intents decide.
-    A node coordinates a limited number of transactions at once, so that
-    under overload they do not keep aborting each other. The others wait
-    their turn before they lock anything, for at most half of the time they
-    have left, and are then refused as overloaded (R-LAT-2). One that meets a
-    range without a leader gives its turn back, so that those between other
-    ranges go on (R-HA-3).
-  - [PROPOSED] **Reads do not queue.** A strong read that meets an intent
-    goes on as of that moment (R-TXN-7). It waits for the transactions that
-    held its keys then, as they may have been acknowledged before the read
-    began, and sees what they committed. A transaction that prepares later was
-    not, so the read passes over its intents. It sees neither its writes nor
-    those of later single-range writes. It holds up nobody, and however many
-    come after it, it does not wait for them. A
-    scan does the same with the intents of its whole keyspace. The
-    timestamp a read reports is that of the state it saw. The read begins
-    again, once, if a record it returns has expired meanwhile (R-API-9). It
-    reads the latest state if the earlier one is no longer in the history.
-  - [PROPOSED] **Recovery.** Whoever needs the outcome of a `STAGING`
-    record whose coordinator is gone asks every participant. One that has
-    not prepared records a refusal through its log, so a late prepare
-    fails. All prepared, and no record found expires by the commit
-    timestamp: committed; otherwise aborted. A step refused as
-    overloaded did not run (R-LAT-2) and is tried again while its
-    deadline allows, not taken for an unknown outcome. A coordinator
-    stops trying 8 s after the transaction got its turn, whatever the client's
-    deadline (outcome unknown, R-API-5), so one that got its turn over
-    10 s ago is taken for abandoned: the leader of each range
-    holding a part of it recovers it in the background, on a budget
-    (R-LAT-3), and a request that meets one of its locks recovers it at
-    once instead of waiting first.
-  - A transaction within one range keeps its single log entry, with no
-    intents and no record.
-- **R-TXN-9** [PROPOSED] **Multi-range strong reads, until Stage 4.** A
+- **R-TXN-6** [PROPOSED] **Order.** Every transaction has a **place** in one order that all
+  ranges keep, and takes effect there. It is known before the transaction
+  runs, which is possible as every transaction arrives whole (R-TXN-1). There
+  are no locks, and nothing is undone (`proposals/ordered-groups.md`,
+  E-0308 to E-0316).
+  - **One mechanism.** A single write is a transaction of one operation, and
+    one within a single range has one participant, which needs no messages.
+    All take the same path. The meta range (R-PART-6) holds no client's data
+    and is not part of the order.
+  - **The place is a time.** The leader of each range concerned reserves a
+    time, later than any it has given out, logged, heard of or read at. The
+    ranges tell each other, and the highest is the transaction's place. No
+    two ranges ever give out the same time. The place is the commit timestamp
+    (R-TXN-10) and the version of what the transaction writes (R-DATA-2).
+  - **The log.** Each range logs its part with the place: **one consensus
+    round**, in all ranges at once. Transactions on the same record stand in
+    each log in the order of their places.
+  - **Running it.** Once its part is committed and everything before it on the
+    same records is decided, a range checks its conditions and answers yes, or
+    no and why, naming the place. The transaction happened if all ranges
+    answered yes at the same place. The client is told then, and the outcome
+    is logged later, on a budget (R-LAT-3). Deadlock is impossible, as a
+    transaction waits only for earlier ones, and, for a limited time, for
+    those that may yet turn out to be earlier.
+  - **Reads.** A strong read takes a timestamp later than any place that may
+    have been acknowledged, and waits for the undecided transactions before it
+    on the records it reads. It holds up nobody.
+  - **Refusals.** A range that hears nothing from another one for too long, or
+    has too much waiting, refuses its part. That is logged as well, and
+    announced once it is committed. Of a part and a refusal, the first in the
+    log counts. The transaction then did not happen, and the node that
+    coordinates it tries again while the deadline allows. That happens after
+    failures and under overload, never because of another transaction.
+  - **Failover.** What is committed is final, and what was only reserved is
+    lost and sent again. A new leader reads the waiting transactions from its
+    log, asks the other ranges for their answers, and comes to the same
+    result; it needs no coordinator for that. The log says up to which time a
+    leader may give out times, and a later one starts above it. One that
+    hands its range over says how far it really got, and none reserves for
+    longer than an election takes, so that no leader's clock starts ahead of
+    real time (R-CONS-3).
+  - **A repeated part** never runs twice: a range remembers a transaction
+    until every range concerned has logged the outcome and no late copy can be
+    accepted any more.
+  - **Turns.** A node coordinates a limited number of transactions across
+    ranges at once. The others wait their turn before any range hears of
+    them, for at most half of the time they have left, and are then refused
+    as overloaded (R-LAT-2). One that waits for a range without a leader has
+    no turn meanwhile, so that those between other ranges go on (R-HA-3).
+- **R-TXN-9** [PROPOSED] **Multi-range strong reads, for now.** A
   strong read of keys in several ranges reads them all, then reads their
-  versions and expiries again. If none changed and no intent was met, the
+  versions and expiries again. If none changed, the
   values all held at one instant between the two passes, and the read returns
-  them. Otherwise it retries, and after a few tries reads under locks, as
+  them. Otherwise it retries, and after a few tries reads as
   a transaction with conditions only.
 - **R-TXN-7** **Timestamps** [DECIDED]. Every node runs a **hybrid logical
   clock** (HLC), and every message between nodes carries the sender's HLC.
-  - **Stage 4.** Cross-range transactions and reads come first without
-    timestamps, ordered by locks (R-TXN-6, R-TXN-9). The HLC and MVCC arrive
-    with the features that need a timestamp comparable across ranges:
-    consistent scans (R-CONS-2), stale and follower reads (R-CONS-3,
-    R-CONS-4) and CDC (R-CDC-3). Until then the R-CONS-7 anomaly cannot
-    occur. The design below holds once they arrive.
   - **The core invariant.** A leaseholder never serves a read at a timestamp
     below the commit timestamp of an already-acknowledged write to a key being
-    read. Suppose it finds an intent, left by a transaction still in its commit
-    protocol, on such a key. It first resolves that intent, which is bounded by
-    one consensus round. If the transaction committed, the leaseholder treats
-    its write as a version at its commit timestamp and advances its own HLC
-    past that timestamp.
-  - **Writes.** The commit timestamp of a transaction is the highest HLC among
-    the leaseholders of its participant ranges, as read during the commit
-    protocol (R-TXN-6). Each participant advances its HLC to at least that
-    timestamp. This adds no wait and no extra round trip.
+    read, and never while a transaction before it on such a key is undecided
+    (R-TXN-6).
+  - **Writes.** The commit timestamp of a transaction is the highest time
+    that the leaseholders of its participant ranges reserved for it
+    (R-TXN-6). This adds no wait and no consensus round.
   - **Single-range strong reads.** The leaseholder serves the read at its
-    current HLC. It waits only for transactions already in their commit
-    protocol on the keys being read, with timestamps at or below the read
-    timestamp; that wait is bounded by one consensus round.
+    current HLC or later, or a little earlier if nothing changed or expired since. It waits only for transactions on the keys being
+    read whose place is at or below the read timestamp, or may turn out to be.
   - **Multi-range strong reads**, such as scans across ranges or `get`s of
     several keys:
     - **First round.** The coordinator picks a read timestamp `ts` from its
@@ -1482,33 +1425,21 @@ The system tolerates, with no data loss:
   (`proposals/hlc-mvcc-cdc.md`, E-0123).
   - **Format.** A timestamp is 64 bits: wall-clock milliseconds in the high
     48, a logical counter in the low 16.
-  - **One range.** The leader stamps each log entry with its HLC when it
-    proposes it. Every replica applying the entry gives it the commit
-    timestamp `max(stamp, previous commit timestamp + 1)`, so commit
-    timestamps are identical on all replicas and strictly increase within a
-    range, across leader changes. Each replica advances its HLC to them.
-  - **Across ranges.** Each part's prepare has the commit timestamp of its
-    entry; the transaction commits at the highest of them, which the
-    coordinator and any recovery compute alike from the prepared parts.
-    Each participant writes its part at that timestamp when resolving it,
-    in an entry that commits at or above it, and advances its HLC to it.
-  - **Versions are separate.** A record's version (R-DATA-2) stays a
-    per-record counter; the commit timestamp is a further attribute of
-    each change.
-  - **Resolved timestamp.** A replica that has applied up to commit
-    timestamp `c` resolves `min(c, p - 1)`, where `p` is the lowest prepare
-    timestamp among its unresolved cross-range parts: no change will ever
-    commit at or below it. It serves as the range's closed timestamp
-    (R-CONS-4) and CDC watermark (R-CDC-3). The leader of an idle range
-    proposes an empty entry once the range's last commit timestamp lags
-    its clock by more than a second, with nothing else in flight; an
-    unresolved part, which such an entry cannot move past, does not
-    trigger one. [PROPOSED] (E-0154) For 10 s after the leader serves a
-    `session` or `bounded` read as a strong one because the range was
-    not resolved far enough, it does so once the lag passes 200 ms, so
-    followers can serve such reads; ranges nobody reads that way stay at
-    a second. It also does so while expired records remain to be deleted
-    (R-API-9).
+  - **A transaction's** is its place in the order (R-TXN-6), the same on all
+    replicas and in all ranges it concerns. No two transactions have the
+    same.
+  - **Versions** are commit timestamps too (R-DATA-2).
+  - **Resolved timestamp.** The log of a range says up to which time no
+    transaction will be logged any more. A replica resolves that time, or the
+    one just before its first undecided transaction, if that is earlier: no
+    change will ever commit at or below it. It serves as the range's closed
+    timestamp (R-CONS-4) and CDC watermark (R-CDC-3). Whatever is logged says
+    so, and the leader of an idle range logs it every second *(tbd)*.
+    [PROPOSED] (E-0154) For 10 s after the leader serves a `session` or
+    `bounded` read as a strong one because the range was not resolved far
+    enough, it does so every 200 ms, so followers can serve such reads;
+    ranges nobody reads that way stay at a second. It also does so while
+    expired records remain to be deleted (R-API-9).
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
   now (E-0017) but can be revisited behind that interface.
@@ -1647,7 +1578,8 @@ The system tolerates, with no data loss:
     collector (E-0248).
 - **R-OBS-4** [PROPOSED] (E-0242) The time a request takes is measured by
   **stage**, each named for what the request waits for: pacing, the queue,
-  commit, apply, the read, confirming the lease, a lock, a timestamp to be
+  commit, apply, the read, confirming the lease, the transactions before a
+  strong read, a timestamp to be
   resolved, a keyspace to be installed, and the network to another node. The
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the

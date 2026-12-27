@@ -17,8 +17,6 @@
 #          that crosses ranges, with the work spread alike. PLACEMENTS lists
 #          RANGES:PLACEMENT pairs, run in turn ROUNDS times (default 5), so
 #          that other load on the machine does not hit one of them alone.
-#          While each runs, the most locks held across ranges are noted;
-#          `together` must have none.
 #
 # zeta3mem (on request) three nodes with `--ack memory` (E-0185,
 #          E-0187): a write is acknowledged once two of the three have it
@@ -35,7 +33,7 @@ start_zeta() { # nodes, extra server flags...
   for i in $(seq 1 "$n"); do peers="$peers${peers:+,}$i=zeta-n$i:7400"; done
   for i in $(seq 1 "$n"); do
     # shellcheck disable=SC2086 # ZETA_ARGS is a list of flags
-    node "zeta-n$i" -e ZETA_ORDER="${ZETA_ORDER:-0}" -v "$(vol "zeta-n$i-data")":/data -v "$BIN":/bin/zeta:ro $IMG \
+    node "zeta-n$i" -v "$(vol "zeta-n$i-data")":/data -v "$BIN":/bin/zeta:ro $IMG \
       /bin/zeta/zeta-server --listen 0.0.0.0:7400 --data /data --id "$i" --peers "$peers" --cache-mb 1024 \
       ${ZETA_ARGS:-} "$@"
   done
@@ -88,27 +86,8 @@ run_zeta3p() {
       r=${p%%:*} how=${p#*:}
       echo "== Zeta, 3 nodes, $r range(s), $how, round $round"
       start_zeta 3 --ranges "$r"
-      watch_locks &
-      local watch=$!
       run_bench zeta "zeta-3node-${r}ranges-$how" --url "$ZETA3" --ranges "$r" --placement "$how"
-      wait "$watch" || true
       stop "${nodes[@]}"
     done
   done
-}
-
-# Until the load generator is gone, look at how many keys are locked across
-# ranges, and print the most seen.
-watch_locks() {
-  # On rented servers the metrics are out of this machine's reach.
-  [ -z "${BENCH_REMOTE:-}" ] || return 0
-  local n=0 most=0 url
-  url=http://$(ip_of zeta-n1):8400/metrics
-  sleep 2
-  while docker inspect zeta-client >/dev/null 2>&1; do
-    n=$(curl -s --max-time 2 "$url" | awk '/^zeta_range_cross_locks/ { s += $2 } END { print s + 0 }')
-    [ "${n:-0}" -le "$most" ] || most=$n
-    sleep 1
-  done
-  echo "most keys locked across ranges at once, on one node: $most"
 }

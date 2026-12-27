@@ -315,11 +315,6 @@ async fn expired_requests_are_not_executed() {
     }
 }
 
-/// Whether the ranges are ordered groups (proposals/ordered-groups.md).
-fn ordered() -> bool {
-    std::env::var("ZETA_ORDER").is_ok_and(|v| v == "2")
-}
-
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -2248,11 +2243,9 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     // At least the ten puts: one sent to a node that just lost its range's
     // leadership is answered `NOT_LEADER` and sent again.
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
-    // Each write waited for a thread, a majority and its turn to be applied
-    // (R-OBS-4), and the client's trip to the node is not among the stages.
-    // In an ordered group the last is part of the commit.
-    let stages = ["queue", "commit", "apply"];
-    for stage in &stages[..if ordered() { 2 } else { 3 }] {
+    // Each write waited for a thread and for a majority (R-OBS-4), and the client's trip to the node is not among the stages.
+    // To be applied is part of the commit.
+    for stage in ["queue", "commit"] {
         let series = format!("zeta_request_stage_duration_seconds_count{{stage=\"{stage}\"}}");
         assert!(total(&series) >= 10, "{stage}: {metrics:?}");
     }
@@ -5555,20 +5548,34 @@ fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
 
 /// A slow request can be explained from the logs alone: the node it was
 /// sent to and the one that ran it each say where its time went, under the
-/// trace id its client gave it. Here it waits for a transaction's lock. The
+/// trace id its client gave it. Here it waits for a majority. The
 /// time a node spent is told to other nodes only.
 // spec: R-OBS-5
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
-    if ordered() {
-        // It is about locks.
-        return;
-    }
     use zeta_proto::pb;
     logged();
     let (peers, data) = three_peers();
-    let starts = (1..=3)
-        .map(|id| (id, node_config(id, &peers, &data)))
+    // Every way from one node to another is a link of its own.
+    let mut links = BTreeMap::<u64, Vec<_>>::new();
+    let mut starts = Vec::new();
+    for from in 1..=3 {
+        let mut seen = peers.clone();
+        for (_, addr) in seen.iter_mut().filter(|(to, _)| **to != from) {
+            let (link, cut) = breakable_link(addr.clone()).await;
+            *addr = link;
+            links.entry(from).or_default().push(cut);
+        }
+        let cfg = Config {
+            // No election while a request waits.
+            tick: Duration::from_millis(100),
+            ..node_config(from, &seen, &data)
+        };
+        starts.push((from, cfg));
+    }
+    let seen: BTreeMap<u64, _> = starts
+        .iter()
+        .map(|(id, c)| (*id, c.peers.clone()))
         .collect();
     let nodes = start_nodes(starts).await;
     let c = Client::connect(nodes[&1].addr).await.unwrap();
@@ -5583,27 +5590,12 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         cond: None,
         ttl_ms: None,
     };
-    // Prepared, and never resolved while this test runs. A write tries again
-    // and again, at the cost of a commit each time.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let prepare = CrossOp::Prepare {
-        id: 77,
-        anchor: range,
-        age: now.as_millis() as u64,
-        part: Txn {
-            conditions: vec![],
-            ops: vec![put(1)],
-        },
-        participants: vec![range],
+    // Its followers send to the leader, and hear nothing from it.
+    let cut = |all: bool| {
+        for link in &links[&leader] {
+            link.send_replace(all);
+        }
     };
-    let op = pb::request::Op::Cross(zeta_proto::cross_to_pb(&prepare, range));
-    let r = raw_call(nodes[&leader].addr, None, op).await;
-    assert!(
-        matches!(r.result, Some(pb::response::Result::Cross(_))),
-        "{r:?}"
-    );
 
     // Each node logs one slow request a second. Tries further apart than that
     // are logged by both, whatever each logged before; closer together, the
@@ -5624,13 +5616,14 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         assert!(n < 10, "{found:?}");
         n += 1;
         let req = pb::Request {
-            // Less than after which a waiter has the holder recovered.
             timeout_ms: 150,
             trace: [vec![n; 24], vec![0]].concat().into(),
             op: Some(zeta_proto::write_op_to_pb(&put(2))),
             ..Default::default()
         };
+        cut(true);
         let r = raw_request(&mut s, &req, false).await;
+        cut(false);
         assert!(r.timing.is_none(), "{r:?}");
         found = lines(&format!("\"trace\":\"{}\"", format!("{n:02x}").repeat(16)));
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -5649,13 +5642,11 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         assert!(l.contains(&format!("\"range\":{range},")), "{l}");
         assert!(!field(l, "error").is_empty(), "{l}");
     }
-    assert_eq!(field(sent, "sent_to"), peers[&leader]);
-    for stage in ["commit ", "lock "] {
-        assert!(field(ran, "stages").contains(stage), "{ran}");
-        assert!(field(sent, "there").contains(stage), "{sent}");
-        // What the other node spent is not this one's.
-        assert!(!field(sent, "stages").contains(stage), "{sent}");
-    }
+    assert_eq!(field(sent, "sent_to"), seen[&follower][&leader]);
+    assert!(field(ran, "stages").contains("commit "), "{ran}");
+    assert!(field(sent, "there").contains("commit "), "{sent}");
+    // What the other node spent is not this one's.
+    assert!(!field(sent, "stages").contains("commit "), "{sent}");
 
     // The client library sends an id too. Its first write also opens a
     // session, which is not to take part of the time.
@@ -5671,11 +5662,13 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         trace_id: [0xab; 16],
         ..Default::default()
     };
+    cut(true);
     let r = c.with_trace(trace).write(&put(3)).await;
+    cut(false);
     assert!(r.is_err(), "{r:?}");
     let ab = "ab".repeat(16);
     assert!(
-        lines(&ab).iter().any(|l| l.contains("lock ")),
+        lines(&ab).iter().any(|l| l.contains("commit ")),
         "{:?}",
         lines(&ab)
     );
@@ -6156,112 +6149,12 @@ async fn a_transaction_across_ranges_says_all_that_failed() {
     }
 }
 
-/// Cross-range transactions abandoned with a part prepared (a coordinator
-/// that gave up while overloaded never resolved them) are recovered by
-/// the range's leader in the background, without waiting for a request to
-/// meet their locks; and a request that meets the lock of one long dead
-/// recovers it at once rather than waiting on it first. Neither aborted
-/// transaction takes effect.
-// spec: R-TXN-6, R-LAT-3
-#[tokio::test(flavor = "multi_thread")]
-async fn abandoned_cross_range_transactions_are_recovered() {
-    use zeta_core::{CrossOp, Txn};
-    use zeta_proto::{self as wire, pb};
-    let names = three_keyspaces_in_three_ranges();
-    let server = Server::start(Config {
-        ranges: 3,
-        admin: Some("127.0.0.1:0".parse().unwrap()),
-        ..single_node_config()
-    })
-    .await
-    .unwrap();
-    let admin = server.admin_addr.unwrap();
-    let c = Client::connect(server.addr).await.unwrap();
-    for ks in &names {
-        c.create_keyspace(ks, &[]).await.unwrap();
-    }
-    let (anchor, held) = (
-        placed(server.addr, &names[0]).await,
-        placed(server.addr, &names[1]).await,
-    );
-    assert_ne!(anchor, held);
-    let minute_ago = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-        - 60_000;
-    // A part prepared in one range, whose anchor never heard of it.
-    let abandon = |id: u128, pk: u64| {
-        let part = Txn {
-            conditions: vec![],
-            ops: vec![WriteOp::Put {
-                keyspace: names[1].clone(),
-                pk: tuple![pk],
-                value: vec![9],
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            }],
-        };
-        let op = CrossOp::Prepare {
-            id,
-            anchor,
-            age: minute_ago,
-            part,
-            participants: vec![],
-        };
-        async move {
-            let r = raw_call(
-                server.addr,
-                None,
-                pb::request::Op::Cross(wire::cross_to_pb(&op, held)),
-            )
-            .await;
-            assert!(
-                matches!(r.result, Some(pb::response::Result::Cross(_))),
-                "{r:?}"
-            );
-        }
-    };
-    let locks = || async {
-        let (_, m) = admin_get(admin, "/metrics").await;
-        let line = format!("zeta_range_cross_locks{{range=\"{held}\"}} ");
-        m.lines()
-            .find_map(|l| l.strip_prefix(&line))
-            .unwrap_or_else(|| panic!("no {line}in\n{m}"))
-            .parse::<u64>()
-            .unwrap()
-    };
-
-    abandon(1 << 100, 1).await;
-    abandon((1 << 100) + 1, 2).await;
-    assert!(locks().await > 0);
-    let t0 = std::time::Instant::now();
-    while locks().await > 0 {
-        assert!(t0.elapsed() < Duration::from_secs(10), "never recovered");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    for pk in [1u64, 2] {
-        assert!(c.get(&names[1], &tuple![pk]).await.unwrap().is_none());
-    }
-
-    abandon((1 << 100) + 2, 3).await;
-    let t0 = std::time::Instant::now();
-    assert!(c.get(&names[1], &tuple![3u64]).await.unwrap().is_none());
-    assert!(
-        t0.elapsed() < Duration::from_millis(150),
-        "a read waited {:?} on a lock long abandoned",
-        t0.elapsed()
-    );
-}
-
-/// A step of a cross-range transaction refused as overloaded did not run:
-/// the coordinator tries it again rather than taking its outcome for
-/// unknown, so a burst on a node with a tiny queue commits every
-/// transaction and leaves no locks behind for the background sweep.
+/// A range that has no room for its part of a transaction says so or loses it,
+/// and is sent it again: a burst on a node with a tiny queue commits every
+/// transaction.
 // spec: R-TXN-6, R-LAT-2
 #[tokio::test(flavor = "multi_thread")]
-async fn cross_range_steps_refused_as_overloaded_are_retried() {
+async fn parts_of_transactions_that_find_a_full_queue_are_sent_again() {
     let names = three_keyspaces_in_three_ranges();
     let server = Server::start(Config {
         ranges: 3,
@@ -6310,33 +6203,11 @@ async fn cross_range_steps_refused_as_overloaded_are_retried() {
             "{r:?}"
         );
     }
-    // Resolves finish in the background: give them a moment, far less
-    // than the sweep's 10 s.
-    let t0 = std::time::Instant::now();
-    loop {
-        let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
-        let held: u64 = m
-            .lines()
-            .filter_map(|l| l.strip_prefix("zeta_range_cross_locks{"))
-            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
-            .sum();
-        if held == 0 {
-            break;
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "{held} locks left behind"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     for i in 0..64u64 {
         for ks in &names[..2] {
             assert!(c.get(ks, &tuple![i]).await.unwrap().is_some(), "{ks} {i}");
         }
     }
-    // Nothing was taken for an unknown outcome, so nothing recovered.
-    let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
-    assert!(m.contains("\nzeta_cross_recoveries_total 0\n"), "{m}");
 }
 
 /// `raw_read`, sent again while the node asked has no leader to name: a
@@ -6468,13 +6339,6 @@ fn get_op(ks: &str, pk: u64) -> zeta_proto::pb::request::Op {
         keyspace: ks.into(),
         pk: Some(wire::tuple_to_pb(&tuple![pk])),
     })
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 /// A `session` read, from any replica, sees every write the session made,
@@ -6778,325 +6642,6 @@ async fn scan_pages_across_nodes_are_one_snapshot() {
     }
     stop.store(true, Ordering::Relaxed);
     assert!(writer.await.unwrap() > 20);
-    for (_, n) in nodes {
-        n.kill();
-    }
-}
-
-/// How far a cross-range transaction got before its coordinator died.
-#[derive(Clone, Copy, PartialEq)]
-enum Died {
-    /// One range prepared its part, and the anchor never heard of it.
-    BeforeTheAnchor,
-    /// The anchor prepared its part, and the other range never heard of it.
-    AtTheAnchor,
-    /// Every range prepared its part, the anchor included, and none was told
-    /// the outcome.
-    Undecided,
-    /// The anchor committed, and the other range was not told.
-    Decided,
-}
-
-/// A read in any mode, sent to each of the three nodes (which serves it or
-/// forwards it to the leader), that meets the lock of a cross-range
-/// transaction whose outcome is decided but not yet applied in its range
-/// recovers it: it sees the transaction in both ranges, never half of it,
-/// and never fails. Each case checks that the lock is still held when the
-/// reads arrive, and that recoveries happened.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
-    reads_recover_a_transaction(Died::Decided).await;
-}
-
-/// The same with the outcome undecided at the anchor: every range had
-/// prepared, so the first read to meet a lock commits it.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_commit_a_transaction_prepared_everywhere() {
-    reads_recover_a_transaction(Died::Undecided).await;
-}
-
-/// The same with an anchor that never prepared: the first read to meet the
-/// lock aborts it, and no read sees it in either range.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_abort_a_transaction_its_anchor_never_saw() {
-    reads_recover_a_transaction(Died::BeforeTheAnchor).await;
-}
-
-/// The same with a range that never prepared, while the anchor did.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_abort_a_transaction_only_its_anchor_saw() {
-    reads_recover_a_transaction(Died::AtTheAnchor).await;
-}
-
-async fn reads_recover_a_transaction(died: Died) {
-    use zeta_core::{CrossOp, CrossOutcome, Txn};
-    use zeta_proto::{self as wire, pb};
-    let (nodes, peers, names, _c) = read_cluster().await;
-    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    let (anchor, held) = (
-        placed(addr(1), &names[0]).await,
-        placed(addr(1), &names[1]).await,
-    );
-    assert_ne!(anchor, held);
-    let value = |pk: u64| (pk * 3).to_be_bytes().to_vec();
-    let step = |op: CrossOp, range: u32| async move {
-        let r = raw_call_retrying(
-            addr(1),
-            None,
-            pb::request::Op::Cross(wire::cross_to_pb(&op, range)),
-        )
-        .await;
-        let Some(pb::response::Result::Cross(c)) = r.result else {
-            panic!("{r:?}")
-        };
-        wire::cross_outcome_from_pb(c).unwrap()
-    };
-    let admin_sum = |series: String| {
-        let nodes = &nodes;
-        async move {
-            let mut sum = 0u64;
-            for s in nodes.values() {
-                let (_, m) = admin_get(s.admin_addr.unwrap(), "/metrics").await;
-                sum += m
-                    .lines()
-                    .find_map(|l| l.strip_prefix(&series))
-                    .unwrap_or_else(|| panic!("no {series}in\n{m}"))
-                    .parse::<u64>()
-                    .unwrap();
-            }
-            sum
-        }
-    };
-    let cross_locks =
-        |range: u32| admin_sum(format!("zeta_range_cross_locks{{range=\"{range}\"}} "));
-    let mut pk = 0;
-    let committed = matches!(died, Died::Undecided | Died::Decided);
-    let locked = if died == Died::AtTheAnchor {
-        anchor
-    } else {
-        held
-    };
-    // Each case locks a fresh key in `locked`, leaves the transaction as
-    // `died` says, and reads it in one mode at one node.
-    for mode in ["strong", "session", "bounded", "as_of"] {
-        for node in 1..=3u64 {
-            pk += 1;
-            let id = (1u128 << 100) + pk as u128;
-            let part = |ks: &String| Txn {
-                conditions: vec![],
-                ops: vec![WriteOp::Put {
-                    keyspace: ks.clone(),
-                    pk: tuple![pk],
-                    value: value(pk),
-                    keys: None,
-                    cond: None,
-                    ttl_ms: None,
-                }],
-            };
-            let age = now_ms();
-            let mut commit_ts = 0;
-            for (range, ks, participants) in [
-                (held, &names[1], vec![]),
-                (anchor, &names[0], vec![anchor, held]),
-            ] {
-                let asked = match died {
-                    Died::BeforeTheAnchor => range == held,
-                    Died::AtTheAnchor => range == anchor,
-                    Died::Undecided | Died::Decided => true,
-                };
-                if !asked {
-                    continue;
-                }
-                let prepare = CrossOp::Prepare {
-                    id,
-                    anchor,
-                    age,
-                    part: part(ks),
-                    participants,
-                };
-                let CrossOutcome::Prepared { ts, .. } = step(prepare, range).await else {
-                    panic!("prepare at range {range}")
-                };
-                commit_ts = commit_ts.max(ts);
-            }
-            if died == Died::Decided {
-                step(
-                    CrossOp::Resolve {
-                        id,
-                        commit: true,
-                        at: now_ms(),
-                        ts: commit_ts,
-                    },
-                    anchor,
-                )
-                .await;
-            }
-            // Past a bounded read's bound, so it must include the commit.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(
-                cross_locks(locked).await > 0,
-                "the lock was gone before the reads ({mode}, node {node})"
-            );
-            for ks in &names[..2] {
-                let op = get_op(ks, pk);
-                let r = match mode {
-                    "strong" => {
-                        // A follower redirects a strong read (R-WIRE-2).
-                        let mut to = addr(node);
-                        let mut r = raw_call(to, None, op.clone()).await;
-                        for _ in 0..100 {
-                            let Some(pb::response::Result::Error(e)) = &r.result else {
-                                break;
-                            };
-                            if e.code != pb::ErrorCode::NotLeader as i32 {
-                                break;
-                            }
-                            to = e.message.parse().unwrap_or(to);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            r = raw_call(to, None, op.clone()).await;
-                        }
-                        r
-                    }
-                    "session" => {
-                        read_retrying(
-                            addr(node),
-                            pb::read_mode::Mode::Session(commit_ts),
-                            op,
-                            false,
-                        )
-                        .await
-                    }
-                    "bounded" => {
-                        read_retrying(addr(node), pb::read_mode::Mode::BoundedMs(50), op, false)
-                            .await
-                    }
-                    _ => {
-                        read_retrying(addr(node), pb::read_mode::Mode::AsOf(commit_ts), op, false)
-                            .await
-                    }
-                };
-                assert_eq!(
-                    got_value(&r),
-                    committed.then(|| value(pk)),
-                    "{mode} read of {ks} at node {node}"
-                );
-            }
-        }
-    }
-    let t0 = std::time::Instant::now();
-    while cross_locks(anchor).await + cross_locks(held).await > 0 {
-        assert!(t0.elapsed() < Duration::from_secs(5), "locks left behind");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let recoveries = admin_sum("zeta_cross_recoveries_total ".into()).await;
-    assert!(recoveries >= pk, "{recoveries} recoveries for {pk} locks");
-    for (_, n) in nodes {
-        n.kill();
-    }
-}
-
-/// A lock left behind holds its range's resolved timestamp back until it is
-/// recovered, here for longer than the history is kept. The leader then has
-/// no snapshot left that it could serve a `session` or `bounded` read from,
-/// though the range is resolved far enough for it, and serves it as a strong
-/// one: whichever node is asked, it does not fail with `SnapshotExpired`, as
-/// a read at exactly such a timestamp must.
-// spec: R-CONS-2, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_whose_snapshot_expired_at_the_leader_is_served_as_a_strong_one() {
-    if ordered() {
-        // It is about locks.
-        return;
-    }
-    use zeta_core::{CrossOp, Txn};
-    use zeta_proto::{self as wire, pb};
-    let (nodes, peers, names, c) = read_cluster_with(zeta_core::DbOptions {
-        // As short as it can be.
-        history_ms: 10_000,
-        ..Default::default()
-    })
-    .await;
-    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    let (anchor, held) = (
-        placed(addr(1), &names[0]).await,
-        placed(addr(1), &names[1]).await,
-    );
-    let put = |i: u64| c.put(&names[1], tuple![1u64], i.to_be_bytes().to_vec());
-    put(0).await.unwrap();
-    let before = c.session_ts();
-    let prepare = CrossOp::Prepare {
-        id: 1 << 100,
-        anchor,
-        // Nobody takes it for abandoned before the test is over, and no
-        // read here meets its lock.
-        age: now_ms() + 600_000,
-        part: Txn {
-            conditions: vec![],
-            ops: vec![WriteOp::Put {
-                keyspace: names[1].clone(),
-                pk: tuple![2u64],
-                value: vec![9],
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            }],
-        },
-        participants: vec![],
-    };
-    let op = pb::request::Op::Cross(wire::cross_to_pb(&prepare, held));
-    let r = raw_call_retrying(addr(1), None, op).await;
-    let Some(pb::response::Result::Cross(o)) = r.result else {
-        panic!("{r:?}")
-    };
-    let zeta_core::CrossOutcome::Prepared { ts, .. } = wire::cross_outcome_from_pb(o).unwrap()
-    else {
-        panic!("not prepared")
-    };
-    // Where the lock holds the range's resolved timestamp. Commits move
-    // the start of the history past it, on each replica as it applies them.
-    let as_of = |id: u64, no_forward| {
-        let mode = pb::read_mode::Mode::AsOf(ts - 1);
-        raw_read(addr(id), mode, get_op(&names[1], 1), no_forward)
-    };
-    let served = |r: &pb::Response| matches!(r.result, Some(pb::response::Result::Get(_)));
-    let expired = |r: &pb::Response| {
-        matches!(&r.result, Some(pb::response::Result::Error(e))
-            if e.code == pb::ErrorCode::SnapshotExpired as i32)
-    };
-    let t0 = std::time::Instant::now();
-    let mut last = 0;
-    // A follower without the snapshot redirects; only the leader fails.
-    while served(&as_of(1, true).await)
-        || served(&as_of(2, true).await)
-        || served(&as_of(3, true).await)
-        || !expired(&as_of(1, false).await)
-    {
-        assert!(
-            t0.elapsed() < Duration::from_secs(40),
-            "the snapshot never expired"
-        );
-        last += 1;
-        put(last).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    for id in 1..=3 {
-        for mode in [
-            pb::read_mode::Mode::Session(before),
-            pb::read_mode::Mode::BoundedMs(60_000),
-        ] {
-            let r = read_retrying(addr(id), mode, get_op(&names[1], 1), false).await;
-            assert_eq!(
-                got_value(&r),
-                Some(last.to_be_bytes().to_vec()),
-                "{mode:?} at node {id}"
-            );
-        }
-        assert!(expired(&as_of(id, false).await), "node {id}");
-    }
     for (_, n) in nodes {
         n.kill();
     }
@@ -7756,9 +7301,9 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
     tokio::time::sleep(SHORT).await;
     let then = c.with_read_mode(ReadMode::AsOf(hlc::from_millis(expiry)));
     let pages = page_sizes(&then, ks, 10).await;
-    // An ordered group may have deleted them already: as of the moment they
-    // expired, not of its next entry.
-    assert!(pages == [0, 2] || ordered() && pages == [2], "{pages:?}");
+    // They may be deleted already: as of the moment they expired, not of the
+    // range's next entry.
+    assert!(pages == [0, 2] || pages == [2], "{pages:?}");
 
     // A range delete, which reads the latest state, while the leader deletes
     // the expired records a thousand at a time. It most likely meets a page

@@ -1,6 +1,4 @@
-//! Order between groups (`proposals/ordered-groups.md`), which is to replace
-//! the locks of `zeta_core::cross` (R-TXN-6). A server uses it if told to
-//! with `ZETA_ORDER`.
+//! Order between groups (R-TXN-6, `proposals/ordered-groups.md`).
 //!
 //! A transaction gets one place in an order that the groups it touches
 //! agree on before any of them logs it. Each then logs its part with the
@@ -465,7 +463,8 @@ pub struct Limits {
     /// How long a group with nothing to log goes without closing its order
     /// up to now. Whatever is logged closes it too.
     pub close_ms: u64,
-    /// How far ahead to reserve time.
+    /// How far ahead to reserve time. No longer than an election takes at
+    /// least: whoever leads after a crash begins at the end of it.
     pub reserve_ms: u64,
     /// How long after it started a transaction may still be logged.
     pub remember_ms: u64,
@@ -720,7 +719,8 @@ impl<S: State> Queue<S> {
                 }
             }
             Entry::Closed(ts) => self.closed = self.closed.max(*ts),
-            Entry::Reserved(ts) => self.reserved = self.reserved.max(*ts),
+            // Less than before if a leader handed over.
+            Entry::Reserved(ts) => self.reserved = *ts,
             Entry::TooOld(ts) => {
                 self.too_old = self.too_old.max(*ts);
             }
@@ -1126,13 +1126,29 @@ impl<S: State> Group<S> {
         for w in self.queue.waiting.values_mut() {
             w.busy = Busy::default();
         }
-        self.messages.clear();
         if let Some(l) = l {
+            // Those of one that leads no more are not to be sent. What is said
+            // below is, even if this comes again before.
+            self.messages.clear();
             for id in l.reserved.keys().chain(l.held.iter().map(|h| &h.id)) {
                 self.lost(*id);
             }
             self.not_logged(&l.entries);
         }
+    }
+
+    /// Give out no more times, as another replica is about to lead. What to
+    /// log for it, so that it begins where this one got to: from the end of
+    /// what this one reserved it would be ahead of the clock, and a snapshot
+    /// would seem fresher than it is (R-CONS-3).
+    pub fn hand_over(&mut self) -> Option<Entry> {
+        if !self.leads() {
+            return None;
+        }
+        self.follow();
+        let ts = self.reads.clock();
+        self.reads.reserve(ts);
+        Some(Entry::Reserved(ts))
     }
 
     /// These entries, which a leader wanted to log, never will be.
@@ -1799,9 +1815,9 @@ impl<S: State> Group<S> {
         let clock = l.reads.clock();
         let few = |part: u64| hlc::from_millis((limits.reserve_ms / part).max(1));
         // Before the clock gets there, so that hardly anything has to wait. A
-        // new leader starts where the one before it reserved, ahead of the
-        // clock. Until that catches up it needs little, or leaders that change
-        // often would get further ahead each time.
+        // new leader may be ahead of the clock. Until that catches up it needs
+        // little, or leaders that change often would get further ahead each
+        // time.
         let ahead = |ms: u64| (now + hlc::from_millis(ms)).max(clock + few(10));
         let used = clock > l.ticked;
         let due = (used || idle) && ahead(limits.reserve_ms / 2) > l.reserving;

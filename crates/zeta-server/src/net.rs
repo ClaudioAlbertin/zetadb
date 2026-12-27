@@ -23,11 +23,15 @@ use crate::join::{MAX_PROBE_FRAME, send_probe_reply};
 use crate::leads::Announced;
 use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
-use crate::queue::{Input, Working};
+use crate::queue::{Input, Turn, Working};
 use crate::request::execute;
 use crate::trace::Trace;
 use crate::{metrics, trace};
 use zeta_replica::order::{Message, message_from_pb, message_to_pb};
+
+/// The longest deadline taken from another node: a day, so that no number is too
+/// large to count with.
+const MAX_LEFT_MS: u64 = 86_400_000;
 
 /// A message to another node, for one range.
 pub(crate) enum PeerMsg {
@@ -38,6 +42,9 @@ pub(crate) enum PeerMsg {
     Debt(ipb::NodeDebt),
     /// For an ordered group, or else for requests of that node.
     Order(Option<u32>, Vec<Message>),
+    /// A part of a transaction for an ordered group, which drops it if it
+    /// comes to it only after the deadline.
+    Part(u32, Message, std::time::Instant),
 }
 
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
@@ -270,8 +277,18 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
             let order = ipb::OrderMessages {
                 messages: all.iter().map(message_to_pb).collect(),
                 to_client: to.is_none(),
+                left_ms: None,
             };
             (to.unwrap_or(0), Kind::Order(order))
+        }
+        PeerMsg::Part(to, part, deadline) => {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let order = ipb::OrderMessages {
+                messages: vec![message_to_pb(&part)],
+                to_client: false,
+                left_ms: Some(left.as_millis() as u64),
+            };
+            (to, Kind::Order(order))
         }
     };
     let m = ipb::ReplicaMessage {
@@ -464,7 +481,15 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                             ctx.order.tell(all);
                             continue;
                         }
-                        Some(Input::Order(range, all, None))
+                        match o.left_ms {
+                            None => Some(Input::Order(range, all)),
+                            Some(ms) => {
+                                let left = Duration::from_millis(ms.min(MAX_LEFT_MS));
+                                let turn = Turn::new(std::time::Instant::now() + left);
+                                // It has just one.
+                                all.into_iter().next().map(|m| Input::Part(range, m, turn))
+                            }
+                        }
                     }
                     Some(Kind::Debt(d)) => {
                         ctx.debts.hear(&d, std::time::Instant::now());

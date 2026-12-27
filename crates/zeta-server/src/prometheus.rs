@@ -377,16 +377,9 @@ fn work(ctx: &Ctx, page: &mut Page) {
     }
     page.counter(
         "zeta_cross_retries_total",
-        "Cross-range transactions started again, as each gave way to an older one that \
-         wanted the same keys (R-TXN-6).",
+        "Transactions across ranges started again, as one of the ranges had no place for \
+         them in time (R-TXN-6).",
         g.cross_retries.load(Ordering::Relaxed),
-    );
-    page.counter(
-        "zeta_cross_recoveries_total",
-        "Recoveries of cross-range transactions this node started: for a step whose \
-         outcome was unknown, a transaction one gave way to, or a lock whose holder \
-         seemed gone (R-TXN-6).",
-        ctx.cross_recoveries.load(Ordering::Relaxed),
     );
     let exporter = ctx.exporter.as_ref();
     page.counter(
@@ -420,7 +413,7 @@ type RangeMetric<'a> = (
 /// number of ranges is fixed when the cluster is created, so a series for each
 /// is affordable.
 fn ranges(ctx: &Ctx, page: &mut Page) {
-    let wall_ms = crate::cross::now_ms();
+    let wall_ms = crate::now_ms();
     let leads = |r: usize| ctx.leads(r as u32);
     let status = |r: usize, get: fn(&RangeStatus) -> &AtomicU64| {
         Some(get(&ctx.status[r]).load(Ordering::Relaxed).into())
@@ -445,7 +438,7 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             known => Some(known),
         }
     };
-    let metrics: [RangeMetric<'_>; 14] = [
+    let metrics: [RangeMetric<'_>; 13] = [
         (
             "zeta_range_has_leader",
             Gauge,
@@ -528,13 +521,6 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             "How long the range's earliest expired record has waited to be deleted; 0 if \
              none does (R-API-9).",
             &|r| lag(ctx.dbs[r].next_expiry_ms()),
-        ),
-        (
-            "zeta_range_cross_locks",
-            Gauge,
-            "Keys locked for cross-range transactions not yet resolved (R-TXN-6). A count \
-             that stays up means abandoned transactions.",
-            &|r| Some(ctx.dbs[r].lock_count().into()),
         ),
     ];
     for (name, kind, help, get) in metrics {

@@ -34,9 +34,6 @@ pub struct Config {
     /// Capacity of the replica thread's input queue, and the most client
     /// requests a node works on at once, on any path (R-LAT-2).
     pub input_queue: usize,
-    /// Most write operations, and bytes, proposed in one log entry.
-    pub max_batch: usize,
-    pub max_batch_bytes: usize,
     pub max_inflight_per_conn: usize,
     /// Client connections served at once (R-LAT-2); peers' do not count.
     pub max_client_conns: usize,
@@ -222,8 +219,6 @@ impl Default for Config {
             log_dir: None,
             db: DbOptions::default(),
             input_queue: 16384,
-            max_batch: 1024,
-            max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
             max_client_conns: 4096,
             max_queued_bytes: 256 << 20,

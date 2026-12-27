@@ -1978,6 +1978,14 @@ impl Replica {
     /// Hand leadership to `to` (graceful shutdown, R-HA-4).
     pub fn transfer_leader(&mut self, to: u64) {
         self.revoke_lease_for_transfer();
+        // Raft takes no proposal once a transfer is under way.
+        if let Some((e, entries)) = self.order.as_mut().and_then(Ordered::hand_over) {
+            let _ = self.log_order(e, entries);
+            let last = self.last_index();
+            if let Some(o) = &mut self.order {
+                o.dropped(last, &[]);
+            }
+        }
         self.node.transfer_leader(to);
         self.fix_election_timeout();
     }
@@ -2277,18 +2285,10 @@ impl Replica {
         o.store(None)?;
         self.out.order.extend(o.take_messages());
         let mut all = o.take_entries().into_iter();
-        while let Some((e, mut entries)) = all.next() {
-            self.order_unsent = true;
-            if let Some(ts) = self.propose_unawaited(ipb::command::Cmd::Order(e)) {
-                self.order_ours.push_back(OurOrder {
-                    index: self.last_index(),
-                    term: self.term(),
-                    ts,
-                    retention: self.cdc_retention_ms,
-                    entries,
-                });
-            } else {
+        while let Some((e, entries)) = all.next() {
+            if let Err(not_logged) = self.log_order(e, entries) {
                 let last = self.last_index();
+                let mut entries = not_logged;
                 entries.extend(all.flat_map(|(_, entries)| entries));
                 if let Some(o) = &mut self.order {
                     o.dropped(last, &entries);
@@ -2296,6 +2296,26 @@ impl Replica {
                 break;
             }
         }
+        Ok(())
+    }
+
+    /// Log these entries of the ordered group, which it gets back if it cannot.
+    fn log_order(
+        &mut self,
+        e: ipb::Order,
+        entries: Vec<order::Entry>,
+    ) -> Result<(), Vec<order::Entry>> {
+        self.order_unsent = true;
+        let Some(ts) = self.propose_unawaited(ipb::command::Cmd::Order(e)) else {
+            return Err(entries);
+        };
+        self.order_ours.push_back(OurOrder {
+            index: self.last_index(),
+            term: self.term(),
+            ts,
+            retention: self.cdc_retention_ms,
+            entries,
+        });
         Ok(())
     }
 

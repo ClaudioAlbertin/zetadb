@@ -5,30 +5,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::sync::oneshot;
-use zeta_core::{BatchOp, CrossOp, Db, Error, Moment, Record, ScanPage};
+use zeta_core::{Db, Error, layout};
 use zeta_proto::pb;
 
-use crate::cross::now_ms;
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
-use crate::queue::{Input, WRITE_COST, submit, write};
+use crate::queue::{Input, submit};
 use crate::trace::{self, Stage};
-use crate::unavailable;
+use crate::{now_ms, unavailable};
 
 /// How long a range is advanced more often after its leader last served a
 /// `session` or `bounded` read as a strong one (E-0154).
 pub(crate) const FRESH_WANTED_FOR_MS: u64 = 10_000;
 
-/// Run a strong read (R-HA-2). Under the leader's lease it runs on this
+/// Run a strong read of the meta range (R-HA-2). Under the leader's lease it runs on this
 /// task, with no hop to the replica thread (E-0104), and its result counts
 /// only if the lease held from before the read to after it; otherwise it
 /// runs after a permit from the replica thread.
 pub(crate) async fn strong_read<T>(
     ctx: &Ctx,
-    range: u32,
     deadline: Instant,
     f: impl Fn() -> Result<T, Error>,
 ) -> Result<T, Error> {
+    let range = layout::META_RANGE;
     let gate = &ctx.gates[range as usize];
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     if let Some(ticket) = gate.open(now()) {
@@ -39,127 +38,6 @@ pub(crate) async fn strong_read<T>(
     }
     read_permit(ctx, range, deadline).await?;
     trace::time(Stage::Read, f)
-}
-
-/// The moment a strong read goes on as of, having met a lock (R-TXN-6).
-pub(crate) struct Began {
-    pub(crate) moment: Moment,
-    /// Whether the range's commit timestamp had been moved past the clock by
-    /// then, so that the state as of it has no expired record.
-    pub(crate) current: bool,
-}
-
-/// What a strong read returned, to see whether it is up to date with the
-/// clock (R-API-9).
-pub(crate) trait Expiring {
-    /// The records it returned.
-    fn records(&self) -> impl Iterator<Item = &Record>;
-
-    /// The timestamp the client reads on at, if this is only the first part
-    /// of what it asked for.
-    fn goes_on_at(&self) -> Option<u64>;
-}
-
-impl Expiring for (Option<Record>, u64) {
-    fn records(&self) -> impl Iterator<Item = &Record> {
-        self.0.iter()
-    }
-
-    fn goes_on_at(&self) -> Option<u64> {
-        None
-    }
-}
-
-/// The first of the records asked for in a `get_many`, and whether there
-/// are more to ask for.
-pub(crate) struct Many {
-    pub(crate) records: Vec<Option<Record>>,
-    pub(crate) ts: u64,
-    pub(crate) more: bool,
-}
-
-impl Expiring for Many {
-    fn records(&self) -> impl Iterator<Item = &Record> {
-        self.records.iter().flatten()
-    }
-
-    fn goes_on_at(&self) -> Option<u64> {
-        self.more.then_some(self.ts)
-    }
-}
-
-impl Expiring for ScanPage {
-    fn records(&self) -> impl Iterator<Item = &Record> {
-        self.items.iter().map(|i| &i.record)
-    }
-
-    fn goes_on_at(&self) -> Option<u64> {
-        self.cursor.is_some().then_some(self.ts)
-    }
-}
-
-/// When the first record that `read` returned, or may yet return, expires;
-/// `u64::MAX` if none does.
-fn first_expiry_ms(db: &Db, read: &impl Expiring) -> Result<u64, Error> {
-    let first = read.records().filter_map(|r| r.expires_at_ms).min();
-    let first = first.unwrap_or(u64::MAX);
-    let Some(ts) = read.goes_on_at() else {
-        return Ok(first);
-    };
-    match db.at(ts) {
-        Ok(at) => Ok(first.min(at.first_expiry_ms()?)),
-        // A cross-range transaction is in the way of looking: take it that
-        // there is one.
-        Err(Error::Locked(_) | Error::NotResolved { .. }) => Ok(0),
-        Err(e) => Err(e),
-    }
-}
-
-/// [`strong_read`], up to date with the clock too (R-API-9). `f` leaves out
-/// the records that had expired by the range's last commit. If one that it
-/// returns, or that the client would find reading on at the same timestamp,
-/// has expired since, an entry that changes nothing moves the commit
-/// timestamp past the clock, and `f` reads again. Answering from the clock
-/// alone would not do: a later leader's may be behind this one's, and would
-/// bring the record back.
-///
-/// `f` reads as of the moment it is given, or else the latest state. A read
-/// that waited for a lock has one in `began`. It moves on at most once, or
-/// records that expire while it waits could keep it waiting.
-pub(crate) async fn current_read<T: Expiring>(
-    ctx: &Ctx,
-    db: &Db,
-    range: u32,
-    deadline: Instant,
-    began: &mut Option<Began>,
-    f: impl Fn(Option<&Moment>) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let read = |began: &Option<Began>| f(began.as_ref().map(|b| &b.moment));
-    let r = strong_read(ctx, range, deadline, || read(began)).await?;
-    if began.as_ref().is_some_and(|b| b.current) {
-        return Ok(r);
-    }
-    let first = first_expiry_ms(db, &r)?;
-    // Most reads end here, without a look at the clock.
-    if first == u64::MAX || first > zeta_core::hlc::millis(ctx.hlc.peek().max(ctx.hlc.wall())) {
-        return Ok(r);
-    }
-    // Nothing to forget: a step that does nothing. It shares its entry with
-    // whatever else is waiting, such as other reads of the record.
-    let nothing = BatchOp::Cross(CrossOp::Forget { ids: Vec::new() });
-    let moved = write(ctx, range, nothing, None, WRITE_COST, deadline).await;
-    // Whatever became of the entry, the read had no effect.
-    moved.map_err(|e| match Instant::now() >= deadline {
-        true => Error::DeadlineExceeded,
-        false => e,
-    })?;
-    if began.is_some() {
-        *began = Some(Began {
-            moment: db.moment()?,
-            current: true,
-        });
-    }
-    strong_read(ctx, range, deadline, || read(began)).await
 }
 
 /// A place among the feed pages being read, given back when dropped. A
@@ -291,12 +169,10 @@ pub(crate) fn fresh<'a>(
     match db.at(ts) {
         Ok(at) => Ok(Fresh::At(at)),
         // A `session` or `bounded` read never fails for freshness: the
-        // leader serves it as a strong read, even when a pending
-        // cross-range part holds its resolved timestamp below its history
+        // leader serves it as a strong read, even when a transaction that
+        // is not decided holds its resolved timestamp below its history
         // (R-CONS-5).
-        Err(e @ (Error::NotResolved { .. } | Error::Locked(_) | Error::SnapshotExpired)) => {
-            stale(exact.is_some(), e)
-        }
+        Err(e @ (Error::NotResolved { .. } | Error::SnapshotExpired)) => stale(exact.is_some(), e),
         Err(e) => Err(e),
     }
 }

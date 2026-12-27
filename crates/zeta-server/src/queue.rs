@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, Error, IndexDef};
+use zeta_core::{Error, IndexDef};
 use zeta_proto::{ipb, pb};
 use zeta_replica::Reply;
 use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
@@ -153,12 +153,48 @@ impl Drop for Waiting {
     }
 }
 
+/// Whether a transaction is still to be run once a replica thread gets to it.
+pub(crate) struct Turn {
+    deadline: Instant,
+    /// When a thread took a part of it; `None` if it was given up before.
+    taken: OnceLock<Option<Instant>>,
+}
+
+impl Turn {
+    pub(crate) fn new(deadline: Instant) -> Arc<Turn> {
+        Arc::new(Turn {
+            deadline,
+            taken: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Whether the thread that has it now may run it: past its deadline it is
+    /// dropped (R-API-3).
+    pub(crate) fn take(&self) -> bool {
+        let now = Instant::now();
+        let now = (now < self.deadline).then_some(now);
+        now.is_some() && self.taken.get_or_init(|| now).is_some()
+    }
+
+    /// Nobody waits for it any more. Whether no thread took any of it, nor will.
+    pub(crate) fn give_up(&self) -> bool {
+        self.taken.get_or_init(|| None).is_none()
+    }
+
+    pub(crate) fn taken(&self) -> Option<Instant> {
+        self.taken.get().copied().flatten()
+    }
+}
+
 /// Input for the replica thread. Everything but the node-wide ones names
 /// its range.
 pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
-    Write(intake::Write, ReplyTx),
     CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
     CreateIndex(u32, String, IndexDef, ReplyTx),
     /// Register a client session (R-API-6).
@@ -166,8 +202,10 @@ pub(crate) enum Input {
     /// Change the meta range's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
-    /// For the ordered group. The last says when the thread took it.
-    Order(u32, Vec<Message>, Option<Arc<OnceLock<Instant>>>),
+    /// For the ordered group.
+    Order(u32, Vec<Message>),
+    /// The same of a part of a transaction, from where a client sent it.
+    Part(u32, Message, Arc<Turn>),
     /// When a strong read of an ordered group may read, of these records or,
     /// with none given, of all: as of which timestamp.
     OrderRead(
@@ -299,8 +337,7 @@ impl Input {
     fn range(&self) -> Option<u32> {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
-            Input::Order(r, ..) | Input::OrderRead(r, ..) => Some(*r),
-            Input::Write(w, _) => Some(w.range),
+            Input::Order(r, _) | Input::Part(r, ..) | Input::OrderRead(r, ..) => Some(*r),
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)
             | Input::RegisterSession(r, ..)
@@ -313,7 +350,6 @@ impl Input {
     /// What a client request was charged on admission; None for the rest.
     pub(crate) fn admitted_bytes(&self) -> Option<usize> {
         match self {
-            Input::Write(w, _) => Some(w.bytes),
             Input::CreateKeyspace(..)
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
@@ -322,6 +358,7 @@ impl Input {
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)
             | Input::Order(..)
+            | Input::Part(..)
             | Input::Peer(..)
             | Input::Shutdown(_)
             | Input::Kill
@@ -379,37 +416,6 @@ impl Shell for Ctx {
         };
         self.gauges.refuse(why, retry_after_ms)
     }
-
-    fn send(&self, w: intake::Write) -> Result<Waiting, NotSent> {
-        Waiting::after(|reply| send(self, Input::Write(w, reply)))
-    }
-}
-
-/// Run a write of `bytes` on this node's replica of `range`, once storage
-/// can take it ([`intake::enqueue`]).
-pub(crate) async fn write(
-    ctx: &Ctx,
-    range: u32,
-    op: BatchOp,
-    origin: Option<zeta_core::Origin>,
-    bytes: usize,
-    deadline: Instant,
-) -> Result<Reply, Error> {
-    let queued = enqueue(ctx, range, op, origin, bytes, deadline).await?;
-    outcome(ctx, queued, deadline).await
-}
-
-/// The first half of [`write`]: whatever is queued for `range` after this
-/// lands behind it in the log. The second is [`outcome`].
-pub(crate) async fn enqueue(
-    ctx: &Ctx,
-    range: u32,
-    op: BatchOp,
-    origin: Option<zeta_core::Origin>,
-    bytes: usize,
-    deadline: Instant,
-) -> Result<Waiting, Error> {
-    intake::enqueue(ctx, range, op, origin, bytes, ctx.since_epoch(deadline)).await
 }
 
 /// Wait for the result of what was queued ([`intake::outcome`]).
@@ -456,6 +462,23 @@ fn send(ctx: &Ctx, i: Input) -> Result<(), NotSent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transaction that waited for a thread until its deadline is not run,
+    /// and whoever sent it learns that for sure, unless a thread has it.
+    // spec: R-API-3, R-API-5
+    #[test]
+    fn nothing_is_run_past_its_deadline() {
+        let late = Turn::new(Instant::now());
+        assert!(!late.take());
+        assert!(late.give_up() && late.taken().is_none());
+        let soon = || Turn::new(Instant::now() + Duration::from_secs(60));
+        let turn = soon();
+        assert!(turn.take() && turn.take());
+        assert!(!turn.give_up() && turn.taken().is_some());
+        let turn = soon();
+        assert!(turn.give_up());
+        assert!(!turn.take());
+    }
 
     /// A log write that became durable wakes the threads that wait for it and
     /// the one that maintains the store; a schema change wakes them all; and

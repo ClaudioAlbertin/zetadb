@@ -366,6 +366,9 @@ message OrderMarks {
 message OrderMessages {
   repeated OrderMessage messages = 1;
   bool to_client = 2;
+  // Of a part from where a client sent the transaction: how long the client
+  // still waits. After that it is dropped, unless it was logged (R-API-3).
+  optional uint64 left_ms = 3;
 }
 
 message OrderMessage {

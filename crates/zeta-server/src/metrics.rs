@@ -468,9 +468,7 @@ pub struct RangeStatus {
     /// read as a strong one because the range was not resolved far
     /// enough, in milliseconds of wall time; 0 if never (E-0154).
     pub stale_reads_at: AtomicU64,
-    /// Whether the range is an ordered group.
-    pub ordered: std::sync::atomic::AtomicBool,
-    /// For strong reads of such a range that do not go through its thread.
+    /// For strong reads of the range, once it is ordered, that do not go through its thread.
     pub order_reads: std::sync::OnceLock<std::sync::Arc<zeta_replica::order::Reads>>,
     pub term: AtomicU64,
     pub commit: AtomicU64,

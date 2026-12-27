@@ -4889,7 +4889,7 @@ type Timing struct {
 	ApplyUs   uint64                 `protobuf:"varint,5,opt,name=apply_us,json=applyUs,proto3" json:"apply_us,omitempty"`
 	ReadUs    uint64                 `protobuf:"varint,6,opt,name=read_us,json=readUs,proto3" json:"read_us,omitempty"`
 	LeaseUs   uint64                 `protobuf:"varint,7,opt,name=lease_us,json=leaseUs,proto3" json:"lease_us,omitempty"`
-	LockUs    uint64                 `protobuf:"varint,8,opt,name=lock_us,json=lockUs,proto3" json:"lock_us,omitempty"`
+	OrderUs   uint64                 `protobuf:"varint,8,opt,name=order_us,json=orderUs,proto3" json:"order_us,omitempty"`
 	ResolveUs uint64                 `protobuf:"varint,9,opt,name=resolve_us,json=resolveUs,proto3" json:"resolve_us,omitempty"`
 	InstallUs uint64                 `protobuf:"varint,10,opt,name=install_us,json=installUs,proto3" json:"install_us,omitempty"`
 	NetworkUs uint64                 `protobuf:"varint,11,opt,name=network_us,json=networkUs,proto3" json:"network_us,omitempty"`
@@ -4982,9 +4982,9 @@ func (x *Timing) GetLeaseUs() uint64 {
 	return 0
 }
 
-func (x *Timing) GetLockUs() uint64 {
+func (x *Timing) GetOrderUs() uint64 {
 	if x != nil {
-		return x.LockUs
+		return x.OrderUs
 	}
 	return 0
 }
@@ -5836,7 +5836,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x0eretry_after_ms\x18\x06 \x01(\rH\x02R\fretryAfterMs\x88\x01\x01B\x12\n" +
 	"\x10_current_versionB\b\n" +
 	"\x06_valueB\x11\n" +
-	"\x0f_retry_after_msJ\x04\b\x04\x10\x05\"\x91\x03\n" +
+	"\x0f_retry_after_msJ\x04\b\x04\x10\x05\"\x93\x03\n" +
 	"\x06Timing\x12\x19\n" +
 	"\btotal_us\x18\x01 \x01(\x04R\atotalUs\x12\x1b\n" +
 	"\tpacing_us\x18\x02 \x01(\x04R\bpacingUs\x12\x19\n" +
@@ -5844,8 +5844,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\tcommit_us\x18\x04 \x01(\x04R\bcommitUs\x12\x19\n" +
 	"\bapply_us\x18\x05 \x01(\x04R\aapplyUs\x12\x17\n" +
 	"\aread_us\x18\x06 \x01(\x04R\x06readUs\x12\x19\n" +
-	"\blease_us\x18\a \x01(\x04R\aleaseUs\x12\x17\n" +
-	"\alock_us\x18\b \x01(\x04R\x06lockUs\x12\x1d\n" +
+	"\blease_us\x18\a \x01(\x04R\aleaseUs\x12\x19\n" +
+	"\border_us\x18\b \x01(\x04R\aorderUs\x12\x1d\n" +
 	"\n" +
 	"resolve_us\x18\t \x01(\x04R\tresolveUs\x12\x1d\n" +
 	"\n" +

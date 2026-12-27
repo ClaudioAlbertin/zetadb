@@ -36,7 +36,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::ipb;
-use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
+use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell, Unordered};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::founding_members;
 use zeta_replica::raft::prelude::Message;
@@ -244,7 +244,9 @@ impl Shell for Seen {
         assert_eq!(retry_after_ms.is_some(), limit == Limit::Pacing);
         Error::Overloaded { retry_after_ms }
     }
+}
 
+impl Unordered for Seen {
     fn send(&self, w: intake::Write) -> Result<Answer, NotSent> {
         assert_eq!(w.deadline, self.deadline, "not its client's deadline");
         let mut queue = self.host.queue.lock().unwrap();

@@ -34,19 +34,11 @@ pub(crate) struct Ctx {
     pub(crate) requests: AtomicUsize,
     /// Client connections that may still be opened.
     pub(crate) client_conns: Arc<Semaphore>,
-    /// Recoveries of cross-range transactions this node started: by a
-    /// coordinator whose step's outcome was unknown or that gave way to
-    /// another transaction, or for a lock whose holder seemed gone
-    /// (R-TXN-6).
-    pub(crate) cross_recoveries: AtomicU64,
     /// Turns to coordinate a transaction across ranges
-    /// (`cross::MAX_COORDINATED`).
+    /// (`order::MAX_COORDINATED`).
     pub(crate) coordinating: Semaphore,
     /// Requests waiting for ordered groups.
     pub(crate) order: Arc<crate::order::Clients>,
-    /// Who waits for the locks of transactions across ranges, in the ranges
-    /// this node leads.
-    pub(crate) lines: crate::lines::Lines,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
@@ -312,7 +304,7 @@ impl Ctx {
             return false;
         }
         let by = Instant::now() + Duration::from_millis(500);
-        let read = strong_read(self, layout::META_RANGE, by, || Ok(gone()));
+        let read = strong_read(self, by, || Ok(gone()));
         read.await.unwrap_or(false)
     }
 

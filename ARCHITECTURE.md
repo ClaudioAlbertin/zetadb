@@ -14,8 +14,9 @@
   Range splits do not exist yet (see ROADMAP).
 - Transactions work within a range and across ranges. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
-  read as of a timestamp. A range's leader recovers cross-range
-  transactions abandoned by their coordinator in the background.
+  read as of a timestamp. The ranges agree on one order of all
+  transactions before they run, instead of locking (§3.7). On this branch the
+  engine still has the locks that this replaces, which nothing uses.
 - A node admits at most 16,384 requests at once, and refuses the rest as
   `Overloaded` before running them. Of transactions across ranges it
   coordinates 1024 at once; the others wait their turn.
@@ -81,7 +82,7 @@
 | commit timestamp | The HLC time at which a log entry's writes take effect. A key's timestamps never go down, except when a snapshot replaces what an ordered group's replica ran too early (E-0312). |
 | resolved timestamp | The time up to which a range's commits are final: nothing can still commit at or below it. |
 | history floor | The oldest timestamp a range can still be read at. |
-| intent | A prepared write of a cross-range transaction, locked and not yet visible. |
+| place | Where a transaction stands in the order that all ranges keep: a time, which is also its commit timestamp and the version of what it writes. |
 | origin | The `(session, seq)` pair a write carries, so a retry gets the remembered reply instead of running again. |
 | watermark | A timestamp at the end of a change feed round: a consumer that applied every change so far holds the keyspace exactly as it was then. |
 | delete marker | A record of a deletion, kept for the change feed until the retention passes. |
@@ -274,8 +275,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the range's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
-| `cross.rs` | transactions across ranges: coordination, lock waits, recovery |
-| `lines.rs` | who waits for which lock of a transaction across ranges, and who is next; which reads to call once one is gone |
+| `order.rs` | transactions, writes and strong reads: sends each range its part, gathers the answers, and hands out turns |
 | `queue.rs` | the replica threads' input queues, and the clock, timers and queue that admission and write pacing (`zeta-replica/src/intake.rs`) run with |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
@@ -395,7 +395,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta range also `directory_version` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
-| Cross-range lock, intent, record, marker (§3.7) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
+| Cross-range lock, intent, record, marker (no longer used by the server) | `sys · 4u16 · key`, `sys · {5,6,7}u16 · txn id` | the holder; the prepared part; the coordinator's record; the outcome |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
 | Size of delete markers | `sys · 14u16 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
 | Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
@@ -403,7 +403,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
 | Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, the latest one the range carried out, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
-| Ordered group (E-0309, only with `ZETA_ORDER`) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
+| Ordered group (E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
@@ -538,8 +538,7 @@ Sharing one engine and one log has consequences the `Store` handles:
   flushed, each range may compact its log up to its recorded index. To see
   whether a range needs a freeze, the store looks at each in turn and passes
   over one that is at work, at most 20 times in a row.
-- **What an ordered group knows of its transactions** (E-0315, only with
-  `ZETA_ORDER`) stays in the replica's memory. Most of them are over before
+- **What an ordered group knows of its transactions** (E-0315) stays in the replica's memory. Most of them are over before
   it is worth storing, and until the memtable freezes the log could give it
   again anyway. The replica stores it before a freeze, before it pins a
   snapshot for a follower, and before it pauses to receive one. Of more than
@@ -848,7 +847,7 @@ read modes is how the node knows its snapshot is fresh enough.
 
 | Mode | Served by | Reads at |
 |---|---|---|
-| strong (R-CONS-1) | the leader, under a lease or after a ReadIndex round | the latest state |
+| strong (R-CONS-1) | the leader, under a lease or after a ReadIndex round | a timestamp at or after the leader's clock, and after every transaction that a client may know of |
 | session (R-CONS-3) | any replica whose resolved timestamp is at or after the session's timestamp | the replica's resolved timestamp |
 | bounded | any replica whose resolved timestamp is within the staleness bound by the node's clock | the replica's resolved timestamp |
 | as of | any replica that has resolved the timestamp and still keeps its history | the given timestamp |
@@ -884,14 +883,18 @@ flowchart TD
   short), the commit index of the lease's term, and its applied index. A
   read that finds the lease open and that index applied runs at once, and
   keeps its result only if the lease still holds afterwards.
-- A read that returns a record past its expiry by the clock has an entry
-  committed and runs again (§3.11).
 - The replica closes the gate before a leadership transfer sends
   anything, and whenever it stops leading.
 - **The permit.** Failing the gate, the read asks the replica thread for a
   permit. With a lease, it is granted as soon as the state machine has
   applied up to the current commit index. Without one, the read waits for
   a ReadIndex round.
+- **What is before it in the order** (`order/reads.rs`). The read takes a
+  timestamp, and waits for the transactions on its records that are
+  not decided and may have a place at or before that. Usually there are
+  none, and it finds that out without the replica thread, from a table that
+  it shares with it. It then reads as of the timestamp (`Db::as_of`).
+  Only the meta range reads its latest state.
 
 #### Reads in other modes (R-CONS-3, E-0139)
 
@@ -909,12 +912,10 @@ flowchart TD
   LDR --> L2["as_of: waits until resolved"]
 ```
 
-- A follower never waits, and never starts the recovery of a cross-range
-  transaction whose lock it meets.
+- A follower never waits.
 - The request's `read` field carries the mode. Every response carries the
-  timestamp it was served at (`ts`): a strong read's is its snapshot's
-  commit timestamp, a write's the range's commit timestamp after it
-  applied, a cross-range transaction's its commit timestamp.
+  timestamp it was served at (`ts`): a read's is the one it read at, a
+  transaction's its place.
 - The client keeps the highest timestamp it has seen, over all ranges, as
   its session timestamp. It sends non-strong reads to the nodes holding
   the range in turn
@@ -923,9 +924,8 @@ flowchart TD
 
 #### Reading at a timestamp (R-CONS-3, E-0127)
 
-`Db::at(ts)` gives the range as of `ts`, with `get`, `get_by` and `scan`,
-which never meet locks. It takes one view and checks `ts` against two
-bounds read in it:
+`Db::at(ts)` gives the range as of `ts`, with `get`, `get_by` and `scan`.
+It takes one view and checks `ts` against two bounds read in it:
 
 ```text
       SnapshotExpired          readable at any ts               NotResolved
@@ -933,26 +933,25 @@ bounds read in it:
                  history floor                    resolved timestamp      time
 ```
 
-- **Resolved timestamp**: the range's last commit timestamp, or just below
-  the lowest prepare timestamp among the range's stored intents. Above it
+- **Resolved timestamp**: the time up to which the log says that nothing new
+  will be logged, or just below the first undecided transaction. Above it
   the read fails with `NotResolved`, an error that stays between nodes;
   the server pauses and retries within the deadline.
 - **History floor**: the engine's history horizon (§3.5), or the range's
-  last commit timestamp if earlier (the engine's horizon follows its
+  resolved timestamp if earlier (the engine's horizon follows its
   busiest range), and never below the commit timestamp of the last
   installed snapshot (meta key `history_floor`, written by the install).
-  Below it the read fails with `SnapshotExpired`.
-- A read stopped by an unresolved part below the last commit fails with
-  `Locked` instead, naming a key it has locked and
-  the part's transaction. The server waits for
-  it as for any lock and recovers it if it stays.
+  Below it the read fails with `SnapshotExpired`. A flush or merge keeps of
+  each ordered range what is needed from its resolved timestamp on, however far
+  the horizon is past it (`Lsm::hold`): the range has run transactions above that
+  already, and those that are still undecided need what was there before.
 - Every commit stores its commit timestamp, with or without a log index.
 
 #### Paged scans (R-CONS-2, E-0128, E-0152)
 
 A scan cursor holds the commit timestamp of the first page's state, then
-the last storage key visited. The first page reads the latest state,
-checking locks. Each later page reads at the cursor's timestamp, so writes
+the last storage key visited. The first page is a strong read of the whole
+keyspace. Each later page reads at the cursor's timestamp, so writes
 between pages never show. The engine holds the scan's snapshot while its
 pages keep coming (`Lsm::pin`: 60 s past each page, an hour at most, both settings, at
 most 4096 per node). A client that spreads reads over nodes sends all
@@ -1024,7 +1023,7 @@ flowchart TD
 - Beyond `max_frozen` frozen memtables, the writer flushes before its
   next commit (see background work below).
 
-#### A batch of an ordered group (E-0314, only with `ZETA_ORDER`)
+#### A batch of an ordered group (E-0314)
 
 An ordered group takes everything that can run now: its own transactions,
 its parts of transactions across groups that have to be checked, and those
@@ -1236,8 +1235,9 @@ limit.
   the log's lag behind its fsyncs), and the write waits on its own
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
-  nothing. Of a cross-range transaction only the prepares are paced, and
-  its coordinator tries one refused this way again until the deadline.
+  nothing. A transaction across ranges is paced once, as one that the first of
+  its ranges led by the node that coordinates it takes, before any range
+  hears of it.
 - Past the soft limit (24 level-0 runs, the frozen-memtable limit, or a
   log 512 batches ahead of its fsyncs, half the writer's queue,
   E-0188; the highest lag over the last 100-200 ms, so
@@ -1566,10 +1566,14 @@ stateDiagram-v2
 Each node has one hybrid logical clock (HLC), driven by the wall clock in
 the server and by simulated time in the simulator.
 
-- A leader stamps each entry it proposes (`Command.ts`). Every replica
-  commits it at the stamp, or one above the last commit if that is higher,
-  and moves its own clock up to it.
-- **Idle ranges.** A leader whose last commit is more than a second behind
+- **A transaction's** is its place in the order (§3.7). A range's resolved
+  timestamp follows what its log says about how far the order is closed; an
+  idle range logs that every second, or every 200 ms on demand (below).
+  Expired records and old delete markers are deleted as it moves up.
+- **The meta range** has no order. Its leader stamps each entry it proposes
+  (`Command.ts`). Every replica commits it at the stamp, or one above the last
+  commit if that is higher, and moves its own clock up to it.
+- **An idle meta range.** A leader whose last commit is more than a second behind
   its clock, with nothing in flight, proposes an `Advance` entry, which
   commits nothing but its timestamp, at most once a second. An idle
   range's resolved timestamp then trails the clock by a second or so on
@@ -1586,140 +1590,70 @@ the server and by simulated time in the simulator.
 
 ### 3.7 Transactions
 
-#### Within one range (R-TXN-1..4)
-
-A transaction groups operations and conditions so that all take effect,
-or none does. Within one range it is one log entry (`Command::txn`), so
-it commits in one consensus round (R-TXN-3).
-
-- Applying it (`Db::write_txn_at`) checks every condition against the
-  current state, by primary key or through a unique index entry, then
-  applies the operations in order in one engine write.
-- If a condition fails, the result lists every failed condition with the
-  record's current version. Otherwise, if an operation fails, the result
-  gives the first one with its error.
-- An aborted transaction discards its writes but still records its log
-  index.
-- The server proposes a transaction in its own entry, after the writes
-  queued before it, and paces it like a write.
-
-#### Across ranges (R-TXN-6, E-0117, E-0118)
-
-A cross-range transaction touches keys in more than one range, so no
-single log entry can commit it. The node that receives it acts as
-coordinator and runs two phases:
+The leaders of all ranges but the meta range agree on one order of all
+transactions, and each runs its part of them in that order (R-TXN-6). Nothing
+is locked, and nothing is undone. A single write is a transaction of one
+operation. The rules are in `zeta-replica/src/order.rs`, which does no I/O and
+knows no Raft: `order/line.rs` has who waits for whom, `order/reads.rs` the
+times given out and what reads wait for, and `order/store.rs` connects it to
+the engine. `zeta-server/src/order.rs` is the side of whoever asks.
 
 ```mermaid
 sequenceDiagram
   participant CL as client
   participant C as coordinator node
-  participant A as leader of range A (anchor)
+  participant A as leader of range A
   participant B as leader of range B
   CL->>C: txn
   Note over C: coord::split cuts it by range
-  par prepare every part
-    C->>A: CrossRequest prepare
-    Note over A: one log entry (cross::apply):<br/>dry run on a savepoint, lock every<br/>key read or written, keep the intent
-    A-->>C: Prepared
-  and
-    C->>B: CrossRequest prepare
-    B-->>C: Prepared
-  end
-  Note over C: all prepared, nothing found expires<br/>by then: commit at the highest<br/>prepare timestamp
+  C->>A: Part
+  C->>B: Part
+  Note over A,B: each reserves a time
+  A->>B: Reserved 100
+  B->>A: Reserved 104
+  Note over A,B: the highest is its place: 104
+  Note over A,B: each logs its part with the place
+  Note over A,B: each tries it once all before it<br/>on its records is decided
+  A->>B: yes
+  B->>A: yes
+  A->>C: Answer
+  B->>C: Answer
   C-->>CL: committed
-  par resolve, in the background
-    C->>A: CrossRequest resolve
-    Note over A: apply the intent at the commit<br/>timestamp, write a decision marker
-  and
-    C->>B: CrossRequest resolve
-  end
+  Note over A,B: each does it; outcomes are logged later, many at once
 ```
 
-A prepare can also answer `Aborted` or `Locked`; see below.
-
-- **Split.** `coord::split` cuts a transaction by range. The anchor's part
-  (first condition, else first operation) lists the participants.
-- **Where locks live.** Locks are in each range's system keyspace
-  (`LOCK_INDEX`, keyed by the locked storage key), with intents
-  (`INTENT_INDEX`) and markers of decided transactions (`DONE_INDEX`).
-  `Db` counts the locks: with none, writes and reads skip every check.
-  A read samples the count, and a counter of its changes, around taking
-  its view, so a view taken while a commit laid or released locks still
-  checks them; the writer raises the count before the commit that lays
-  locks and lowers it only after the one that releases them, and a
-  snapshot install counts as locked while it runs (E-0204).
-- **Taking turns.** A node coordinates 1024 transactions at once
-  (`take_turn`), as with thousands they keep giving way to each other
-  (E-0298). One whose step gets no proper answer, as from a range without a
-  leader, gives its turn back, and takes a new one if it starts again.
-  Transactions across ordered groups (`ZETA_ORDER`) take the same turns.
-- **Waiting in line** (`lines.rs`, E-0299). A prepare on its way to the log
-  first looks for locks on the records it names (`Db::blocked`), so one that
-  would meet a lock costs no log entry. If it may wait, it joins the line for that key
-  in the leader's memory. One younger than the transaction it
-  would wait for gives way instead, and once its
-  attempt is undone, its coordinator joins the line for the next attempt,
-  with a `CrossRequest` that has `only_wait` set. When the holder's resolve
-  is queued for the log, the first in line goes on, and its prepare lands
-  behind that resolve; the others then wait behind it. First are those that
-  may hold locks elsewhere, the youngest before older ones, so each waits
-  only for younger ones; then those that hold none, the oldest first. A place is given up
-  after 100 ms (`LINE_UP`), so that the coordinator can recover a
-  holder that is gone, and taken again. A lock that the line cannot
-  see, such as on an index key, is found by the prepare in the log, and
-  waited for with pauses: before its third attempt, a transaction pauses
-  for 1 ms before it joins a line, then twice as long each time, up to 8 ms.
-- **Meeting a lock.** A single-range write, transaction or read that
-  touches a locked key stops with `Locked`, which names the key and the
-  holder, undone and never remembered. A write waits in the same line
-  (`wait_turn`), among those that hold no locks, and is then re-run from its
-  request bytes. It goes on when the holder's resolve is queued, and lets
-  the next one go once it is queued itself, as it leaves no lock.
-- **A read that meets a lock** (E-0301) does not queue. It notes the moment
-  (`Db::moment`): the range's last commit, and every transaction with an
-  intent there. It waits until the holder's resolve is applied
-  (`wait_gone`), and then reads the state as of the moment (`Db::since`), but
-  late enough to have those of the noted transactions that committed since:
-  the highest of their commit timestamps, which their markers have. A
-  lock counts only if its intent prepared at or below that timestamp, so
-  the read may wait for a few that it noted, one after the other, but not for
-  those who come later. If a marker is gone, or the timestamp is below the
-  history, it reads the latest state, as at first. A scan looks at all locks of
-  its keyspace, not only those within its bounds (#194).
-- **Holders that are gone.** After 200 ms on the same transaction, a request recovers
-  that transaction (`coord::Recovery`, at most 64 at once); at once, if
-  the transaction began over 10 s ago (`STALE_AFTER`); its coordinator
-  stops trying 8 s after it got its turn, whatever the deadline. A cross-range
-  transaction that keeps giving way to the same older one, across its
-  attempts, recovers it the same way.
-- **Abandoned transactions.** Each node looks every second through the
-  intents of the ranges it leads, 1024 per range per round from where the
-  last stopped (`Db::stale_transactions`), and recovers the transactions
-  that began over 10 s ago. `zeta_range_cross_locks` reports the locks
-  each replica holds.
-- **Routing steps.** Steps travel as `CrossRequest`s: run on the node if
-  it leads the range, forwarded otherwise, to the leader last announced
-  and then to every node until one names the leader. A step refused as `Overloaded` did not run, and is
-  tried again after a pause doubling from 1 ms to 50 ms while its
-  deadline allows; any other error leaves its outcome unknown.
-  `zeta_cross_recoveries_total` counts the recoveries a node starts.
-- **Aborts.** An attempt aborts only once a part refused for good, or once
-  all have prepared and a record one of them found expires by the commit
-  timestamp (§3.11). A part
-  whose reply is lost, or that gave way (wait-die), is recovered by the
-  attempt itself. An aborted attempt retries with a new id and the same
-  age, once it has waited in line where it gave way. One still undecided at the deadline answers an unknown outcome and
-  is finished in the background (at most 4096 background tasks per node).
-- **After the reply.** Resolves are sent after the client's answer, so a
-  client's next request may meet the transaction's own locks for about
-  one round trip.
-- **Commit timestamp (R-TXN-10).** An intent keeps its prepare's commit
-  timestamp, and a decision marker the transaction's. A commit goes out at
-  the highest prepare timestamp, which a recovery finds the same way (or
-  takes from a marker), unless a record that a part found expires by then:
-  that aborts it (§3.11). The resolve writes the part at it
-  (`WriteView::write_ts`) and its entry commits at or above it, so a
-  key's timestamps never go down here.
+- **Within one range** the leader gives the place by itself, and the part runs
+  as soon as its log entry is committed. One consensus round (R-TXN-3).
+- **When a range begins.** The first leader of a range logs `Order(begin)`
+  before anything else, and the range takes keyspaces only after that
+  (`install_catalogs` in `driver.rs`). The meta range never does.
+- **Times.** The low bits of each time that a range gives out are its number
+  (`GROUP_BITS`), so no two are the same. A leader gives out times only up to
+  one that its log has reserved, at most 500 ms ahead (`reserve_ms`) and no
+  further than an election takes. One that hands over its range first logs
+  how far it got (`Group::hand_over`), so that the next begins there. Otherwise
+  the clock of the next one would run ahead, and what a replica has resolved
+  would look fresher than it is.
+- **Order in the log.** A part is held back while another on one of its records
+  may still get an earlier place. So replicas, which see only the log, can
+  run each record's transactions as they come.
+- **Running.** `Db::run_batch` tries and does many at once (§3.5). What a part
+  would do is kept until it is decided.
+- **Sending again.** The coordinator sends a part again every 500 ms, and as
+  soon as a range has another leader. Each copy says how long the client still
+  waits, and a replica thread that gets to it later drops it (R-API-3). The other ranges ask for an answer that
+  has not come after 100 ms, and refuse a part that has no place after a
+  second, by a log entry. The transaction then did nothing, and is tried again
+  under a new id while its deadline allows, after a pause that doubles from 1 ms
+  to 50 ms (`zeta_cross_retries_total`).
+- **A deadline that passes** once parts were sent leaves the outcome unknown to
+  the client. The ranges finish the transaction by themselves.
+- **Taking turns.** A node coordinates 1024 transactions across ranges at once
+  (`take_turn`). The others wait before any range hears of them, for half of
+  their time at most. One that waits for a range without a leader has no turn, and
+  one that has no answer after 500 ms gives its turn back.
+- **Forgetting.** A range remembers a transaction across ranges until all of them have logged
+  the outcome, and for 10 s, after which no late copy of a part is accepted.
 
 ### 3.8 Sessions and remembered replies (R-API-6)
 
@@ -1822,8 +1756,6 @@ watermark, a timestamp at which the consumer's copy is exact.
   or from the key's delete marker. So the index costs no extra read for a
   live record; deleting or re-creating one costs a read more, to count the
   marker (`feed::count_markers`).
-- A cross-range part indexes its records at its resolve, at the
-  transaction's timestamp, not at its prepare.
 - `Db::check_changes` verifies the whole index against the records. Every
   state comparison in the tests and both replica simulations runs it.
 
@@ -1953,74 +1885,40 @@ agree, whatever each has deleted:
 
 | Operation | Timestamp |
 |---|---|
-| write, transaction, condition, unique key check (`db/ops.rs`) | the log entry's |
-| read at a timestamp, a scan's later pages, a read that waited for a lock (`At`) | that timestamp |
-| read of the latest state (`db/read.rs`) | the last commit's in the view read |
-| cross-range prepare (`cross.rs`) | the prepare's, see below |
+| write, transaction, condition, unique key check (`db/ops.rs`) | the transaction's place |
+| read (`At`) | the timestamp it reads at |
 
 - A write that meets an expired record deletes it first, both the one it
   writes and one that has a unique key it needs.
 - A scan passes over expired records, at most 1000 a page. Its cursor is
   the last key visited, so a page can be empty and have a cursor.
   `delete_range` takes its next step from the cursor.
-- **Strong reads** (`current_read` in `zeta-server`). The last commit of a
-  quiet range can be a second behind the clock. If a strong read returns a
-  record that has expired by the leader's clock, the server writes an
-  entry that does nothing (a `Forget` of no transaction), which moves the
-  commit timestamp past the clock, and reads again. A read that waited for a
-  lock (§3.7) then goes on as of a new moment, but only once, so that
-  expiring records cannot keep it waiting. Such writes share an
-  entry with whatever else is waiting. Other strong reads only compare the
-  expiries of the records they return, if any has one. The first page of
-  a scan, or part of a large `get_many`, also looks up the first expiry in
-  the range after its timestamp (`At::first_expiry_ms`), because the rest
-  is read at that timestamp.
-- **Cross-range transactions.** A prepare finds the records of its range
-  at its own timestamp, and the transaction commits at the highest of
-  them all. Each prepared part therefore carries `until_ms`, the first
-  expiry among the live records it found, in its intent and its reply. If
-  the commit timestamp reaches it, `Attempt` and `Recovery` alike abort
-  (`coord::in_time`), and the coordinator retries (E-0212).
+- **Strong reads** need nothing more, as they are at or after the leader's clock.
 - **Change feeds** give records as stored, and report an expiry when the
   record is deleted.
 - **`set_ttl`** rewrites the stored record with another expiry and the
   same version, and moves its entries in the index of expiries and the
   change feed. An expiry that stays the same writes nothing (E-0214).
 
-**Deleted.** Each entry starts by deleting expired records:
+**Deleted.** Expired records are deleted at the moment they expired, by two
+things:
 
-```mermaid
-flowchart LR
-  E["entry committed at T"] --> B{"is the range's next<br/>expiry at or before T?"}
-  B -->|"no: nothing read"| O["apply the entry's operations"]
-  B -->|"yes"| S["scan the index of expiries<br/>from the bound to T,<br/>up to the budget"]
-  S --> D["delete each record as a delete would:<br/>index entries, change feed"]
-  D --> O
-```
+- **The resolved timestamp moving up** (`Db::settle`). It first deletes up to
+  1000 of the records that expired by then, or 4 MiB of them, and stops just before the first
+  that is left. An idle range closes its order at once if one is waiting.
+- **A transaction** that depends on an expired record deletes it first
+  (`delete_expired` in `db/batch.rs`).
 
-- **The bound.** Each range keeps in memory a time before which none of
-  its stored records expires, locked ones aside (`next_expiry_ms`). It is
-  read from the index when the range opens or installs a snapshot, and
-  lowered by each write that sets an earlier expiry. It may be too low,
-  never too high, so replicas whose bounds differ still delete the same
-  records at the same entry. Scans start from it and so skip the
-  tombstones of what was deleted before.
-- **Which entries.** Batches of writes, and `Advance`, which the leader of
-  a quiet range proposes about once a second, and every tick while a
-  backlog is left (§3.6). Schema changes, session registrations and a new
-  leader's empty entry delete nothing.
+Replicas may do either earlier or later than others, with the same result, as
+each deletion has a time of its own.
+
+- **The bound.** Each range keeps in memory a time before which none of its
+  stored records expires (`next_expiry_ms`). It is read from the index when
+  the range opens or installs a snapshot, and lowered by each write that sets
+  an earlier expiry. Scans start from it and so skip the tombstones of what
+  was deleted before.
 - **Falling behind.** `zeta_range_expiry_lag_seconds` reports how long the
   earliest expired record has waited. No answer depends on it.
-- **Locks.** A record that a cross-range transaction holds locked is
-  passed over, and the bound moves past it. When a resolve releases it,
-  `released` lowers the bound to its expiry again (E-0210). Passing over
-  one costs a lookup of its lock and reads no record. Neither limit
-  counts such records, because replicas can differ in which ones they
-  come across: one that restarted meanwhile starts from the index's first
-  entry.
-- **Cross-range transactions.** The prepare computes the expiry of what it
-  writes, from its own timestamp. The intent keeps the part's writes to
-  the index of expiries with the others, and the resolve applies them.
 - `Db::check_expiries` checks the index against the records; the
   simulators and the randomized tests call it.
 
@@ -2069,7 +1967,7 @@ a varint takes 8 or 9 bytes.
 | `register_session` | 20 | |
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
-| `cross` | 23 | between nodes only: a step of a cross-range transaction, or a wait until its prepare would meet no lock |
+| `cross` | 23 | between nodes only: a step of a cross-range transaction with locks; refused, as ranges order transactions now (messages of the kind `Order`) |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
@@ -2104,7 +2002,6 @@ refuses or delays work instead of running out of memory.
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |
-| Writes per proposal | 1024 ops (`--max-batch`) or 4 MiB | the rest go in the next proposal |
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
 | Queued client request bytes | 256 MiB per node (`--max-waiting-size`), or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
@@ -2114,7 +2011,7 @@ refuses or delays work instead of running out of memory.
 | Log size | 1 GiB (`--follower-log-size`) | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
-| One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`); 1500 MiB written for a cross-range part, which is one stored value until decided | aborted at the condition or operation reached, `LimitExceeded` |
+| One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
@@ -2124,12 +2021,10 @@ refuses or delays work instead of running out of memory.
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
-| Cross-range transactions coordinated, with locks or ordered | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Cross-range transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |
-| Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does. Reads wait beside the line, on the same terms |
-| Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
-| Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |
-| Background transaction tasks | 4096 per node | — |
+| Transactions waiting in an ordered group (`Limits::waiting`) | 4096 per group | `Overloaded`; of a transaction across ranges, a refusal in the log |
+| Transactions remembered by an ordered group (`Limits::remembered`) | 1,048,576 per group, 10 s after they began and until all ranges have the outcome | `Overloaded` |
 | What undecided transactions of an ordered group would write (`Limits::kept`) | 16 MiB per group on each node, and up to 4 MiB more for each core while a batch runs | worked out again once decided |
 | A batch of an ordered group (`MAX_BATCH`, `MAX_BATCH_BYTES`) | 1024 transactions, or 4 MiB of values and one transaction more | the rest in the next batch |
 
@@ -2171,7 +2066,7 @@ flowchart LR
 | Core integration | `zeta-core/tests/{ranges,cross,coord,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; cross-range transactions and their coordinator; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, how many at a time, and not while locked, nor holding up others then |
 | Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp, and at the locks of cross-range transactions whose coordinator died with one range prepared, with all, or with only the anchor told the outcome; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one range.
