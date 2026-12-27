@@ -317,7 +317,8 @@ message OrderPart {
   OrderId id = 1;
   OrderPlace place = 2;
   repeated uint32 groups = 3;
-  zeta.v1.TxnRequest part = 4;
+  // A zeta.v1.TxnRequest, encoded once where the request came in.
+  bytes part = 4;
   zeta.v1.Origin origin = 5;
 }
 

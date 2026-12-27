@@ -2,8 +2,10 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
-use std::hash::{BuildHasherDefault, Hash as _, Hasher as _};
+use std::hash::{BuildHasherDefault, Hash as _, Hasher};
 use std::sync::Arc;
+
+use zeta_core::Tuple;
 
 use super::{Names, Place};
 
@@ -18,12 +20,40 @@ pub(super) fn keys(names: &Names) -> Arc<[u64]> {
     names.iter().map(key).collect()
 }
 
+/// The same for a record, without a [`super::Name`].
+pub(super) fn record_key(keyspace: &str, key: &Tuple) -> u64 {
+    let mut h = DefaultHasher::new();
+    // As `Name` has them.
+    keyspace.hash(&mut h);
+    None::<&str>.hash(&mut h);
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// What it is given is a hash already.
+#[derive(Default)]
+struct Same(u64);
+
+impl Hasher for Same {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("invariant: only a u64 is hashed");
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
 /// Transactions by the records they name. A transaction is at one place in
 /// all its lines.
 #[derive(Clone, Default)]
 pub(super) struct Line {
     /// Only looked up, never iterated over: that would have no fixed order.
-    lines: HashMap<u64, BTreeSet<Place>, BuildHasherDefault<DefaultHasher>>,
+    lines: HashMap<u64, BTreeSet<Place>, BuildHasherDefault<Same>>,
 }
 
 impl Line {
@@ -59,5 +89,22 @@ impl Line {
     pub fn any_from(&self, keys: &[u64], p: Place) -> bool {
         let last = |k| self.lines.get(k).and_then(BTreeSet::last);
         keys.iter().filter_map(last).any(|last| *last >= p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::tuple;
+
+    #[test]
+    fn a_record_has_one_key() {
+        let key = tuple![7u64, "a"];
+        let name = super::super::Name {
+            keyspace: "ks".into(),
+            index: None,
+            key: key.clone(),
+        };
+        assert_eq!(*keys(&Names::from([name])), [record_key("ks", &key)]);
     }
 }

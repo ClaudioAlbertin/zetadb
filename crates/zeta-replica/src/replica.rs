@@ -332,6 +332,19 @@ enum Waiting {
     Admin(Token),
 }
 
+/// Takes a message for a client at once, or gives it back if the client is
+/// not of this node.
+pub type OrderAnswers = Arc<dyn Fn(order::Message) -> Option<order::Message> + Send + Sync>;
+
+/// An entry this leader proposed for its ordered group.
+struct OurOrder {
+    index: u64,
+    term: u64,
+    ts: u64,
+    retention: u64,
+    entries: Vec<order::Entry>,
+}
+
 struct Pending {
     term: u64,
     waiting: Waiting,
@@ -477,6 +490,10 @@ pub struct Replica {
     order_ticked: u64,
     /// It proposed entries since the last ready was handled.
     order_unsent: bool,
+    /// Those that are not applied yet, in the order of the log. As many as
+    /// Raft lets wait to be committed.
+    order_ours: VecDeque<OurOrder>,
+    order_answers: Option<OrderAnswers>,
     /// Whether reads at followers want this range resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
@@ -763,6 +780,8 @@ impl Replica {
             order: None,
             order_ticked: 0,
             order_unsent: false,
+            order_ours: VecDeque::new(),
+            order_answers: None,
             fresh_wanted: false,
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
@@ -2015,6 +2034,7 @@ impl Replica {
         self.propose_unawaited(ipb::command::Cmd::Placement(wire::placement_change_to_pb(
             c,
         )))
+        .is_some()
     }
 
     /// As leader, propose installing keyspace definitions from the meta
@@ -2027,21 +2047,23 @@ impl Replica {
             defs: i.defs.iter().map(|d| d.encode().into()).collect(),
             after: i.after,
         }))
+        .is_some()
     }
 
-    fn propose_unawaited(&mut self, cmd: ipb::command::Cmd) -> bool {
+    fn propose_unawaited(&mut self, cmd: ipb::command::Cmd) -> Option<u64> {
         if !self.is_leader() || self.paused() {
-            return false;
+            return None;
         }
+        let ts = self.hlc.now();
         let data = ipb::Command {
             cmd: Some(cmd),
             origin: None,
-            ts: self.hlc.now(),
+            ts,
             ranges: 0,
             cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
-        self.node.propose(vec![], data).is_ok()
+        self.node.propose(vec![], data).ok().map(|()| ts)
     }
 
     fn propose_data(&mut self, data: Vec<u8>, waiting: Waiting, batch: Option<Batch>) {
@@ -2105,6 +2127,7 @@ impl Replica {
             begin: true,
             entries: Vec::new(),
         }))
+        .is_some()
     }
 
     /// Whether [`Replica::handle_ready`] has more to do at once.
@@ -2115,6 +2138,11 @@ impl Replica {
     /// Whether the ordered group can be asked to do something.
     pub fn orders(&self) -> bool {
         self.order.as_ref().is_some_and(|o| o.group.leads())
+    }
+
+    /// Give the ordered group's answers to `f` as soon as they are known.
+    pub fn answer_orders(&mut self, f: OrderAnswers) {
+        self.order_answers = Some(f);
     }
 
     /// Whether it is an ordered group.
@@ -2167,9 +2195,17 @@ impl Replica {
         }
         o.store(None)?;
         self.out.order.extend(o.take_messages());
-        for e in o.take_entries() {
+        for (e, entries) in o.take_entries() {
             self.order_unsent = true;
-            if !self.propose_unawaited(ipb::command::Cmd::Order(e)) {
+            if let Some(ts) = self.propose_unawaited(ipb::command::Cmd::Order(e)) {
+                self.order_ours.push_back(OurOrder {
+                    index: self.last_index(),
+                    term: self.term(),
+                    ts,
+                    retention: self.cdc_retention_ms,
+                    entries,
+                });
+            } else {
                 let last = self.last_index();
                 if let Some(o) = &mut self.order {
                     o.dropped(last);
@@ -2491,7 +2527,33 @@ impl Replica {
                 Some(p) if p.term == e.term => p.batch.take(),
                 _ => None,
             };
-            let results = if let Some(b) = ours {
+            let results = if let Some(o) = self.our_order(index, e.term) {
+                #[cfg(debug_assertions)]
+                {
+                    let cmd = ipb::Command::decode(&e.data[..]).map_err(io_err)?;
+                    assert_eq!((cmd.ts, cmd.cdc_retention_ms), (o.ts, o.retention));
+                    let Some(ipb::command::Cmd::Order(logged)) = cmd.cmd else {
+                        panic!("the entry at {index} is not the one proposed");
+                    };
+                    assert_eq!(order::entries_from_pb(logged)?, o.entries);
+                }
+                self.db.stamp_next(o.ts);
+                self.db.set_cdc_retention(o.retention);
+                let now = order::now_ms(&self.hlc);
+                // Invariant: only an ordered group proposes these.
+                let group = self.order.as_mut().expect("an ordered group");
+                group.apply_ours(now, &o.entries, index)?;
+                // Those of the next entry need not wait for it.
+                if let Some(answer) = &self.order_answers {
+                    let to = |(to, m)| match to {
+                        order::To::Client => answer(m).map(|m| (to, m)),
+                        to => Some((to, m)),
+                    };
+                    let rest = group.take_messages().into_iter().filter_map(to);
+                    self.out.order.extend(rest);
+                }
+                Some(Applied::Admin(Ok(())))
+            } else if let Some(b) = ours {
                 #[cfg(debug_assertions)]
                 {
                     let decoded = decode_batch(index, &e.data)?;
@@ -2714,6 +2776,16 @@ impl Replica {
             }
             _ => unreachable!("a proposal's entry holds the command it proposed"),
         }
+    }
+
+    /// What this replica proposed for the ordered group as the entry at
+    /// `index`, if that is the one committed there.
+    fn our_order(&mut self, index: u64, term: u64) -> Option<OurOrder> {
+        while self.order_ours.front().is_some_and(|o| o.index < index) {
+            self.order_ours.pop_front();
+        }
+        let o = self.order_ours.pop_front_if(|o| o.index == index)?;
+        (o.term == term).then_some(o)
     }
 
     fn apply_command(&mut self, index: u64, data: &[u8]) -> io::Result<Applied> {

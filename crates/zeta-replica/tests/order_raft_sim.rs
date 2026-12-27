@@ -25,7 +25,7 @@ use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::Members;
-use zeta_replica::order::{Answer, Id, Limits, Message, Name, Names, To};
+use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, To};
 use zeta_replica::{Ack, Prepared, Proposal, Replica, ReplicaConfig, Tuning, raft};
 
 mod orders;
@@ -108,7 +108,7 @@ struct Node {
 }
 
 struct Tx {
-    parts: BTreeMap<u32, Arc<Txn>>,
+    parts: BTreeMap<u32, Arc<Body>>,
     origin: Option<Origin>,
     started: u64,
     answers: BTreeMap<u32, Answer>,
@@ -124,7 +124,7 @@ struct Sender {
     group: u32,
     registered: bool,
     seq: u64,
-    part: Option<Arc<Txn>>,
+    part: Option<Arc<Body>>,
     attempt: Option<Id>,
     /// When to try again, or to send the next.
     at: u64,
@@ -476,7 +476,7 @@ impl Sim {
             if self.rng.chance(1, 3) {
                 // One whose session was never registered, or is forgotten.
                 let session = self.rng.next_u64().into();
-                let part = Arc::new(self.part(g));
+                let part = Arc::new(self.part(g).into());
                 self.request(
                     BTreeMap::from([(g, part)]),
                     Some(Origin { session, seq: 1 }),
@@ -597,7 +597,7 @@ impl Sim {
         }
         let parts = groups
             .iter()
-            .map(|g| (*g, Arc::new(self.part(*g))))
+            .map(|g| (*g, Arc::new(self.part(*g).into())))
             .collect();
         self.request(parts, None);
     }
@@ -614,7 +614,7 @@ impl Sim {
         txn
     }
 
-    fn request(&mut self, parts: BTreeMap<u32, Arc<Txn>>, origin: Option<Origin>) -> Id {
+    fn request(&mut self, parts: BTreeMap<u32, Arc<Body>>, origin: Option<Origin>) -> Id {
         let skew = self.rng.range(0, 30);
         let id = Id {
             birth: hlc::from_millis(self.now + skew),
@@ -692,7 +692,7 @@ impl Sim {
                     self.stat("retries");
                     p
                 }
-                None => Arc::new(part(&mut self.rng, group)),
+                None => Arc::new(part(&mut self.rng, group).into()),
             };
             let o = Origin { session: id, seq };
             let attempt = self.request(BTreeMap::from([(group, part.clone())]), Some(o));
@@ -762,6 +762,7 @@ impl Sim {
     /// A strong read of a record or a unique key, of one group or of two at
     /// one timestamp, from leaders that hold a lease.
     fn start_read(&mut self) {
+        self.read_aside();
         let mut groups: Vec<u32> = (0..GROUPS).collect();
         groups.remove(self.rng.below(groups.len()));
         groups.truncate(self.rng.range(1, 3) as usize);
@@ -801,6 +802,46 @@ impl Sim {
         }
         let ms = self.rng.range(1, 9);
         self.after(ms, Event::Reads(reads));
+    }
+
+    /// A strong read of a record that does not go through its group, if it can.
+    fn read_aside(&mut self) {
+        let group = self.rng.range(0, GROUPS.into()) as u32;
+        let Some(node) = self.leader(group) else {
+            return;
+        };
+        let now = self.now + self.nodes[node].skew;
+        let started = self.now;
+        let name = Name {
+            keyspace: keyspace(group),
+            index: None,
+            key: tuple![self.rng.range(0, 3)],
+        };
+        let Some(l) = self.replica(node, group) else {
+            return;
+        };
+        if !l.has_lease() {
+            return;
+        }
+        let term = l.term();
+        let names = Names::from([name.clone()]);
+        let Some(o) = l.ordered() else { return };
+        let Some(ts) = o.reads().read_at(now, &names) else {
+            return;
+        };
+        assert!(o.readable(ts, &names), "it overlooked a transaction");
+        let at = l.db().as_of(ts).unwrap();
+        let saw = at.get(&name.keyspace, &name.key).unwrap();
+        let r = Read {
+            ts,
+            group,
+            node,
+            term,
+            name,
+            started,
+        };
+        self.stat("aside");
+        self.reads.push((r, saw));
     }
 
     fn try_reads(&mut self) {

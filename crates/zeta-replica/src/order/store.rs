@@ -1,17 +1,24 @@
 //! An ordered group on a real log and a real engine: how its entries are
 //! encoded, what of it is stored, and its records in a [`Db`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
 use zeta_core::{Db, Error, OrderRow, Origin, Target, Txn, TxnOutcome, WriteOp, WriteOutcome, hlc};
 use zeta_proto::{self as wire, ipb};
 
+use super::line::record_key;
+use prost::Message as _;
+
 use super::{
-    Alone, Answer, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names, Place,
-    Queue, State, To, Waiting,
+    Alone, Answer, Body, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names,
+    Place, Queue, State, To, Waiting,
 };
+
+/// How many sessions to know the latest request of.
+const MAX_NEWEST: usize = 1 << 16;
 
 /// A group's records in the engine. A storage error is kept, and what is
 /// returned instead means nothing: [`Ordered`] looks for one before anything
@@ -20,6 +27,10 @@ pub struct Engine {
     db: Arc<Db>,
     /// Sessions whose requests came since they were last noted, in order.
     sent: Vec<u128>,
+    /// The latest request of a session that has a reply, or a later number.
+    /// Whatever comes after it has not run. Filled in as sessions are asked
+    /// about.
+    newest: RefCell<HashMap<u128, u64>>,
     failed: OnceLock<Error>,
 }
 
@@ -29,6 +40,12 @@ impl Engine {
             let _ = self.failed.set(e);
             instead
         })
+    }
+
+    fn answered(&mut self, o: Origin) {
+        if let Some(n) = self.newest.get_mut().get_mut(&o.session) {
+            *n = o.seq.max(*n);
+        }
     }
 }
 
@@ -76,6 +93,40 @@ impl State for Engine {
         names
     }
 
+    fn record_keys(&self, part: &Txn) -> Option<Vec<u64>> {
+        let cat = self.db.catalog();
+        let mut keys = Vec::with_capacity(part.conditions.len() + part.ops.len());
+        for c in &part.conditions {
+            let Target::Pk(pk) = &c.target else {
+                return None;
+            };
+            keys.push(record_key(&c.keyspace, pk));
+        }
+        for op in &part.ops {
+            let keyspace = op.keyspace();
+            let (pk, named) = match op {
+                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
+                WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
+                    (pk, &keys[..])
+                }
+                WriteOp::Delete { pk, .. }
+                | WriteOp::Add { pk, .. }
+                | WriteOp::SetTtl { pk, .. } => (pk, &[][..]),
+            };
+            let unique = |index: &str| {
+                let ks = cat.get(keyspace);
+                ks.is_ok_and(|ks| ks.index(index).is_ok_and(|i| i.unique))
+            };
+            if named.iter().any(|k| unique(&k.index)) {
+                return None;
+            }
+            keys.push(record_key(keyspace, pk));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Some(keys)
+    }
+
     fn found(&self, place: Place, names: &Names) -> Names {
         let mut found = Names::new();
         for n in names {
@@ -106,14 +157,28 @@ impl State for Engine {
     }
 
     fn replied(&self, o: Origin) -> Option<Result<TxnOutcome, Error>> {
+        let mut newest = self.newest.borrow_mut();
+        if newest.get(&o.session).is_some_and(|n| o.seq > *n) && self.db.knows_session(o.session) {
+            return None;
+        }
+        if !newest.contains_key(&o.session) {
+            if newest.len() >= MAX_NEWEST {
+                newest.clear();
+            }
+            let last = self.or(self.db.newest_reply(o.session), None);
+            newest.insert(o.session, last.unwrap_or(0));
+        }
         self.or(self.db.replied(o), None)
     }
 
     fn run(&mut self, all: &[Alone]) -> Vec<Result<Vec<WriteOutcome>, Failed>> {
         let txns: Vec<_> = all
             .iter()
-            .map(|a| (a.place.ts, &*a.part, a.origin))
+            .map(|a| (a.place.ts, &**a.part, a.origin))
             .collect();
+        for o in all.iter().filter_map(|a| a.origin) {
+            self.answered(o);
+        }
         let ran = self.or(self.db.run_all(&txns), None);
         let Some(ran) = ran else {
             return super::run_each(self, all);
@@ -130,6 +195,7 @@ impl State for Engine {
     }
 
     fn remember(&mut self, o: Origin, outcome: &TxnOutcome) {
+        self.answered(o);
         self.or(self.db.remember(o, outcome), ());
     }
 
@@ -161,6 +227,7 @@ impl Ordered {
         let state = Engine {
             db: db.clone(),
             sent: Vec::new(),
+            newest: RefCell::default(),
             failed: OnceLock::new(),
         };
         let rows = db.order_rows().map_err(io_err)?;
@@ -175,9 +242,12 @@ impl Ordered {
 
     /// Apply the log's entry at `at`.
     pub fn apply(&mut self, now_ms: u64, o: ipb::Order, at: u64) -> io::Result<()> {
-        let entries = o.entries.into_iter().map(entry_from_pb);
-        let entries = entries.collect::<Result<Vec<_>, _>>().map_err(io_err)?;
-        self.group.committed(now_ms, &entries);
+        self.apply_ours(now_ms, &entries_from_pb(o)?, at)
+    }
+
+    /// The same for an entry that this replica proposed.
+    pub fn apply_ours(&mut self, now_ms: u64, entries: &[Entry], at: u64) -> io::Result<()> {
+        self.group.committed(now_ms, entries);
         self.store(Some(at))
     }
 
@@ -224,21 +294,24 @@ impl Ordered {
         }
     }
 
-    /// What to log, in parts that fit in one entry of the log.
-    pub fn take_entries(&mut self) -> Vec<ipb::Order> {
+    /// What to log, in parts that fit in one entry of the log, also as it was
+    /// before it was encoded.
+    pub fn take_entries(&mut self) -> Vec<(ipb::Order, Vec<Entry>)> {
         use prost::Message as _;
-        let mut out: Vec<ipb::Order> = Vec::new();
+        let mut out: Vec<(ipb::Order, Vec<Entry>)> = Vec::new();
         let mut size = 0;
         for e in self.group.take_entries() {
-            let e = entry_to_pb(&e);
-            let len = e.encoded_len();
+            let encoded = entry_to_pb(&e);
+            let len = encoded.encoded_len();
             if out.is_empty() || size + len > MAX_ENTRY_BYTES {
-                out.push(ipb::Order::default());
+                out.push(Default::default());
                 size = 0;
             }
             size += len;
             // Invariant: just pushed, if there was none.
-            out.last_mut().expect("one").entries.push(e);
+            let (order, entries) = out.last_mut().expect("one");
+            order.entries.push(encoded);
+            entries.push(e);
         }
         out
     }
@@ -246,6 +319,11 @@ impl Ordered {
     pub fn take_messages(&mut self) -> Vec<(To, Message)> {
         self.group.take_messages()
     }
+}
+
+pub(crate) fn entries_from_pb(o: ipb::Order) -> io::Result<Vec<Entry>> {
+    let entries = o.entries.into_iter().map(entry_from_pb);
+    entries.collect::<Result<_, _>>().map_err(io_err)
 }
 
 fn bad(what: &str) -> Error {
@@ -285,27 +363,32 @@ fn part_to_pb(
     id: &Id,
     place: Place,
     groups: &[u32],
-    part: &Txn,
+    part: &Body,
     origin: Option<Origin>,
 ) -> ipb::OrderPart {
     ipb::OrderPart {
         id: Some(id_to_pb(id)),
         place: Some(place_to_pb(place)),
         groups: groups.to_vec(),
-        part: Some(wire::txn_to_pb(part)),
+        part: part.encoded().clone(),
         origin: origin.map(wire::origin_to_pb),
     }
 }
 
 /// A part with its id, its place and where a session sent it.
-type Part = (Id, Place, Vec<u32>, Arc<Txn>, Option<Origin>);
+type Part = (Id, Place, Vec<u32>, Arc<Body>, Option<Origin>);
+
+fn body_from(part: &[u8]) -> Result<Arc<Body>, Error> {
+    let part = zeta_proto::pb::TxnRequest::decode(part).map_err(|_| bad("a part"))?;
+    Ok(Arc::new(wire::txn_from_pb(part)?.into()))
+}
 
 fn part_from_pb(p: ipb::OrderPart) -> Result<Part, Error> {
     Ok((
         id_from_pb(p.id.ok_or_else(|| bad("a part without an id"))?),
         place_from_pb(p.place)?,
         p.groups,
-        Arc::new(wire::txn_from_pb(p.part.ok_or_else(|| bad("no part"))?)?),
+        body_from(&p.part)?,
         wire::origin_from_pb(p.origin)?,
     ))
 }
@@ -411,7 +494,7 @@ pub fn message_to_pb(m: &Message) -> ipb::OrderMessage {
             id: Some(id_to_pb(id)),
             place: None,
             groups: groups.clone(),
-            part: Some(wire::txn_to_pb(part)),
+            part: part.encoded().clone(),
             origin: origin.map(wire::origin_to_pb),
         }),
         Message::Replied { id, reply, ts } => M::Replied(ipb::OrderReplied {
@@ -456,7 +539,7 @@ pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
         M::Part(p) => Message::Part {
             id: id(p.id)?,
             groups: p.groups,
-            part: Arc::new(wire::txn_from_pb(p.part.ok_or_else(|| bad("no part"))?)?),
+            part: body_from(&p.part)?,
             origin: wire::origin_from_pb(p.origin)?,
         },
         M::Replied(r) => Message::Replied {
@@ -589,12 +672,11 @@ impl<S: State> Queue<S> {
             let known = match row.part {
                 Some(p) => {
                     let (_, place, groups, part, origin) = part_from_pb(p)?;
-                    let names = Arc::new(self.state.names(&part));
                     let w = Waiting {
+                        busy: super::Busy::default(),
                         id,
                         groups,
-                        keys: super::keys(&names),
-                        names,
+                        named: super::Named::of(&self.state, &part),
                         part,
                         origin,
                         answers,

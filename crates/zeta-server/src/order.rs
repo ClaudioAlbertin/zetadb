@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::{Error, Origin, TxnOutcome, coord, layout};
-use zeta_replica::order::{Answer, Id, Limits, Message, Names};
+use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names};
 
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
@@ -168,6 +168,13 @@ pub(crate) async fn run(
     r
 }
 
+/// Encoded here, not on the range's thread.
+fn body(txn: &zeta_core::Txn) -> Arc<Body> {
+    let body = Body::from(txn.clone());
+    body.encoded();
+    Arc::new(body)
+}
+
 async fn attempts(
     ctx: &Ctx,
     parts: &[coord::Part],
@@ -176,10 +183,7 @@ async fn attempts(
 ) -> Result<(TxnOutcome, u64), Error> {
     let mut groups: Vec<u32> = parts.iter().map(|p| p.range).collect();
     groups.sort_unstable();
-    let bodies: BTreeMap<u32, _> = parts
-        .iter()
-        .map(|p| (p.range, Arc::new(p.txn.clone())))
-        .collect();
+    let bodies: BTreeMap<u32, _> = parts.iter().map(|p| (p.range, body(&p.txn))).collect();
     let single = groups.len() == 1;
     'attempt: loop {
         let (me, mut rx) = ctx.order.register();
@@ -269,6 +273,17 @@ async fn attempts(
     }
 }
 
+/// The same without asking the range's thread, if that is not needed.
+fn read_aside(ctx: &Ctx, range: u32, names: &Names) -> Option<u64> {
+    let reads = ctx.status[range as usize].order_reads.get()?;
+    let gate = &ctx.gates[range as usize];
+    let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
+    // It leads for all of this, so nobody else has answered a client.
+    let ticket = gate.open(now())?;
+    let ts = reads.read_at(zeta_core::hlc::millis(ctx.hlc.wall()), names)?;
+    gate.held(ticket, now()).then_some(ts)
+}
+
 /// Wait until a strong read of ordered `range` may read these records, or all
 /// of them. Returns as of which timestamp.
 pub(crate) async fn read_ts(
@@ -277,6 +292,11 @@ pub(crate) async fn read_ts(
     names: Option<Names>,
     deadline: Instant,
 ) -> Result<u64, Error> {
+    if let Some(names) = &names
+        && let Some(ts) = read_aside(ctx, range, names)
+    {
+        return Ok(ts);
+    }
     let (tx, rx) = oneshot::channel();
     submit(ctx, Input::OrderRead(range, names, tx))?;
     match tokio::time::timeout_at(deadline.into(), rx).await {

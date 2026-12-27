@@ -423,6 +423,14 @@ impl Driver {
                 if r != layout::META_RANGE {
                     x.order_as(r, crate::order::LIMITS)
                         .expect("open an ordered group");
+                    let clients = ctx.order.clone();
+                    x.answer_orders(Arc::new(move |m| {
+                        if crate::order::node_of(&m) != Some(clients.node) {
+                            return Some(m);
+                        }
+                        clients.tell(vec![m]);
+                        None
+                    }));
                 }
             }
         }
@@ -1365,7 +1373,11 @@ impl Driver {
                 send_order(wakers, peers, order_clients, leader, out.order);
             }
             *unsent |= x.order_unsent();
-            if x.is_ordered() && !s.ordered.swap(true, Ordering::AcqRel) {
+            if x.is_ordered() && !s.ordered.load(Ordering::Acquire) {
+                if let Some(o) = x.ordered() {
+                    let _ = s.order_reads.set(o.reads().clone());
+                }
+                s.ordered.store(true, Ordering::Release);
                 tracing::info!(range, "a range is ordered");
             }
             if order_reads.iter().any(|r| r.0 == range) {

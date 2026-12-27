@@ -18,15 +18,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
+use prost::Message as _;
 use zeta_core::hlc;
 use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 
 mod line;
+mod reads;
 mod store;
 use line::{Line, keys};
+use reads::Busy;
+pub use reads::Reads;
 pub use store::Engine;
+#[cfg(debug_assertions)]
+pub(crate) use store::entries_from_pb;
 pub(crate) use store::{Ordered, now_ms};
 pub use store::{message_from_pb, message_to_pb};
 
@@ -74,8 +81,40 @@ pub struct Name {
 
 pub type Names = BTreeSet<Name>;
 
-/// A place, and the keys of the lines it is in.
-type InLine = (Place, Arc<[u64]>);
+/// What a part names.
+#[derive(Clone)]
+struct Named {
+    /// What stands for it in a [`Line`].
+    keys: Arc<[u64]>,
+    /// All of it, if unique keys are among it.
+    unique: Option<Arc<Names>>,
+}
+
+impl Named {
+    fn of(state: &impl State, part: &Txn) -> Named {
+        if let Some(keys) = state.record_keys(part) {
+            return Named {
+                keys: keys.into(),
+                unique: None,
+            };
+        }
+        let names = state.names(part);
+        Named {
+            keys: keys(&names),
+            unique: names
+                .iter()
+                .any(|n| n.index.is_some())
+                .then(|| Arc::new(names)),
+        }
+    }
+}
+
+/// What a leader worked out about a part when it gave it a time.
+struct Mine {
+    place: Place,
+    named: Named,
+    busy: Busy,
+}
 
 /// Whether a part on any of these records may still be logged with a place
 /// before this one.
@@ -106,13 +145,54 @@ fn outcome(ran: &Ran) -> TxnOutcome {
     }
 }
 
+/// What a transaction does in one group.
+#[derive(Debug)]
+pub struct Body {
+    txn: Txn,
+    encoded: OnceLock<Bytes>,
+}
+
+impl Body {
+    /// As the log and other nodes get it. It is encoded only the first time,
+    /// which is best not on the group's thread.
+    pub fn encoded(&self) -> &Bytes {
+        let encode = || zeta_proto::txn_to_pb(&self.txn).encode_to_vec().into();
+        self.encoded.get_or_init(encode)
+    }
+}
+
+impl From<Txn> for Body {
+    fn from(txn: Txn) -> Self {
+        Body {
+            txn,
+            encoded: OnceLock::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = Txn;
+
+    fn deref(&self) -> &Txn {
+        &self.txn
+    }
+}
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Self) -> bool {
+        self.txn == other.txn
+    }
+}
+
 /// A transaction of one group whose turn has come.
 #[derive(Clone)]
 pub struct Alone {
     pub place: Place,
-    pub part: Arc<Txn>,
+    pub part: Arc<Body>,
     pub origin: Option<Origin>,
     id: Id,
+    /// Dropped once it has run.
+    _busy: Busy,
 }
 
 /// Most transactions to run in one go.
@@ -145,6 +225,11 @@ pub trait State {
     /// The records and unique keys `part` names. All that it depends on or
     /// changes is among them, but for what [`State::found`] says.
     fn names(&self, part: &Txn) -> Names;
+    /// What stands for each of them in a [`Line`], if none is a unique key and
+    /// that is cheaper to say than what they are.
+    fn record_keys(&self, _: &Txn) -> Option<Vec<u64>> {
+        None
+    }
     /// The records that hold the unique keys among `names` as of `place`,
     /// also those that have expired but were not deleted yet. A part depends
     /// on them without naming them.
@@ -178,7 +263,7 @@ pub trait State {
 }
 
 /// An entry of a group's log.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     /// The group's part of a transaction. Those on the same records are in
     /// the order of their places.
@@ -186,7 +271,7 @@ pub enum Entry {
         id: Id,
         place: Place,
         groups: Vec<u32>,
-        part: Arc<Txn>,
+        part: Arc<Body>,
         /// Where a client session sent it, if it is of this group alone.
         origin: Option<Origin>,
     },
@@ -229,7 +314,7 @@ pub enum Message {
     Part {
         id: Id,
         groups: Vec<u32>,
-        part: Arc<Txn>,
+        part: Arc<Body>,
         origin: Option<Origin>,
     },
     /// What a session's request was told before under another id, or why it
@@ -349,11 +434,11 @@ impl Default for Limits {
 struct Waiting {
     id: Id,
     groups: Vec<u32>,
-    part: Arc<Txn>,
+    part: Arc<Body>,
     origin: Option<Origin>,
-    names: Arc<Names>,
-    /// Its names in the queue's line.
-    keys: Arc<[u64]>,
+    named: Named,
+    /// While this replica leads.
+    busy: Busy,
     /// What each group said, this one included.
     answers: BTreeMap<u32, Answer>,
     decided: Option<bool>,
@@ -398,6 +483,8 @@ pub struct Queue<S> {
     alone: Vec<Alone>,
     /// The keys of their records.
     alone_keys: BTreeSet<u64>,
+    /// What came of those that ran, for [`Queue::advance`] to tell.
+    ran: Vec<(Id, Answer)>,
     /// Known since the rows were last taken: nothing is stored of them.
     fresh: BTreeSet<Id>,
     /// The highest place in the log.
@@ -424,6 +511,7 @@ impl<S: State> Queue<S> {
             untold: BTreeSet::new(),
             alone: Vec::new(),
             alone_keys: BTreeSet::new(),
+            ran: Vec::new(),
             fresh: BTreeSet::new(),
             top: 0,
             closed: 0,
@@ -464,8 +552,9 @@ impl<S: State> Queue<S> {
         }
     }
 
-    /// Take in a committed entry. Returns a transaction it refused.
-    fn take(&mut self, e: &Entry) -> Option<Id> {
+    /// Take in a committed entry, which is `mine` if this leader logged it.
+    /// Returns a transaction it refused.
+    fn take(&mut self, e: &Entry, mine: Option<Mine>) -> Option<Id> {
         match e {
             Entry::Part { id, .. } | Entry::Refused(id) => {
                 self.changed.insert(*id);
@@ -489,10 +578,15 @@ impl<S: State> Queue<S> {
                 }
                 assert!(id.birth > self.too_old, "a part logged after its time");
                 assert!(place.ts > self.closed, "a part logged in a closed past");
-                let names = Arc::new(self.state.names(part));
-                let keys = keys(&names);
+                let mine = mine.unwrap_or_else(|| Mine {
+                    place: *place,
+                    named: Named::of(&self.state, part),
+                    busy: Busy::default(),
+                });
+                assert_eq!(mine.place, *place, "logged as it was proposed");
+                let Mine { named, busy, .. } = mine;
                 assert!(
-                    !self.line.any_from(&keys, *place),
+                    !self.line.any_from(&named.keys, *place),
                     "parts on the same records are logged in order"
                 );
                 self.top = self.top.max(place.ts);
@@ -505,8 +599,8 @@ impl<S: State> Queue<S> {
                     groups: groups.clone(),
                     part: part.clone(),
                     origin: *origin,
-                    names,
-                    keys,
+                    named,
+                    busy,
                     answers: BTreeMap::new(),
                     decided: None,
                     forgotten: false,
@@ -583,7 +677,7 @@ impl<S: State> Queue<S> {
 
     /// Let a part wait for its turn.
     fn wait(&mut self, p: Place, w: Waiting) {
-        self.line.join(&w.keys, p);
+        self.line.join(&w.named.keys, p);
         self.look.insert(p);
         let other = self.waiting.insert(p, w);
         assert!(other.is_none(), "two transactions at one place");
@@ -623,23 +717,20 @@ impl<S: State> Queue<S> {
     fn advance(&mut self, unlogged: Option<Unlogged<'_>>) -> Answered {
         let mut answered = Answered::default();
         self.look.append(&mut self.stuck);
-        while let Some(next) = self.next(unlogged, &mut answered) {
+        while let Some(next) = self.next(unlogged) {
             let p = match next {
                 Next::Go(p) => p,
                 Next::Alone(p) => {
                     // Its outcome follows.
                     let w = self.leave(p);
-                    let shares = w.keys.iter().any(|k| self.alone_keys.contains(k));
-                    if self.alone.len() >= MAX_ALONE || shares {
-                        self.run_alone(&mut answered);
-                    }
-                    self.alone_keys.extend(w.keys.iter());
-                    self.alone.push(Alone {
+                    let a = Alone {
                         place: p,
                         part: w.part,
                         origin: w.origin,
                         id: w.id,
-                    });
+                        _busy: w.busy,
+                    };
+                    self.run_soon(a, &w.named.keys);
                     continue;
                 }
                 Next::Ran(p, ran) => {
@@ -668,7 +759,7 @@ impl<S: State> Queue<S> {
             };
             let w = self.leave(p);
             if happened {
-                self.run_alone(&mut answered);
+                self.run_alone();
                 self.state.apply(p, &w.part);
             }
             let answer = w.answers.get(&self.group).cloned();
@@ -683,7 +774,7 @@ impl<S: State> Queue<S> {
                     self.state.remember(o, &outcome);
                 }
                 self.known.remove(&w.id);
-                answered.alone.push((w.id, answer));
+                self.ran.push((w.id, answer));
                 continue;
             }
             if w.forgotten {
@@ -704,7 +795,8 @@ impl<S: State> Queue<S> {
                 answer: answer.unwrap_or(Answer::Never),
             };
         }
-        self.run_alone(&mut answered);
+        self.run_alone();
+        answered.alone = std::mem::take(&mut self.ran);
         answered
     }
 
@@ -713,13 +805,23 @@ impl<S: State> Queue<S> {
         // Invariant: the caller found it there.
         let w = self.waiting.remove(&p).expect("it waits");
         self.changed.insert(w.id);
-        self.look.extend(self.line.leave(&w.keys, p));
+        self.look.extend(self.line.leave(&w.named.keys, p));
         self.look.append(&mut self.stuck);
         w
     }
 
+    /// Run this one with the others that nobody else has a say in.
+    fn run_soon(&mut self, a: Alone, keys: &[u64]) {
+        let shares = keys.iter().any(|k| self.alone_keys.contains(k));
+        if self.alone.len() >= MAX_ALONE || shares {
+            self.run_alone();
+        }
+        self.alone_keys.extend(keys);
+        self.alone.push(a);
+    }
+
     /// Run those that nobody else has a say in.
-    fn run_alone(&mut self, answered: &mut Answered) {
+    fn run_alone(&mut self) {
         if self.alone.is_empty() {
             return;
         }
@@ -732,12 +834,12 @@ impl<S: State> Queue<S> {
                 Err(failed) => Answer::No { place, failed },
             };
             self.known.remove(&a.id);
-            answered.alone.push((a.id, answer));
+            self.ran.push((a.id, answer));
         }
     }
 
     /// The next to answer or to finish.
-    fn next(&mut self, unlogged: Option<Unlogged<'_>>, answered: &mut Answered) -> Option<Next> {
+    fn next(&mut self, unlogged: Option<Unlogged<'_>>) -> Option<Next> {
         while let Some(p) = self.look.pop_first() {
             // It may have finished since.
             let Some(w) = self.waiting.get(&p) else {
@@ -746,7 +848,7 @@ impl<S: State> Queue<S> {
             if w.decided == Some(false) {
                 return Some(Next::Go(p));
             }
-            if self.line.any_before(&w.keys, p) {
+            if self.line.any_before(&w.named.keys, p) {
                 // Looked at again when it is first.
                 continue;
             }
@@ -756,14 +858,15 @@ impl<S: State> Queue<S> {
                 }
                 continue;
             }
-            if w.groups.len() == 1 && w.names.iter().all(|n| n.index.is_none()) {
+            if w.groups.len() == 1 && w.named.unique.is_none() {
                 return Some(Next::Alone(p));
             }
             // From here on it reads what those before it did.
-            self.run_alone(answered);
+            self.run_alone();
             // Invariant: that takes none away.
             let w = &self.waiting[&p];
-            let found = self.state.found(p, &w.names);
+            let names = w.named.unique.as_deref();
+            let found = names.map_or(Names::new(), |n| self.state.found(p, n));
             if !found.is_empty() {
                 // A record it found through a unique key: another part may
                 // name only the record, and so not have been held back. A
@@ -786,9 +889,10 @@ impl<S: State> Queue<S> {
 /// A time reserved for a transaction that is not in the log yet.
 struct Reserved {
     groups: Vec<u32>,
-    part: Arc<Txn>,
+    part: Arc<Body>,
     origin: Option<Origin>,
-    keys: Arc<[u64]>,
+    named: Named,
+    busy: Busy,
     own: Place,
     /// Its place, once agreed.
     place: Option<Place>,
@@ -813,7 +917,7 @@ struct Early {
 struct Held {
     id: Id,
     groups: Vec<u32>,
-    part: Arc<Txn>,
+    part: Arc<Body>,
     origin: Option<Origin>,
 }
 
@@ -821,8 +925,8 @@ struct Held {
 struct Leader {
     /// For the times it gives out.
     group: u32,
-    /// Above every time given out, logged, heard of or read at.
-    clock: u64,
+    /// Its clock is above every time given out, logged, heard of or read at.
+    reads: Arc<Reads>,
     reserved: BTreeMap<Id, Reserved>,
     /// Those by the earliest place each can get, also by record.
     earliest: BTreeMap<Place, Id>,
@@ -837,7 +941,7 @@ struct Leader {
     /// Those of `sent`, by transaction.
     sent_as: BTreeMap<Id, Origin>,
     /// Proposed and not committed yet: parts with place and names.
-    logging: BTreeMap<Id, Option<InLine>>,
+    logging: BTreeMap<Id, Option<Mine>>,
     logging_line: Line,
     /// Those of `logging` that are refused as their session is not known.
     expired: BTreeSet<Id>,
@@ -864,6 +968,7 @@ struct Leader {
 pub struct Group<S> {
     pub queue: Queue<S>,
     limits: Limits,
+    reads: Arc<Reads>,
     leader: Option<Leader>,
     messages: Vec<(To, Message)>,
 }
@@ -873,6 +978,7 @@ impl<S: State> Group<S> {
         Group {
             queue,
             limits,
+            reads: Arc::default(),
             leader: None,
             messages: Vec::new(),
         }
@@ -880,8 +986,17 @@ impl<S: State> Group<S> {
 
     /// Another leads now.
     pub fn follow(&mut self) {
+        self.reads.follow();
         self.leader = None;
+        for w in self.queue.waiting.values_mut() {
+            w.busy = Busy::default();
+        }
         self.messages.clear();
+    }
+
+    /// For strong reads that do not go through this.
+    pub fn reads(&self) -> &Arc<Reads> {
+        &self.reads
     }
 
     pub fn leads(&self) -> bool {
@@ -891,7 +1006,13 @@ impl<S: State> Group<S> {
     /// Lead the group, having taken in every entry a former leader can have
     /// committed.
     pub fn lead(&mut self) {
+        self.follow();
+        for w in self.queue.waiting.values_mut() {
+            w.busy = Busy::new(&self.reads, &w.named);
+        }
         let q = &self.queue;
+        self.reads.raise(q.top.max(q.closed).max(q.reserved));
+        self.reads.reserve(q.reserved);
         let sent = q.waiting.values();
         let sent = sent.filter_map(|w| Some((w.origin?, (w.id, Vec::new()))));
         self.leader = Some(Leader {
@@ -902,7 +1023,7 @@ impl<S: State> Group<S> {
                 .filter_map(|w| Some((w.id, w.origin?)))
                 .collect(),
             sent: sent.collect(),
-            clock: q.top.max(q.closed).max(q.reserved),
+            reads: self.reads.clone(),
             reserved: BTreeMap::new(),
             earliest: BTreeMap::new(),
             reserved_line: Line::default(),
@@ -922,6 +1043,7 @@ impl<S: State> Group<S> {
             telling: BTreeSet::new(),
             forgetting: BTreeSet::new(),
         });
+        self.reads.lead();
         self.advance();
     }
 
@@ -943,7 +1065,11 @@ impl<S: State> Group<S> {
     /// Entries of the log are committed, the next ones after the last call.
     pub fn committed(&mut self, now_ms: u64, entries: &[Entry]) {
         for e in entries {
-            let refused = self.queue.take(e);
+            let mine = match (&mut self.leader, e) {
+                (Some(l), Entry::Part { id, .. } | Entry::Refused(id)) => l.logged(id),
+                _ => None,
+            };
+            let refused = self.queue.take(e, mine);
             if let Some(id) = refused
                 && let Some(l) = &mut self.leader
             {
@@ -958,7 +1084,6 @@ impl<S: State> Group<S> {
             let Some(l) = &mut self.leader else { continue };
             match e {
                 Entry::Part { id, .. } => {
-                    l.logged(id);
                     if let Some(early) = l.early.remove(id) {
                         for (from, a) in early.answers {
                             self.queue.heard(*id, from, a);
@@ -966,7 +1091,6 @@ impl<S: State> Group<S> {
                     }
                 }
                 Entry::Refused(id) => {
-                    l.logged(id);
                     l.early.remove(id);
                 }
                 Entry::Outcomes(all) => {
@@ -980,7 +1104,8 @@ impl<S: State> Group<S> {
                         l.done.remove(id);
                     }
                 }
-                Entry::Closed(_) | Entry::Reserved(_) | Entry::TooOld(_) => {}
+                Entry::Reserved(ts) => self.reads.reserve(*ts),
+                Entry::Closed(_) | Entry::TooOld(_) => {}
             }
         }
         self.advance();
@@ -1195,6 +1320,9 @@ impl<S: State> Group<S> {
     fn reserve(&mut self, now_ms: u64, h: Held) {
         let me = self.queue.group;
         let (l, q, _) = self.lead_parts();
+        let named = Named::of(&q.state, &h.part);
+        // Before it has a time, so that no read overlooks it.
+        let busy = Busy::new(&l.reads, &named);
         let Some(ts) = l.tick(now_ms, q.reserved) else {
             l.held.push(h);
             return;
@@ -1206,20 +1334,20 @@ impl<S: State> Group<S> {
             origin,
         } = h;
         let own = Place { ts, group: me };
-        let keys = keys(&q.state.names(&part));
         let single = groups.len() == 1;
         let r = Reserved {
             groups,
             part,
             origin,
-            keys,
+            named,
+            busy,
             own,
             place: single.then_some(own),
             times: BTreeMap::from([(me, own)]),
             since: now_ms,
         };
         l.earliest.insert(own, id);
-        l.reserved_line.join(&r.keys, own);
+        l.reserved_line.join(&r.named.keys, own);
         l.reserved.insert(id, r);
         self.send_time(id);
         if let Some(l) = &mut self.leader
@@ -1260,7 +1388,7 @@ impl<S: State> Group<S> {
             // One bad clock must not drag the others along (R-TXN-7).
             return;
         }
-        l.clock = l.clock.max(place.ts);
+        l.reads.raise(place.ts);
         if let Some(m) = q.known.get(&id) {
             if logged {
                 return;
@@ -1312,7 +1440,7 @@ impl<S: State> Group<S> {
         // It moves back in the line, and others may be first now.
         let mut look = vec![id];
         if place != r.own {
-            let (own, keys) = (r.own, r.keys.clone());
+            let (own, keys) = (r.own, r.named.keys.clone());
             look.extend(l.left(own, &keys));
             l.earliest.insert(place, id);
             l.reserved_line.join(&keys, place);
@@ -1329,21 +1457,18 @@ impl<S: State> Group<S> {
                 continue;
             };
             let Some(place) = r.place else { continue };
-            if l.reserved_line.any_before(&r.keys, place) {
+            if l.reserved_line.any_before(&r.named.keys, place) {
                 continue;
             }
             // Invariant: just found.
             let r = l.reserved.remove(&id).expect("reserved");
-            look.extend(l.left(place, &r.keys));
-            l.logging_line.join(&r.keys, place);
-            l.logging.insert(id, Some((place, r.keys)));
-            l.entries.push(Entry::Part {
-                id,
+            look.extend(l.left(place, &r.named.keys));
+            let mine = Mine {
                 place,
-                groups: r.groups,
-                part: r.part,
-                origin: r.origin,
-            });
+                named: r.named,
+                busy: r.busy,
+            };
+            l.log(id, mine, r.groups, r.part, r.origin);
         }
     }
 
@@ -1361,7 +1486,7 @@ impl<S: State> Group<S> {
             return;
         }
         let r = l.reserved.remove(&id);
-        let look = r.map_or(Vec::new(), |r| l.left(r.earliest(), &r.keys));
+        let look = r.map_or(Vec::new(), |r| l.left(r.earliest(), &r.named.keys));
         l.held.retain(|h| h.id != id);
         l.logging.insert(id, None);
         l.entries.push(Entry::Refused(id));
@@ -1478,11 +1603,11 @@ impl<S: State> Group<S> {
         l.early
             .retain(|_, e| now_ms.saturating_sub(e.since) < 4 * limits.refuse_ms);
         let now = hlc::from_millis(now_ms);
-        l.clock = l.clock.max(now.min(q.reserved));
+        l.reads.raise(now.min(q.reserved));
         if now_ms.saturating_sub(l.closed_at) >= limits.close_ms {
             l.closed_at = now_ms;
             let first = l.earliest.keys().next();
-            let to = l.clock.min(first.map_or(u64::MAX, |p| p.ts - 1));
+            let to = l.reads.clock().min(first.map_or(u64::MAX, |p| p.ts - 1));
             if to > l.closing {
                 l.closing = to;
                 l.entries.push(Entry::Closed(to));
@@ -1494,7 +1619,7 @@ impl<S: State> Group<S> {
         // would get further ahead each time.
         let ahead = |ms: u64| {
             let few = hlc::from_millis((ms / 10).max(1));
-            (now + hlc::from_millis(ms)).max(l.clock + few)
+            (now + hlc::from_millis(ms)).max(l.reads.clock() + few)
         };
         if ahead(limits.reserve_ms / 2) > l.reserving {
             l.reserving = ahead(limits.reserve_ms);
@@ -1550,8 +1675,10 @@ impl<S: State> Group<S> {
             Known::Finished { happened, .. } => Some((*id, happened)),
             _ => None,
         });
-        let new: Vec<(Id, bool)> = new.take(limits.batch).collect();
+        let mut new: Vec<(Id, bool)> = new.take(limits.batch).collect();
         if !new.is_empty() {
+            // As the log has them, and so every replica.
+            new.sort_by_key(|(_, happened)| !happened);
             l.telling.extend(new.iter().map(|(id, _)| *id));
             l.entries.push(Entry::Outcomes(new));
         }
@@ -1620,8 +1747,8 @@ impl<S: State> Group<S> {
     /// as `at`.
     pub fn read_at(&mut self, now_ms: u64, at: Option<u64>) -> Option<u64> {
         let l = self.leader.as_mut()?;
-        let ts = at.unwrap_or_else(|| (l.clock + 1).max(hlc::from_millis(now_ms)));
-        l.clock = l.clock.max(ts);
+        let ts = at.unwrap_or_else(|| (l.reads.clock() + 1).max(hlc::from_millis(now_ms)));
+        l.reads.raise(ts);
         Some(ts)
     }
 
@@ -1642,6 +1769,12 @@ impl<S: State> Group<S> {
     }
 }
 
+impl<S> Drop for Group<S> {
+    fn drop(&mut self) {
+        self.reads.follow();
+    }
+}
+
 impl Leader {
     /// One that was reserved for `p` has left that place. Those that are first
     /// on one of its records now.
@@ -1651,11 +1784,30 @@ impl Leader {
         first.iter().map(|p| self.earliest[p]).collect()
     }
 
+    fn log(
+        &mut self,
+        id: Id,
+        mine: Mine,
+        groups: Vec<u32>,
+        part: Arc<Body>,
+        origin: Option<Origin>,
+    ) {
+        self.entries.push(Entry::Part {
+            id,
+            place: mine.place,
+            groups,
+            part,
+            origin,
+        });
+        self.logging_line.join(&mine.named.keys, mine.place);
+        self.logging.insert(id, Some(mine));
+    }
+
     /// The entry for this transaction is committed.
-    fn logged(&mut self, id: &Id) {
-        if let Some(Some((p, keys))) = self.logging.remove(id) {
-            self.logging_line.leave(&keys, p);
-        }
+    fn logged(&mut self, id: &Id) -> Option<Mine> {
+        let mine = self.logging.remove(id)??;
+        self.logging_line.leave(&mine.named.keys, mine.place);
+        Some(mine)
     }
 
     /// A new time, if there is one that the log lets this leader give out.
@@ -1668,13 +1820,12 @@ impl Leader {
             let up = from.saturating_sub(own).div_ceil(1 << GROUP_BITS);
             (up << GROUP_BITS) + own
         };
-        let next = first(self.clock + 1);
-        if next > reserved {
-            return None;
-        }
         let now = first(hlc::from_millis(now_ms));
-        self.clock = if now <= reserved { next.max(now) } else { next };
-        Some(self.clock)
+        self.reads.tick(|clock| {
+            let next = first(clock + 1);
+            let next = if now <= reserved { next.max(now) } else { next };
+            (next <= reserved).then_some(next)
+        })
     }
 
     /// Where to keep what is heard of a transaction before its part, if

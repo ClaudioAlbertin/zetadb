@@ -17,7 +17,7 @@ use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::*;
 use zeta_replica::order::{
-    Answer, Entry, Failed, Group, Id, Limits, Message, Name, Names, Place, Queue, State, To,
+    Answer, Body, Entry, Failed, Group, Id, Limits, Message, Name, Names, Place, Queue, State, To,
 };
 
 mod orders;
@@ -217,7 +217,7 @@ struct Log {
 }
 
 struct Tx {
-    parts: BTreeMap<u32, Arc<Txn>>,
+    parts: BTreeMap<u32, Arc<Body>>,
     started: u64,
     answers: BTreeMap<u32, Answer>,
     /// What the client knows, and since when.
@@ -251,6 +251,8 @@ struct Stats {
     snapshots: usize,
     restored: usize,
     overloaded: usize,
+    /// Reads that did not go through a group.
+    aside: usize,
     two_places: usize,
     returned: usize,
     unanswered: usize,
@@ -268,6 +270,7 @@ impl Stats {
         self.snapshots += o.snapshots;
         self.restored += o.restored;
         self.overloaded += o.overloaded;
+        self.aside += o.aside;
         self.two_places += o.two_places;
         self.returned += o.returned;
         self.unanswered += o.unanswered;
@@ -468,9 +471,9 @@ impl Sim {
             birth: hlc::from_millis(self.now + skew),
             nonce: self.rng.next_u64(),
         };
-        let parts: BTreeMap<u32, Arc<Txn>> = groups
+        let parts: BTreeMap<u32, Arc<Body>> = groups
             .iter()
-            .map(|g| (*g, Arc::new(part(&mut self.rng, *g))))
+            .map(|g| (*g, Arc::new(part(&mut self.rng, *g).into())))
             .collect();
         let groups: Vec<u32> = groups.into_iter().collect();
         for (g, part) in &parts {
@@ -506,6 +509,7 @@ impl Sim {
     /// A strong read of a record or a unique key, of one group or of two at
     /// one timestamp.
     fn start_read(&mut self) {
+        self.read_aside();
         let mut groups: Vec<u32> = (0..GROUPS).collect();
         groups.remove(self.rng.below(groups.len()));
         groups.truncate(self.rng.range(1, 3) as usize);
@@ -534,6 +538,30 @@ impl Sim {
         let reads = reads.collect();
         let ms = self.rng.range(1, 9);
         self.after(ms, Event::Reads(reads));
+    }
+
+    /// A strong read of a record that does not go through its group, if it can.
+    fn read_aside(&mut self) {
+        let group = self.rng.range(0, GROUPS.into()) as u32;
+        let name = record(&keyspace(group), &tuple![self.rng.range(0, 3)]);
+        let now = self.clock(group);
+        let log = &self.logs[group as usize];
+        let l = &log.replicas[log.leader].group;
+        let names = Names::from([name.clone()]);
+        let Some(ts) = l.reads().read_at(now, &names) else {
+            return;
+        };
+        assert!(l.readable(ts, &names), "it overlooked a transaction");
+        let r = Read {
+            ts,
+            group,
+            name,
+            started: self.now,
+            epoch: log.epoch,
+        };
+        let saw = see(&l.queue.state, &r);
+        self.stats.aside += 1;
+        self.reads.push((r, saw));
     }
 
     fn try_reads(&mut self) {
@@ -897,6 +925,7 @@ fn transactions_run_in_one_order() {
                 && stats.unanswered < stats.happened / 5
                 && stats.never_logged < stats.happened / 5
         );
+        assert!(stats.aside > 500);
         assert!(stats.restored > 50 && stats.overloaded > 0 && stats.two_places > 0);
     }
 }
