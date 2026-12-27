@@ -172,12 +172,12 @@ fn a_range_snapshot_replaces_that_range_alone() {
         assert_eq!(index, at1);
         let pinned = m1.clone();
         let mut stage = dst.begin_snapshot_stage(index, 4);
-        let mut after: Option<Vec<u8>> = None;
+        let mut after: Option<(Vec<u8>, u64)> = None;
         let mut chunks = 0;
         loop {
             let max = rng.range(1, 300) as usize;
             let c = src
-                .snapshot_chunk(index, after.as_deref(), max)
+                .snapshot_chunk(index, after.as_ref().map(|a| (&a.0[..], a.1)), max)
                 .unwrap()
                 .expect("still pinned");
             dst.append_snapshot_chunk(&mut stage, &c.data, c.done)

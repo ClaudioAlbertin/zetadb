@@ -32,36 +32,38 @@ impl Db {
         view.scan_ts(lo, hi, false, f)
     }
 
-    /// Append this range's entries in `view` after key `after` to `out`:
+    /// Append this range's entries in `view` after `after` to `out`:
     /// every key with the newest version at or below the range's commit
     /// timestamp and, in an ordered group ([`Db::begin_order`]), those above
-    /// it. Ends before a key once there are `max_bytes`. Returns the last key
-    /// and whether that was all.
+    /// it. Ends once there are `max_bytes`, if need be between two versions of
+    /// a key. Returns the last entry and whether that was all.
     fn copy_span(
         &self,
         view: &ReadView,
-        after: Option<&[u8]>,
+        after: Option<(&[u8], u64)>,
         max_bytes: usize,
         out: &mut Vec<u8>,
-    ) -> Result<(Option<Vec<u8>>, bool)> {
+    ) -> Result<(Option<LastEntry>, bool)> {
         let (lo, hi) = self.span();
-        // `after` may come from a peer: never below the range.
-        let lo = match after {
-            Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
-            _ => Bound::Included(lo.as_slice()),
+        // `after` may come from a peer: never outside the range.
+        let (lo, after) = match after {
+            Some((k, _)) if hi.as_deref().is_some_and(|h| k >= h) => return Ok((None, true)),
+            Some((k, ts)) if k >= lo.as_slice() => (Bound::Excluded(k), Some(ts)),
+            _ => (Bound::Included(lo.as_slice()), None),
         };
         let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
         let floor = meta_u64_in(view, self.sys, COMMIT_TS)?;
-        let (from, mut last, mut done) = (out.len(), None, true);
-        view.scan_versions(lo, hi, floor, |k, versions| {
+        let (from, mut last, mut done) = (out.len(), None::<LastEntry>, true);
+        view.scan_versions(lo, after, hi, floor, |k, ts, v| {
             if out.len() > from && out.len() - from >= max_bytes {
                 done = false;
                 return Ok(false);
             }
-            for (ts, v) in versions {
-                push_pair(out, k, *ts, v.as_deref());
-            }
-            last = Some(k.to_vec());
+            push_pair(out, k, ts, v);
+            let (key, at) = last.get_or_insert_default();
+            key.clear();
+            key.extend_from_slice(k);
+            *at = ts;
             Ok(true)
         })?;
         Ok((last, done))
@@ -101,12 +103,12 @@ impl Db {
     }
 
     /// The next chunk of the snapshot pinned at `index`: the entries after
-    /// key `after` (from the start if `None`), at least one and about
-    /// `max_bytes` in all. `None` if that state is no longer pinned.
+    /// `after`, a key and its version's timestamp (from the start if `None`),
+    /// at least one and up to one more than fit in `max_bytes`. `None` if that state is no longer pinned.
     pub fn snapshot_chunk(
         &self,
         index: u64,
-        after: Option<&[u8]>,
+        after: Option<(&[u8], u64)>,
         max_bytes: usize,
     ) -> Result<Option<SnapshotChunk>> {
         let view = {
@@ -163,6 +165,7 @@ impl Db {
             old,
             begun,
             overrides,
+            last_ts: 0,
             bytes: 0,
             done: false,
         }
@@ -292,8 +295,7 @@ impl Db {
         if stage.done {
             return Err(Error::InvalidArgument("the snapshot is complete".into()));
         }
-        // The versions of a key come in one chunk.
-        let mut prev = stage.after().map(|k| (k, 0));
+        let mut prev = stage.after();
         let (lo, hi) = self.span();
         for_each_pair(data, |k, ts, _| {
             if prev.is_some_and(|(p, at)| p > k || p == k && at <= ts) {
@@ -305,6 +307,7 @@ impl Db {
             prev = Some((k, ts));
             Ok(())
         })?;
+        let last_ts = prev.map_or(0, |(_, ts)| ts);
         // Once checked, a write failure leaves the stage unusable: the
         // caller drops it and starts over.
         // The overrides are this replica's own, at the sender's timestamp for
@@ -345,6 +348,7 @@ impl Db {
             }
             self.stage_put(stage, None, 0, None)?;
         }
+        stage.last_ts = last_ts;
         stage.bytes += data.len() as u64;
         stage.done = last;
         Ok(())
@@ -464,13 +468,17 @@ const SNAPSHOT_FORMAT: u8 = 3;
 
 const SNAPSHOT: &str = "snapshot";
 
+/// A snapshot entry's key and its version's timestamp.
+pub type LastEntry = (Vec<u8>, u64);
+
 /// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
 /// encoded as `u32` length and key, commit timestamp, then `u32` length and
-/// value ([`DELETED`] and none for a deletion), the last key, and whether the snapshot ends here.
+/// value ([`DELETED`] and none for a deletion), the last entry, and whether the
+/// snapshot ends here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotChunk {
     pub data: Vec<u8>,
-    pub last: Option<Vec<u8>>,
+    pub last: Option<LastEntry>,
     pub done: bool,
 }
 
@@ -493,6 +501,8 @@ pub struct SnapshotStage {
     ts: u64,
     /// The snapshot's commit timestamp, once its entry was read.
     commit_ts: u64,
+    /// The timestamp of the last entry received.
+    last_ts: u64,
     bytes: u64,
     done: bool,
 }
@@ -513,11 +523,12 @@ impl SnapshotStage {
         self.index
     }
 
-    /// The last key received: the next chunk starts after it. (An override
+    /// The last entry received, its key and its timestamp: the next chunk
+    /// starts after it. (An override
     /// written in its place has the same key; deletions of old keys are
     /// only ever written before a received key, until the last chunk.)
-    pub fn after(&self) -> Option<&[u8]> {
-        self.sink.last()
+    pub fn after(&self) -> Option<(&[u8], u64)> {
+        self.sink.last().map(|k| (k, self.last_ts))
     }
 
     pub fn is_done(&self) -> bool {

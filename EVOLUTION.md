@@ -9389,3 +9389,28 @@ large effects, not differences of a few percent.
 
 **What is left.** A group's thread spends about twice as much on a transaction across two groups as on one within a group, spread over
 many small things of which none takes more than a tenth. The two busy threads are at work for about 65% of the time and wait for each other for the rest.
+
+## E-0316 · 2026-12-27 · Experiment · Order against locks at equal load, and when something fails
+
+Affects: R-TXN-6, R-HA-3, R-LAT-1; step 5 of [proposals/ordered-groups.md](proposals/ordered-groups.md).
+
+One build of commit 09241fe, with locks and with every range ordered, on three nodes of 2 CPUs and 2 GiB each in containers on one laptop. 1,000 accounts,
+values of 1 KiB, runs of 3 to 12 s, one or two of each. The rates are about 80% of what locks can do.
+
+| Load | Locks: p50, p99 | Order: p50, p99 |
+|---|---|---|
+| Point reads, 3 ranges, 100,000/s | 0.18–0.19, 1.4–1.8 ms | 0.20, 2.0 ms |
+| W7, 3 ranges, 10,000/s | 4.3, 41 ms | 3.3, 282 ms (one run, not explained) |
+| W7z, 3 ranges, 1,350/s | 3.5, 44 ms | 2.6, 6 ms |
+| W8, 3 ranges, 850/s | 3.2, 43 ms | 2.9, 8 ms |
+| W7, 1 range, 40,000/s | 4.7–5.1, 66–82 ms | 7.1–7.4, 56–93 ms |
+| W7z, 1 range, 40,000/s | 4.5–5.0, 20–60 ms | 5.8–5.9, 19–24 ms |
+| W8, 1 range, 18,000/s | 5.4, 104 ms | 6.9, 57 ms |
+| W7, 3 ranges, 6,000/s, a node is killed and comes back | p99 3.4–6.3 s | p99 1.2–1.6 s |
+| The same, a node stands still for 0.4 s | 4.0, 26 ms | 4.0, 11 ms |
+
+- **Order wins where ranges are crossed,** and most when a node fails: with locks, what the dead node held has to be recovered first.
+- **Within one range its median is 1 to 2.5 ms higher** at this load. The plan allows no measurable loss there, so this is still to be
+  worked on. The owner decided to take the locks out on the experiment's branch all the same, as one mechanism is simpler than two.
+- **The tool must load each workload's own data.** Reusing data loaded for another workload (`--no-load`) made every transfer fail for lack of
+  an account, quickly and without an error in the results. Only the check of the ledger at the end told. Such runs are not in the table.

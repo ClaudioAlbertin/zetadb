@@ -110,7 +110,7 @@ fn malformed_or_reordered_chunks_are_refused() {
     let index = src.pin_snapshot(0).unwrap();
     let first = src.snapshot_chunk(index, None, 200).unwrap().unwrap();
     let second = src
-        .snapshot_chunk(index, first.last.as_deref(), 200)
+        .snapshot_chunk(index, first.last.as_ref().map(|l| (&l.0[..], l.1)), 200)
         .unwrap()
         .unwrap();
     // Even a zero budget yields an entry, so a fetch always progresses.
@@ -121,14 +121,14 @@ fn malformed_or_reordered_chunks_are_refused() {
     // The second chunk first, then the first: out of order.
     dst.append_snapshot_chunk(&mut stage, &second.data, false)
         .unwrap();
-    let after = stage.after().map(<[u8]>::to_vec);
+    let after = stage.after().map(|a| (a.0.to_vec(), a.1));
     assert!(matches!(
         dst.append_snapshot_chunk(&mut stage, &first.data, false),
         Err(Error::Corruption(_))
     ));
     assert_eq!(
         stage.after(),
-        after.as_deref(),
+        after.as_ref().map(|a| (&a.0[..], a.1)),
         "a refused chunk changes nothing"
     );
     // Truncated data.
@@ -170,10 +170,10 @@ fn an_abandoned_or_interrupted_snapshot_leaves_nothing() {
 
     // Abandoned part way: its runs go with it.
     let mut stage = dst.begin_snapshot_stage(index, 1);
-    let mut after: Option<Vec<u8>> = None;
+    let mut after: Option<(Vec<u8>, u64)> = None;
     for _ in 0..3 {
         let c = src
-            .snapshot_chunk(index, after.as_deref(), 200)
+            .snapshot_chunk(index, after.as_ref().map(|a| (&a.0[..], a.1)), 200)
             .unwrap()
             .unwrap();
         assert!(!c.done);

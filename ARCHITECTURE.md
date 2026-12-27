@@ -803,8 +803,9 @@ sequenceDiagram
   or past the start of the log; it is released after 100 ticks unused.
   An ordered group first stores what it has only in memory, so it pins
   at its next pass, and Raft asks again.
-- **Chunks.** A chunk is the entries after the requested key, about
-  1 MiB (`Tuning::snapshot_chunk_bytes`), read from the pinned view on the
+- **Chunks.** A chunk is the entries after the requested one, about
+  1 MiB (`Tuning::snapshot_chunk_bytes`). It may end between two versions of
+  a key, as an ordered group can have many that are not settled. It is read from the pinned view on the
   replica thread, at most 8 chunks per tick; requests past that wait for
   the next tick.
 - **Flow control.** The follower asks for the next chunk only once the

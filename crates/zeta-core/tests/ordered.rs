@@ -304,8 +304,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     let mut stage = to.begin_snapshot_stage(index, 2);
     // In many chunks.
     while !stage.is_done() {
-        let after = stage.after().map(<[u8]>::to_vec);
-        let c = from.snapshot_chunk(index, after.as_deref(), 64);
+        let c = from.snapshot_chunk(index, stage.after(), 64);
         let c = c.unwrap().expect("pinned");
         to.append_snapshot_chunk(&mut stage, &c.data, c.done)
             .unwrap();
@@ -318,6 +317,40 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     flush();
     while stores[1].background_work().unwrap() {}
     to.settle(at(300), Some(6)).unwrap();
+    to.check_changes().unwrap();
+}
+
+// spec: R-REPL-3 (an experiment)
+#[test]
+fn a_chunk_is_bounded_however_many_versions_a_record_has() {
+    let open = || {
+        let db = open();
+        db.begin_order(None).unwrap();
+        run(&db, at(100), 0, None);
+        db.settle(at(150), Some(5)).unwrap();
+        db
+    };
+    let (from, to) = (open(), open());
+    let versions = 200;
+    for i in 0..versions {
+        run_txn(&from, at(200 + i), &put(1, None));
+    }
+    let index = from.pin_snapshot(0).unwrap();
+    let mut stage = to.begin_snapshot_stage(index, 2);
+    let mut chunks = 0;
+    while !stage.is_done() {
+        let c = from.snapshot_chunk(index, stage.after(), 1000).unwrap();
+        let c = c.expect("pinned");
+        assert!(c.data.len() < 2000, "{} bytes", c.data.len());
+        to.append_snapshot_chunk(&mut stage, &c.data, c.done)
+            .unwrap();
+        chunks += 1;
+    }
+    assert!(chunks > 5);
+    assert!(to.install_snapshot_stage(stage).unwrap().is_none());
+    let all = |db: &Db| db.export_snapshot().unwrap().1.len();
+    assert!(all(&to) >= all(&from), "every version arrived");
+    to.settle(at(500), Some(6)).unwrap();
     to.check_changes().unwrap();
 }
 

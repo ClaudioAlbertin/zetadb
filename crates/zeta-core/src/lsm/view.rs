@@ -105,36 +105,42 @@ impl ReadView {
     /// `floor`, deletions included, and the newest at or below it. A key
     /// with only a deletion there is left out. One that has versions above
     /// `floor` and none there comes with a deletion at it: whoever takes the
-    /// versions over an older state would find that one's there.
-    #[allow(clippy::type_complexity)]
+    /// versions over an older state would find that one's there. To go on
+    /// after a version visited before, `lo` excludes its key and `after` is
+    /// its timestamp: the key's older versions then come first.
     pub fn scan_versions(
         &self,
         lo: Bound<&[u8]>,
+        after: Option<u64>,
         hi: Bound<&[u8]>,
         floor: u64,
-        mut f: impl FnMut(&[u8], &[(u64, Option<Vec<u8>>)]) -> Result<bool>,
+        mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> Result<bool>,
     ) -> Result<()> {
-        let mut versions = Vec::new();
-        self.scan_newest(lo, hi, false, |k, mut ts, v| {
-            versions.clear();
-            versions.push((ts, v.map(<[u8]>::to_vec)));
+        type Visit<'a> = &'a mut dyn FnMut(&[u8], u64, Option<&[u8]>) -> Result<bool>;
+        // The versions of `k` before `ts`.
+        let older = |k: &[u8], mut ts: u64, f: Visit| -> Result<bool> {
             while ts > floor {
                 // Invariant: above `floor`, so not 0.
-                match self.at(self.ts.min(ts - 1)).newest(k)? {
-                    Some((t, v)) => {
-                        versions.push((t, v));
-                        ts = t;
-                    }
-                    None => break,
+                let Some((t, v)) = self.at(self.ts.min(ts - 1)).newest(k)? else {
+                    return f(k, floor, None);
+                };
+                if !f(k, t, v.as_deref())? {
+                    return Ok(false);
                 }
+                ts = t;
             }
-            if ts > floor {
-                versions.push((floor, None));
-            }
-            if matches!(versions[..], [(t, None)] if t <= floor) {
+            Ok(true)
+        };
+        if let (Bound::Excluded(k), Some(ts)) = (lo, after)
+            && !older(k, ts, &mut f)?
+        {
+            return Ok(());
+        }
+        self.scan_newest(lo, hi, false, |k, ts, v| {
+            if v.is_none() && ts <= floor {
                 return Ok(true);
             }
-            f(k, &versions)
+            Ok(f(k, ts, v)? && older(k, ts, &mut f)?)
         })
     }
 

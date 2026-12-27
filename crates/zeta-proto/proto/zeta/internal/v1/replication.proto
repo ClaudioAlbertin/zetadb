@@ -264,13 +264,15 @@ message NodeDebt {
   uint32 max_log_unsynced = 6;
 }
 
-// Ask for the entries after key `after` (from the start if unset).
+// Ask for the entries after the version `after_ts` of key `after` (from the
+// start if unset).
 message SnapshotFetch {
   optional bytes after = 1;
+  uint64 after_ts = 2;
 }
 
-// The answer to a fetch: the entries after `after` (as asked), the last key
-// they hold, and whether the snapshot ends here. `gone` says the sender no
+// The answer to a fetch: the entries after `after` (as asked), the last one's
+// key and timestamp, and whether the snapshot ends here. `gone` says the sender no
 // longer holds that state; the receiver waits for a new snapshot.
 message SnapshotChunk {
   optional bytes after = 1;
@@ -278,6 +280,8 @@ message SnapshotChunk {
   optional bytes last = 3;
   bool done = 4;
   bool gone = 5;
+  uint64 after_ts = 6;
+  uint64 last_ts = 7;
 }
 
 // What an ordered group logs (zeta_replica::order).

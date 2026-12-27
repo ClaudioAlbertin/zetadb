@@ -1208,19 +1208,26 @@ impl Replica {
         self.pin_used = self.ticks;
         let chunk = self
             .db
-            .snapshot_chunk(index, f.after.as_deref(), self.tuning.snapshot_chunk_bytes)
+            .snapshot_chunk(
+                index,
+                f.after.as_deref().map(|k| (k, f.after_ts)),
+                self.tuning.snapshot_chunk_bytes,
+            )
             .ok()
             .flatten();
         let reply = match chunk {
             Some(c) => ipb::SnapshotChunk {
                 after: f.after,
+                after_ts: f.after_ts,
                 data: c.data.into(),
-                last: c.last.map(Into::into),
+                last_ts: c.last.as_ref().map_or(0, |l| l.1),
+                last: c.last.map(|l| l.0.into()),
                 done: c.done,
                 gone: false,
             },
             None => ipb::SnapshotChunk {
                 after: f.after,
+                after_ts: f.after_ts,
                 gone: true,
                 ..Default::default()
             },
@@ -1539,7 +1546,8 @@ impl Replica {
             to: f.msg.from,
             index: f.stage.index(),
             kind: Some(ipb::peer_message::Kind::Fetch(ipb::SnapshotFetch {
-                after: f.stage.after().map(|a| a.to_vec().into()),
+                after: f.stage.after().map(|a| a.0.to_vec().into()),
+                after_ts: f.stage.after().map_or(0, |a| a.1),
             })),
         });
     }
@@ -1560,7 +1568,7 @@ impl Replica {
                 // are duplicates or stale.
                 if f.msg.from != m.from
                     || f.stage.index() != m.index
-                    || f.stage.after() != c.after.as_deref()
+                    || f.stage.after() != c.after.as_deref().map(|k| (k, c.after_ts))
                 {
                     return;
                 }
