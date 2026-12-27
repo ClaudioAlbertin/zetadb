@@ -1974,3 +1974,40 @@ fn ranges_commit_at_once() {
         done.store(true, Ordering::SeqCst);
     });
 }
+
+/// A range's state is replaced while others read. Whoever sees a commit that
+/// came after sees the new state too.
+// spec: R-STOR-5, R-CONS-1
+#[test]
+fn a_commit_is_not_seen_without_the_state_it_followed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "t", LsmOptions::default()).unwrap();
+    let [state, after, end] = [[0, 1, 0], [0, 1, 1], [0, 2, 0]];
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let view = lsm.read();
+                    let at = |k: &[u8]| {
+                        let v = view.get(k).unwrap();
+                        v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))
+                    };
+                    let (after, state) = (at(&after), at(&state));
+                    assert!(state >= after, "{after} came after {state}");
+                }
+            });
+        }
+        for n in 1..=6_000u64 {
+            let mut sink = lsm.range_sink();
+            lsm.sink_put(&mut sink, &state, n, &n.to_be_bytes())
+                .unwrap();
+            lsm.install_range(&state, Some(&end), sink).unwrap();
+            lsm.write_disjoint(n, |w| w.insert(&after, &n.to_be_bytes()))
+                .unwrap();
+            lsm.freeze(n);
+            while lsm.background_work().unwrap() {}
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+}

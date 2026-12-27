@@ -226,11 +226,12 @@ pub struct Lsm {
     current: RwLock<Arc<Version>>,
     /// The last committed sequence number.
     seq: AtomicU64,
-    /// Serializes writers (one writer at a time), and holds the chunk their
+    /// Serializes the writers of [`Lsm::write_at`], and holds the chunk their
     /// keys and values are copied into (see [`memtable::Chunk`]).
     write: Mutex<memtable::Chunk>,
     /// Held shared while a [`Lsm::write_disjoint`] commits, and exclusively
-    /// by whoever replaces the memtable it commits to.
+    /// by whoever replaces the memtable it commits to, or installs runs that
+    /// no memtable may shadow. Taken after `write`.
     swap: RwLock<()>,
     /// Chunks for [`Lsm::write_disjoint`], which builds writes outside the
     /// write lock: one per writer building at once, so as many as threads
@@ -511,8 +512,12 @@ impl Lsm {
     pub fn read(&self) -> ReadView {
         // The version first, then the sequence number: everything the
         // version holds in runs and frozen memtables was committed before.
-        let version = self.version();
+        // Both before the version can be replaced: a commit that followed
+        // the installation of a run must not be seen without that run.
+        let current = self.current.read().expect("version lock poisoned");
+        let version = current.clone();
         let seq = self.seq.load(Ordering::Acquire);
+        drop(current);
         ReadView {
             version,
             seq,
@@ -597,9 +602,10 @@ impl Lsm {
     }
 
     /// Run `f` as one atomic commit at commit timestamp `ts`. If `f`
-    /// fails, nothing is written. Writers are serialized: `f` reads a
-    /// snapshot no other commit changes until this one is in. A key's
-    /// timestamps never go down from one commit to the next.
+    /// fails, nothing is written. Writers that use this are serialized: `f`
+    /// reads a snapshot none of them changes until this one is in. Keys that
+    /// [`Lsm::write_disjoint`] writes meanwhile must not be among its own. A
+    /// key's timestamps never go down from one commit to the next.
     pub fn write_at<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
         let mut view = WriteView::new(self.read(), std::mem::take(&mut *w));
@@ -1500,7 +1506,8 @@ impl Lsm {
         }
         // Wait for merges and flushes in progress before taking the write
         // lock, so writers (other ranges') never wait on them (T-029).
-        // Lock order: merge, flushing, write; writers take only the last.
+        // Lock order: merge, flushing, write, swap; writers take only one of
+        // the last two.
         let _m = self.merge.write().expect("merge lock poisoned");
         // No flush in progress, and none starts while this holds the lock:
         // a flush would put its run above the new one.

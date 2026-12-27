@@ -686,7 +686,7 @@ flowchart LR
     R1["range 1"]
     R3["range 3"]
   end
-  T0 -->|"build writes unlocked,<br/>lock only to commit"| EN[("shared engine")]
+  T0 -->|"build and commit writes,<br/>each range on its own"| EN[("shared engine")]
   T1 --> EN
 ```
 
@@ -978,7 +978,15 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- The memtable's B-tree holds each key's first 16 bytes inline, as a
+- Each range has its own part of the memtable, a B-tree with its own lock,
+  so ranges commit at once. A key starts with its range's number, so the
+  parts in order hold all keys in order, and the memtable freezes and is
+  flushed as one. A commit takes its sequence number while it holds its
+  part's lock, once the filter has its keys, so a reader that sees the
+  number finds all of the commit (E-0311). Freezing the memtable, and
+  installing a range's snapshot until its manifest is on disk, keep every
+  range from committing meanwhile.
+- A part's B-tree holds each key's first 16 bytes inline, as a
   big-endian integer, beside the key: most comparisons end there without
   reading the key's bytes (E-0100).
 - A writer copies keys and values into 1 MiB chunks held under the write
