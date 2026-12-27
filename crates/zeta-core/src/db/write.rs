@@ -104,6 +104,19 @@ impl Db {
             "one origin per op, or none"
         );
         let mut guard = self.lock_writer();
+        if guard.ordered && !ops.is_empty() {
+            // An ordered group runs its transactions at their places. These
+            // were on their way when it began to.
+            drop(guard);
+            self.apply_batch_from_at(&[], &[], at)?;
+            let e = || Error::InvalidArgument("the group is ordered".into());
+            let refused = ops.iter().map(|op| match op {
+                BatchOp::Write(_) => BatchResult::Write(Err(e())),
+                BatchOp::Txn(_) => BatchResult::Txn(Err(e())),
+                BatchOp::Cross(_) => BatchResult::Cross(Err(e())),
+            });
+            return Ok(refused.collect());
+        }
         // A batch of nothing only records an applied index (a new leader's
         // empty entries, which replicas record when they like): it commits
         // nothing, so it keeps the commit timestamp. A committing resolve
@@ -461,6 +474,6 @@ fn storage_error_out<T>(r: Result<T>) -> Result<Result<T>> {
     }
 }
 
-fn reused() -> Error {
+pub(super) fn reused() -> Error {
     Error::InvalidArgument("sequence number already used by another kind of request".into())
 }

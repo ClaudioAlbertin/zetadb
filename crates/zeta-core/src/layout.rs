@@ -101,6 +101,10 @@ pub const MARKER_SIZE_INDEX: u16 = 14;
 /// [`META_RANGE`]'s system keyspace, range (u32 BE) → its replicas; under
 /// the meta range's own number, the table's version and the factor.
 pub const PLACEMENT_INDEX: u16 = 15;
+/// The transactions that an ordered group has in its log and remembers
+/// ([`crate::db::Db::begin_order`]), in its system keyspace: the caller's key
+/// and row.
+pub const ORDER_INDEX: u16 = 16;
 /// The range that holds the directory and the catalog of every keyspace
 /// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
 pub const META_RANGE: u32 = 0;
@@ -262,6 +266,12 @@ pub fn reply_key(sys: u32, id: u128, slot: u16) -> Vec<u8> {
     let mut k = prefix(sys, REPLY_INDEX);
     k.extend_from_slice(&id.to_be_bytes());
     k.extend_from_slice(&slot.to_be_bytes());
+    k
+}
+
+pub fn order_key(sys: u32, key: &[u8]) -> Vec<u8> {
+    let mut k = prefix(sys, ORDER_INDEX);
+    k.extend_from_slice(key);
     k
 }
 

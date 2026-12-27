@@ -142,7 +142,7 @@ pub(crate) fn released(w: &WriteView, keys: &[Vec<u8>], n: &mut Counters) -> Res
 
 /// Call `f` with each entry of range `sys`'s index of expiries from
 /// `from_ms` on, the earliest first, until it returns false.
-fn scan_expiries(
+pub(super) fn scan_expiries(
     view: &ReadView,
     sys: u32,
     from_ms: u64,

@@ -273,12 +273,16 @@ impl Db {
         if ts < self.floor_in(&now)? {
             return Err(Error::SnapshotExpired);
         }
-        Ok(At {
+        Ok(self.at_view(now.at(ts), ts))
+    }
+
+    pub(super) fn at_view(&self, view: ReadView, ts: u64) -> At<'_> {
+        At {
             db: self,
-            view: now.at(ts),
+            view,
             ts,
             locks: None,
-        })
+        }
     }
 
     /// Now, for a read that met a lock and begins again as of this moment
@@ -411,7 +415,7 @@ impl Db {
     /// nothing yet in `view`: a read of it would find records missing that
     /// are not. The flag is looked at after the view was taken, so whatever
     /// is deleted or taken up around a read, one of the two says so.
-    fn holds_nothing(&self, view: &ReadView) -> Result<bool> {
+    pub(super) fn holds_nothing(&self, view: &ReadView) -> Result<bool> {
         Ok(!self.held() || self.shared && meta_u64_in(view, self.sys, APPLIED_INDEX)? == 0)
     }
 
@@ -435,7 +439,7 @@ impl Db {
     /// lagging range on an engine others move on). Never below the last
     /// installed snapshot's commit timestamp, under which the range holds
     /// newest versions only.
-    fn floor_in(&self, view: &ReadView) -> Result<u64> {
+    pub(super) fn floor_in(&self, view: &ReadView) -> Result<u64> {
         // The horizon after taking the view: a flush or compaction whose
         // runs are in it raised the horizon before installing them.
         let kept = self.store.horizon().min(self.commit_ts_in(view)?);

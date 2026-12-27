@@ -28,6 +28,7 @@ mod expiry;
 mod meta;
 mod nodes;
 mod ops;
+mod order;
 mod placement;
 mod read;
 mod snapshot;
@@ -39,6 +40,7 @@ use meta::{load_catalog_version, load_directory, validate_keyspace};
 use nodes::load_nodes;
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo, Nodes};
 pub(crate) use ops::{Counters, txn_in};
+pub use order::OrderRow;
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
@@ -167,13 +169,20 @@ struct WriterState {
     commit_ts: u64,
     /// The leader's stamp on the entry about to be applied, if set.
     stamp: u64,
+    /// Whether the group's order decides what commits when
+    /// ([`Db::begin_order`]).
+    ordered: bool,
 }
 
 impl WriterState {
     /// The commit timestamp of the next applied entry: its leader's stamp,
     /// but always above the last one, so that commit timestamps match on
-    /// every replica and increase within the range (R-TXN-10).
+    /// every replica and increase within the range (R-TXN-10). Only the
+    /// order moves that of an ordered group.
     fn next_ts(&self) -> u64 {
+        if self.ordered {
+            return self.commit_ts;
+        }
         // Saturating: a timestamp never wraps to below the last one.
         self.stamp.max(self.commit_ts.saturating_add(1))
     }
@@ -182,6 +191,7 @@ impl WriterState {
     fn counters(&self) -> Counters {
         Counters {
             version: self.last_version,
+            step: 1,
             next_expiry_ms: self.next_expiry_ms,
             expiry_passed_locked: self.expiry_passed_locked,
             expired: 0,
@@ -199,6 +209,7 @@ impl WriterState {
 const LAST_VERSION: &str = "last_version";
 const SESSION_CLOCK: &str = "session_clock";
 const PURGE_BEHIND: &str = "purge_behind";
+const ORDERED: &str = "ordered";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
 /// The commit timestamp of the last snapshot installed: the range holds no
@@ -348,6 +359,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             locks,
             commit_ts: meta_u64(COMMIT_TS)?,
             stamp: 0,
+            ordered: meta_u64(ORDERED)? != 0,
         };
         Ok((catalog, state))
     }

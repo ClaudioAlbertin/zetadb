@@ -26,6 +26,7 @@ pub mod tuple;
 pub mod types;
 pub mod vfs;
 
+pub use db::OrderRow;
 pub use db::{At, CatalogInstall, Db, DbOptions, Directory, Moment, NodeChange, NodeInfo};
 pub use db::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub use error::{Error, Result};

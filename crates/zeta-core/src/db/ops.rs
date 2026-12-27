@@ -23,6 +23,9 @@ use super::expiry::expired;
 pub(crate) struct Counters {
     /// The last version assigned.
     pub version: u64,
+    /// How much later the next one is: 0 if all of a transaction's writes
+    /// get one version, that of its place in the order.
+    pub step: u64,
     /// No record of the range expires before this (R-API-9), except ones
     /// held locked past their expiry; some may expire later than it says.
     pub next_expiry_ms: u64,
@@ -264,7 +267,7 @@ pub(super) fn apply(
                 note_change(w, ks.id, &pk_enc, c, true)?;
             }
             move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
-            n.version += 1;
+            n.version += n.step;
             w.insert(
                 &rkey,
                 &StoredRecord {
@@ -329,7 +332,7 @@ pub(super) fn apply(
         note_change(w, ks.id, &pk_enc, c, true)?;
     }
     move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
-    n.version += 1;
+    n.version += n.step;
     w.insert(
         &rkey,
         &StoredRecord {
