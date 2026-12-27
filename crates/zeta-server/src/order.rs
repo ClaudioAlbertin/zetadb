@@ -47,7 +47,7 @@ pub(crate) const LIMITS: Limits = Limits {
     refuse_ms: 1_000,
     close_ms: 100,
     reserve_ms: 500,
-    remember_ms: 60_000,
+    remember_ms: 10_000,
 };
 
 /// The low bits of a transaction's nonce: the node whose client sent it.
