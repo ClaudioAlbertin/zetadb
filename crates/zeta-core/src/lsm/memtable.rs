@@ -599,17 +599,18 @@ impl Memtable {
 
     /// Visit, in key order and newest first, the versions of every key a
     /// flush keeps (once frozen: no writer then waits on the lock): one per
-    /// timestamp, the last written, and of those at or below `horizon`
-    /// only the newest (R-STOR-4).
+    /// timestamp, the last written, and of those at or below the
+    /// `horizon` of the key only the newest (R-STOR-4).
     pub fn for_each_retained(
         &self,
-        horizon: u64,
+        horizon: impl Fn(&[u8]) -> u64,
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
         for part in self.parts(0, u16::MAX) {
             let trees = part.read();
             for (k, vs) in Merged::new(trees.each_ref().map(|t| t.iter()), false) {
                 let mut last = None;
+                let horizon = horizon(&k.bytes);
                 for (_, t, v) in vs.as_slice().iter().rev() {
                     if last.is_some_and(|l| l == *t || l <= horizon) {
                         continue;
@@ -706,10 +707,13 @@ mod tests {
             want.sort();
             want.dedup();
             let mut got = Vec::new();
-            m.for_each_retained(0, |k, _, _| {
-                got.push(k.to_vec());
-                Ok(())
-            })
+            m.for_each_retained(
+                |_| 0,
+                |k, _, _| {
+                    got.push(k.to_vec());
+                    Ok(())
+                },
+            )
             .unwrap();
             assert_eq!(got, want, "seed {seed}: iteration order");
             for k in keys(seed + 1000, 300).iter().chain(&ks) {

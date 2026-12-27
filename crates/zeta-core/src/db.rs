@@ -85,6 +85,12 @@ pub struct Db {
     /// How many keys cross-range transactions hold locked (R-TXN-6), for
     /// readers: a view taken with none skips the lock table.
     locks: LockCount,
+    /// From when on the engine keeps this range's history in any case
+    /// ([`Lsm::hold`]). An ordered group has versions above its commit
+    /// timestamp already, and may need those before them until it gets there,
+    /// for reads and for transactions with an earlier place, even if other
+    /// ranges are long past it.
+    needed_from: Arc<std::sync::atomic::AtomicU64>,
     /// Expired records deleted since the database was opened (R-OBS-1).
     expired: std::sync::atomic::AtomicU64,
     /// Commits since then, to see whether anything was written meanwhile.
@@ -177,6 +183,14 @@ struct WriterState {
 }
 
 impl WriterState {
+    /// For [`Db::needed_from`].
+    fn needs(&self) -> u64 {
+        match self.ordered {
+            true => self.commit_ts,
+            false => u64::MAX,
+        }
+    }
+
     /// The commit timestamp of the next applied entry: its leader's stamp,
     /// but always above the last one, so that commit timestamps match on
     /// every replica and increase within the range (R-TXN-10). Only the
@@ -268,7 +282,10 @@ impl Db {
         let nodes = load_nodes(sys, &store)?;
         let placement = load_placement(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
+        let needed_from = store.hold(layout::range_prefix(range));
+        needed_from.store(state.needs(), std::sync::atomic::Ordering::Release);
         Ok(Db {
+            needed_from,
             store,
             shared,
             held: std::sync::atomic::AtomicBool::new(true),
@@ -460,6 +477,8 @@ impl Db {
     fn committed(&self, w: &mut WriterState, at: Option<u64>, ts: u64) {
         // With or without a log index: the next commit goes above it.
         w.commit_ts = ts;
+        self.needed_from
+            .store(w.needs(), std::sync::atomic::Ordering::Release);
         let Some(i) = at else { return };
         w.applied = i;
         // Keep the history reads at a timestamp need (R-STOR-4).

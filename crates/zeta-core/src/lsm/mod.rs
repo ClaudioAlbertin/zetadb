@@ -281,6 +281,8 @@ pub struct Lsm {
     /// it, so reads are exact at any timestamp from it on. It only grows,
     /// and the manifest records it with the runs it shaped.
     horizon: AtomicU64,
+    /// Those that keep more of some keys ([`Lsm::hold`]).
+    held: Mutex<HashMap<Prefix, Arc<AtomicU64>>>,
     /// Snapshots that running scans hold (R-CONS-2, E-0152): each
     /// snapshot timestamp, and until when (a timestamp) it is held. The
     /// horizon never passes one that is held.
@@ -295,6 +297,9 @@ pub struct Lsm {
 /// Snapshots held at once at most: a pin beyond it is refused, and that
 /// scan keeps only the plain history window.
 pub const MAX_PINS: usize = 4096;
+
+/// The first bytes of a key, which say what range it is of.
+pub(crate) type Prefix = [u8; 2];
 
 struct BlobFile {
     file: crate::vfs::VfsFile,
@@ -482,6 +487,7 @@ impl Lsm {
             cache,
             blob_files: Mutex::new(blob_files),
             horizon: AtomicU64::new(m.horizon),
+            held: Mutex::default(),
             pins: Mutex::new(BTreeMap::new()),
             pin_floor: AtomicU64::new(u64::MAX),
             pin_expiry: AtomicU64::new(u64::MAX),
@@ -559,6 +565,27 @@ impl Lsm {
     /// at `h` or later does not need. It never moves back.
     pub fn set_horizon(&self, h: u64) {
         self.horizon.fetch_max(h, Ordering::AcqRel);
+    }
+
+    /// Of keys that start with `prefix`, keep also what reads need at the
+    /// timestamp set here or later, however far the horizon is past it. It may
+    /// go back only before anything is written that needs it.
+    pub(crate) fn hold(&self, prefix: Prefix) -> Arc<AtomicU64> {
+        // Invariant: no code panics while holding this lock.
+        let mut held = self.held.lock().expect("held lock poisoned");
+        let from = held.entry(prefix);
+        from.or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX)))
+            .clone()
+    }
+
+    /// Those for a flush or compaction that begins now.
+    fn horizons(&self) -> merge::Horizons {
+        let held = self.held.lock().expect("held lock poisoned");
+        let held = held.iter().map(|(p, h)| (*p, h.load(Ordering::Acquire)));
+        merge::Horizons {
+            all: self.horizon(),
+            held: held.filter(|(_, h)| *h != u64::MAX).collect(),
+        }
     }
 
     /// [`Lsm::set_horizon`], but never past a snapshot pinned beyond
@@ -1161,9 +1188,9 @@ impl Lsm {
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
-        let horizon = self.horizon();
+        let horizons = self.horizons();
         let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
-            mem.for_each_retained(horizon, |k, ts, v| s.add(k, ts, v))
+            mem.for_each_retained(|k| horizons.of(k), |k, ts, v| s.add(k, ts, v))
         })?;
         // The runs are only files until the manifest names them: a crash
         // before that leaves nothing of them.

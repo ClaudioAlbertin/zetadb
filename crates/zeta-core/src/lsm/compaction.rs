@@ -262,7 +262,7 @@ impl Compaction<'_> {
                 .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
                 .collect();
             let mut merge = Merge::new(cursors, false, true)?;
-            let mut keep = Retain::new(lsm.horizon(), bottom);
+            let mut keep = Retain::new(lsm.horizons(), bottom);
             lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
                 while let Some(r) = merge.next_raw(|k, ts, v| {
                     if keep.keep(k, ts, v == Raw::Delete) {

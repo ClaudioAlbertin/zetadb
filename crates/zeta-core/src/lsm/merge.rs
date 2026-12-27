@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 
+use super::Prefix;
 use super::memtable::{Entry, Memtable};
 use super::run;
 use super::run::{Raw, Run, RunCursor};
@@ -252,24 +253,41 @@ impl Cursor for Source<'_> {
     }
 }
 
+/// From when on a flush or compaction keeps what a read at a timestamp needs.
+pub(super) struct Horizons {
+    pub(super) all: u64,
+    /// The same for keys with these prefixes, if that is earlier.
+    pub(super) held: std::collections::HashMap<Prefix, u64>,
+}
+
+impl Horizons {
+    pub(super) fn of(&self, key: &[u8]) -> u64 {
+        let held = key.first_chunk().and_then(|p| self.held.get(p));
+        held.map_or(self.all, |h| self.all.min(*h))
+    }
+}
+
 /// Which versions a compaction keeps (R-STOR-4): of each key, every version
 /// newer than the horizon, and the newest at or below it, unless that is a
 /// tombstone with nothing older below the output.
 pub(super) struct Retain {
-    horizon: u64,
+    horizons: Horizons,
     bottom: bool,
     key: Vec<u8>,
+    /// This key's.
+    horizon: u64,
     started: bool,
     /// Whether this key's newest version at or below the horizon passed.
     floor_seen: bool,
 }
 
 impl Retain {
-    pub(super) fn new(horizon: u64, bottom: bool) -> Retain {
+    pub(super) fn new(horizons: Horizons, bottom: bool) -> Retain {
         Retain {
-            horizon,
+            horizons,
             bottom,
             key: Vec::new(),
+            horizon: 0,
             started: false,
             floor_seen: false,
         }
@@ -280,6 +298,7 @@ impl Retain {
         if !self.started || key != self.key.as_slice() {
             self.key.clear();
             self.key.extend_from_slice(key);
+            self.horizon = self.horizons.of(key);
             self.started = true;
             self.floor_seen = false;
         }

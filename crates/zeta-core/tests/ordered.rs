@@ -149,6 +149,71 @@ fn a_snapshot_has_what_is_not_settled() {
     }
 }
 
+/// A group whose order stands still, as for a range without a leader, goes on
+/// with transactions on other records. What was there before them is needed
+/// until it settles, however far the ranges beside it are by then.
+// spec: R-STOR-4, R-CONS-4, R-REPL-3
+#[test]
+fn history_is_kept_until_it_settles() {
+    let vfs = Arc::new(SimVfs::new());
+    let store = Arc::new(Lsm::open(vfs, "db", DbOptions::default()).unwrap());
+    let open = |range| {
+        let db = Db::open_range(store.clone(), range).unwrap();
+        db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
+        db.begin_order(None).unwrap();
+        db
+    };
+    let (db, other) = (open(1), open(2));
+    let mut unique = put(1, None);
+    if let WriteOp::Put { keys, .. } = &mut unique.ops[0] {
+        *keys = Some(vec![IndexKey::new("u", tuple![5u64])]);
+    }
+    run_txn(&db, at(100), &unique);
+    db.settle(at(150), Some(5)).unwrap();
+    let gone = Txn {
+        conditions: Vec::new(),
+        ops: vec![WriteOp::Delete {
+            keyspace: KS.into(),
+            pk: tuple![1u64],
+            cond: None,
+        }],
+    };
+    run_txn(&db, at(200), &gone);
+    let holds = |now: u64| {
+        other.settle(at(now), Some(now)).unwrap();
+        // One flush drops what it has several versions of, a merge the rest.
+        for i in 0..8 {
+            run(&other, at(now + 1 + i), i, None);
+            store.freeze(store.durable_tag() + 1);
+            while store.background_work().unwrap() {}
+        }
+        let old = store.read().at(at(150));
+        old.get(&zeta_core::layout::record_key(
+            65_536 + 1,
+            &tuple![1u64].encode(),
+        ))
+    };
+    assert!(holds(3_600_000).unwrap().is_some());
+    let get = |ts| db.as_of(ts).unwrap().get(KS, &tuple![1u64]).unwrap();
+    assert_eq!(
+        db.at(at(150))
+            .unwrap()
+            .get(KS, &tuple![1u64])
+            .unwrap()
+            .map(|r| r.version),
+        Some(at(100))
+    );
+    assert_eq!(get(at(200)), None);
+    let holder = |ts| db.holder_at(ts, KS, "u", &tuple![5u64]).unwrap();
+    assert_eq!(
+        (holder(at(150)), holder(at(200))),
+        (Some(tuple![1u64]), None)
+    );
+    // Then it may go.
+    db.settle(at(3_600_000), Some(6)).unwrap();
+    assert!(holds(7_200_000).unwrap().is_none());
+}
+
 /// A replica that is behind gets a change that has not settled to a record
 /// which was gone before: it must not go on showing what it had.
 // spec: R-REPL-3, R-CONS-3 (an experiment)

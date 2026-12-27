@@ -395,10 +395,15 @@ impl Db {
             if self.store.span_in_memtables(&lo, hi.as_deref()) {
                 return Ok(Some(stage));
             }
+            // Whatever it has is needed, until its state says from when on.
+            self.needed_from
+                .store(0, std::sync::atomic::Ordering::Release);
             // The snapshot may hold any number of locks.
             self.locks.before(u64::MAX);
             self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
         } else {
+            self.needed_from
+                .store(0, std::sync::atomic::Ordering::Release);
             self.locks.before(u64::MAX);
             self.store.install_sink(index, stage.sink)?;
         }
@@ -417,6 +422,8 @@ impl Db {
         self.catalog_installs
             .store(installs, std::sync::atomic::Ordering::Release);
         self.locks.after(state.locks);
+        self.needed_from
+            .store(state.needs(), std::sync::atomic::Ordering::Release);
         *w = state;
         Ok(None)
     }

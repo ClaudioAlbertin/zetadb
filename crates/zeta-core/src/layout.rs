@@ -54,6 +54,13 @@ pub fn range_span(range: u32) -> (Vec<u8>, Option<Vec<u8>>) {
     let hi = (range + 1 < MAX_RANGES).then(|| system_ks(range + 1).to_be_bytes().to_vec());
     (lo, hi)
 }
+
+/// What all of them start with.
+pub fn range_prefix(range: u32) -> [u8; 2] {
+    let [a, b, ..] = system_ks(range).to_be_bytes();
+    [a, b]
+}
+
 pub const CATALOG_INDEX: u16 = 0;
 pub const META_INDEX: u16 = 1;
 /// Client sessions (R-API-6): one header per session, `id` (16 bytes,
