@@ -1,0 +1,12 @@
+order=1 3:split zeta      w7   closed       15564 ops/s  p50    6.83ms  p99   23.07ms  p99.9   42.81ms  max  176.13ms  errors 0
+order=1 3:split ledger: 240000 accounts hold 240000000000 as they should; 758258 transfers recorded
+order=1 3:split most keys locked across ranges at once, on one node: 0
+order=0 3:split zeta      w7   closed       11203 ops/s  p50    9.20ms  p99   59.49ms  p99.9  202.88ms  max  343.30ms  errors 0
+order=0 3:split ledger: 240000 accounts hold 240000000000 as they should; 548567 transfers recorded
+order=0 3:split most keys locked across ranges at once, on one node: 387
+order=2 3:together zeta      w7   closed       24157 ops/s  p50    4.89ms  p99   13.18ms  p99.9   24.50ms  max  149.50ms  errors 0
+order=2 3:together ledger: 240000 accounts hold 240000000000 as they should; 1153005 transfers recorded
+order=2 3:together most keys locked across ranges at once, on one node: 0
+order=0 3:together zeta      w7   closed       25524 ops/s  p50    4.50ms  p99   14.91ms  p99.9   27.33ms  max  297.73ms  errors 0
+order=0 3:together ledger: 240000 accounts hold 240000000000 as they should; 1246886 transfers recorded
+order=0 3:together most keys locked across ranges at once, on one node: 0
