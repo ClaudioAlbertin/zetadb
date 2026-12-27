@@ -128,7 +128,9 @@ W7 over 12 ledgers of 20,000 accounts each, on three nodes sharing one Mac,
 with 1, 3, 6 and 12 ranges. The ledgers are spread over the ranges alike in
 every case. Only what a transfer crosses differs: nothing (**together**), the
 range of its own record (**apart**), or the range of its other account
-(**split**). `scripts/bench/run.sh zeta3p` at 9d5c32a, with 128 requests in
+(**split**). In W7z, split also moves a part of the most popular account's
+credits to the second one, so its accounts are slightly less popular.
+`scripts/bench/run.sh zeta3p` at 9d5c32a, with 128 requests in
 flight, 4 s per workload and 1 s of warm-up. Medians of five rounds, in which
 all cases took turns; p99 in ms in brackets. There were no errors, and every
 ledger added up. `bench-results/20261227-*.jsonl`.

@@ -9145,8 +9145,11 @@ second. All ways ended with the same data and refused the same transfers. The co
 
 | Groups on one node, one thread each | 1 | 2 | 4 | 7 |
 |---|---|---|---|---|
-| One memtable for all, as today | 153 k | 192 k | 220 k | 234 k |
-| A memtable for each, the same memory in all | 155 k | 309 k | 611 k | 1,002 k |
+| One memtable for all, as today | 157 k | 176 k | 218 k | 230 k |
+| One engine, with a memtable for each group | 149 k | 290 k | 566 k | 794 k |
+| An engine for each group | 155 k | 302 k | 600 k | 917 k |
+
+In the second row groups commit at once and only take turns to make their commits visible.
 
 | One group | Random accounts | Some popular | One account in all |
 |---|---|---|---|
@@ -9159,18 +9162,19 @@ second. All ways ended with the same data and refused the same transfers. The co
 "Load, decide, write" loads each record of a batch once, decides all transactions in order in memory, and
 writes each changed record once. Only finding, deciding and the hand-overs are on one thread.
 
-- **The shared memtable is the limit,** more than running the transactions. Fewer ranges with
-  one thread each gain nothing until it is divided. E-0305 saw the same with two threads.
+- **The shared memtable is the limit,** more than running the transactions. More ranges with
+  one thread each gain little until it is divided. A whole engine for each adds little to that. E-0305 saw the same with two threads.
 - **Deciding is almost free:** 0.03 µs of about 6 µs per transfer. The bare arithmetic does more than 200 M/s.
   So a popular record need not be slower than others.
 - **Six threads gain little over four** in one group.
 - **Followers that copy results** apply 233 k/s instead of 145 k/s with random accounts, and 415 k/s
-  instead of 227 k/s with one account in all. A divided memtable gains more, and helps leaders too.
+  instead of 227 k/s with one account in all, on one thread. That is worth less than
+  dividing the memtable, which helps leaders too. Both together were not measured.
 - **The record of a client's last requests** (R-API-6) costs about a quarter: 113 k/s instead of 147 k/s.
-- **Loading early,** with 1.3 reads of about 0.1 ms per transfer and one thread applying: 61 k/s instead of
-  6 k/s. Measured on macOS, as a container's timer cannot wait that briefly: there 80 µs became 2 ms.
+- **Loading early,** with about 1.5 reads of 0.1 ms per transfer and 32 threads loading: 61 k/s instead of
+  6 k/s with one thread applying, and 79 k/s instead of 20 k/s where four load, decide and write. Measured on macOS, as a container's timer cannot wait that briefly: there 80 µs became 2 ms.
 
 **Not shown:** a server gaining any of this. With 128 requests in flight, W7 does under 30 k/s on three nodes, far
 below what one thread applies, so waiting limits it and not the cores. Handing work to threads was measured at
 its best, as they spun while they waited. The cost of flushing more memtables was not measured. One account in all
-transfers varied most with a divided memtable, from 312 k to 652 k.
+transfers varied most with a divided memtable, from 312 k to 652 k with four threads.

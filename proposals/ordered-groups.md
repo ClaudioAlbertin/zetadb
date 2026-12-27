@@ -10,7 +10,7 @@ Three changes to what Zeta does today:
 
 1. **Few groups instead of many ranges.** Data in one group needs no coordination with other groups.
 2. **Order instead of locks** between groups. Popular records stop being limited by the log.
-3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. This matters as much as the other two: with fewer groups, each has to do more.
+3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. With fewer groups, each has to do more. It comes last, as a server mostly waits today (§4).
 
 What stays: the operations and every guarantee, the format of storage files, raft-rs, the shared physical log and the simulator. The clients gain one hint (§4).
 
@@ -32,7 +32,7 @@ How radical could this be? Nothing is released, so everything but the API and it
 | C. One log | A small cluster is one replicated database | Simplest and fast, but a failover stops all writes, and one node leads everything (against R-PART-3). A trial, to learn the ceiling |
 | D. Order apart from data | Any log takes any transaction, and every node merges the logs by time and works out the rest (Calvin). The most radical form | Everything waits for the slowest log, and one lost leader stops the cluster |
 | E. A transaction layer | Sequencer, conflict checkers, logs and storage as separate roles (FoundationDB) | Popular records cause retries; many roles; a central sequencer |
-| F. Replicate results | The leader runs transactions, followers copy their writes | Followers apply 1.6 to 1.8 times as fast (step 1), but the leader has the same problem as before, and a divided memtable gains more. Not worth more thought |
+| F. Replicate results | The leader runs transactions, followers copy their writes | Followers apply 1.6 to 1.8 times as fast (step 1), but the leader has the same problem as before, and dividing the memtable helps both. Not worth more thought |
 | Escrow | Reserve amounts instead of records | Excluded by the owner |
 
 ## 4. How it works
@@ -121,7 +121,7 @@ Fewer groups would leave cores idle if each ran its log on one thread, as today.
 
 Step 1 changed how the work is divided (E-0306). Handing whole transactions to workers stops helping when many share a record. **Load, decide, write** does not: workers load all records of a batch, one thread decides the transactions in order in memory, and workers write each changed record once. Deciding takes 0.03 µs of about 6 µs per transfer, so what must stay in order is almost nothing.
 
-- **What limits it is the memtable** that all writes of a node go into. With it shared, seven groups do 1.5 times as much as one; with one for each, 6.5 times. **So each group gets its own.** More memtables also mean more flushes, which step 1 did not measure.
+- **What limits it is the memtable** that all writes of a node go into. With it shared, seven groups do 1.5 times as much as one; with one for each, 5 times. **So each group gets its own.** More memtables also mean more flushes, which step 1 did not measure.
 - **One group on several cores** needs its memtable divided too: four workers then do 2.6 to 2.8 times what one thread does today, and more add little. A few groups per node are simpler and gain more, so this comes second, for a group that is too busy alone.
 - **It is not urgent.** At the load of step 0 a server waits, and does far less than one thread can apply. What saves waiting comes first: placement, then order.
 - **Not planned:** running transactions on a guess and again if it was wrong, which makes the time they take hard to predict; and giving each core its own part of the storage files. Records with indexes were not part of step 1: which entries they replace is known once they are loaded, so they should fit, but step 4 must measure it.
@@ -170,7 +170,7 @@ The same two accounts are slower because each transfer waits for the other group
 
 - **Crossing costs half of random transfers and eight ninths of popular ones,** and the number of ranges hardly matters. That speaks for placing data together first (step 2). For what still crosses, popular records are where order has most to gain.
 - **A popular record can be the fastest case.** One account in every transfer does 233k a second in the engine as today, 267k in one pass, and 595k with four workers and a divided memtable.
-- **Loading early** makes accounts that are not in memory about ten times faster.
+- **Loading early** makes accounts that are not in memory ten times faster as records are applied today, and four times where four workers load anyway.
 - **How many groups a node needs at full load** is still open, as step 0 was limited by waiting.
 
 ## 6. What could go wrong
