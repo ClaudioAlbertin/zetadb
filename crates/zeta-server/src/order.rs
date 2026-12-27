@@ -46,7 +46,7 @@ pub(crate) const LIMITS: Limits = Limits {
     ask_ms: 100,
     refuse_ms: 1_000,
     close_ms: 100,
-    reserve_ms: 1_000,
+    reserve_ms: 500,
     remember_ms: 60_000,
 };
 
