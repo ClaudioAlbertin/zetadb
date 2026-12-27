@@ -5,21 +5,19 @@
 //! - [`workload`]: the dataset and the operations of W1–W8.
 //! - [`target`]: one module per database, behind the `Target` trait.
 //! - [`driver`]: how load is offered: the closed loop and the open loop.
-//! - [`search`]: rated capacity, the highest rate within a p99 target.
+//! - [`sockets`]: the TCP connections the load generator really has.
 //! - [`report`]: results on stdout, as JSON lines, and as tables.
 
 mod cli;
 mod driver;
 mod report;
-mod search;
+mod sockets;
 mod target;
 mod workload;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
-
-use serde_json::json;
 
 use cli::{Config, Mode};
 use target::Target;
@@ -55,7 +53,6 @@ fn main() {
         "mariadb" => rt.block_on(bench::<target::mariadb::MariaDb>(&cfg)),
         "redis" => rt.block_on(bench::<target::redis::Redis>(&cfg)),
         "scylla" => rt.block_on(bench::<target::scylla::Scylla>(&cfg)),
-        "sqlite" => rt.block_on(bench::<target::sqlite::Sqlite>(&cfg)),
         "tikv" => rt.block_on(bench::<target::tikv::Tikv>(&cfg)),
         #[cfg(feature = "fdb")]
         "fdb" => rt.block_on(bench::<target::fdb::Fdb>(&cfg)),
@@ -70,10 +67,6 @@ fn main() {
 
 /// Run every workload `cfg` names against target `T`.
 async fn bench<T: Target>(cfg: &Config) {
-    if let Some(w) = cfg.workloads.iter().find(|w| w.is_ledger() && !T::LEDGER) {
-        eprintln!("{} does not run {w}", cfg.target);
-        std::process::exit(2);
-    }
     let ledger = cfg.workloads.iter().any(|w| w.is_ledger());
     let shop = cfg.workloads.contains(&Workload::W8);
     if cfg.load {
@@ -105,17 +98,13 @@ async fn bench<T: Target>(cfg: &Config) {
         .as_millis() as u64;
     let next_id = Arc::new(AtomicU64::new(cfg.records + 1_000_000_000 + ms * 1_000_000));
     for &w in &cfg.workloads {
-        match cfg.mode {
-            Mode::Closed => {
-                let s = driver::closed(&t, cfg, w, &next_id).await;
-                report::record(cfg, w, "closed", &s, json!({}));
+        let run = async {
+            match cfg.mode {
+                Mode::Closed => driver::closed(&t, cfg, w, &next_id).await,
+                Mode::Rate(rate) => driver::open(&t, cfg, w, &next_id, rate).await,
             }
-            Mode::Rate(rate) => {
-                let s = driver::open(&t, cfg, w, &next_id, rate).await;
-                report::record(cfg, w, "rate", &s, json!({}));
-            }
-            Mode::Slo(p99_ms) => search::rated(&t, cfg, w, &next_id, p99_ms).await,
-        }
+        };
+        let (sample, tcp) = tokio::join!(run, sockets::midway(cfg));
         if w.is_ledger() {
             check_ledger(&*t, cfg).await;
         }
@@ -131,6 +120,8 @@ async fn bench<T: Target>(cfg: &Config) {
                 t.retries()
             );
         }
+        // Only now: a run that lost money or stock has no result.
+        report::record(cfg, w, &sample, tcp);
     }
 }
 

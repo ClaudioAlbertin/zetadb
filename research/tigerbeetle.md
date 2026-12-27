@@ -144,7 +144,7 @@ With hotspot skew and more client concurrency TigerBeetle held the offered rate 
 TigerBeetle 0.18.1, the official image, three replicas on one OrbStack VM
 (one shared host disk, near-zero network latency), 2 CPUs each, driven by
 its own `tigerbeetle benchmark` from a 4-CPU container
-(`scripts/bench/run.sh tigerbeetle`, formerly `scripts/bench-stage2.sh ... tigerbeetle`). Transfers in batches of 8,189;
+(a target of `scripts/bench/run.sh` until 2026-12-26, E-0306). Transfers in batches of 8,189;
 latency is per batch, not per transfer.
 
 | Accounts, distribution | Transfers | Transfers/s | Batch p50 | p99 | max |

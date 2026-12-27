@@ -16,7 +16,6 @@ serde_json.workspace = true
 tokio-postgres.workspace = true
 mysql_async.workspace = true
 redis.workspace = true
-rusqlite.workspace = true
 tikv-client.workspace = true
 scylla.workspace = true
 foundationdb = { workspace = true, optional = true }

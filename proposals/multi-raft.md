@@ -99,8 +99,8 @@ ranges, and an ordinary write to an indexed keyspace would then need a
 cross-range transaction. Splits inside a keyspace wait for M5, or apply
 earlier only to keyspaces without secondary indexes. Leaders of
 different ranges sit on different nodes (R-PART-3), so even this step
-should let write throughput grow with the number of nodes, which W6
-measures.
+should let write throughput grow with the number of nodes, which W7
+across ranges measures.
 
 **M3. The partition map and routing.** A meta range holds the range
 descriptors. Clients cache it and route by key (R-WIRE-2). A wrong guess

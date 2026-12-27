@@ -8,15 +8,14 @@
 # (commitlog_sync: batch). ScyllaDB's default syncs every 10 s, which gives
 # no RPO 0 even at QUORUM, since the replicas can fail together.
 #
-# W2 and W3 run with lightweight transactions (Paxos on one partition), so
-# that an insert refuses a duplicate and an update bumps the version it
-# read, as on the other targets; then W2, W3 and W5 run again with plain
-# writes, where the last write wins (label suffix -plain), ScyllaDB's usual
-# path. W7 and W8 are sagas of single-partition LWTs in the client
-# (crates/zeta-bench/src/target/scylla.rs says how).
+# How each workload is done is in crates/zeta-bench/src/target/scylla.rs.
+#
+# The server's time limits are the load generator's, 60 s, as for the other
+# databases: with its own of a second or two, waiting in line would be an error.
 #
 # Each node gets CPUS cores (--smp) and three quarters of MEM for its own
-# allocator, the rest left to the container. --overprovisioned because the
+# allocator, the rest left to the container. It would not start in 2 GiB
+# with the 1.5 GiB that it reserves for the system by default. --overprovisioned because the
 # containers share a host's cores; --developer-mode because the disk is
 # not measured with iotune first, so the I/O scheduler runs without
 # per-disk limits.
@@ -43,13 +42,18 @@ scylla_up() {
   [ "$(docker exec "$1" nodetool status 2>/dev/null | grep -c '^UN')" = "$2" ]
 }
 
+# Each node is a rack of its own: ScyllaDB has indexes only where there are as
+# many racks as copies.
 start_scylla() { # names...
   local seed=$1 n i=0
   for n in "$@"; do
     i=$((i + 1))
     node "$n" -v "$(vol "$n-data")":/var/lib/scylla $SCYLLA_IMG \
-      --smp "$(scylla_smp)" --memory "$(scylla_mem)M" --overprovisioned 1 --developer-mode 1 \
-      --seeds "$seed" --commitlog-sync batch
+      --smp "$(scylla_smp)" --memory "$(scylla_mem)M" --reserve-memory 256M --overprovisioned 1 --developer-mode 1 \
+      --endpoint-snitch GossipingPropertyFileSnitch --dc dc1 --rack "rack$i" \
+      --seeds "$seed" --commitlog-sync batch \
+      --read-request-timeout-in-ms 60000 --write-request-timeout-in-ms 60000 \
+      --cas-contention-timeout-in-ms 60000
     # One at a time: a node joins once the ones before it are up.
     wait_for 300 "ScyllaDB node $n to join" scylla_up "$seed" "$i"
   done
@@ -61,19 +65,11 @@ scylla_config() {
   echo "scylla commitlog_sync: $(docker exec "$1" curl -s localhost:10000/v2/config/commitlog_sync || true)"
 }
 
-# W2, W3 and W5 again with plain writes, on the data the first run left.
-scylla_plain() { # label url
-  local w
-  w=$(echo "$WORKLOADS" | tr ',' '\n' | grep -E '^w[235]$' | paste -sd, - || true)
-  [ -z "$w" ] || client scylla "$1-plain" "$w" --no-load --write-style plain --url "$2"
-}
-
 run_scylla1() {
   echo "== ScyllaDB, 1 node"
   start_scylla zeta-scylla
   scylla_config zeta-scylla
   run_bench scylla scylla-1node --url zeta-scylla:9042
-  scylla_plain scylla-1node zeta-scylla:9042
   stop zeta-scylla
 }
 
@@ -83,6 +79,5 @@ run_scylla3() {
   start_scylla zeta-scylla1 zeta-scylla2 zeta-scylla3
   scylla_config zeta-scylla1
   run_bench scylla scylla-3node --url "$url"
-  scylla_plain scylla-3node "$url"
   stop zeta-scylla1 zeta-scylla2 zeta-scylla3
 }

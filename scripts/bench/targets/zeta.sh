@@ -63,7 +63,10 @@ run_ranged() { # nodes
     [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "RANGES holds range counts, not $r" >&2; exit 2; }
     echo "== Zeta, $n node(s), 12 keyspaces, $r range(s)"
     start_zeta "$n" --ranges "$r"
-    run_bench zeta "zeta-${n}node-${r}ranges" --url "${url%,}" --keyspaces 12
+    # A client sends its requests to the ranges' leaders, at most one node
+    # per range. If the first node leads none, a client also keeps the
+    # connection to it that it asked for the leaders, idle.
+    run_bench zeta "zeta-${n}node-${r}ranges" --url "${url%,}" --keyspaces 12 --nodes $((r < n ? r : n))
     stop "${nodes[@]}"
   done
 }

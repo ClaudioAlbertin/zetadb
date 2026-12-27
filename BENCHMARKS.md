@@ -8,25 +8,25 @@ E-0091, E-0095, E-0106). Raw results are in
 `bench-results/*.jsonl`. To reproduce, run `scripts/bench/run.sh` (it
 needs Docker). The commands quoted in older sections use the script it
 replaced: `scripts/bench-stage2.sh D R C T1,T2` is now
-`DURATION=D RECORDS=R CONNECTIONS=C scripts/bench/run.sh T1 T2`. Runs before
+`SETUPS=Cx1x1024 ROUNDS=1 DURATION=D RECORDS=R scripts/bench/run.sh T1 T2`. Runs before
 E-0190 had clients and requests in flight per client (`CONCURRENCY`,
 `INFLIGHT`); with one in flight, which nearly all used, clients equal
 connections, except that Zeta, Redis, TiKV and FoundationDB shared 8
-connections among the clients. Since E-0194, `INFLIGHT` is requests out
-on each connection (default 1).
+connections among the clients. From E-0194 to E-0306, `CONNECTIONS` and
+`INFLIGHT` set the load; now `SETUPS` does.
 
 ## Setup
 
 - Every database runs in a Linux container (OrbStack VM, arm64), limited to
   **2 CPUs and 2 GiB** per node. The load generator gets 4 CPUs.
-- 200 k records with 1 KiB values, one non-unique and one unique secondary
+- The sections below: 200 k records with 1 KiB values, one non-unique and one unique secondary
   key. 64 concurrent clients, 20 s per workload after 5 s of warm-up. Each
   client keeps one request outstanding unless a section says otherwise.
 - Every system acknowledges a write **only once it is durable**:
   - Zeta: Raft log fsync;
   - Postgres: `synchronous_commit=on`;
   - Redis: AOF with `appendfsync always`;
-  - SQLite: WAL with `synchronous=FULL`;
+  - SQLite (removed on 2026-12-26, E-0306): WAL with `synchronous=FULL`;
   - TiKV: its default synced Raft log. Up to 2026-12-26 its placement driver
     was left at three replicas by mistake (#166). The one store could hold
     only one, so each record had one copy. Now the script sets one, and
@@ -41,20 +41,20 @@ on each connection (default 1).
     (MyRocks was set up beside it until E-0195, and never measured). Galera (on request) acknowledges once
     every node has a commit but only one has it on disk, a weaker promise
     ([research/mariadb.md](research/mariadb.md)).
-- **How load is offered.** Sections before 2026-12-21 use a closed loop:
-  each client sends its next request once its last is answered. That
-  measures peak throughput, but its latencies leave out the requests a
-  stalled server kept the clients from sending (coordinated omission).
-  Since then the load generator also offers load on a schedule
-  (`MODE=rate:N`), measuring each request from when it fell due, and
-  finds the **rated capacity** (`MODE=slo:MS`): the highest rate whose p99
-  is within MS ms, and the latency at 80% of it (R-PERF-5, R-LAT-1).
-  A section says which it used.
+- **How load is offered.** From 2026-12-26 in four setups (R-PERF-5, E-0306),
+  each with 32 connections: `typical` has one request in flight on each, `busy`,
+  `small` (128 B values) and `large` (16 KiB) have 64. Every value is the median of
+  three rounds, given with its range. No section has such results yet. The
+  sections below used a closed loop with the number of clients they name, or
+  say otherwise. A closed loop's latencies leave out the requests that a
+  stalled server kept the clients from sending (coordinated omission), so
+  they understate the tail. At 64 in flight they include waiting in line,
+  above all in MariaDB, which runs one request at a time per connection, and in Postgres's transactions.
 - **Remote runs** (from 2026-12-22, `scripts/bench/do.sh`): each
   database node on its own DigitalOcean droplet (default 4 shared vCPUs,
   8 GB, local SSD) and the load generator on another of the same size,
   created for a session and deleted after it. Containers there may use
-  the whole server but 1 GB (TigerBeetle's use 3 GB, and TiKV's first
+  the whole server but 1 GB (TiKV's first
   store shares its server with the placement driver), so remote numbers are
   not comparable with local ones, and the overlay network between servers
   adds latency of its own. For each target that finishes, the run records
@@ -69,9 +69,9 @@ Workloads:
 | W1 | point read by primary key |
 | W2 | insert, maintaining two secondary keys |
 | W3 | update a value |
-| W4 | scan of 100 records via the secondary index |
+| W4 | scan of 100 records via the secondary index (10 with 16 KiB values) |
 | W5 | mix: 70% W1, 20% W3, 5% W2, 5% W4 |
-| W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (Zeta, Postgres and MariaDB only) |
+| W7 | ledger transfer: move 1–100 between two random accounts of 200,000 and record the transfer, all or nothing, never overdrawing (until 2026-12-26 Zeta, Postgres and MariaDB only) |
 | W8 | place an order of 1–5 of 10,000 items (Zipf, so a few are hot) for one of 10,000 customers: check stock and credit, take the stock, charge the customer, record the order and its lines, all or nothing; each system the way its applications do it, Postgres also in its other ways |
 
 ## Current headline (2026-12-21)
@@ -98,11 +98,12 @@ none.
 | SQLite (in process) | 110.9 k (4.1) | 1.1 k (1,664) | 1.2 k (1,737) | 6.3 k (123) | 0.9 k (30) | | 1.0 k (1,660) |
 | TiKV 8.5, 1 store | 42.8 k (9.8) | 3.8 k (30) | 4.3 k (30) | 2.5 k (72) | 11.1 k (42) | | 0.3 k (2,630) |
 
-Postgres's other ways of placing a W8 order did no better: SERIALIZABLE
+The table has Postgres's most used way of placing a W8 order, row locks.
+Of its other ways, only advisory locks did better, and not everywhere: SERIALIZABLE
 without locks, retried, placed 0.6 k a second on one node (p99 759 ms,
 552 orders failing after their retries) and 0.6 k on three (664); advisory
 locks in place of row locks placed 1.9 k (p99 136 ms) and 0.9 k
-(287 ms).
+(287 ms), so more on three nodes, and with a lower p99 on both.
 
 W8 is where the gap is widest. Zeta places 9.2 times Postgres's orders
 on one node, with a p99 of 8.5 ms against 388 ms, and 16 times on three

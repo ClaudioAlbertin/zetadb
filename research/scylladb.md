@@ -1,6 +1,6 @@
 # ScyllaDB: what Zeta can learn from it
 
-Research note for Zeta, a distributed key-value database in Rust (multi-Raft, shared fsynced Raft log as the only WAL, ranges, leaseholder reads, thread-per-core goal in SPEC §4.3, RPO 0, predictable tail latency). Date: 2026-12-17. This note covers ScyllaDB as a database, above its storage layer (the LSM/commitlog side belongs to the engine notes).
+Research note for Zeta, a distributed key-value database in Rust (multi-Raft, shared fsynced Raft log as the only WAL, ranges, leaseholder reads, thread-per-core goal in SPEC §4.3, RPO 0, predictable tail latency). Date: 2026-12-17, how to benchmark it updated 2026-12-26. This note covers ScyllaDB as a database, above its storage layer (the LSM/commitlog side belongs to the engine notes).
 
 ## Method and confidence
 
@@ -88,7 +88,7 @@ All vendor-published, no hardware details on the summary page:
 - Source: https://www.scylladb.com/product/benchmarks/ (all ScyllaDB-run, no consistency/durability settings listed; not independently verified). **Not comparable with Zeta**: unknown RF, CL, commitlog sync mode, hardware.
 - Independent numbers: none found in this pass.
 
-**Done (2026-12-22, E-0206):** `scripts/bench/targets/scylla.sh` and `crates/zeta-bench/src/target/scylla.rs`, with the settings below, W7 and W8 as client-side sagas of single-partition LWTs.
+**Done (2026-12-22, E-0206):** `scripts/bench/targets/scylla.sh` and `crates/zeta-bench/src/target/scylla.rs`, with the settings below, W7 and W8 as client-side sagas of single-partition LWTs. **Simplified on 2026-12-26 (E-0306).** With tablets, an index needs a keyspace with as many racks as replicas (https://docs.scylladb.com/manual/branch-2026.1/architecture/tablets.html), so the benchmark's three nodes are three racks; a conditional batch returns a row for each conditional statement only (https://docs.scylladb.com/manual/stable/features/lwt.html).
 
 **How Zeta could benchmark it.** Docker image `scylladb/scylla` on Linux, e.g. three containers or three processes with `--smp 2 --memory 1G --overprovisioned 1` (or `--developer-mode 1` only for tests; developer mode turns off I/O checks), RF 3, `NetworkTopologyStrategy` with tablets on or off. **Fair settings for an RPO 0 comparison: `commitlog_sync: batch` (with a small `commitlog_sync_batch_window_in_ms`), write CL QUORUM, read CL QUORUM (or LOCAL_QUORUM), tables with `compression = {}` and no caching beyond the row cache configured to match Zeta's block cache.** Load generators: `scylla-bench` (Go) or `cassandra-stress`. Rust client: the `scylla` crate (scylladb/scylla-rust-driver, version 1.x, Apache-2.0/MIT, async on tokio, built-in shard and tablet awareness, builds with stable Rust). For LWT, test `INSERT ... IF NOT EXISTS`. Alternator (DynamoDB API) is also available in the same image.
 

@@ -2,20 +2,21 @@
 # the containers and the load generator. Each target file defines
 # run_<target> functions built from these.
 
-MODE=${MODE:-closed}
-# What the caller set, before the defaults: use_value_size derives the
-# rest per value size.
-WORKLOADS_GIVEN=${WORKLOADS-}
-RECORDS_GIVEN=${RECORDS-}
-WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
-DURATION=${DURATION:-20}
-WARMUP=${WARMUP:-5}
-RECORDS=${RECORDS:-200000}
-CONNECTIONS=${CONNECTIONS:-64}
-INFLIGHT=${INFLIGHT:-1}
-# The standard value sizes are 128, 1024 and 16384 bytes (SPEC §4.1).
-VALUE_SIZES=${VALUE_SIZES:-${VALUE_SIZE:-1024}}
-VALUE_SIZE=1024
+# Settings of earlier versions, refused so that none is silently ignored.
+for v in MODE CONNECTIONS INFLIGHT VALUE_SIZE VALUE_SIZES; do
+  [ -z "${!v:-}" ] || { echo "$v is no longer a setting: use SETUPS, or RATE for a fixed rate (scripts/bench/run.sh)" >&2; exit 2; }
+done
+RATE=${RATE:-}
+if [ -n "$RATE" ]; then
+  SETUPS=${SETUPS:-busy} ROUNDS=${ROUNDS:-1}
+else
+  SETUPS=${SETUPS:-typical,busy,small,large} ROUNDS=${ROUNDS:-3}
+fi
+# What the caller set; use_setup derives the rest per setup.
+WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
+RECORDS_GIVEN=${RECORDS:-}
+DURATION=${DURATION:-60}
+WARMUP=${WARMUP:-3}
 # Every database node gets the same limits; the load generator gets
 # CLIENT_CPUS. Remote runs (scripts/bench/do.sh) size them to the servers.
 CPUS=${CPUS:-2}
@@ -24,49 +25,57 @@ CLIENT_CPUS=${CLIENT_CPUS:-4}
 NET=zeta-bench
 IMG=debian:bookworm-slim
 BIN=${BIN:-"$PWD/target/linux/release"}
+# The builds to measure, and the one whose load generator drives them all.
+BUILDS=("$BIN")
+CLIENT_BIN=$BIN
 OUT="bench-results/$(date +%Y%m%d-%H%M%S).jsonl"
 # Everything the benchmark creates carries this Docker label, so cleanup
 # finds all of it, including what an interrupted run left behind, and
 # nothing else.
 TAG=zeta-bench
-# The targets whose transfers are all or nothing, which run W7 and W7z.
-LEDGER_TARGETS="zeta postgres mariadb scylla"
-# W8's other ways of placing an order, each run again after the default.
-order_styles() {
-  case $1 in
-    postgres) echo serializable advisory ;;
-  esac
-}
-
-check_mode() {
-  case $MODE in
-    closed | rate:* | slo:*) ;;
-    *) echo "MODE is closed, rate:N or slo:MS, not $MODE" >&2; exit 2 ;;
-  esac
-  local s
-  for s in ${VALUE_SIZES//,/ }; do
-    [[ $s =~ ^[1-9][0-9]*$ ]] || { echo "VALUE_SIZES holds byte counts, not $s" >&2; exit 2; }
+# Refuses settings that make no sense, before anything starts.
+check_settings() { # targets...
+  local s t
+  [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS is a number, not $ROUNDS" >&2; exit 2; }
+  for s in ${SETUPS//,/ }; do use_setup "$s"; done
+  [[ $WORKLOADS_GIVEN =~ ^w([1-5]|7|7z|8)(,w([1-5]|7|7z|8))*$ ]] ||
+    { echo "WORKLOADS holds w1 to w5, w7, w7z and w8, not $WORKLOADS_GIVEN" >&2; exit 2; }
+  # Between databases a fixed rate says little: one that suits the slowest
+  # leaves the others idle (E-0306).
+  for t in "$@"; do
+    [[ $t == zeta* ]] && continue
+    [ -z "$RATE" ] || { echo "RATE is for Zeta alone, not $t" >&2; exit 2; }
+    [ ${#BUILDS[@]} = 1 ] || { echo "several builds in ZETA_BIN are for Zeta alone, not $t" >&2; exit 2; }
   done
 }
 
-# With ZETA_BIN, run the binaries in that directory and build nothing.
+# With ZETA_BIN, run the binaries in those directories and build nothing.
 use_prebuilt() {
   [ -n "${ZETA_BIN:-}" ] || return 0
-  local f
-  # libfdb_c.so too: zeta-bench links it, so no target runs without it.
-  for f in zeta-server zeta-bench libfdb_c.so; do
-    [ -f "$ZETA_BIN/$f" ] || { echo "ZETA_BIN: there is no $f in $ZETA_BIN" >&2; exit 2; }
+  local d f
+  BUILDS=()
+  for d in ${ZETA_BIN//,/ }; do
+    # Relative to the caller's directory; absolute, since Docker takes a
+    # relative path for a volume's name.
+    d=$(cd "$CALLER" && cd "$d" && pwd)
+    # libfdb_c.so too: zeta-bench links it, so no target runs without it.
+    for f in zeta-server zeta-bench libfdb_c.so; do
+      [ -f "$d/$f" ] || { echo "ZETA_BIN: there is no $f in $d" >&2; exit 2; }
+    done
+    CLIENT_BIN=$d
+    BUILDS+=("$d")
   done
-  BIN=$ZETA_BIN
   BUILD=0
 }
 
-# Sets BUILD_NAME, which every result carries: the directory of the binaries
+# Measure the build in a directory. Sets BUILD_NAME, which every result
+# carries: the directory of the binaries
 # and the start of zeta-server's SHA-256. The checksum names the file that
 # runs, which a commit would not: the checkout may have changed since it
 # was built. Results are published, so the directory is shown relative to
 # the repository or the home directory.
-name_build() {
+use_build() { # directory
+  BIN=$1
   local dir=$BIN sum
   case $dir in
     "$PWD"/*) dir=${dir#"$PWD"/} ;;
@@ -79,23 +88,33 @@ name_build() {
     sum=$(shasum -a 256 <"$BIN/zeta-server")
   fi
   BUILD_NAME="$dir zeta-server:${sum:0:12}"
-  echo "build: $BUILD_NAME"
 }
 
-# Run at value size $1 (bytes): unless set, RECORDS keeps the data near
-# 200 MiB, as 200,000 records of 1 KiB, so it stays within the cache at
-# every size; and away from 1 KiB only W1-W5 run, the workloads whose
-# values have that size (W7 and W8 rows have their own shape).
-use_value_size() {
-  VALUE_SIZE=$1
-  RECORDS=${RECORDS_GIVEN:-$(( 200000 * 1024 / VALUE_SIZE ))}
-  if [ -z "$WORKLOADS_GIVEN" ]; then
-    if [ "$VALUE_SIZE" = 1024 ]; then
-      WORKLOADS=w1,w2,w3,w4,w5,w7,w8
-    else
-      WORKLOADS=w1,w2,w3,w4,w5
-    fi
-  fi
+# Measure a setup: one of the four that results are published for (SPEC
+# §4.1), or CONNECTIONSxINFLIGHTxBYTES. Sets WORKLOADS to those of the
+# caller's that it runs, perhaps none: away from 1 KiB only W1-W5, the
+# workloads whose values have that size (W7 and W8 rows have their own
+# shape). Unless set, RECORDS keeps the data near 200 MiB, as 200,000
+# records of 1 KiB, so it stays within the cache at every size.
+use_setup() {
+  local s=$1
+  case $s in
+    typical) s=32x1x1024 ;;
+    busy) s=32x64x1024 ;;
+    small) s=32x64x128 ;;
+    large) s=32x64x16384 ;;
+  esac
+  [[ $s =~ ^([1-9][0-9]*)x([1-9][0-9]*)x([1-9][0-9]*)$ ]] ||
+    { echo "SETUPS holds typical, busy, small, large or CONNECTIONSxINFLIGHTxBYTES, not $1" >&2; exit 2; }
+  CONNECTIONS=${BASH_REMATCH[1]} INFLIGHT=${BASH_REMATCH[2]} VALUE_SIZE=${BASH_REMATCH[3]}
+  RECORDS=${RECORDS_GIVEN:-$((200000 * 1024 / VALUE_SIZE))}
+  WORKLOADS=$WORKLOADS_GIVEN
+  [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w[1-5]$' "$WORKLOADS")
+}
+
+# The workloads of a comma-separated list that match a pattern.
+only() { # pattern list
+  echo "$2" | tr ',' '\n' | grep -E "$1" | paste -sd, - || true
 }
 
 cleanup() {
@@ -151,27 +170,21 @@ wait_for() {
   exit 1
 }
 
-# An address on the benchmark network.
-ip_of() {
-  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
-}
-
 # Run the load generator: run_bench TARGET LABEL [zeta-bench options...]
 run_bench() {
-  local target=$1 label=$2 w=$WORKLOADS
+  local target=$1 label=$2
   shift 2
-  if [[ " $LEDGER_TARGETS " != *" $target "* ]]; then
-    w=$(echo "$w" | tr ',' '\n' | grep -v '^w7z*$' | paste -sd, - || true)
-  fi
-  [ -n "$w" ] || return 0
-  client "$target" "$label" "$w" "$@"
-  # W8 again, on the shop the first run left, in each other style.
-  if [[ ",$w," == *,w8,* ]]; then
-    local style
-    for style in $(order_styles "$target"); do
-      client "$target" "$label-$style" w8 --no-load --order-style "$style" "$@"
-    done
-  fi
+  client "$target" "$label" "$WORKLOADS" "$@"
+}
+
+# With VARIANTS=1, run a database's other way of doing some workloads, on the
+# data of the run before: run_variant TARGET LABEL WORKLOADS [zeta-bench options...]
+run_variant() {
+  local target=$1 label=$2 w
+  [ -n "${VARIANTS:-}" ] || return 0
+  w=$(only "^(${3//,/|})\$" "$WORKLOADS")
+  shift 3
+  [ -z "$w" ] || client "$target" "$label" "$w" --no-load "$@"
 }
 
 # The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags.
@@ -179,14 +192,12 @@ client() {
   local target=$1 label=$2 w=$3
   local mode=()
   shift 3
-  case $MODE in
-    rate:*) mode=(--rate "${MODE#rate:}") ;;
-    slo:*) mode=(--slo-p99 "${MODE#slo:}") ;;
-  esac
+  [ -z "$RATE" ] || mode=(--rate "$RATE")
   # Named, so that cleanup also stops a load generator an interrupted run
   # left behind, which would otherwise write into the next run's servers.
-  docker run --rm --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
-    -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out -v "$(vol zeta-sqlite-data)":/sqlite \
+  # --init, as zeta-bench would ignore an interrupt as process 1.
+  docker run --rm --init --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
+    -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
     -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
@@ -199,12 +210,6 @@ client_file() {
   docker run --rm -i --label "$TAG" -v "$(vol zeta-client-data)":/client $IMG sh -c "cat >/client/$1"
 }
 
-# Add standard input, JSON lines, to the results: for a target that does
-# not run zeta-bench.
-record() {
-  cat >>"$OUT"
-}
-
 # Run one target. Remote runs also record the state of the servers.
 run_target() {
   "run_$1"
@@ -212,9 +217,9 @@ run_target() {
 
 # The results of this run as tables.
 summary() {
-  [ -s "$OUT" ] || return 0
-  docker run --rm -v "$BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")"
+  docker run --rm -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
+    -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")" ||
+    echo "no results"
   echo "results: $OUT"
 }
 

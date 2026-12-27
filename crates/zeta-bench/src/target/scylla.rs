@@ -1,64 +1,35 @@
 //! ScyllaDB, through its own Rust driver, which sends each request to a
-//! replica's owning core. Reads and writes are at consistency QUORUM, and
-//! lightweight transactions' Paxos rounds at SERIAL; `--url` lists the
-//! nodes.
+//! replica's owning core. `--url` lists the nodes. Reads and writes wait for
+//! a majority of the replicas (QUORUM), and a write is in their commit logs
+//! by then (the scripts set `commitlog_sync: batch`).
 //!
-//! A record is a row of `bench (tenant, id, ext, version, value)`,
-//! partitioned by tenant and clustered by id, the shape such stores are
-//! modelled in: W4 reads one partition in id order, and a point read names
-//! the tenant, which is `id / PER_TENANT`. The unique index is the table
-//! `ext (ext PRIMARY KEY, id)`. ScyllaDB has no transactions across
-//! partitions, so an insert writes its two rows side by side, not all or
-//! nothing.
+//! ScyllaDB can check and write in one step (`IF ...`, a lightweight
+//! transaction), but only within one partition: all rows with one partition
+//! key. Each record, account, item and customer is a partition of its own.
 //!
-//! `--write-style` says how W2 and W3 write:
+//! - W1 reads a record by key. W4 finds a tenant's records with ScyllaDB's own
+//!   index on `tenant`, in no particular order.
+//! - W2 claims the unique external id with `IF NOT EXISTS`, then writes the
+//!   record. W3 is one `UPDATE ... IF EXISTS`.
+//! - W7 and W8 change several partitions, which ScyllaDB cannot do at once.
+//!   So the client first saves the transfer or order as started, then changes
+//!   one balance or stock level after another, each only if enough is there,
+//!   and last marks it done. If something runs out, it puts back what it took
+//!   and marks the transfer or order declined.
 //!
-//! - `lwt` (default): lightweight transactions, Paxos on one partition,
-//!   ScyllaDB's way to check and write in one step. An insert writes both
-//!   rows `IF NOT EXISTS`, so a duplicate id or ext is refused as on the
-//!   other targets. An update reads the version and writes the new value
-//!   and version `IF version =` the one read, tried again if another update
-//!   came between.
-//! - `plain`: ordinary writes, where the last write wins. An insert
-//!   overwrites whatever is there, and an update sets the value without
-//!   reading or bumping the version. ScyllaDB's common and fastest path,
-//!   with weaker guarantees than the other targets give.
+//! With each change goes a receipt in the same partition. When clients compete
+//! for an amount, ScyllaDB often answers that it does not know whether a
+//! change was made, and the client then looks for its receipt. With them, a
+//! program could also finish what a crashed client had started; the benchmark
+//! has no such program. If ScyllaDB still does not say after a minute, the
+//! money or the stock may no longer add up, and the run does not count.
 //!
-//! W7 and W8 change several partitions, which ScyllaDB cannot do all or
-//! nothing, so they run as sagas in the client, the way applications build
-//! them on such stores. Every balance, stock level and credit is the static
-//! column `v` of its own partition, and each step of a saga is one LWT on
-//! one partition: a batch that sets `v` from the value it read, `IF v =`
-//! that value, and adds a marker row (saga id, step). A step whose outcome
-//! is unknown (a timeout) is settled by reading its marker at SERIAL, which
-//! first completes any Paxos round still open on the partition, so no step
-//! applies twice. Once a saga's first step has applied, the rest is tried
-//! until it applies, for up to two minutes, and the run stops if it cannot:
-//! a saga is never left half done. The markers are never removed, as an
-//! application would after a while; they cost the hottest partitions
-//! some size, not reads, which take the first row.
-//!
-//! - W7: debit the payer (refused if it would overdraw), credit the payee,
-//!   then record the transfer: 2 LWTs, 2 reads before them and a write.
-//! - W8: read the prices, charge the customer, then take each line's
-//!   stock in item order. If an item runs short, the stock already taken
-//!   and the charge are given back, each its own LWT. Then the order and
-//!   its lines are written as one batch to the order's partition.
-//!
-//! Between steps, another client can see a transfer or an order half done,
-//! and a client that dies part way leaves one half done: an application
-//! would need a sweeper to finish or undo sagas found incomplete. The
-//! benchmark never kills its client, and checks after each run that the
-//! money and the shop add up.
-//!
-//! A write is acknowledged once a quorum of replicas has it in their commit
-//! log, which the benchmark scripts sync before acknowledging
-//! (`commitlog_sync: batch`; ScyllaDB's default syncs every 10 s). A QUORUM
-//! read sees every acknowledged write, but is not linearizable with an LWT
-//! still in progress (that takes a SERIAL read).
+//! What is weaker than on the other targets: other clients can see a transfer
+//! or an order half done; the index may be a moment behind; a client that dies
+//! during an insert leaves an external id claimed without its record; and an
+//! update raises no version number.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -69,54 +40,50 @@ use scylla::client::PoolSize;
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
+use scylla::policies::timestamp_generator::MonotonicTimestampGenerator;
 use scylla::response::PagingState;
-use scylla::response::query_result::QueryResult;
+use scylla::response::query_result::{QueryResult, QueryRowsResult};
+use scylla::serialize::row::SerializeRow;
+use scylla::statement::Consistency;
 use scylla::statement::batch::{Batch, BatchType};
 use scylla::statement::prepared::PreparedStatement;
-use scylla::statement::{Consistency, SerialConsistency};
 use scylla::value::{CqlValue, Row};
+use zeta_core::rng::SimRng;
 
-use super::{Ledger, MAX_ATTEMPTS, Shop, Target};
+use super::{Ledger, Shop, TIMEOUT, Target};
 use crate::cli::Config;
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
 };
 
 pub struct Scylla {
     s: Arc<Session>,
-    lwt: bool,
     read: PreparedStatement,
     scan: PreparedStatement,
+    claim: PreparedStatement,
     insert: PreparedStatement,
-    insert_ext: PreparedStatement,
     update: PreparedStatement,
-    accounts: Cells,
-    stock: Cells,
-    credit: Cells,
-    transfer: PreparedStatement,
+    accounts: Amounts,
+    stock: Amounts,
+    credit: Amounts,
+    start_transfer: PreparedStatement,
+    end_transfer: PreparedStatement,
     prices: PreparedStatement,
     price: PreparedStatement,
-    line: PreparedStatement,
+    start_order: PreparedStatement,
+    end_order: PreparedStatement,
     retries: AtomicU64,
 }
 
-/// A table of numbers that sagas change, one partition each: the number
-/// in static column `v`, and a marker row per saga step applied.
-struct Cells {
+/// A table of amounts, one partition each: the amount in the static column
+/// `v`, which a partition has once, and a row per receipt.
+struct Amounts {
     get: PreparedStatement,
-    /// Set `v` from the value read, and mark the step.
-    step: Batch,
-    /// Whether a step is marked, read at SERIAL.
-    marked: PreparedStatement,
+    /// Set `v` if it is still what was read, and leave a receipt.
+    change: Batch,
+    receipt: PreparedStatement,
     open: PreparedStatement,
-    table: &'static str,
-}
-
-const CELL_TABLES: [&str; 3] = ["account", "stock", "credit"];
-
-/// The replication factor: one per node given, up to three.
-fn replicas(cfg: &Config) -> usize {
-    nodes(cfg).len().min(3)
 }
 
 fn nodes(cfg: &Config) -> Vec<&str> {
@@ -124,16 +91,16 @@ fn nodes(cfg: &Config) -> Vec<&str> {
 }
 
 async fn session(cfg: &Config, per_host: usize) -> Session {
-    // The driver's own 12 s timeout would fail writes that queue behind a
-    // slow commit log sync; allow what the latency histogram can record.
     let profile = ExecutionProfile::builder()
         .consistency(Consistency::Quorum)
-        .serial_consistency(Some(SerialConsistency::Serial))
-        .request_timeout(Some(Duration::from_secs(60)))
+        .request_timeout(Some(TIMEOUT))
         .build();
     SessionBuilder::new()
         .known_nodes(nodes(cfg))
         .default_execution_profile_handle(profile.into_handle())
+        // The last write wins by its time. With each node's own clock, a
+        // transfer's "done" could lose to its earlier "started".
+        .timestamp_generator(Arc::new(MonotonicTimestampGenerator::new()))
         .pool_size(PoolSize::PerHost(
             NonZeroUsize::new(per_host.max(1)).expect("at least 1"),
         ))
@@ -146,17 +113,17 @@ async fn prepare(s: &Session, q: &str) -> PreparedStatement {
     s.prepare(q).await.unwrap_or_else(|e| panic!("{q}: {e}"))
 }
 
-/// Whether an LWT's result says it was applied.
+/// Whether the condition of a statement held, so that it was applied.
 fn applied(r: QueryResult) -> Result<bool, String> {
     let row: Row = r
         .into_rows_result()
         .map_err(|e| e.to_string())?
-        .single_row()
+        .first_row()
         .map_err(|e| e.to_string())?;
-    Ok(matches!(
-        row.columns.first(),
-        Some(Some(CqlValue::Boolean(true)))
-    ))
+    match row.columns.first() {
+        Some(Some(CqlValue::Boolean(applied))) => Ok(*applied),
+        c => Err(format!("not the result of a condition: {c:?}")),
+    }
 }
 
 /// The `i`th column of a row, a bigint.
@@ -167,153 +134,168 @@ fn int(row: &Row, i: usize) -> i64 {
     }
 }
 
-impl Cells {
-    async fn new(s: &Session, table: &'static str) -> Self {
-        let set = prepare(
-            s,
-            &format!("UPDATE zeta.{table} SET v = ? WHERE id = ? IF v = ?"),
-        )
-        .await;
-        let mark = prepare(
-            s,
-            &format!("INSERT INTO zeta.{table} (id, op, step) VALUES (?, ?, ?)"),
-        )
-        .await;
-        let mut step = Batch::new(BatchType::Logged);
-        step.append_statement(set);
-        step.append_statement(mark);
-        let mut marked = prepare(
-            s,
-            &format!("SELECT op FROM zeta.{table} WHERE id = ? AND op = ? AND step = ?"),
-        )
-        .await;
-        marked.set_consistency(Consistency::Serial);
-        Cells {
-            get: prepare(
-                s,
-                &format!("SELECT v FROM zeta.{table} WHERE id = ? LIMIT 1"),
-            )
-            .await,
-            step,
-            marked,
-            open: prepare(
-                s,
-                &format!("INSERT INTO zeta.{table} (id, v) VALUES (?, ?)"),
-            )
-            .await,
-            table,
+/// Whether the `i`th column of a row, a transfer's or an order's state, is
+/// done.
+fn done(row: &Row, i: usize) -> bool {
+    matches!(row.columns.get(i), Some(Some(CqlValue::Text(s))) if s == "done")
+}
+
+impl Amounts {
+    async fn new(s: &Session, table: &str) -> Self {
+        let mut change = Batch::new(BatchType::Unlogged);
+        for q in [
+            format!("UPDATE zeta.{table} SET v = ? WHERE id = ? IF v = ?"),
+            format!("INSERT INTO zeta.{table} (id, op, change) VALUES (?, ?, ?)"),
+        ] {
+            change.append_statement(prepare(s, &q).await);
+        }
+        let get = format!("SELECT v FROM zeta.{table} WHERE id = ? LIMIT 1");
+        let open = format!("INSERT INTO zeta.{table} (id, v) VALUES (?, ?)");
+        let receipt = format!("SELECT op FROM zeta.{table} WHERE id = ? AND op = ? AND change = ?");
+        let mut receipt = prepare(s, &receipt).await;
+        // Settles a change still under way, so that the answer is final.
+        receipt.set_consistency(Consistency::LocalSerial);
+        Amounts {
+            get: prepare(s, &get).await,
+            change,
+            receipt,
+            open: prepare(s, &open).await,
         }
     }
 }
 
-/// How long a saga keeps trying to settle or finish a step. Past it,
-/// ScyllaDB has failed it for that long, and the run stops rather than
-/// leave a saga half done.
-const SETTLE: Duration = Duration::from_secs(120);
+/// The pauses between tries: random, and longer each time, so that clients
+/// get out of each other's way. They end with an error after [`TIMEOUT`].
+struct Pauses {
+    rng: SimRng,
+    longest_ms: u64,
+    deadline: Instant,
+}
 
-/// Try `f` until it succeeds, pausing between tries, for up to [`SETTLE`].
-async fn persist<F: Future<Output = Result<(), String>>>(
-    what: impl Fn() -> String,
-    f: impl Fn() -> F,
-) {
-    let deadline = Instant::now() + SETTLE;
-    let mut pause = Duration::from_millis(10);
-    loop {
-        match f().await {
-            Ok(()) => return,
-            Err(e) => assert!(Instant::now() < deadline, "{}: {e}", what()),
+impl Pauses {
+    fn new(seed: u64) -> Self {
+        Pauses {
+            rng: SimRng::new(seed),
+            longest_ms: 1,
+            deadline: Instant::now() + TIMEOUT,
         }
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+
+    async fn next(&mut self, error: Option<String>) -> Result<(), String> {
+        if Instant::now() > self.deadline {
+            return Err(error.unwrap_or("others were always faster".into()));
+        }
+        let ms = self.rng.range(0, self.longest_ms + 1);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        self.longest_ms = (self.longest_ms * 2).min(1024);
+        Ok(())
     }
 }
 
 impl Scylla {
-    /// Add `delta` to cell `id` as step `step` of saga `op`. False if that
-    /// would take it below zero, which changes nothing. An error means the
-    /// step surely did not apply, so a saga may stop there.
-    async fn change(
+    async fn execute(
         &self,
-        c: &Cells,
-        id: i64,
-        delta: i64,
-        op: i64,
-        step: i32,
-    ) -> Result<bool, String> {
-        let err = |e: &dyn std::fmt::Display| format!("{} {id}: {e}", c.table);
-        for attempt in 1..=MAX_ATTEMPTS {
-            let (v,): (Option<i64>,) = self
-                .s
-                .execute_unpaged(&c.get, (id,))
-                .await
-                .map_err(|e| err(&e))?
-                .into_rows_result()
-                .map_err(|e| err(&e))?
-                .single_row()
-                .map_err(|e| err(&e))?;
-            let v = v.ok_or_else(|| err(&"no value"))?;
-            if v + delta < 0 {
-                return Ok(false);
-            }
-            let r = self
-                .s
-                .batch(&c.step, ((v + delta, id, v), (id, op, step)))
-                .await;
-            // Not applied means another saga changed the cell first; any
-            // error leaves the outcome open until the marker settles it.
-            let done = match r.map_err(|e| err(&e)).and_then(applied) {
-                Ok(applied) => applied,
-                Err(_) => self.settle(c, id, op, step).await,
+        ps: &PreparedStatement,
+        values: impl SerializeRow,
+    ) -> Result<QueryResult, String> {
+        self.s
+            .execute_unpaged(ps, values)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn rows(
+        &self,
+        ps: &PreparedStatement,
+        values: impl SerializeRow,
+    ) -> Result<QueryRowsResult, String> {
+        let r = self.execute(ps, values).await?;
+        r.into_rows_result().map_err(|e| e.to_string())
+    }
+
+    /// Change amount `id` by `by` for transfer or order `op`. False, and
+    /// nothing changed, if that would take it below zero.
+    async fn change(&self, a: &Amounts, id: i64, by: i64, op: i64) -> Result<bool, String> {
+        let mut pauses = Pauses::new((op ^ id) as u64);
+        let mut unsure = false;
+        loop {
+            // An error leaves open whether the change was made.
+            let made = if unsure {
+                self.rows(&a.receipt, (id, op, by))
+                    .await
+                    .map(|r| r.rows_num() > 0)
+            } else {
+                let (v,): (i64,) = self
+                    .rows(&a.get, (id,))
+                    .await?
+                    .single_row()
+                    .map_err(|e| e.to_string())?;
+                if v + by < 0 {
+                    return Ok(false);
+                }
+                let r = self.s.batch(&a.change, ((v + by, id, v), (id, op, by)));
+                r.await.map_err(|e| e.to_string()).and_then(applied)
             };
-            if done {
+            if made == Ok(true) {
                 return Ok(true);
             }
-            if attempt < MAX_ATTEMPTS {
-                self.retries.fetch_add(1, Ordering::Relaxed);
-            }
+            // Not made: another client was first.
+            unsure = made.is_err();
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            pauses.next(made.err()).await?;
         }
-        Err(err(&format!("lost {MAX_ATTEMPTS} races")))
     }
 
-    /// Whether step `step` of saga `op` applied to cell `id`, by its marker,
-    /// read at SERIAL so that a Paxos round still open on the partition
-    /// completes first. Asks until it knows.
-    async fn settle(&self, c: &Cells, id: i64, op: i64, step: i32) -> bool {
-        let deadline = Instant::now() + SETTLE;
-        let mut pause = Duration::from_millis(10);
+    /// W4. Tried again when ScyllaDB refuses it, as it does with reads once
+    /// its queue is full; the wait counts as latency.
+    async fn scan(&self, tenant: i64) -> Result<(), String> {
+        let mut pauses = Pauses::new(tenant as u64);
         loop {
-            let r = self
-                .s
-                .execute_unpaged(&c.marked, (id, op, step))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.into_rows_result().map_err(|e| e.to_string()));
-            match r {
-                Ok(rows) => return rows.rows_num() > 0,
-                Err(e) => assert!(
-                    Instant::now() < deadline,
-                    "{} {id}: cannot settle step {step} of saga {op}: {e}",
-                    c.table
-                ),
+            match self.rows(&self.scan, (tenant,)).await {
+                Ok(r) if r.rows_num() == 0 => {
+                    return Err(format!("tenant {tenant} has no records"));
+                }
+                Ok(_) => return Ok(()),
+                Err(e) => pauses.next(Some(e)).await?,
             }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(1));
+            self.retries.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// A step that must apply once its saga has begun: a credit, or giving
-    /// back what an order took.
-    async fn finish(&self, c: &Cells, id: i64, delta: i64, op: i64, step: i32) {
-        assert!(delta > 0, "only adding is sure to apply");
-        persist(
-            || format!("{} {id}: step {step} of saga {op}", c.table),
-            || async {
-                let applied = self.change(c, id, delta, op, step).await?;
-                assert!(applied, "adding never takes a cell below zero");
-                Ok(())
-            },
-        )
-        .await;
+    /// W3. Tried again when ScyllaDB does not know whether it was made, as
+    /// making it twice changes nothing.
+    async fn update(&self, id: i64, value: &[u8]) -> Result<(), String> {
+        let mut pauses = Pauses::new(id as u64);
+        loop {
+            match self
+                .execute(&self.update, (value, id))
+                .await
+                .and_then(applied)
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(format!("missing {id}")),
+                Err(e) => pauses.next(Some(e)).await?,
+            }
+            self.retries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Make all of `changes`, one after another, for transfer or order `op`.
+    /// If one is not made, undo those before it. False if it would have
+    /// taken an amount below zero.
+    async fn change_all(&self, op: i64, changes: &[(&Amounts, i64, i64)]) -> Result<bool, String> {
+        for (n, &(a, id, by)) in changes.iter().enumerate() {
+            let made = self.change(a, id, by, op).await;
+            if made != Ok(true) {
+                for &(a, id, by) in &changes[..n] {
+                    if !self.change(a, id, -by, op).await? {
+                        return Err(format!("{id}: cannot undo {by}"));
+                    }
+                }
+                return made;
+            }
+        }
+        Ok(true)
     }
 
     /// Write `row(i)` with `ps` for every `i` below `n`, many at once.
@@ -354,140 +336,105 @@ impl Scylla {
         }
     }
 
-    /// The cells of `table`: how many, and their sum.
-    async fn cells(&self, table: &str) -> (u64, u128) {
+    /// The amounts in `table`: how many, and their sum.
+    async fn sum(&self, table: &str) -> (u64, u128) {
         let (mut n, mut sum) = (0, 0u128);
         self.each_row(&format!("SELECT DISTINCT id, v FROM zeta.{table}"), |r| {
             n += 1;
-            sum += u128::try_from(int(r, 1)).expect("cells never go below zero");
+            sum += u128::try_from(int(r, 1)).expect("no amount goes below zero");
         })
         .await;
         (n, sum)
     }
 
-    async fn transfer(&self, id: u64, debit: u64, credit: u64, amount: u64) -> Result<(), String> {
-        let (op, a) = (id as i64, amount as i64);
-        if !self.change(&self.accounts, debit as i64, -a, op, 0).await? {
-            return Ok(()); // insufficient funds: a valid outcome
-        }
-        // Begun: from here the saga finishes.
-        self.finish(&self.accounts, credit as i64, a, op, 1).await;
-        let row = (op, debit as i64, credit as i64, a);
-        persist(
-            || format!("record transfer {id}"),
-            || async {
-                self.s
-                    .execute_unpaged(&self.transfer, row)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            },
-        )
-        .await;
+    async fn transfer(&self, id: i64, debit: i64, credit: i64, amount: i64) -> Result<(), String> {
+        self.execute(&self.start_transfer, (id, debit, credit, amount))
+            .await?;
+        let changes = [
+            (&self.accounts, debit, -amount),
+            (&self.accounts, credit, amount),
+        ];
+        let state = match self.change_all(id, &changes).await? {
+            true => "done",
+            false => "declined", // insufficient funds: a valid outcome
+        };
+        self.execute(&self.end_transfer, (state, id)).await?;
         Ok(())
     }
 
-    async fn order(&self, id: u64, customer: u64, lines: &[(u64, u64)]) -> Result<(), String> {
-        let op = id as i64;
+    async fn order(&self, id: i64, customer: i64, lines: &[(u64, u64)]) -> Result<(), String> {
         let items: Vec<i64> = lines.iter().map(|&(i, _)| i as i64).collect();
-        let mut prices = HashMap::new();
-        let r = self
-            .s
-            .execute_unpaged(&self.prices, (&items,))
-            .await
+        let r = self.rows(&self.prices, (&items,)).await?;
+        let prices: HashMap<i64, i64> = r
+            .rows()
             .map_err(|e| e.to_string())?
-            .into_rows_result()
+            .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
-        for row in r.rows::<(i64, i64)>().map_err(|e| e.to_string())? {
-            let (item, p) = row.map_err(|e| e.to_string())?;
-            prices.insert(item, p);
+        // Item, quantity and price of each line. Invariant: open_shop listed
+        // every item.
+        let lines: Vec<(i64, i64, i64)> = lines
+            .iter()
+            .map(|&(i, qty)| (i as i64, qty as i64, prices[&(i as i64)]))
+            .collect();
+        let total = lines
+            .iter()
+            .map(|&(_, qty, price)| qty * price)
+            .sum::<i64>();
+
+        // The order and its lines are one partition, written as one.
+        let mut start = Batch::new(BatchType::Unlogged);
+        let mut rows = Vec::with_capacity(lines.len());
+        for &(item, qty, price) in &lines {
+            start.append_statement(self.start_order.clone());
+            rows.push((id, customer, total, item, qty, price));
         }
-        let price_of = |item: u64| {
-            prices
-                .get(&(item as i64))
-                .copied()
-                .ok_or(format!("no price for {item}"))
+        self.s
+            .batch(&start, &rows)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut changes = vec![(&self.credit, customer, -total)];
+        changes.extend(
+            lines
+                .iter()
+                .map(|&(item, qty, _)| (&self.stock, item, -qty)),
+        );
+        let state = match self.change_all(id, &changes).await? {
+            true => "done",
+            false => "declined", // too little credit or stock: a valid outcome
         };
-        let mut total = 0;
-        for &(item, qty) in lines {
-            total += price_of(item)? * qty as i64;
-        }
-        let customer = customer as i64;
-        if !self.change(&self.credit, customer, -total, op, 0).await? {
-            return Ok(()); // declined: not enough credit
-        }
-        // Begun: from here the saga finishes, placing the order or giving
-        // back what it took.
-        for (n, &(item, qty)) in lines.iter().enumerate() {
-            let taken = self
-                .change(&self.stock, item as i64, -(qty as i64), op, 0)
-                .await;
-            if taken != Ok(true) {
-                // Declined: out of stock, or lost every race for it.
-                for &(item, qty) in &lines[..n] {
-                    self.finish(&self.stock, item as i64, qty as i64, op, 1)
-                        .await;
-                }
-                self.finish(&self.credit, customer, total, op, 1).await;
-                return taken.map(|_| ());
-            }
-        }
-        let mut batch = Batch::new(BatchType::Unlogged);
-        let mut values = Vec::with_capacity(lines.len());
-        for &(item, qty) in lines {
-            batch.append_statement(self.line.clone());
-            values.push((
-                op,
-                item as i64,
-                qty as i64,
-                price_of(item)?,
-                customer,
-                total,
-            ));
-        }
-        persist(
-            || format!("write order {id}"),
-            || async {
-                self.s
-                    .batch(&batch, &values)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            },
-        )
-        .await;
+        self.execute(&self.end_order, (state, id)).await?;
         Ok(())
     }
 }
 
 impl Target for Scylla {
-    const LEDGER: bool = true;
-
     async fn setup(cfg: &Config) {
         let s = session(cfg, 1).await;
         let mut ddl = vec![
             "DROP KEYSPACE IF EXISTS zeta".to_string(),
+            // A copy on each node, up to three.
             format!(
                 "CREATE KEYSPACE zeta WITH replication = \
                  {{'class': 'NetworkTopologyStrategy', 'replication_factor': {}}}",
-                replicas(cfg)
+                nodes(cfg).len().min(3)
             ),
-            "CREATE TABLE zeta.bench (tenant bigint, id bigint, ext text, version bigint, \
-             value blob, PRIMARY KEY (tenant, id))"
+            "CREATE TABLE zeta.bench (id bigint PRIMARY KEY, tenant bigint, ext text, value blob)"
                 .to_string(),
+            "CREATE INDEX ON zeta.bench (tenant)".to_string(),
             "CREATE TABLE zeta.ext (ext text PRIMARY KEY, id bigint)".to_string(),
             "CREATE TABLE zeta.transfers (id bigint PRIMARY KEY, debit bigint, credit bigint, \
-             amount bigint)"
+             amount bigint, state text)"
                 .to_string(),
             "CREATE TABLE zeta.price (item bigint PRIMARY KEY, price bigint)".to_string(),
-            "CREATE TABLE zeta.orders (id bigint, item bigint, qty bigint, price bigint, \
-             customer bigint static, total bigint static, PRIMARY KEY (id, item))"
+            "CREATE TABLE zeta.orders (id bigint, customer bigint static, total bigint static, \
+             state text static, item bigint, qty bigint, price bigint, PRIMARY KEY (id, item))"
                 .to_string(),
         ];
-        for t in CELL_TABLES {
+        for t in ["account", "stock", "credit"] {
             ddl.push(format!(
-                "CREATE TABLE zeta.{t} (id bigint, v bigint static, op bigint, step int, \
-                 PRIMARY KEY (id, op, step))"
+                "CREATE TABLE zeta.{t} (id bigint, v bigint static, op bigint, change bigint, \
+                 PRIMARY KEY (id, op, change))"
             ));
         }
         for q in ddl {
@@ -500,144 +447,81 @@ impl Target for Scylla {
     async fn open(cfg: &Config) -> Self {
         // One session holds the connections, spread over the nodes and
         // their cores; every client shares it.
-        let s = session(cfg, cfg.connections / nodes(cfg).len()).await;
-        let lwt = cfg.write_style.as_deref() != Some("plain");
-        let (insert, insert_ext, update) = if lwt {
-            (
-                "INSERT INTO zeta.bench (tenant, id, ext, version, value) VALUES (?, ?, ?, 1, ?) \
-                 IF NOT EXISTS",
-                "INSERT INTO zeta.ext (ext, id) VALUES (?, ?) IF NOT EXISTS",
-                "UPDATE zeta.bench SET value = ?, version = ? WHERE tenant = ? AND id = ? \
-                 IF version = ?",
-            )
-        } else {
-            (
-                "INSERT INTO zeta.bench (tenant, id, ext, version, value) VALUES (?, ?, ?, 1, ?)",
-                "INSERT INTO zeta.ext (ext, id) VALUES (?, ?)",
-                "UPDATE zeta.bench SET value = ? WHERE tenant = ? AND id = ?",
-            )
-        };
+        let s = session(cfg, cfg.connections.div_ceil(nodes(cfg).len())).await;
+        let scan = format!(
+            "SELECT id, value FROM zeta.bench WHERE tenant = ? LIMIT {}",
+            scan_records(cfg.value_size)
+        );
         Scylla {
-            lwt,
-            read: prepare(
+            read: prepare(&s, "SELECT value FROM zeta.bench WHERE id = ?").await,
+            scan: prepare(&s, &scan).await,
+            claim: prepare(
                 &s,
-                "SELECT version, value FROM zeta.bench WHERE tenant = ? AND id = ?",
+                "INSERT INTO zeta.ext (ext, id) VALUES (?, ?) IF NOT EXISTS",
             )
             .await,
-            scan: prepare(
+            insert: prepare(
                 &s,
-                "SELECT id, version, value FROM zeta.bench WHERE tenant = ? LIMIT 100",
+                "INSERT INTO zeta.bench (id, tenant, ext, value) VALUES (?, ?, ?, ?)",
             )
             .await,
-            insert: prepare(&s, insert).await,
-            insert_ext: prepare(&s, insert_ext).await,
-            update: prepare(&s, update).await,
-            accounts: Cells::new(&s, "account").await,
-            stock: Cells::new(&s, "stock").await,
-            credit: Cells::new(&s, "credit").await,
-            transfer: prepare(
+            update: prepare(&s, "UPDATE zeta.bench SET value = ? WHERE id = ? IF EXISTS").await,
+            accounts: Amounts::new(&s, "account").await,
+            stock: Amounts::new(&s, "stock").await,
+            credit: Amounts::new(&s, "credit").await,
+            start_transfer: prepare(
                 &s,
-                "INSERT INTO zeta.transfers (id, debit, credit, amount) VALUES (?, ?, ?, ?)",
+                "INSERT INTO zeta.transfers (id, debit, credit, amount, state) \
+                 VALUES (?, ?, ?, ?, 'started')",
             )
             .await,
+            end_transfer: prepare(&s, "UPDATE zeta.transfers SET state = ? WHERE id = ?").await,
             prices: prepare(&s, "SELECT item, price FROM zeta.price WHERE item IN ?").await,
             price: prepare(&s, "INSERT INTO zeta.price (item, price) VALUES (?, ?)").await,
-            line: prepare(
+            start_order: prepare(
                 &s,
-                "INSERT INTO zeta.orders (id, item, qty, price, customer, total) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO zeta.orders (id, customer, total, state, item, qty, price) \
+                 VALUES (?, ?, ?, 'started', ?, ?, ?)",
             )
             .await,
+            end_order: prepare(&s, "UPDATE zeta.orders SET state = ? WHERE id = ?").await,
             retries: AtomicU64::new(0),
             s: Arc::new(s),
         }
     }
 
     async fn run(&self, _client: usize, op: &Op, value: Vec<u8>) -> Result<(), String> {
-        let err = |e: &dyn std::fmt::Display| e.to_string();
         match *op {
-            Op::Read(id) => {
-                let r = self
-                    .s
-                    .execute_unpaged(&self.read, ((id / PER_TENANT) as i64, id as i64))
-                    .await
-                    .map_err(|e| err(&e))?
-                    .into_rows_result()
-                    .map_err(|e| err(&e))?;
-                if r.rows_num() == 0 {
-                    return Err(format!("missing {id}"));
-                }
-                Ok(())
-            }
+            Op::Read(id) => match self.rows(&self.read, (id as i64,)).await?.rows_num() {
+                0 => Err(format!("missing {id}")),
+                _ => Ok(()),
+            },
             Op::Insert(id) => {
                 let ext = format!("ext-{id}");
-                let (rec, idx) = tokio::join!(
-                    self.s.execute_unpaged(
-                        &self.insert,
-                        ((id / PER_TENANT) as i64, id as i64, &ext, &value),
-                    ),
-                    self.s.execute_unpaged(&self.insert_ext, (&ext, id as i64)),
-                );
-                let (rec, idx) = (rec.map_err(|e| err(&e))?, idx.map_err(|e| err(&e))?);
-                if self.lwt && !applied(rec)? {
-                    return Err(format!("{id} exists"));
-                }
-                if self.lwt && !applied(idx)? {
+                let (tenant, id) = ((id / PER_TENANT) as i64, id as i64);
+                if !applied(self.execute(&self.claim, (&ext, id)).await?)? {
                     return Err(format!("{ext} exists"));
                 }
-                Ok(())
+                self.execute(&self.insert, (id, tenant, &ext, &value))
+                    .await
+                    .map(|_| ())
             }
-            Op::Update(id) => {
-                let key = ((id / PER_TENANT) as i64, id as i64);
-                if !self.lwt {
-                    return self
-                        .s
-                        .execute_unpaged(&self.update, (&value, key.0, key.1))
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| err(&e));
-                }
-                for attempt in 1..=MAX_ATTEMPTS {
-                    let (version, _): (i64, Vec<u8>) = self
-                        .s
-                        .execute_unpaged(&self.read, key)
-                        .await
-                        .map_err(|e| err(&e))?
-                        .into_rows_result()
-                        .map_err(|e| err(&e))?
-                        .single_row()
-                        .map_err(|e| err(&e))?;
-                    let r = self
-                        .s
-                        .execute_unpaged(&self.update, (&value, version + 1, key.0, key.1, version))
-                        .await
-                        .map_err(|e| err(&e))?;
-                    if applied(r)? {
-                        return Ok(());
-                    }
-                    if attempt < MAX_ATTEMPTS {
-                        self.retries.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Err(format!("update of {id} lost {MAX_ATTEMPTS} races"))
-            }
-            Op::Scan(t) => self
-                .s
-                .execute_unpaged(&self.scan, (t as i64,))
-                .await
-                .map(|_| ())
-                .map_err(|e| err(&e)),
+            Op::Update(id) => self.update(id as i64, &value).await,
+            Op::Scan(t) => self.scan(t as i64).await,
             Op::Transfer {
                 id,
                 debit,
                 credit,
                 amount,
-            } => self.transfer(id, debit, credit, amount).await,
+            } => {
+                self.transfer(id as i64, debit as i64, credit as i64, amount as i64)
+                    .await
+            }
             Op::Order {
                 id,
                 customer,
                 ref lines,
-            } => self.order(id, customer, lines).await,
+            } => self.order(id as i64, customer as i64, lines).await,
         }
     }
 
@@ -649,10 +533,12 @@ impl Target for Scylla {
     }
 
     async fn ledger(&self) -> Ledger {
-        let (accounts, total) = self.cells("account").await;
+        let (accounts, total) = self.sum("account").await;
         let mut transfers = 0;
-        self.each_row("SELECT id FROM zeta.transfers", |_| transfers += 1)
-            .await;
+        self.each_row("SELECT state FROM zeta.transfers", |r| {
+            transfers += u64::from(done(r, 0));
+        })
+        .await;
         Ledger {
             accounts,
             total,
@@ -675,23 +561,29 @@ impl Target for Scylla {
 
     async fn shop(&self) -> Shop {
         let mut shop = Shop {
-            stock: self.cells("stock").await.1,
-            credit: self.cells("credit").await.1,
+            stock: self.sum("stock").await.1,
+            credit: self.sum("credit").await.1,
             ..Shop::default()
         };
-        // An order's rows are its lines, each carrying the order's total;
-        // a partition's rows come together.
+        // A row per line, each with the order's total and state. A
+        // partition's rows come together.
         let mut last = None;
-        self.each_row("SELECT id, qty, price, total FROM zeta.orders", |r| {
-            let (id, qty, price) = (int(r, 0), int(r, 1) as u128, int(r, 2) as u128);
-            if last != Some(id) {
-                last = Some(id);
-                shop.orders += 1;
-                shop.billed += int(r, 3) as u128;
-            }
-            shop.ordered += qty;
-            shop.lines_value += qty * price;
-        })
+        self.each_row(
+            "SELECT id, qty, price, total, state FROM zeta.orders",
+            |r| {
+                if !done(r, 4) {
+                    return;
+                }
+                let (id, qty, price) = (int(r, 0), int(r, 1) as u128, int(r, 2) as u128);
+                if last != Some(id) {
+                    last = Some(id);
+                    shop.orders += 1;
+                    shop.billed += int(r, 3) as u128;
+                }
+                shop.ordered += qty;
+                shop.lines_value += qty * price;
+            },
+        )
         .await;
         shop
     }

@@ -21,6 +21,14 @@ if [ -n "${PG_DEFAULTS:-}" ]; then
 else
   PG_CKPT=(-c max_wal_size=128MB -c checkpoint_completion_target=0.9)
 fi
+# W8 with its other ways of placing an order, which lock no rows.
+pg_variants() { # label
+  local style
+  for style in serializable advisory; do
+    run_variant postgres "$1-$style" w8 --order-style $style --url "$PG_URL"
+  done
+}
+
 PG_URL="host=zeta-pg user=postgres password=postgres dbname=postgres"
 
 start_pg_primary() {
@@ -42,6 +50,7 @@ run_postgres() {
   echo "== Postgres, 1 node"
   start_pg_primary
   run_bench postgres postgres-1node --url "$PG_URL"
+  pg_variants postgres-1node
   pg_checkpoints
   stop zeta-pg
 }
@@ -70,6 +79,7 @@ run_pgsync() {
     -c "select pg_reload_conf()" >/dev/null
   wait_for 90 "both standbys to join the commit quorum" pg_quorum_of_two
   run_bench postgres postgres-3node --url "$PG_URL"
+  pg_variants postgres-3node
   pg_checkpoints
   stop zeta-pg zeta-pg2 zeta-pg3
 }

@@ -17,16 +17,15 @@
 //! nothing, a declined order. Two round trips, nothing locked, nothing
 //! retried.
 
-use std::time::Duration;
-
 use zeta_client::{
     BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, key,
 };
 
-use super::{Ledger, Shop, Target, kv};
+use super::{Ledger, Shop, TIMEOUT, Target, kv};
 use crate::cli::Config;
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
 };
 
 const KS: &str = "bench";
@@ -41,6 +40,8 @@ const LINES: &str = "order_lines";
 pub struct Zeta {
     clients: Vec<Client>,
     keyspaces: u64,
+    /// Records a W4 reads.
+    scan: usize,
 }
 
 /// The keyspace holding tenant `t`.
@@ -56,8 +57,6 @@ fn addrs(cfg: &Config) -> Vec<String> {
 }
 
 impl Target for Zeta {
-    const LEDGER: bool = true;
-
     async fn setup(cfg: &Config) {
         let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
         for t in 0..cfg.keyspaces {
@@ -82,17 +81,18 @@ impl Target for Zeta {
 
     async fn open(cfg: &Config) -> Self {
         let mut clients = Vec::new();
-        for _ in 0..cfg.connections {
+        for _ in 0..cfg.clients() {
             clients.push(
                 Client::connect(addrs(cfg))
                     .await
                     .expect("connect to zeta")
-                    .with_timeout(Duration::from_secs(10)),
+                    .with_timeout(TIMEOUT),
             );
         }
         Zeta {
             clients,
             keyspaces: cfg.keyspaces,
+            scan: scan_records(cfg.value_size) as usize,
         }
     }
 
@@ -117,7 +117,7 @@ impl Target for Zeta {
             Op::Scan(t) => c
                 .scan(space(t))
                 .index_prefix("by_tenant", key![t])
-                .limit(100)
+                .limit(self.scan)
                 .page(None)
                 .await
                 .map(|_| ()),

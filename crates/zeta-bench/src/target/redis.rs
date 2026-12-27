@@ -5,10 +5,10 @@
 //! `e:{ext}`. Each operation is one server-side script, so it is atomic and
 //! takes one round trip, like the other systems. A write is acknowledged
 //! once in the append-only file (the scripts set `appendfsync always`).
-//! No W7: Redis cannot refuse an
-//! overdraft and roll back the rest of a transfer.
 //!
-//! W8 is a Lua script, Redis's own way to run logic atomically: it reads
+//! W7 and W8 are Lua scripts too, Redis's own way to run logic atomically. A
+//! transfer checks the payer's balance `a:{id}`, then moves the money and
+//! writes the transfer as a hash `x:{id}`. An order reads
 //! the customer's credit `c:{id}`, each item's stock `s:{item}` and price
 //! `p:{item}`, checks them, and only then takes the stock, charges the
 //! customer and writes the order as a hash `o:{id}` (customer, total, and
@@ -17,21 +17,26 @@
 //! round trip; the server runs one script at a time.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Script};
 
-use super::{Shop, Target};
+use super::{Ledger, Shop, TIMEOUT, Target};
 use crate::cli::Config;
-use crate::workload::{CUSTOMERS, ITEMS, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price};
+use crate::workload::{
+    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
+};
 
 pub struct Redis {
     conns: Vec<MultiplexedConnection>,
     insert: Script,
     update: Script,
     scan: Script,
+    transfer: Script,
     order: Script,
+    /// The W7 accounts.
+    accounts: u64,
 }
 
 impl Target for Redis {
@@ -54,8 +59,7 @@ impl Target for Redis {
             // The client's own 500 ms response timeout would fail writes
             // that queue behind a slow fsync; allow what the latency
             // histogram can record.
-            let opts =
-                AsyncConnectionConfig::new().set_response_timeout(Some(Duration::from_secs(60)));
+            let opts = AsyncConnectionConfig::new().set_response_timeout(Some(TIMEOUT));
             conns.push(
                 client
                     .get_multiplexed_async_connection_with_config(&opts)
@@ -65,6 +69,7 @@ impl Target for Redis {
         }
         Redis {
             conns,
+            accounts: cfg.records,
             // KEYS: record, ext key, tenant set. ARGV: id, value.
             insert: Script::new(
                 "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('exists') end
@@ -78,12 +83,22 @@ impl Target for Redis {
                  redis.call('HSET', KEYS[1], 'val', ARGV[1])
                  return redis.call('HINCRBY', KEYS[1], 'ver', 1)",
             ),
-            // KEYS: tenant set. Returns up to 100 records in id order.
-            scan: Script::new(
-                "local ids = redis.call('ZRANGE', KEYS[1], 0, 99)
-                 local out = {}
+            // KEYS: tenant set. Returns its first records in id order.
+            scan: Script::new(&format!(
+                "local ids = redis.call('ZRANGE', KEYS[1], 0, {})
+                 local out = {{}}
                  for i, id in ipairs(ids) do out[i] = redis.call('HGETALL', 'r:' .. id) end
                  return out",
+                scan_records(cfg.value_size) - 1
+            )),
+            // KEYS: payer, payee, transfer. ARGV: amount, payer, payee.
+            // Returns 1 if made, 0 if declined.
+            transfer: Script::new(
+                "if tonumber(redis.call('GET', KEYS[1])) < tonumber(ARGV[1]) then return 0 end
+                 redis.call('DECRBY', KEYS[1], ARGV[1])
+                 redis.call('INCRBY', KEYS[2], ARGV[1])
+                 redis.call('HSET', KEYS[3], 'debit', ARGV[2], 'credit', ARGV[3], 'amount', ARGV[1])
+                 return 1",
             ),
             // KEYS: customer, the n stock keys, the n price keys, order.
             // ARGV: n, the n quantities, customer, the n items. Returns 1
@@ -146,7 +161,23 @@ impl Target for Redis {
                 .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
                 .await
                 .map(|_| ()),
-            Op::Transfer { .. } => unreachable!("redis does not run W7"),
+            // Made (1) or declined (0), both valid outcomes.
+            Op::Transfer {
+                id,
+                debit,
+                credit,
+                amount,
+            } => self
+                .transfer
+                .key(format!("a:{debit}"))
+                .key(format!("a:{credit}"))
+                .key(format!("x:{id}"))
+                .arg(amount)
+                .arg(debit)
+                .arg(credit)
+                .invoke_async::<i64>(&mut c)
+                .await
+                .map(|_| ()),
             Op::Order {
                 id,
                 customer,
@@ -174,63 +205,45 @@ impl Target for Redis {
         .map_err(|e| e.to_string())
     }
 
+    async fn open_accounts(&self, records: u64) {
+        self.set(records, |i| (format!("a:{i}"), OPENING_BALANCE))
+            .await;
+    }
+
+    async fn ledger(&self) -> Ledger {
+        let (mut cursor, mut transfers) = (0, 0);
+        loop {
+            let (next, keys) = self.keys(cursor, "x:*").await;
+            transfers += keys.len() as u64;
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ledger {
+            accounts: self.accounts,
+            total: self.sum("a", self.accounts).await,
+            transfers,
+        }
+    }
+
     async fn open_shop(&self) {
-        let mut c = self.conns[0].clone();
-        let mset = |pairs: Vec<(String, u64)>| redis::cmd("MSET").arg(pairs).clone();
-        for from in (0..ITEMS).step_by(1000) {
-            let to = (from + 1000).min(ITEMS);
-            let items = (from..to).flat_map(|i| {
-                [
-                    (format!("p:{i}"), price(i)),
-                    (format!("s:{i}"), OPENING_STOCK),
-                ]
-            });
-            mset(items.collect())
-                .query_async::<()>(&mut c)
-                .await
-                .expect("list items");
-        }
-        for from in (0..CUSTOMERS).step_by(1000) {
-            let to = (from + 1000).min(CUSTOMERS);
-            let customers = (from..to).map(|i| (format!("c:{i}"), OPENING_CREDIT));
-            mset(customers.collect())
-                .query_async::<()>(&mut c)
-                .await
-                .expect("add customers");
-        }
+        self.set(ITEMS, |i| (format!("p:{i}"), price(i))).await;
+        self.set(ITEMS, |i| (format!("s:{i}"), OPENING_STOCK)).await;
+        self.set(CUSTOMERS, |i| (format!("c:{i}"), OPENING_CREDIT))
+            .await;
     }
 
     async fn shop(&self) -> Shop {
         let mut c = self.conns[0].clone();
-        let mut shop = Shop::default();
-        for (prefix, n) in [("s", ITEMS), ("c", CUSTOMERS)] {
-            for from in (0..n).step_by(1000) {
-                let keys: Vec<String> = (from..(from + 1000).min(n))
-                    .map(|i| format!("{prefix}:{i}"))
-                    .collect();
-                let vals: Vec<u64> = redis::cmd("MGET")
-                    .arg(keys)
-                    .query_async(&mut c)
-                    .await
-                    .expect("read the shop");
-                let sum: u128 = vals.iter().map(|&v| v as u128).sum();
-                match prefix {
-                    "s" => shop.stock += sum,
-                    _ => shop.credit += sum,
-                }
-            }
-        }
-        let mut cursor = 0u64;
+        let mut shop = Shop {
+            stock: self.sum("s", ITEMS).await,
+            credit: self.sum("c", CUSTOMERS).await,
+            ..Shop::default()
+        };
+        let mut cursor = 0;
         loop {
-            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg("o:*")
-                .arg("COUNT")
-                .arg(1000)
-                .query_async(&mut c)
-                .await
-                .expect("list orders");
+            let (next, keys) = self.keys(cursor, "o:*").await;
             let mut pipe = redis::pipe();
             for k in &keys {
                 pipe.cmd("HGETALL").arg(k);
@@ -253,5 +266,53 @@ impl Target for Redis {
             cursor = next;
         }
         shop
+    }
+}
+
+impl Redis {
+    /// Set `n` keys to numbers, a thousand per request.
+    async fn set(&self, n: u64, pair: impl Fn(u64) -> (String, u64)) {
+        let mut c = self.conns[0].clone();
+        for from in (0..n).step_by(1000) {
+            let pairs: Vec<_> = (from..(from + 1000).min(n)).map(&pair).collect();
+            redis::cmd("MSET")
+                .arg(pairs)
+                .query_async::<()>(&mut c)
+                .await
+                .expect("load redis");
+        }
+    }
+
+    /// The sum of the numbers at `{prefix}:0` to `{prefix}:{n - 1}`. Panics
+    /// if one is missing.
+    async fn sum(&self, prefix: &str, n: u64) -> u128 {
+        let mut c = self.conns[0].clone();
+        let mut sum = 0;
+        for from in (0..n).step_by(1000) {
+            let keys: Vec<String> = (from..(from + 1000).min(n))
+                .map(|i| format!("{prefix}:{i}"))
+                .collect();
+            let vals: Vec<u64> = redis::cmd("MGET")
+                .arg(keys)
+                .query_async(&mut c)
+                .await
+                .expect("read numbers");
+            sum += vals.iter().map(|&v| v as u128).sum::<u128>();
+        }
+        sum
+    }
+
+    /// Some of the keys that match a pattern, and where to go on: 0 at the
+    /// end.
+    async fn keys(&self, cursor: u64, pattern: &str) -> (u64, Vec<String>) {
+        redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(1000)
+            .query_async(&mut self.conns[0].clone())
+            .await
+            .expect("list keys")
     }
 }

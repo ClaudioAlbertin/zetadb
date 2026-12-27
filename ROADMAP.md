@@ -104,9 +104,9 @@ Done:
   ticks).
 - The deterministic simulator covers crashes, partitions, loss and
   duplication.
-- Benchmarks against Postgres, MariaDB, Redis, SQLite, TiKV,
-  FoundationDB and ScyllaDB (E-0038, E-0159); the ScyllaDB target has
-  not been run against a real server yet.
+- Benchmarks against Postgres, MariaDB, Redis, TiKV,
+  FoundationDB and ScyllaDB (E-0038, E-0159). The ScyllaDB target has only
+  had a smoke test so far (E-0306).
 
 Results: point reads beat Postgres 2.4× and match Redis. Writes run at about
 half of Postgres, with a 10× worse tail.
@@ -232,19 +232,18 @@ Still to do:
   (E-0287).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
-- **Benchmarks.** W6, and how throughput scales with node count.
+- **Benchmarks.** W7 across ranges (issue 199), and how throughput
+  scales with node count.
   And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
   uniform and Zipf skew, a no-overdraft condition and an idempotency key,
   batch sizes reported. W7 runs it with uniform accounts and W7z with
   Zipf skew (E-0076, BENCHMARKS.md); client-side batches exist now
   (`batch`, E-0157, E-0237) and are still to be benchmarked.
-  The benchmark can now also load a target at a fixed rate and search
-  for its rated capacity, the most throughput within a p99 target
-  (R-PERF-5, E-0160), and W8 places orders across stock and customers
+  Databases are compared in four setups (R-PERF-5, E-0306), which have no
+  results yet. W8 places orders across stock and customers
   the way each system's applications would (E-0161). W8 has results
-  from 2026-12-21 (BENCHMARKS.md); the rated-capacity search has none
-  yet (T-072).
+  from 2026-12-21 (BENCHMARKS.md).
 
 ## Stage 4 — Read modes and CDC
 
@@ -375,13 +374,6 @@ Still to do:
   other databases in their own relaxed settings: Postgres with
   `synchronous_commit = off`, Redis with `appendfsync everysec`, RocksDB
   without a WAL sync, so the comparison stays fair.
-
-- **TigerBeetle comparison**, deferred to the far future by the owner.
-  `scripts/bench/run.sh tigerbeetle` still runs TigerBeetle's own benchmark
-  on request, but not by default. Comparing like for like would need the
-  ledger workload above and a TigerBeetle client crate (a new dependency,
-  human-gated). What we learned from TigerBeetle stays in
-  `research/tigerbeetle.md`.
 
 - **Go client.** Done, in `clients/go` (E-0221): everything the Rust client
   does, and kept in step with it (R-WIRE-6). Left: tagging releases, once

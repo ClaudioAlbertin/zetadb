@@ -180,7 +180,7 @@ One run on 2026-12-21, with 200,000 records of 1 KiB and 64 clients, each with
 one request outstanding. Transactions are written the way each database's
 applications usually write them. Write results vary between runs with the
 disk's sync latency. [BENCHMARKS.md](BENCHMARKS.md) has the method, the results
-on three nodes, and MariaDB, Redis, SQLite, TiKV and FoundationDB.
+on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 
 ## How it works
 
