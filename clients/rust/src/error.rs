@@ -49,9 +49,6 @@ pub enum Error {
     OutOfRange {
         value: i64,
     },
-    /// A transaction gave way to another one and did nothing; retrying is
-    /// safe.
-    Conflict,
     /// A read at a timestamp older than the history kept.
     SnapshotExpired,
     /// A change feed cursor or start older than the deletions kept:
@@ -105,15 +102,13 @@ impl From<Core> for Error {
             Core::Storage(m) => Error::Storage(m),
             Core::Corruption(m) => Error::Corruption(m),
             Core::OutOfRange { value } => Error::OutOfRange { value },
-            Core::Conflict => Error::Conflict,
             Core::SnapshotExpired => Error::SnapshotExpired,
             Core::CursorExpired => Error::CursorExpired,
             // Handled within the client, or sent between nodes only. After
             // each of them, the request did not run.
-            e @ (Core::NotLeader { .. }
-            | Core::SessionExpired
-            | Core::Locked { .. }
-            | Core::NotResolved { .. }) => Error::Unavailable(e.to_string()),
+            e @ (Core::NotLeader { .. } | Core::SessionExpired | Core::NotResolved { .. }) => {
+                Error::Unavailable(e.to_string())
+            }
         }
     }
 }
@@ -147,7 +142,6 @@ impl fmt::Display for Error {
             Error::OutOfRange { value } => {
                 write!(f, "increment out of range (the value is {value})")
             }
-            Error::Conflict => write!(f, "conflict with another transaction"),
             Error::SnapshotExpired => write!(f, "snapshot expired"),
             Error::CursorExpired => write!(f, "change feed cursor expired"),
             Error::Aborted(failed) => {

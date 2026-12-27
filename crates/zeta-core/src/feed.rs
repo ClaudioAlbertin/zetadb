@@ -422,7 +422,7 @@ pub(crate) fn purge_markers(
             // A write in this commit may have re-created the record and
             // taken its marker already.
             let dk = layout::deleted_key(ks, pk);
-            if w.get_untracked(&dk)?.as_deref() == Some(&ts.to_be_bytes()[..]) {
+            if w.get(&dk)?.as_deref() == Some(&ts.to_be_bytes()[..]) {
                 w.remove(&dk)?;
             }
         }

@@ -9436,5 +9436,9 @@ writes put together by the server, with `--max-batch`.
   could be dropped. A read at the range's resolved timestamp then missed a record, and a transaction with an earlier place could find
   a unique key free on one replica and taken on another. It takes a range that stands still for longer than the history, or a replica that catches up after as long. No test had that:
   the question of a review whether a test for locks still had a counterpart led to it. Each range now holds what it needs.
+- **What went with the locks.** The engine's lock records, intents and markers, the steps between nodes and the errors `Conflict` and `Locked`, which no client can get any
+  more. So did their tests, and the checker that looked for one order in what clients of the locks had seen. The simulation of ordered groups checks more: it runs the
+  agreed order on the reference model, and everything anybody was told or read must be what the model says. But it has three nodes that keep their replicas and their
+  disks, where the simulation with locks also had more nodes, moves and lost disks. And it needs the logs, so it cannot check a real cluster from what clients saw.
 - **Correction to E-0316.** The p99 of 282 ms of W7 on three ranges did not come back: three more runs had 11, 13 and 19 ms, against 41 ms with
   locks.

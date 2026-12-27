@@ -82,7 +82,7 @@ impl Db {
             ms => ms,
         };
         let old = crate::hlc::millis(ts).saturating_sub(retention);
-        let cutoff = crate::hlc::from_millis(old).min(self.resolved_in(w.base())?.0);
+        let cutoff = crate::hlc::from_millis(old).min(self.commit_ts_in(w.base())?);
         Ok(!crate::feed::purge_markers(
             w, self.sys, cat, cutoff, visits,
         )?)
@@ -239,7 +239,7 @@ pub(crate) fn note_change(
         Some(t) => Some(t),
         None => {
             let dk = layout::deleted_key(ks, pk_enc);
-            let marker = w.get_untracked(&dk)?;
+            let marker = w.get(&dk)?;
             if marker.is_some() && live {
                 w.remove(&dk)?;
             }

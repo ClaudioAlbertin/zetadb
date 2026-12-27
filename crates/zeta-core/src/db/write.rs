@@ -6,11 +6,9 @@ use std::ops::Bound;
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::limits::MAX_SESSIONS;
-use crate::lsm::{Savepoint, WriteView};
+use crate::lsm::WriteView;
 use crate::session::{Admission, Remembered, Sessions};
-use crate::types::{
-    BatchOp, BatchResult, CrossOp, CrossOutcome, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome,
-};
+use crate::types::{BatchOp, BatchResult, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome};
 use crate::{layout, session};
 
 use super::expiry::{EXPIRE_WHEN_IDLE, budget, expire};
@@ -49,7 +47,7 @@ impl Db {
             .into_iter()
             .map(|r| match r {
                 BatchResult::Write(r) => r,
-                BatchResult::Txn(_) | BatchResult::Cross(_) => {
+                BatchResult::Txn(_) => {
                     unreachable!("a write's result is a write's")
                 }
             })
@@ -113,26 +111,17 @@ impl Db {
             let refused = ops.iter().map(|op| match op {
                 BatchOp::Write(_) => BatchResult::Write(Err(e())),
                 BatchOp::Txn(_) => BatchResult::Txn(Err(e())),
-                BatchOp::Cross(_) => BatchResult::Cross(Err(e())),
             });
             return Ok(refused.collect());
         }
         // A batch of nothing only records an applied index (a new leader's
         // empty entries, which replicas record when they like): it commits
-        // nothing, so it keeps the commit timestamp. A committing resolve
-        // writes its part at the transaction's commit timestamp, so the
-        // entry commits at or above it (R-TXN-10).
-        let first = if ops.is_empty() {
+        // nothing, so it keeps the commit timestamp.
+        let ts = if ops.is_empty() {
             guard.commit_ts
         } else {
             guard.next_ts()
         };
-        let ts = ops.iter().fold(first, |t, op| match op {
-            BatchOp::Cross(CrossOp::Resolve {
-                commit: true, ts, ..
-            }) => t.max(*ts),
-            _ => t,
-        });
         let cat = self.catalog();
         let prev = guard.commit_ts;
         let mut batch = Batch {
@@ -140,7 +129,6 @@ impl Db {
             cat: &cat,
             ts,
             n: guard.counters(),
-            locks: guard.locks,
             clock: guard.sessions.clock,
             touched: Vec::new(),
         };
@@ -148,8 +136,7 @@ impl Db {
         let mut left = guard.purge_behind;
         let results = self.commit(ts, |w| {
             if !ops.is_empty() {
-                let locks = batch.locks > 0;
-                expire(w, self.sys, &cat, ts, budget(ops), locks, &mut batch.n)?;
+                expire(w, self.sys, &cat, ts, budget(ops), &mut batch.n)?;
             }
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
@@ -165,11 +152,6 @@ impl Db {
                     BatchOp::Txn(txn) => BatchResult::Txn(match admission {
                         Admission::Execute => batch.txn(w, txn, origin)?,
                         Admission::Answer(Remembered::Txn(r)) => r,
-                        Admission::Answer(_) => Err(reused()),
-                        Admission::Refuse(e) => Err(e),
-                    }),
-                    BatchOp::Cross(op) => BatchResult::Cross(match admission {
-                        Admission::Execute => batch.cross(w, op)?,
                         Admission::Answer(_) => Err(reused()),
                         Admission::Refuse(e) => Err(e),
                     }),
@@ -193,16 +175,12 @@ impl Db {
                 left = self.tend_markers(w, &cat, (prev, ts), 2 * budget(&[]), left)?;
             }
             record_applied(self.sys, w, at, ts)?;
-            // Last before the commit, which is all that follows.
-            self.locks.before(batch.locks);
             Ok(results)
         })?;
         guard.count(&batch.n);
         self.count_expired(batch.n.expired);
         guard.purge_behind = left;
         guard.sessions.clock = batch.clock;
-        guard.locks = batch.locks;
-        self.locks.after(batch.locks);
         for (id, at) in batch.touched {
             guard.sessions.touch(id, at);
         }
@@ -221,10 +199,9 @@ impl Db {
         let cat = self.catalog();
         self.store.make_room()?;
         let mut n = guard.counters();
-        let locks = guard.locks > 0;
         let mut left = false;
         self.commit(ts, |w| {
-            expire(w, self.sys, &cat, ts, EXPIRE_WHEN_IDLE, locks, &mut n)?;
+            expire(w, self.sys, &cat, ts, EXPIRE_WHEN_IDLE, &mut n)?;
             let least = 2 * EXPIRE_WHEN_IDLE;
             left = self.tend_markers(w, &cat, (prev, ts), least, guard.purge_behind)?;
             record_applied(self.sys, w, at, ts)
@@ -317,8 +294,6 @@ struct Batch<'a> {
     ts: u64,
     /// Versions assigned, and when the next record expires.
     n: Counters,
-    /// Keys locked by cross-range transactions (R-TXN-6).
-    locks: u64,
     /// The session clock.
     clock: u64,
     /// The sessions used, and the clock at each use.
@@ -350,19 +325,14 @@ impl Batch<'_> {
         w.get_with(&key, |slot| session::admit(true, o, slot))?
     }
 
-    /// Keep the reply to a request sent in a session, for its retries. One
-    /// that met a lock has not run yet, so it has none.
+    /// Keep the reply to a request sent in a session, for its retries.
     fn remember(&self, w: &mut WriteView, origin: Option<Origin>, r: Remembered) -> Result<()> {
-        let locked = matches!(
-            r,
-            Remembered::Write(Err(Error::Locked(_))) | Remembered::Txn(Err(Error::Locked(_)))
-        );
         match origin {
-            Some(o) if !locked => w.insert(
+            Some(o) => w.insert(
                 &layout::reply_key(self.sys, o.session, session::slot(o.seq)),
                 &session::encode_reply(o.seq, &r),
             ),
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 
@@ -374,13 +344,7 @@ impl Batch<'_> {
         op: &WriteOp,
         origin: Option<Origin>,
     ) -> Result<Result<WriteOutcome>> {
-        let r = if self.locks > 0 {
-            self.unless_locked(w, Result::is_ok, |b, w| {
-                apply(w, b.cat, op, &mut b.n, b.ts, true)
-            })?
-        } else {
-            storage_error_out(apply(w, self.cat, op, &mut self.n, self.ts, true))?
-        };
+        let r = storage_error_out(apply(w, self.cat, op, &mut self.n, self.ts))?;
         if origin.is_some() {
             self.remember(w, origin, Remembered::Write(r.clone()))?;
         }
@@ -393,82 +357,25 @@ impl Batch<'_> {
         txn: &Txn,
         origin: Option<Origin>,
     ) -> Result<Result<TxnOutcome>> {
-        let committed = |r: &Result<TxnOutcome>| matches!(r, Ok(TxnOutcome::Committed(_)));
         let r = match crate::model::check_txn(txn) {
             Err(e) => Err(e),
-            Ok(()) if self.locks > 0 => self.unless_locked(w, committed, |b, w| {
-                txn_in(w, b.cat, txn, &mut b.n, b.ts, true)
-            })?,
             Ok(()) => {
                 let before = self.n.version;
                 let sp = w.savepoint();
-                let r = Ok(txn_in(w, self.cat, txn, &mut self.n, self.ts, true)?);
-                self.keep_if(w, sp, before, committed(&r));
-                r
+                let r = txn_in(w, self.cat, txn, &mut self.n, self.ts)?;
+                if matches!(r, TxnOutcome::Committed(_)) {
+                    w.release(sp);
+                } else {
+                    w.rollback(sp);
+                    self.n.version = before;
+                }
+                Ok(r)
             }
         };
         if origin.is_some() {
             self.remember(w, origin, Remembered::Txn(r.clone()))?;
         }
         Ok(r)
-    }
-
-    fn cross(&mut self, w: &mut WriteView, op: &CrossOp) -> Result<Result<CrossOutcome>> {
-        storage_error_out(crate::cross::apply(
-            w,
-            self.sys,
-            self.cat,
-            op,
-            self.ts,
-            &mut self.n,
-            &mut self.locks,
-        ))
-    }
-
-    /// Run `f` while cross-range transactions hold locks (R-TXN-6). If it
-    /// touched a locked key it is undone and its result is `Locked`.
-    /// Otherwise it is kept if `keep` says so, and undone if not.
-    fn unless_locked<T>(
-        &mut self,
-        w: &mut WriteView,
-        keep: impl Fn(&Result<T>) -> bool,
-        f: impl FnOnce(&mut Self, &mut WriteView) -> Result<T>,
-    ) -> Result<Result<T>> {
-        let before = self.n.version;
-        w.track_reads();
-        let sp = w.savepoint();
-        let r = f(self, w);
-        let reads = w.take_reads();
-        let r = match storage_error_out(r) {
-            Ok(r) => r,
-            Err(e) => {
-                w.rollback(sp);
-                return Err(e);
-            }
-        };
-        let written = w.written();
-        let keys = reads
-            .iter()
-            .map(Vec::as_slice)
-            .chain(written.iter().map(|(k, _)| &k[..]))
-            .filter(|k| crate::cross::is_user(self.sys, k));
-        if let Some(l) = crate::cross::first_lock(w, self.sys, keys, None)? {
-            self.keep_if(w, sp, before, false);
-            return Ok(Err(Error::Locked(l)));
-        }
-        self.keep_if(w, sp, before, keep(&r));
-        Ok(r)
-    }
-
-    /// Keep what was written since savepoint `sp`, or undo it and the
-    /// versions it took since `before`.
-    fn keep_if(&mut self, w: &mut WriteView, sp: Savepoint, before: u64, keep: bool) {
-        if keep {
-            w.release(sp);
-        } else {
-            w.rollback(sp);
-            self.n.version = before;
-        }
     }
 }
 

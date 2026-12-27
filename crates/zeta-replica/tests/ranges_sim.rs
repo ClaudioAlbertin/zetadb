@@ -13,10 +13,10 @@
 //! writes, then restart. Logs are compacted often, so lagging replicas
 //! catch up from snapshots of their range alone.
 //!
-//! Coordinators also move amounts between accounts in different ranges,
-//! each transfer one cross-range transaction (R-TXN-6) that also records
-//! itself in its anchor's range. A coordinator dies with its node, and
-//! whoever waits too long on a transaction's lock recovers it.
+//! Transactions also move amounts between the accounts of a range, each of
+//! which records itself. What the ranges have in common is the node: the order
+//! of transactions across them has a simulation of its own
+//! (`order_raft_sim.rs`).
 //!
 //! In a fourth kind of run, each range also has a client that sends batches
 //! and range deletes (R-API-8), and sends each again until it is answered.
@@ -30,14 +30,10 @@
 //! - **Convergence and isolation**: after faults stop, every replica of a
 //!   range holds the same values and applied index, whatever the other
 //!   ranges on its node did.
-//! - **Atomic transfers**: once every lock is resolved, each account's
-//!   balance is its funds plus exactly the transfers recorded as committed,
-//!   none negative; every transfer reported committed is recorded, and
+//! - **Atomic transfers**: in the end each account's balance is its funds
+//!   plus exactly the transfers recorded as committed, none negative; every
+//!   transfer reported committed is recorded, and
 //!   none reported aborted is.
-//! - **One order across ranges** (R-CONS-1), in one test: one order explains
-//!   what clients saw of a few cells in every range, in reads, writes,
-//!   cross-range transactions and snapshots, but for the anomaly of
-//!   R-CONS-7 (`ranges_sim/cells.rs`).
 //! - **Bulk operations**: each write of a batch takes effect exactly once,
 //!   however often the batch was sent, and a repeated answer is the first
 //!   one. A range delete leaves nothing within its bounds but what was
@@ -65,9 +61,6 @@ use zeta_replica::raft::prelude::Message;
 use zeta_replica::store::Store;
 use zeta_replica::*;
 
-#[path = "ranges_sim/cells.rs"]
-mod cells;
-
 /// Nodes that hold a replica of each range, except range 0: all vote there.
 const FACTOR: usize = 3;
 /// Range 0 holds keyspaces here like the others, unlike a cluster's meta
@@ -86,16 +79,12 @@ const KS: &str = "k";
 /// Accounts per range, in keyspace `a<range>` of their range.
 const ACCOUNTS: u64 = 2;
 const FUNDS: i64 = 100;
-/// Transfers in flight at once.
-const TRANSFERS: usize = 5;
-/// A transfer's record, in its anchor's keyspace: this plus its id.
+/// A transfer's record, in the accounts' keyspace: this plus its id.
 const LOG_PK: u64 = 1 << 32;
 /// Where the records that transfers write to expire begin, and how many
-/// there are: few, so that transfers lock ones that are due (R-API-9).
+/// there are: few, so that transfers write ones that are due (R-API-9).
 const LEASE_PK: u64 = 1 << 33;
 const LEASES: usize = 8;
-/// How long a cross-range step waits for its reply.
-const STEP_MS: u64 = 300;
 
 /// Records that one step of a range delete deletes at most, as
 /// `MAX_BATCH_OPS` in the server: few, so that deletes take many steps.
@@ -129,37 +118,13 @@ enum Mode {
     AsOf(u64),
 }
 
-/// A cross-range step in flight, and whose reply it is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StepFor {
-    Prepare(usize),
-    AttemptRecover(usize),
-    Recovery(usize),
-    Resolve,
-    /// How a transaction on cells ended, once its coordinator died.
-    Settle(usize),
-}
-
-struct CrossStep {
-    of: StepFor,
-    range: u32,
-    op: CrossOp,
-    /// Not before this time; once sent, until when to wait for the reply.
-    at: u64,
-    sent: bool,
-}
-
-/// One transfer: its moves (range, account, delta), its coordinator's
-/// node, and what the coordinator reported.
+/// One transfer between two accounts of a range, and what its client was told.
 struct Transfer {
-    moves: Vec<(u32, u64, i64)>,
-    id: u128,
-    node: u64,
-    attempt: Option<zeta_core::coord::Attempt>,
+    range: u32,
+    from: u64,
+    to: u64,
+    amount: i64,
     reported: Option<bool>,
-    /// A transaction on cells, which moves nothing: its client, and its
-    /// access in their history.
-    cells: Option<(usize, u64)>,
 }
 
 fn seeds(n: u64) -> Vec<u64> {
@@ -683,22 +648,17 @@ struct Sim {
     expiring: u64,
     /// Changed times to live: those that found a record, and that did not.
     renewed: (u64, u64),
-    steps: BTreeMap<Token, CrossStep>,
     moves: Vec<Transfer>,
-    recoveries: Vec<Option<zeta_core::coord::Recovery>>,
-    /// Per lock holder: how often a transaction waited or gave way to it.
-    lock_waits: BTreeMap<u128, u32>,
-    /// Per range and applied index: how many locks a replica held there,
+    /// Transfers that nobody has answered, by their places in `moves`.
+    asked: BTreeMap<Token, usize>,
+    /// Per range and applied index: the commit timestamp of a replica there,
     /// and which.
-    locks: BTreeMap<(u32, u64), (u64, u64)>,
+    agreed: BTreeMap<(u32, u64), (u64, u64)>,
     stats: BTreeMap<&'static str, u64>,
     consumer: Option<Consumer>,
     /// Follower reads served by some replica: range, key, snapshot
     /// timestamp and value. Every replica must agree on each (R-CONS-4).
     snapshots: Vec<(u32, u64, u64, Option<u64>)>,
-    /// The load that checks the guarantee across ranges (R-CONS-1), where
-    /// a test asks for it.
-    cells: Option<cells::Cells>,
 }
 
 impl Sim {
@@ -785,14 +745,11 @@ impl Sim {
             moving: moving.then(|| SimRng::new(seed ^ 0x6d6f_7665)),
             crashes: 0,
             transfers: 0,
-            steps: BTreeMap::new(),
             moves: Vec::new(),
-            recoveries: Vec::new(),
-            lock_waits: BTreeMap::new(),
-            locks: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            agreed: BTreeMap::new(),
             consumer: None,
             snapshots: Vec::new(),
-            cells: None,
             stats: BTreeMap::new(),
         }
     }
@@ -822,12 +779,8 @@ impl Sim {
         if self.cut(from, to) || (self.faults && self.rng.chance(1, 30)) {
             return;
         }
-        // As the server's messages do. Only here, so that other seeds
-        // replay unchanged.
-        let m = match self.cells {
-            Some(_) => NetMsg::Stamped(self.nodes[from as usize - 1].hlc.now(), Box::new(m)),
-            None => m,
-        };
+        // As the server's messages do.
+        let m = NetMsg::Stamped(self.nodes[from as usize - 1].hlc.now(), Box::new(m));
         let copies = if self.faults && self.rng.chance(1, 50) {
             2
         } else {
@@ -896,25 +849,13 @@ impl Sim {
                 if self.bulk_answered(r, t, &res) {
                     continue;
                 }
-                if self.steps.get(&t).is_some_and(|s| s.sent) {
-                    let step = self.steps.remove(&t).unwrap();
-                    let res = match res {
-                        Ok(Reply::Cross(o)) => Ok(o),
-                        Ok(other) => panic!("seed {seed}: a cross step answered {other:?}"),
-                        Err(e) => Err(e),
-                    };
-                    self.cross_reply(step, res);
-                    continue;
-                }
-                if self.cells_wrote(t, &res) {
+                if let Some(k) = self.asked.remove(&t) {
+                    self.transferred(k, res);
                     continue;
                 }
                 self.answered(t, res.map(|_| None));
             }
             for (t, res) in out.reads {
-                if self.cells_read(id, t, &res) {
-                    continue;
-                }
                 if self.bulk_read(id, r, t, &res) {
                     continue;
                 }
@@ -1569,14 +1510,6 @@ impl Sim {
             let up = self.nodes.iter().filter(|n| n.store.is_some()).count();
             if up == self.nodes.len() {
                 self.crashes += 1;
-                let id = i as u64 + 1;
-                for m in &mut self.moves {
-                    if m.node == id && m.attempt.is_some() {
-                        // The coordinator dies with its node.
-                        m.attempt = None;
-                        *self.stats.entry("coordinators lost").or_default() += 1;
-                    }
-                }
                 let lose_disk = self.can_lose_a_disk(i);
                 let rng = &mut self.rng;
                 let n = &mut self.nodes[i];
@@ -1731,8 +1664,6 @@ impl Sim {
         self.bulk_step();
         self.session_read();
         self.start_transfer();
-        self.cells_step();
-        self.send_steps();
         self.feed_step();
     }
 
@@ -1773,8 +1704,8 @@ impl Sim {
             })
     }
 
-    /// Replicas that applied the same entries hold the same locks, at every
-    /// step: at the end, a difference may have resolved itself.
+    /// Replicas that applied the same entries are at the same timestamp, at
+    /// every step: at the end, a difference may have resolved itself.
     fn check_agree(&mut self) {
         for n in &self.nodes {
             let Some(s) = &n.store else { continue };
@@ -1784,11 +1715,11 @@ impl Sim {
                 if at == 0 || !x.active() {
                     continue;
                 }
-                let locks = x.db().lock_count();
-                let (want, by) = *self.locks.entry((r, at)).or_insert((locks, n.id));
+                let ts = x.db().commit_ts();
+                let (want, by) = *self.agreed.entry((r, at)).or_insert((ts, n.id));
                 assert_eq!(
-                    locks, want,
-                    "seed {} at {}: locks of range {r} at {at} on nodes {} and {by}",
+                    ts, want,
+                    "seed {} at {}: range {r} at {at} on nodes {} and {by}",
                     self.seed, self.now, n.id
                 );
             }
@@ -2027,8 +1958,7 @@ impl Sim {
             let Ok(resolved) = x.db().resolved_ts() else {
                 return;
             };
-            // Behind the session, a pending cross-range part, an expired
-            // snapshot, or a replica that has not yet installed the
+            // Behind the session, an expired snapshot, or a replica that has not yet installed the
             // keyspace: the leader's.
             let ts = match mode {
                 Mode::Session => (resolved >= session).then_some(resolved),
@@ -2167,11 +2097,10 @@ impl Sim {
         };
         let page = match res {
             Ok(p) => p,
-            // Elsewhere or later: a replica behind, a lock, a node down,
+            // Elsewhere or later: a replica behind, a node down,
             // a keyspace not yet created there.
             Err(
                 Error::NotResolved { .. }
-                | Error::Locked { .. }
                 | Error::SnapshotExpired
                 | Error::Unavailable(_)
                 | Error::KeyspaceNotFound(_),
@@ -2275,8 +2204,8 @@ impl Sim {
                 None => self.stat("feed_unchecked"),
             }
         }
-        // Transfers move funds between ranges: at a watermark common to
-        // all, once every account is there, they add up.
+        // Transfers move funds between accounts: at any watermark, once every
+        // account is there, they add up.
         let accounts: Vec<i64> = c
             .feeds
             .iter()
@@ -2311,286 +2240,76 @@ impl Sim {
         })
     }
 
-    fn queue(&mut self, of: StepFor, (range, op): (u32, CrossOp), delay: u64) {
-        let t = self.next_token;
-        self.next_token += 1;
-        let at = self.now + delay;
-        self.steps.insert(
-            t,
-            CrossStep {
-                of,
-                range,
-                op,
-                at,
-                sent: false,
-            },
-        );
-    }
-
-    /// Send the steps that are due to their range's leader, and fail the
-    /// ones whose reply is overdue: their outcome is unknown.
-    fn send_steps(&mut self) {
-        let now = self.now;
-        let due: Vec<Token> = self
-            .steps
-            .iter()
-            .filter(|(_, s)| s.at <= now)
-            .map(|(t, _)| *t)
-            .collect();
-        for t in due {
-            let s = &self.steps[&t];
-            if s.sent {
-                let step = self.steps.remove(&t).unwrap();
-                let e = Error::Unavailable("no reply".into());
-                self.cross_reply(step, Err(e));
-                continue;
-            }
-            let (range, op) = (s.range, s.op.clone());
-            let Some(node) = self.leader(range) else {
-                // No leader yet: try again soon.
-                self.steps.get_mut(&t).unwrap().at = now + 20;
-                continue;
-            };
-            let s = self.steps.get_mut(&t).unwrap();
-            s.sent = true;
-            s.at = now + STEP_MS;
-            let mut x = self.store(node).unwrap().replica_mut(range).unwrap();
-            x.propose(Proposal::Write(vec![(
-                t,
-                Prepared::new(BatchOp::Cross(op), None),
-            )]));
-        }
-    }
-
-    /// Start a transfer between two ranges now and then.
+    /// Start a transfer within a range now and then.
     fn start_transfer(&mut self) {
-        let active = |m: &&Transfer| m.attempt.is_some() && m.cells.is_none();
-        let active = self.moves.iter().filter(active).count();
-        if !self.clients_on || active >= TRANSFERS || !self.rng.chance(1, 20) {
+        if !self.clients_on || !self.rng.chance(1, 20) {
             return;
         }
-        let node = self.rng.range(1, self.count() + 1);
-        if self.store(node).is_none() {
+        let range = RANGES[self.rng.below(RANGES.len())];
+        let Some(node) = self.leader(range) else {
             return;
-        }
-        let from = RANGES[self.rng.below(RANGES.len())];
-        let to = loop {
-            let r = RANGES[self.rng.below(RANGES.len())];
-            if r != from {
-                break r;
-            }
         };
-        let amount = self.rng.range(1, 60) as i64;
-        let moves = vec![
-            (from, self.rng.below(ACCOUNTS as usize) as u64, -amount),
-            (to, self.rng.below(ACCOUNTS as usize) as u64, amount),
-        ];
+        let from = self.rng.range(0, ACCOUNTS);
+        let m = Transfer {
+            range,
+            from,
+            to: (from + self.rng.range(1, ACCOUNTS)) % ACCOUNTS,
+            amount: self.rng.range(1, 60) as i64,
+            reported: None,
+        };
         let k = self.moves.len();
-        let add = |(r, a, d): (u32, u64, i64)| WriteOp::Add {
-            keyspace: acct_ks(r),
-            pk: tuple![a],
-            delta: d,
+        let ks = acct_ks(range);
+        let add = |account, delta| WriteOp::Add {
+            keyspace: ks.clone(),
+            pk: tuple![account],
+            delta,
             min: Some(0),
             max: None,
             cond: None,
             ttl_ms: None,
         };
-        let mut txn = Txn {
-            conditions: Vec::new(),
-            ops: vec![
-                add(moves[0]),
-                add(moves[1]),
-                WriteOp::Put {
-                    keyspace: acct_ks(from),
-                    pk: tuple![LOG_PK + k as u64],
-                    value: Vec::new(),
-                    keys: None,
-                    cond: None,
-                    ttl_ms: None,
-                },
-            ],
+        let put = |pk, ttl_ms| WriteOp::Put {
+            keyspace: ks.clone(),
+            pk: tuple![pk],
+            value: Vec::new(),
+            keys: None,
+            cond: None,
+            ttl_ms,
         };
+        let mut ops = vec![
+            add(m.from, -m.amount),
+            add(m.to, m.amount),
+            put(LOG_PK + k as u64, None),
+        ];
         if self.ttl_rng.chance(1, 2) {
-            txn.ops.push(WriteOp::Put {
-                keyspace: acct_ks(to),
-                pk: tuple![LEASE_PK + self.ttl_rng.below(LEASES) as u64],
-                value: Vec::new(),
-                keys: None,
-                cond: None,
-                ttl_ms: Some(self.ttl_rng.range(1, 1_500)),
-            });
+            let pk = LEASE_PK + self.ttl_rng.below(LEASES) as u64;
+            ops.push(put(pk, Some(self.ttl_rng.range(1, 1_500))));
         }
-        self.begin(node, moves, &txn, None);
+        let txn = Txn {
+            conditions: Vec::new(),
+            ops,
+        };
+        let t = self.next_token;
+        self.next_token += 1;
+        self.asked.insert(t, k);
+        self.moves.push(m);
         self.stat("transfers");
+        let mut x = self.store(node).unwrap().replica_mut(range).unwrap();
+        x.propose(Proposal::Write(vec![(
+            t,
+            Prepared::new(BatchOp::Txn(txn), None),
+        )]));
     }
 
-    /// Start a cross-range transaction, coordinated by `node`.
-    fn begin(
-        &mut self,
-        node: u64,
-        moves: Vec<(u32, u64, i64)>,
-        txn: &Txn,
-        cells: Option<(usize, u64)>,
-    ) {
-        let k = self.moves.len();
-        let id = k as u128 + 1;
-        let parts = zeta_core::coord::split(txn, |ks| ks[1..].parse().unwrap());
-        let a = zeta_core::coord::Attempt::new(parts, id, self.now);
-        for p in a.prepares() {
-            self.queue(StepFor::Prepare(k), p, 0);
-        }
-        self.moves.push(Transfer {
-            moves,
-            id,
-            node,
-            attempt: Some(a),
-            reported: None,
-            cells,
-        });
-    }
-
-    /// Note a wait on, or giving way to, `holder` at `range`; recover it
-    /// every third time, as it may have lost its coordinator.
-    fn waited(&mut self, holder: (u32, u128), range: u32) {
-        let n = self.lock_waits.entry(holder.1).or_default();
-        *n += 1;
-        if n.is_multiple_of(3) {
-            self.recover(holder, range);
-        }
-    }
-
-    /// Recover transaction `holder`, met at `range`.
-    fn recover(&mut self, (anchor, id): (u32, u128), met: u32) {
-        let r = zeta_core::coord::Recovery::new(anchor, id, met);
-        let k = self.recoveries.len();
-        if let zeta_core::coord::RecoveryNext::Send(steps) = r.start(self.now) {
-            for s in steps {
-                self.queue(StepFor::Recovery(k), s, 0);
-            }
-        }
-        self.recoveries.push(Some(r));
-        self.stat("recoveries");
-    }
-
-    fn cross_reply(&mut self, step: CrossStep, res: Result<CrossOutcome, Error>) {
-        use zeta_core::coord::{Next, RecoveryNext};
-        let now = self.now;
-        match step.of {
-            StepFor::Resolve => {
-                if res.is_err() {
-                    // Lost: a later reader recovers the locks it held.
-                    self.stat("resolves lost");
-                }
-            }
-            StepFor::Settle(k) => self.cells_settled(k, step.range, res),
-            StepFor::Recovery(k) => {
-                let Some(r) = self.recoveries[k].as_mut() else {
-                    return;
-                };
-                match r.on_recover(step.range, res, now) {
-                    RecoveryNext::Wait => {}
-                    RecoveryNext::Done => self.recoveries[k] = None,
-                    RecoveryNext::Send(steps) => {
-                        let resolve = steps
-                            .iter()
-                            .any(|(_, op)| matches!(op, CrossOp::Resolve { .. }));
-                        if resolve {
-                            self.recoveries[k] = None;
-                        }
-                        for s in steps {
-                            let of = if resolve {
-                                StepFor::Resolve
-                            } else {
-                                StepFor::Recovery(k)
-                            };
-                            self.queue(of, s, 0);
-                        }
-                    }
-                }
-            }
-            StepFor::Prepare(k) | StepFor::AttemptRecover(k) => {
-                let m = &mut self.moves[k];
-                let Some(a) = m.attempt.as_mut() else {
-                    return; // its coordinator died
-                };
-                let next = if matches!(step.of, StepFor::Prepare(_)) {
-                    a.on_prepare(step.range, res)
-                } else {
-                    a.on_recover(step.range, res)
-                };
-                match next {
-                    Next::Wait => {}
-                    Next::Retry { range, holder } => {
-                        let p = a.prepare_for(range);
-                        self.queue(StepFor::Prepare(k), p, 10);
-                        self.stat("waits");
-                        self.waited(holder, range);
-                    }
-                    Next::Recover { range, holder } => {
-                        let r = a.recover_for(range, now);
-                        self.queue(StepFor::AttemptRecover(k), r, 10);
-                        self.stat("unsure parts");
-                        if let Some(h) = holder {
-                            self.waited(h, range);
-                        }
-                    }
-                    Next::Done { reply, .. } => {
-                        let committed = matches!(reply, Ok(TxnOutcome::Committed(_)));
-                        m.reported = Some(committed);
-                        let resolves = a.resolves(now);
-                        m.attempt = None;
-                        if let Some((client, _)) = m.cells {
-                            self.cells_decided(client, &reply);
-                        }
-                        // Resolves run in the background: late, or never
-                        // if the coordinator dies right after replying.
-                        if self.rng.chance(1, 8) {
-                            self.stat("resolves dropped");
-                        } else {
-                            for s in resolves {
-                                let delay = self.rng.range(0, 200);
-                                self.queue(StepFor::Resolve, s, delay);
-                            }
-                        }
-                        self.stat(if committed { "committed" } else { "aborted" });
-                    }
-                }
-            }
-        }
-    }
-
-    /// Recover every transaction that still holds a lock, until none does.
-    fn settle_locks(&mut self) {
-        for _ in 0..100 {
-            let mut held = false;
-            for r in RANGES {
-                let Some(node) = self.leader(r) else {
-                    held = true;
-                    continue;
-                };
-                let db = self.store(node).unwrap().replica(r).unwrap().db().clone();
-                if db.lock_count() == 0 {
-                    continue;
-                }
-                held = true;
-                let mut holders = Vec::new();
-                for pk in (0..ACCOUNTS).map(|a| tuple![a]).chain(cells::cell_pks()) {
-                    if let Err(Error::Locked(l)) = db.get(&acct_ks(r), &pk) {
-                        holders.push((l.holder.anchor, l.holder.id));
-                    }
-                }
-                for h in holders {
-                    self.recover(h, r);
-                }
-            }
-            if !held {
-                return;
-            }
-            for _ in 0..300 {
-                self.step();
-            }
-        }
-        panic!("seed {}: locks outlived every recovery", self.seed);
+    /// The answer to transfer `k`. After an error nobody knows its outcome.
+    fn transferred(&mut self, k: usize, res: Result<Reply, Error>) {
+        let done = match res {
+            Ok(Reply::Txn(o)) => matches!(o, TxnOutcome::Committed(_)),
+            Ok(other) => panic!("seed {}: a transfer answered {other:?}", self.seed),
+            Err(_) => return self.stat("unsure"),
+        };
+        self.moves[k].reported = Some(done);
+        self.stat(if done { "committed" } else { "aborted" });
     }
 
     /// Create the keyspace in every range, through each range's leader.
@@ -2678,7 +2397,6 @@ impl Sim {
 fn run(
     nodes: u64,
     moving: bool,
-    cells: bool,
     bulk: bool,
     seed: u64,
 ) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
@@ -2687,7 +2405,6 @@ fn run(
         sim.bulk = RANGES.iter().map(|r| Bulk::new(*r)).collect();
     }
     sim.create_schema();
-    sim.cells = cells.then(|| cells::Cells::new(seed));
     sim.clients_on = true;
     sim.consumer = Some(Consumer::new());
     for _ in 0..3_000 {
@@ -2714,7 +2431,6 @@ fn run(
         );
         sim.step();
     }
-    sim.settle_locks();
     for _ in 0..500 {
         sim.step();
     }
@@ -2735,7 +2451,6 @@ fn run(
         }
     }
     check_transfers(&mut sim, &ctx);
-    sim.cells_check(&ctx);
     // The feed consumer catches up with every write, checked against the
     // database at each watermark on the way (R-VER-7).
     let goal = RANGES
@@ -2790,8 +2505,8 @@ fn run(
         for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let resolved = x.db().resolved_ts().unwrap();
-            // The change feed matches the records, cross-range parts
-            // and snapshots included (R-CDC-1).
+            // The change feed matches the records, snapshots included
+            // (R-CDC-1).
             // The same for the index of expiries, and long after the last
             // put, every record that was to expire has (R-API-9).
             let expiries = x.db().check_expiries();
@@ -2832,14 +2547,6 @@ fn run(
     };
     for id in 1..=sim.count() {
         use zeta_core::vfs::Vfs;
-        // The load on cells leaves more to clear away, which takes until
-        // idle ranges have written a little more.
-        for _ in 0..10_000 {
-            if !cells || segments_of(&sim, id) <= 12 {
-                break;
-            }
-            sim.step();
-        }
         let segments = segments_of(&sim, id);
         let n = &sim.nodes[(id - 1) as usize];
         if !n.log_vfs.same(&n.vfs) {
@@ -3109,47 +2816,36 @@ fn an_idle_range_purges_a_burst_of_deletions() {
 type Applied = (u64, u64);
 
 /// Every range's accounts hold their funds plus exactly the transfers
-/// recorded as committed, on every replica (R-TXN-6, R-TXN-1).
+/// recorded as committed, on every replica (R-TXN-1).
 fn check_transfers(sim: &mut Sim, ctx: &str) {
-    let mut recorded = Vec::new();
     let mut want: BTreeMap<(u32, u64), i64> = BTreeMap::new();
     for r in RANGES {
         for a in 0..ACCOUNTS {
             want.insert((r, a), FUNDS);
         }
     }
+    let mut recorded = 0;
     for (k, m) in sim.moves.iter().enumerate() {
-        let anchor = m.moves[0].0;
-        let id = sim.holders(anchor)[0];
+        let id = sim.holders(m.range)[0];
         let store = sim.nodes[(id - 1) as usize].store.as_ref();
-        let x = store.unwrap().replica(anchor).unwrap();
+        let x = store.unwrap().replica(m.range).unwrap();
         let log = x
             .db()
-            .get(&acct_ks(anchor), &tuple![LOG_PK + k as u64])
+            .get(&acct_ks(m.range), &tuple![LOG_PK + k as u64])
             .unwrap_or_else(|e| panic!("{ctx}: transfer {k}'s record: {e:?}"));
         let done = log.is_some();
         if let Some(said) = m.reported {
-            assert_eq!(
-                said, done,
-                "{ctx}: transfer {k} (id {}) reported {said}",
-                m.id
-            );
+            assert_eq!(said, done, "{ctx}: transfer {k} reported {said}");
         }
         if done {
-            for (r, a, d) in &m.moves {
-                *want.get_mut(&(*r, *a)).unwrap() += d;
-            }
+            *want.get_mut(&(m.range, m.from)).unwrap() -= m.amount;
+            *want.get_mut(&(m.range, m.to)).unwrap() += m.amount;
+            recorded += 1;
         }
-        recorded.push(done);
     }
     for r in RANGES {
         for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
-            assert_eq!(
-                x.db().lock_count(),
-                0,
-                "{ctx}: node {id} range {r} holds locks"
-            );
             for a in 0..ACCOUNTS {
                 let got = x.db().get(&acct_ks(r), &tuple![a]).unwrap().unwrap();
                 let bal = decode_number(&got.value).expect("an account holds a number");
@@ -3161,44 +2857,27 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
             }
         }
     }
-    let committed = recorded.iter().filter(|d| **d).count() as u64;
-    *sim.stats.entry("recorded").or_default() += committed;
+    *sim.stats.entry("recorded").or_default() += recorded;
 }
 
-// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-6, R-API-9
+// spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-1, R-API-9
 #[test]
 fn ranges_sharing_nodes_stay_consistent_under_faults() {
-    stay_consistent_under_faults(3, false, false, 16);
+    stay_consistent_under_faults(3, false, 16);
 }
 
 /// The same with more nodes than each range has replicas.
-// spec: R-HA-1, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-6
+// spec: R-HA-1, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-1
 #[test]
 fn ranges_on_some_of_the_nodes_stay_consistent_under_faults() {
-    stay_consistent_under_faults(5, false, false, 16);
+    stay_consistent_under_faults(5, false, 16);
 }
 
 /// The same while replicas move between the nodes, and disks are lost.
-// spec: R-PART-7, R-REPL-4, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-6
+// spec: R-PART-7, R-REPL-4, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-1
 #[test]
 fn ranges_that_move_stay_consistent_under_faults() {
-    stay_consistent_under_faults(6, true, false, 16);
-}
-
-/// What clients see across ranges has one order, but for the anomaly that
-/// R-CONS-7 permits, which some runs have (E-0287).
-// spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
-#[test]
-fn what_clients_see_across_ranges_has_one_order() {
-    stay_consistent_under_faults(3, false, true, 16);
-}
-
-/// The same with more nodes than each range has replicas: nodes hear less of
-/// each other's clocks.
-// spec: R-CONS-1, R-CONS-4, R-CONS-7, R-TXN-7, R-VER-3
-#[test]
-fn what_clients_see_across_ranges_on_more_nodes_has_one_order() {
-    stay_consistent_under_faults(5, false, true, 16);
+    stay_consistent_under_faults(6, true, 16);
 }
 
 /// Batches and range deletes under the same faults, on nodes that keep
@@ -3212,7 +2891,7 @@ fn bulk_operations_stay_exact_under_faults() {
     let total = std::sync::Mutex::new(BTreeMap::<&'static str, u64>::new());
     for_each_seed(16, |seed| {
         let moving = seed % 2 == 1;
-        let (_, crashes, _, _, stats) = run(if moving { 6 } else { 3 }, moving, false, true, seed);
+        let (_, crashes, _, _, stats) = run(if moving { 6 } else { 3 }, moving, true, seed);
         let mut total = total.lock().unwrap();
         for (k, v) in stats.into_iter().chain([("crashes", crashes)]) {
             *total.entry(k).or_default() += v;
@@ -3239,11 +2918,11 @@ fn bulk_operations_stay_exact_under_faults() {
     }
 }
 
-fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64) {
+fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
     let (mut installs, mut crashes, mut ops, mut transfers) = (0, 0, 0, 0);
     let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in seeds(runs) {
-        let (i, c, o, t, st) = run(nodes, moving, cells, false, seed);
+        let (i, c, o, t, st) = run(nodes, moving, false, seed);
         for (k, v) in st {
             *stats.entry(k).or_default() += v;
         }
@@ -3256,7 +2935,7 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64
         "operations checked: {ops}, crashes: {crashes}, snapshot installs: {installs}, \
          leader transfers: {transfers}"
     );
-    eprintln!("cross-range transfers: {stats:?}");
+    eprintln!("transfers: {stats:?}");
     for k in ["times to live changed", "times to live not found"] {
         assert!(stats[k] > 0, "{k}: none");
     }
@@ -3266,15 +2945,8 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, cells: bool, runs: u64
             stats["flushes behind the log"] > 0,
             "no flush waited for the log"
         );
-        for k in ["committed", "aborted", "recoveries", "coordinators lost"] {
+        for k in ["committed", "aborted", "unsure"] {
             assert!(stats.get(k).is_some_and(|n| *n > 0), "no transfer was {k}");
-        }
-        assert!(
-            !cells || stats["cell transactions committed"] > 0,
-            "no transaction on cells committed"
-        );
-        for k in ["cell reads that waited", "cell reads that ignored a lock"] {
-            assert!(!cells || stats.get(k).is_some_and(|n| *n > 0), "{k}: none");
         }
         for k in [
             "disks lost",

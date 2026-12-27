@@ -7,7 +7,6 @@
 pub mod catalog;
 pub mod coord;
 pub mod crc;
-mod cross;
 pub mod db;
 pub mod error;
 mod feed;
@@ -19,7 +18,6 @@ pub mod lsm;
 pub mod model;
 pub mod record;
 pub mod rng;
-pub mod serialize;
 pub mod session;
 pub mod simdisk;
 pub mod tuple;
@@ -27,7 +25,7 @@ pub mod types;
 pub mod vfs;
 pub mod workers;
 
-pub use db::{At, CatalogInstall, Db, DbOptions, Directory, Moment, NodeChange, NodeInfo};
+pub use db::{At, CatalogInstall, Db, DbOptions, Directory, NodeChange, NodeInfo};
 pub use db::{Did, Job, OrderRow, Todo, Tried};
 pub use db::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub use error::{Error, Result};

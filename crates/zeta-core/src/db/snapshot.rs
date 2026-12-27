@@ -238,7 +238,7 @@ impl Db {
     /// `None`.
     ///
     /// Every key keeps its commit timestamp (E-0125), which is below every
-    /// later write, a resolve's at its transaction's timestamp included. A
+    /// later write. A
     /// deletion takes the timestamp of the version it hides, or the snapshot's
     /// commit timestamp if that is lower: in an ordered group this replica may
     /// have run transactions before the sender did, and now runs them once
@@ -398,13 +398,10 @@ impl Db {
             // Whatever it has is needed, until its state says from when on.
             self.needed_from
                 .store(0, std::sync::atomic::Ordering::Release);
-            // The snapshot may hold any number of locks.
-            self.locks.before(u64::MAX);
             self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
         } else {
             self.needed_from
                 .store(0, std::sync::atomic::Ordering::Release);
-            self.locks.before(u64::MAX);
             self.store.install_sink(index, stage.sink)?;
         }
         let (catalog, state) = load_state(self.sys, &self.store)?;
@@ -421,7 +418,6 @@ impl Db {
             .store(version, std::sync::atomic::Ordering::Release);
         self.catalog_installs
             .store(installs, std::sync::atomic::Ordering::Release);
-        self.locks.after(state.locks);
         self.needed_from
             .store(state.needs(), std::sync::atomic::Ordering::Release);
         *w = state;

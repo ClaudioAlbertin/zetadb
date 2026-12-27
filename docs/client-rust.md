@@ -1128,7 +1128,6 @@ groups:
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
-| `Conflict` | A cross-range transaction gave way to another one and did nothing. Rare. | Retry; it is safe. |
 | `SnapshotExpired` | A scan continued after sitting idle over a minute, after an hour in all (both by default), or on another node, or an `AsOf` read further back than history is kept. | Start the scan again; read at a later timestamp. |
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Clear the copy and subscribe from `Beginning`. |
 | `Storage`, `Corruption` | A fault on the server. | Report it; the cluster should fail over. |

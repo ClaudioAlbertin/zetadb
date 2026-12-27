@@ -1889,9 +1889,8 @@ async fn ranges_survive_losing_their_leaders() {
 }
 
 /// Transfers between accounts in different ranges keep the total, while
-/// the node leading the most ranges crashes and comes back (R-TXN-6). A
-/// crashed coordinator's transactions are recovered by whoever meets
-/// their locks, so every account stays readable.
+/// the node leading the most ranges crashes and comes back (R-TXN-6).
+/// The ranges finish what it had begun, so every account stays readable.
 // spec: R-TXN-6, R-TXN-1, R-HA-1
 #[tokio::test(flavor = "multi_thread")]
 async fn transfers_across_ranges_keep_the_total_through_a_crash() {

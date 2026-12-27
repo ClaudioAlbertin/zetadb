@@ -253,7 +253,7 @@
    },
    "targets": [
     {
-     "expr": "(sum(rate(zeta_request_errors_total{job=\"$job\",instance=~\"$node\",code!~\"already_exists|not_found|condition_failed|unique_violation|conflict|not_leader|not_resolved\"}[$__rate_interval]))) or on () vector(-1)",
+     "expr": "(sum(rate(zeta_request_errors_total{job=\"$job\",instance=~\"$node\",code!~\"already_exists|not_found|condition_failed|unique_violation|not_leader|not_resolved\"}[$__rate_interval]))) or on () vector(-1)",
      "refId": "A",
      "datasource": {
       "type": "prometheus",
@@ -734,7 +734,7 @@
    "id": 10,
    "type": "timeseries",
    "title": "Throughput",
-   "description": "By operation, on every node that worked on them. `cross` is a step of a transaction, sent to the node that leads its range.",
+   "description": "By operation, on every node that worked on them.",
    "gridPos": {
     "x": 0,
     "y": 9,
@@ -844,7 +844,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "cross"
+       "options": "get_many"
       },
       "properties": [
        {
@@ -859,7 +859,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "get_many"
+       "options": "batch"
       },
       "properties": [
        {
@@ -874,21 +874,6 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "batch"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#9887ef"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
        "options": "changes"
       },
       "properties": [
@@ -896,7 +881,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#eb6263"
+         "fixedColor": "#9887ef"
         }
        }
       ]
@@ -1181,7 +1166,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "cross"
+       "options": "get_many"
       },
       "properties": [
        {
@@ -1196,7 +1181,7 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "get_many"
+       "options": "batch"
       },
       "properties": [
        {
@@ -1211,21 +1196,6 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "batch"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#9887ef"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
        "options": "changes"
       },
       "properties": [
@@ -1233,7 +1203,7 @@
         "id": "color",
         "value": {
          "mode": "fixed",
-         "fixedColor": "#eb6263"
+         "fixedColor": "#9887ef"
         }
        }
       ]

@@ -69,13 +69,6 @@ pub const SESSION_INDEX: u16 = 2;
 /// Remembered replies: `id · slot` (u16, big-endian) → sequence number
 /// and reply.
 pub const REPLY_INDEX: u16 = 3;
-/// Cross-range transactions (R-TXN-6), in a range's system keyspace:
-/// locks by the storage key they hold, intents and markers by transaction
-/// id, records at the anchor.
-pub const LOCK_INDEX: u16 = 4;
-pub const INTENT_INDEX: u16 = 5;
-pub const RECORD_INDEX: u16 = 6;
-pub const DONE_INDEX: u16 = 7;
 /// Change feeds (R-CDC-1..6), in a range's system keyspace: one entry per
 /// record of each keyspace that keeps a feed, `ks · commit_ts · enc(pk)`
 /// → [`CHANGE_LIVE`] or [`CHANGE_DELETED`], at the commit timestamp of
@@ -316,21 +309,6 @@ pub fn storage_bounds(
         Bound::Excluded(t) => Bound::Excluded(with(t, false)),
     };
     (lo, hi)
-}
-
-/// The lock on storage key `key` (R-TXN-6).
-pub fn lock_key(sys: u32, key: &[u8]) -> Vec<u8> {
-    let mut k = prefix(sys, LOCK_INDEX);
-    k.extend_from_slice(key);
-    k
-}
-
-/// A cross-range transaction's entry in index `index` of the system
-/// keyspace, by its id.
-pub fn xtxn_key(sys: u32, index: u16, id: u128) -> Vec<u8> {
-    let mut k = prefix(sys, index);
-    k.extend_from_slice(&id.to_be_bytes());
-    k
 }
 
 #[cfg(test)]

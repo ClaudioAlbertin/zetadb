@@ -30,8 +30,7 @@ message Command {
     NodeChange nodes = 8;
     // A change to the meta range's table of placements (R-PART-7).
     PlacementChange placement = 9;
-    // Of an ordered group (zeta_replica::order), an experiment that only the
-    // simulator runs.
+    // Of an ordered group (zeta_replica::order).
     Order order = 14;
   }
   // The transaction's place in its client session, if sent in one.
@@ -115,8 +114,6 @@ message WriteOp {
     zeta.v1.IncrementRequest increment = 6;
     // A whole transaction (R-TXN-1).
     zeta.v1.TxnRequest txn = 7;
-    // A step of a cross-range transaction (R-TXN-6). Its `range` is unused.
-    zeta.v1.CrossRequest cross = 8;
     zeta.v1.SetTtlRequest set_ttl = 9;
   }
   // The op's place in its client session, if sent in one (R-API-6).

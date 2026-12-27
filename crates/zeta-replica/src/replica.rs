@@ -236,7 +236,6 @@ pub enum Reply {
     Write(WriteOutcome),
     Ok,
     Txn(TxnOutcome),
-    Cross(zeta_core::CrossOutcome),
 }
 
 /// An applied log entry, reported when `record_applied` is set.
@@ -2899,7 +2898,6 @@ impl Replica {
                     let r = match r {
                         BatchResult::Write(r) => r.map(Reply::Write),
                         BatchResult::Txn(r) => r.map(Reply::Txn),
-                        BatchResult::Cross(r) => r.map(Reply::Cross),
                     };
                     self.out.replies.push((t, index, r));
                 }

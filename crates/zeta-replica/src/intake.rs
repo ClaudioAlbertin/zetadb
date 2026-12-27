@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, CrossOp, Error, Origin};
+use zeta_core::{BatchOp, Error, Origin};
 
 use crate::replica::{Prepared, Reply};
 
@@ -224,9 +224,7 @@ pub async fn enqueue<S: Unordered>(
 ) -> Result<S::Answer, Error> {
     let held =
         Reserved::new(s.admission(), bytes).ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    if is_paced(&op) {
-        pace(s, range, bytes, deadline).await?;
-    }
+    pace(s, range, bytes, deadline).await?;
     let w = Write {
         range,
         // Encoded here, on this task, not on the replica thread.
@@ -240,17 +238,6 @@ pub async fn enqueue<S: Unordered>(
     // Queued or not, `send_admitted` owns the bytes now.
     std::mem::forget(held);
     send_admitted(s, bytes, || s.send(w))
-}
-
-/// Whether a write waits its turn in the pacer (R-LAT-4). Of a
-/// transaction across ranges only the prepare does, which carries its
-/// data and holds no lock in this range yet: the steps after it release
-/// locks, so holding them back would only make others wait longer.
-fn is_paced(op: &BatchOp) -> bool {
-    match op {
-        BatchOp::Write(_) | BatchOp::Txn(_) => true,
-        BatchOp::Cross(c) => matches!(c, CrossOp::Prepare { .. }),
-    }
 }
 
 /// Wait until storage can take a write of `bytes` (R-LAT-4). A write may

@@ -55,14 +55,14 @@ def colored(*names):
     return {n: PALETTE[i] if i < len(PALETTE) else GRAY for i, n in enumerate(names)}
 
 
-OPERATIONS = colored("get", "put", "scan", "txn", "cross", "get_many", "batch", "changes")
+OPERATIONS = colored("get", "put", "scan", "txn", "get_many", "batch", "changes")
 STAGES = colored(
     "commit", "queue", "read", "apply", "order", "network", "pacing", "lease", "resolve", "install"
 )
 # Errors that say what the data is, or where to ask next: nothing went wrong
 # (crates/zeta-server/src/export.rs).
 EXPECTED = (
-    "already_exists|not_found|condition_failed|unique_violation|conflict|"
+    "already_exists|not_found|condition_failed|unique_violation|"
     "not_leader|not_resolved"
 )
 
@@ -354,8 +354,7 @@ number(
 row("Requests")
 chart(
     "Throughput",
-    "By operation, on every node that worked on them. `cross` is a step of a transaction, sent to "
-    "the node that leads its range.",
+    "By operation, on every node that worked on them.",
     [(f"sum by (op) ({rate(REQUESTS + '_count', DATA)}) > 0", "{{op}}")],
     RATE,
     OPERATIONS,

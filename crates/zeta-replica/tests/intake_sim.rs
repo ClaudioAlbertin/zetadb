@@ -280,8 +280,6 @@ struct Task {
     node: usize,
     bytes: usize,
     deadline: u64,
-    /// It carries no data, and pacing lets it pass.
-    unpaced: bool,
     run: Pin<Box<dyn Future<Output = Outcome> + Send>>,
     woken: Arc<Woken>,
     told: Arc<Told>,
@@ -489,23 +487,16 @@ impl Sim {
         };
         let key = self.fates.len() as u64;
         self.fates.push(Fate::Absent);
-        let unpaced = self.rng.chance(1, 20);
         let value = vec![7; self.rng.range(0, MAX_VALUE) as usize];
-        let (op, bytes) = if unpaced {
-            let nothing = CrossOp::Forget { ids: Vec::new() };
-            (BatchOp::Cross(nothing), 64)
-        } else {
-            let bytes = 64 + value.len();
-            let put = WriteOp::Put {
-                keyspace: KS.into(),
-                pk: tuple![key],
-                value,
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            };
-            (BatchOp::Write(put), bytes)
-        };
+        let bytes = 64 + value.len();
+        let op = BatchOp::Write(WriteOp::Put {
+            keyspace: KS.into(),
+            pk: tuple![key],
+            value,
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
         let longest = *self.rng.choose(&[10, 60, 400]);
         let deadline = self.clock.now() + self.rng.range(MS, longest * MS);
         let told = Arc::new(Told::default());
@@ -519,7 +510,6 @@ impl Sim {
             node,
             bytes,
             deadline,
-            unpaced,
             run: Box::pin(async move {
                 let queued = intake::enqueue(&shell, RANGE, op, None, bytes, deadline).await?;
                 intake::outcome(&shell, queued, deadline).await
@@ -544,7 +534,7 @@ impl Sim {
                 // Its client went away: whatever it held must come back.
                 let t = self.tasks.remove(at);
                 // Before it was queued, nothing can have carried it out.
-                if t.polled && t.turn.is_none() && !t.unpaced {
+                if t.polled && t.turn.is_none() {
                     self.fates[t.key as usize] = Fate::Unknown;
                 }
                 let what = match (t.polled, t.turn) {
@@ -575,7 +565,7 @@ impl Sim {
         let first = !std::mem::replace(&mut t.polled, true);
         let was_paced = t.turn.is_some();
         if let Some(turn) = host.turn.lock().unwrap().take() {
-            assert!(first && !t.unpaced, "seed {seed}: {} waits a turn", t.key);
+            assert!(first, "seed {seed}: {} waits a turn", t.key);
             let leads = host.leads.load(Ordering::Relaxed);
             assert!(leads, "seed {seed}: a follower paces {}", t.key);
             let (wait, left) = (turn - now, t.deadline.saturating_sub(now));
@@ -627,9 +617,7 @@ impl Sim {
                 "{ctx}: gave up early"
             );
         }
-        if !t.unpaced {
-            self.fates[t.key as usize] = fate;
-        }
+        self.fates[t.key as usize] = fate;
     }
 
     /// A pass of node `i`'s replica thread, as the server's.

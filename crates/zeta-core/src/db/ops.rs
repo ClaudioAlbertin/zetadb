@@ -26,11 +26,9 @@ pub(crate) struct Counters {
     /// How much later the next one is: 0 if all of a transaction's writes
     /// get one version, that of its place in the order.
     pub step: u64,
-    /// No record of the range expires before this (R-API-9), except ones
-    /// held locked past their expiry; some may expire later than it says.
+    /// No record of the range expires before this (R-API-9); some may
+    /// expire later than it says.
     pub next_expiry_ms: u64,
-    /// Whether there may be such locked records before it.
-    pub expiry_passed_locked: bool,
     /// Expired records this commit deleted.
     pub expired: u64,
     /// Whether an operation came across an expired record and deleted it.
@@ -40,14 +38,13 @@ pub(crate) struct Counters {
 /// A well-formed transaction within one write. Storage errors are `Err`;
 /// everything else is an outcome, and an aborted one leaves writes in `w`
 /// for the caller to discard.
-/// `ts` and `feed`: as for [`apply`].
+/// `ts`: as for [`apply`].
 pub(crate) fn txn_in(
     w: &mut WriteView,
     cat: &Catalog,
     txn: &Txn,
     n: &mut Counters,
     ts: u64,
-    feed: bool,
 ) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let refused = |part| {
@@ -87,7 +84,7 @@ pub(crate) fn txn_in(
         if let WriteOp::Put { value, .. } = op {
             writable += value.len();
         }
-        match apply(w, cat, op, n, ts, feed) {
+        match apply(w, cat, op, n, ts) {
             Ok(o) => outcomes.push(o),
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
@@ -175,16 +172,13 @@ fn resolve_keys(ks: &KeyspaceDef, pk_enc: &[u8], keys: &[IndexKey]) -> Result<Ke
 /// Apply one op inside a write transaction. All validation happens before
 /// the first mutation, so a failed op leaves no trace, except that expired
 /// records in its way may be deleted (R-API-9). `ts` is the
-/// timestamp of the log entry. `feed`: whether to record the change at it
-/// in the keyspace's change feed (R-CDC-1); not in a cross-range prepare,
-/// whose resolve records it at the transaction's own.
+/// timestamp it happens at.
 pub(super) fn apply(
     w: &mut WriteView,
     cat: &Catalog,
     op: &WriteOp,
     n: &mut Counters,
     ts: u64,
-    feed: bool,
 ) -> Result<WriteOutcome> {
     let ks = cat.get(op.keyspace())?;
     let (pk, cond) = match op {
@@ -223,7 +217,7 @@ pub(super) fn apply(
         Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
         None => Ok((None, None)),
     })??;
-    let feed_ts = (feed && ks.changes).then_some(ts);
+    let feed_ts = ks.changes.then_some(ts);
     // An expired record is not there (R-API-9): delete it for good.
     if let Some(r) = current.take_if(|r| expired(r.expires_at_ms, ts)) {
         let at = current_ts.take().flatten();
@@ -422,9 +416,7 @@ fn claim_unique_keys<'a>(
             continue;
         }
         let rkey = layout::record_key(ks.id, &owner);
-        // Untracked: a refusal does not depend on whether the owner is
-        // locked, and the deletion below looks at that.
-        let stored = w.get_untracked(&rkey)?;
+        let stored = w.get(&rkey)?;
         let expiry = stored.map(|b| StoredRecord::decode_expiry(&b));
         if !expired(expiry.transpose()?.flatten(), ts) {
             return Err(Error::UniqueViolation {

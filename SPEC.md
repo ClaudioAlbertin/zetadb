@@ -228,7 +228,7 @@ value size.
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
 | Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
-| Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)*; in a cross-range transaction, 1500 MiB written in all |
+| Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
 | Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
 | Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |

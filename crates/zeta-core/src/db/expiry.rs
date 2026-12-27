@@ -39,8 +39,6 @@ pub(super) fn budget(ops: &[BatchOp]) -> usize {
         .map(|op| match op {
             BatchOp::Write(_) => 1,
             BatchOp::Txn(t) => t.ops.len(),
-            BatchOp::Cross(crate::types::CrossOp::Prepare { part, .. }) => part.ops.len(),
-            BatchOp::Cross(_) => 0,
         })
         .sum();
     EXPIRE_PER_ENTRY + carried
@@ -48,21 +46,15 @@ pub(super) fn budget(ops: &[BatchOp]) -> usize {
 
 /// Delete, at the start of a commit at `ts` and before it writes anything,
 /// up to `budget` of range `sys`'s records that are due, the earliest
-/// first, reading at most [`MAX_SCAN_BYTES`] of them, keys included. One
-/// that a cross-range transaction holds locked is passed over, at no cost
-/// to the others, until [`released`]; `locks` says whether there are any.
+/// first, reading at most [`MAX_SCAN_BYTES`] of them, keys included.
 pub(super) fn expire(
     w: &mut WriteView,
     sys: u32,
     cat: &Catalog,
     ts: u64,
     budget: usize,
-    locks: bool,
     n: &mut Counters,
 ) -> Result<()> {
-    if !locks {
-        n.expiry_passed_locked = false;
-    }
     let now = hlc::millis(ts);
     if n.next_expiry_ms > now {
         return Ok(());
@@ -77,17 +69,11 @@ pub(super) fn expire(
     // From the bound, not from the index's start: that is where the
     // tombstones of all the records expired before are.
     scan_expiries(view, sys, n.next_expiry_ms, |t, ks, pk_enc| {
-        // Neither limit counts the locked: replicas whose bounds differ
-        // may differ in which of those they still come across.
         if t > now || due.len() == budget || read >= MAX_SCAN_BYTES {
             next = t;
             return Ok(false);
         }
         let rkey = layout::record_key(ks, pk_enc);
-        if locks && is_locked(view, sys, &rkey)? {
-            n.expiry_passed_locked = true;
-            return Ok(true);
-        }
         let (len, at, current) = view
             .get_ts_with(&rkey, |b| {
                 b.map(|(at, b)| (b.len(), at, StoredRecord::decode(b)))
@@ -110,32 +96,6 @@ pub(super) fn expire(
         let feed = def.changes.then_some(ts);
         delete_record(w, def, &pk_enc, &current, Some(at), feed, n)?;
         n.expired += 1;
-    }
-    Ok(())
-}
-
-/// Whether a cross-range transaction holds the storage key locked
-/// (R-TXN-6). One that locks a unique key of a record has always read the
-/// record, and so holds that locked too ([`Db::check_expiries`] checks it).
-fn is_locked(view: &ReadView, sys: u32, key: &[u8]) -> Result<bool> {
-    Ok(view.get(&layout::lock_key(sys, key))?.is_some())
-}
-
-/// A cross-range transaction has let go of the storage keys `keys`: the
-/// next commit looks again at the records among them that [`expire`] may
-/// have passed over.
-pub(crate) fn released(w: &WriteView, keys: &[Vec<u8>], n: &mut Counters) -> Result<()> {
-    if !n.expiry_passed_locked {
-        return Ok(());
-    }
-    for k in keys {
-        if layout::parse_record_key(k).is_none() {
-            continue;
-        }
-        let t = w.get_with(k, |b| b.map(StoredRecord::decode_expiry))?;
-        if let Some(t) = t.transpose()?.flatten() {
-            n.next_expiry_ms = n.next_expiry_ms.min(t);
-        }
     }
     Ok(())
 }
@@ -171,19 +131,16 @@ pub(super) fn first_expiry(view: &ReadView, sys: u32, from_ms: u64) -> Result<u6
 
 impl Db {
     /// No record of this range expires before this, in milliseconds since
-    /// the Unix epoch (R-API-9), except ones that a cross-range transaction
-    /// holds locked past their expiry; `u64::MAX` if none does. The first
-    /// may expire later than it says, until a commit at that time has
-    /// looked.
+    /// the Unix epoch (R-API-9); `u64::MAX` if none does. The first may expire
+    /// later than it says, until a commit at that time has looked.
     pub fn next_expiry_ms(&self) -> u64 {
         self.lock_writer().next_expiry_ms
     }
 
     /// Check the index of expiries against the records, reading the whole
     /// range (for tests and the simulator): each record that expires has
-    /// its one entry, there are no others, those before
-    /// [`Db::next_expiry_ms`] are locked, and none has a unique key locked
-    /// without being so itself (R-API-9). Returns how many records with an
+    /// its one entry, there are no others, and none is before
+    /// [`Db::next_expiry_ms`] (R-API-9). Returns how many records with an
     /// expiry are stored, those that have expired included.
     pub fn check_expiries(&self) -> Result<usize> {
         let guard = self.lock_writer();
@@ -201,22 +158,11 @@ impl Db {
         let mut entries = std::collections::BTreeSet::new();
         scan_expiries(&view, self.sys, 0, |t, ks, pk_enc| {
             entries.insert((t, ks, pk_enc.to_vec()));
-            let rkey = layout::record_key(ks, pk_enc);
-            let locked = is_locked(&view, self.sys, &rkey)?;
-            if t < guard.next_expiry_ms && !(locked && guard.expiry_passed_locked) {
+            if t < guard.next_expiry_ms {
                 return Err(bad(format!(
                     "{ks}/{pk_enc:02x?} expires at {t}, before the bound {}",
                     guard.next_expiry_ms
                 )));
-            }
-            let r = view.get_with(&rkey, |b| b.map(StoredRecord::decode))?;
-            for (index, key) in r.transpose()?.into_iter().flat_map(|r| r.keys) {
-                let unique = layout::unique_entry_key(ks, index, &key);
-                if !locked && is_locked(&view, self.sys, &unique)? {
-                    return Err(bad(format!(
-                        "{ks}/{pk_enc:02x?} is not locked, but a unique key of it is"
-                    )));
-                }
             }
             Ok(true)
         })?;

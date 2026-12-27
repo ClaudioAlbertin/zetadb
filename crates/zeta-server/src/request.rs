@@ -327,7 +327,6 @@ pub(crate) async fn run(
             Ok(response(ts, pb::response::Result::Batch(results)))
         }
         Op::DeleteRange(d) => call.delete_range(d).await,
-        Op::Cross(_) => Err(Error::InvalidArgument("not a request of clients".into())),
         Op::CreateKeyspace(c) => call.create_keyspace(c).await,
         Op::CreateIndex(c) => call.create_index(c).await,
         Op::RegisterSession(r) => {

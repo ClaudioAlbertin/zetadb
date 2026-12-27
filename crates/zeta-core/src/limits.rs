@@ -26,10 +26,6 @@ pub const MAX_KEY_SET_BYTES: usize = 256 << 20;
 /// operation is always let through.
 pub const MAX_TXN_WRITTEN_BYTES: usize = 512 << 20;
 pub const MAX_TXN_READ_BYTES: usize = 2 << 30;
-/// What a cross-range transaction may write in one range, values included:
-/// until it is decided this is one stored value, which must fit in a
-/// message along with the keys it holds locked.
-pub(crate) const MAX_PART_BYTES: usize = 1500 << 20;
 /// The longest value an operator may allow, 1000 MiB: a write of one that
 /// expects another as long must fit in a protobuf message, which ends at
 /// 2 GiB. The limit in force is a setting, which the server checks on

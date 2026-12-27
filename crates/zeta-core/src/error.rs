@@ -1,7 +1,5 @@
 use std::fmt;
 
-use crate::types::{HeldLock, Holder};
-
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Every error the API can return. Expected failures are values, never panics
@@ -57,12 +55,6 @@ pub enum Error {
     OutOfRange {
         value: i64,
     },
-    /// A key is locked by a cross-range transaction (R-TXN-6). Never reaches a
-    /// client: the node waits for the lock, or recovers the transaction.
-    Locked(HeldLock),
-    /// A cross-range transaction met another one and gave way to it, so it
-    /// did nothing; retrying is safe (R-TXN-6).
-    Conflict,
     /// A read at a timestamp below the history this replica keeps
     /// (R-CONS-2, R-STOR-4).
     SnapshotExpired,
@@ -109,14 +101,6 @@ impl fmt::Display for Error {
             Error::OutOfRange { value } => {
                 write!(f, "add out of range: the value is {value}")
             }
-            Error::Locked(l) => {
-                let Holder { age, id, anchor } = l.holder;
-                write!(
-                    f,
-                    "locked by transaction {id:032x} (anchor {anchor}, age {age})"
-                )
-            }
-            Error::Conflict => write!(f, "conflict with another transaction; retry"),
             Error::SnapshotExpired => write!(f, "snapshot expired"),
             Error::CursorExpired => write!(
                 f,

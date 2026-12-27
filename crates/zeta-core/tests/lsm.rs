@@ -436,8 +436,8 @@ fn versions_spanning_blocks_read_at_every_timestamp() {
     }
 }
 
-/// A commit's writes may carry a lower timestamp of their own, as a
-/// cross-range part does: each is read from its own timestamp on, through
+/// A commit's writes may carry a lower timestamp of their own, as an
+/// ordered group's do: each is read from its own timestamp on, through
 /// a flush.
 // spec: R-STOR-4, R-TXN-10
 #[test]
@@ -514,9 +514,8 @@ fn a_held_memtable_is_not_durable_before_its_hold_returns() {
 }
 
 /// A write rolled back to a savepoint leaves an earlier write of the same
-/// key at the timestamp it had: a cross-range part, resolved in a batch
-/// whose later write of the key fails, stays at its transaction's
-/// timestamp. Regression: the rollback restored the value only, and the
+/// key at the timestamp it had: a transaction in a batch with a later one
+/// that fails on the same key stays at its own timestamp. Regression: the rollback restored the value only, and the
 /// part committed at the batch's timestamp.
 // spec: R-TXN-10, R-CDC-1
 #[test]

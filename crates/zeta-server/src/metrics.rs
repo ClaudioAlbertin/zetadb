@@ -20,7 +20,7 @@ use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 21] = [
+pub const OPS: [&str; 20] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -34,7 +34,6 @@ pub const OPS: [&str; 21] = [
     "register_session",
     "increment",
     "topology",
-    "cross",
     "changes",
     "nodes",
     "get_many",
@@ -60,13 +59,12 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::RegisterSession(_)) => 10,
         Some(Op::Increment(_)) => 11,
         Some(Op::Topology(_)) => 12,
-        Some(Op::Cross(_)) => 13,
-        Some(Op::Changes(_)) => 14,
-        Some(Op::Nodes(_)) => 15,
-        Some(Op::GetMany(_)) => 16,
-        Some(Op::Batch(_)) => 17,
-        Some(Op::DeleteRange(_)) => 18,
-        Some(Op::SetTtl(_)) => 19,
+        Some(Op::Changes(_)) => 13,
+        Some(Op::Nodes(_)) => 14,
+        Some(Op::GetMany(_)) => 15,
+        Some(Op::Batch(_)) => 16,
+        Some(Op::DeleteRange(_)) => 17,
+        Some(Op::SetTtl(_)) => 18,
         None => INVALID,
     }
 }
@@ -75,7 +73,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
 pub const INVALID: usize = OPS.len() - 1;
 
 /// Error codes, the `code` label, indexed by the wire's `ErrorCode`.
-const CODES: [&str; 22] = [
+const CODES: [&str; 20] = [
     "unspecified",
     "keyspace_not_found",
     "index_not_found",
@@ -93,8 +91,6 @@ const CODES: [&str; 22] = [
     "not_leader",
     "session_expired",
     "out_of_range",
-    "conflict",
-    "locked",
     "snapshot_expired",
     "not_resolved",
     "cursor_expired",
@@ -409,7 +405,7 @@ pub struct Gauges {
     /// Times a connection was not read further until one of its requests
     /// was answered.
     pub conn_waits: AtomicU64,
-    /// Attempts at cross-range transactions started again.
+    /// Attempts at transactions across ranges started again.
     pub cross_retries: AtomicU64,
 }
 

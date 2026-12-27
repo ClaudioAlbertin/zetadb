@@ -286,12 +286,11 @@ impl Out<'_> {
 }
 
 /// Errors that say what the data is, or where to ask: nothing went wrong.
-const EXPECTED: [&str; 7] = [
+const EXPECTED: [&str; 6] = [
     "already_exists",
     "not_found",
     "condition_failed",
     "unique_violation",
-    "conflict",
     "not_leader",
     "not_resolved",
 ];

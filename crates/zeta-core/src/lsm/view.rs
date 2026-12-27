@@ -273,9 +273,6 @@ pub struct WriteView {
     undoing: bool,
     /// How many `older` had as the savepoint was opened.
     undo_older: usize,
-    /// While on: every key read, for the locks of a cross-range
-    /// transaction (R-TXN-6). Off on the common path.
-    reads: Option<std::cell::RefCell<Vec<Vec<u8>>>>,
     /// While set ([`WriteView::write_ts`]), the commit timestamp of the
     /// writes made.
     write_ts: Option<u64>,
@@ -337,7 +334,6 @@ impl WriteView {
             undo: Vec::new(),
             undoing: false,
             undo_older: 0,
-            reads: None,
             write_ts: None,
             work: Default::default(),
         }
@@ -366,9 +362,6 @@ impl WriteView {
         key: &[u8],
         mut f: impl FnMut(Option<(Option<u64>, &[u8])>) -> R,
     ) -> Result<R> {
-        if let Some(reads) = &self.reads {
-            reads.borrow_mut().push(key.to_vec());
-        }
         let mut f = |v: Option<(Option<u64>, &[u8])>| {
             let mut work = self.work.get();
             work.read += v.map_or(0, |(_, v)| v.len());
@@ -432,8 +425,8 @@ impl WriteView {
     }
 
     /// Give the writes from here on commit timestamp `ts` instead of the
-    /// commit's, until set back to `None`: a cross-range transaction's
-    /// part, written at the transaction's timestamp (R-TXN-10). No
+    /// commit's, until set back to `None`: a transaction's writes carry its
+    /// own timestamp, its place (R-TXN-10). No
     /// higher than the commit's, nor below a version a key already has.
     /// Not inside a savepoint, which does not undo it.
     pub fn write_ts(&mut self, ts: Option<u64>) {
@@ -532,37 +525,6 @@ impl WriteView {
         {
             self.older.remove(self.undo_older + i);
         }
-    }
-
-    /// Start recording the keys read, until [`WriteView::take_reads`].
-    pub fn track_reads(&mut self) {
-        self.reads = Some(Default::default());
-    }
-
-    /// The keys read since [`WriteView::track_reads`], and stop recording.
-    pub fn take_reads(&mut self) -> Vec<Vec<u8>> {
-        self.reads
-            .take()
-            .map(|r| r.into_inner())
-            .unwrap_or_default()
-    }
-
-    /// Read `key` without recording it (a lock table lookup).
-    pub fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.writes.get(key) {
-            Some(w) => Ok(w.value.as_deref().map(<[u8]>::to_vec)),
-            None => self.base.get(key),
-        }
-    }
-
-    /// Each key written since the open savepoint, once, with its value now
-    /// (`None`: removed), in key order.
-    pub fn written(&self) -> Vec<(Bytes, Option<Bytes>)> {
-        assert!(self.undoing, "a savepoint is open");
-        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, ..)| k).collect();
-        keys.into_iter()
-            .map(|k| (k.clone(), self.writes.get(k).and_then(|w| w.value.clone())))
-            .collect()
     }
 
     /// The writes so far of keys that start with `prefix`, in key order.

@@ -7,9 +7,8 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    BatchOp, Component, Condition, CrossOp, CrossOutcome, Error, HeldLock, Holder, IndexDef,
-    IndexKey, Origin, Record, ScanItem, Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart,
-    WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, Error, IndexDef, IndexKey, Origin, Record, ScanItem, Target,
+    Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
 mod generated {
@@ -534,171 +533,13 @@ pub fn batch_op_to_pb(op: &BatchOp, origin: Option<Origin>) -> ipb::WriteOp {
             origin: origin.map(origin_to_pb),
             op: Some(ipb::write_op::Op::Txn(txn_to_pb(t))),
         },
-        BatchOp::Cross(c) => ipb::WriteOp {
-            origin: None,
-            op: Some(ipb::write_op::Op::Cross(cross_to_pb(c, 0))),
-        },
     }
-}
-
-fn id_to_pb(id: u128) -> bytes::Bytes {
-    bytes::Bytes::copy_from_slice(&id.to_be_bytes())
-}
-
-fn id_from_pb(b: &[u8]) -> Result<u128, Error> {
-    b.try_into()
-        .map(u128::from_be_bytes)
-        .map_err(|_| bad("a transaction id is 16 bytes"))
-}
-
-/// A step of a cross-range transaction (R-TXN-6), for range `range`.
-pub fn cross_to_pb(op: &CrossOp, range: u32) -> pb::CrossRequest {
-    use pb::cross_request::Step;
-    let (id, step) = match op {
-        CrossOp::Prepare {
-            id,
-            anchor,
-            age,
-            part,
-            participants,
-        } => (
-            *id,
-            Step::Prepare(pb::CrossPrepare {
-                anchor: *anchor,
-                age: *age,
-                part: Some(txn_to_pb(part)),
-                participants: participants.clone(),
-            }),
-        ),
-        CrossOp::Resolve { id, commit, at, ts } => (
-            *id,
-            Step::Resolve(pb::CrossResolve {
-                commit: *commit,
-                at: *at,
-                ts: *ts,
-            }),
-        ),
-        CrossOp::Recover { id, at } => (*id, Step::Recover(pb::CrossRecover { at: *at })),
-        CrossOp::Forget { ids } => (
-            0,
-            Step::Forget(pb::CrossForget {
-                ids: ids.iter().map(|i| id_to_pb(*i)).collect(),
-            }),
-        ),
-    };
-    pb::CrossRequest {
-        only_wait: false,
-        range,
-        id: id_to_pb(id),
-        step: Some(step),
-    }
-}
-
-/// A step of a cross-range transaction and the range it is for.
-pub fn cross_from_pb(c: pb::CrossRequest) -> Result<(u32, CrossOp), Error> {
-    use pb::cross_request::Step;
-    let id = id_from_pb(&c.id)?;
-    let op = match c.step.ok_or_else(|| bad("a cross-range step"))? {
-        Step::Prepare(p) => CrossOp::Prepare {
-            id,
-            anchor: p.anchor,
-            age: p.age,
-            part: txn_from_pb(p.part.unwrap_or_default())?,
-            participants: p.participants,
-        },
-        Step::Resolve(r) => CrossOp::Resolve {
-            id,
-            commit: r.commit,
-            at: r.at,
-            ts: r.ts,
-        },
-        Step::Recover(r) => CrossOp::Recover { id, at: r.at },
-        Step::Forget(f) => CrossOp::Forget {
-            ids: f
-                .ids
-                .iter()
-                .map(|i| id_from_pb(i))
-                .collect::<Result<_, _>>()?,
-        },
-    };
-    Ok((c.range, op))
-}
-
-pub fn cross_outcome_to_pb(o: CrossOutcome) -> pb::CrossResponse {
-    use pb::cross_response::Outcome;
-    let outcome = match o {
-        CrossOutcome::Prepared {
-            outcomes,
-            participants,
-            ts,
-            until_ms,
-        } => Outcome::Prepared(pb::CrossPrepared {
-            results: outcomes.into_iter().map(write_outcome_to_pb).collect(),
-            participants,
-            ts,
-            until_ms: (until_ms != u64::MAX).then_some(until_ms),
-        }),
-        CrossOutcome::Aborted(f) => Outcome::Aborted(txn_outcome_to_pb(TxnOutcome::Aborted(f))),
-        CrossOutcome::Locked { anchor, id, age } => Outcome::Locked(pb::CrossLocked {
-            anchor,
-            id: id_to_pb(id),
-            age,
-        }),
-        CrossOutcome::Decided {
-            committed,
-            outcomes,
-            ts,
-        } => Outcome::Decided(pb::CrossDecided {
-            committed,
-            results: outcomes.into_iter().map(write_outcome_to_pb).collect(),
-            ts,
-        }),
-        CrossOutcome::Done => Outcome::Done(pb::Empty {}),
-    };
-    pb::CrossResponse {
-        outcome: Some(outcome),
-    }
-}
-
-pub fn cross_outcome_from_pb(r: pb::CrossResponse) -> Result<CrossOutcome, Error> {
-    use pb::cross_response::Outcome;
-    let results = |r: Vec<pb::WriteResult>| {
-        r.into_iter()
-            .map(write_outcome_from_pb)
-            .collect::<Result<Vec<_>, _>>()
-    };
-    Ok(
-        match r.outcome.ok_or_else(|| bad("a cross-range outcome"))? {
-            Outcome::Prepared(p) => CrossOutcome::Prepared {
-                outcomes: results(p.results)?,
-                participants: p.participants,
-                ts: p.ts,
-                until_ms: p.until_ms.unwrap_or(u64::MAX),
-            },
-            Outcome::Aborted(t) => match txn_outcome_from_pb(t)? {
-                TxnOutcome::Aborted(f) => CrossOutcome::Aborted(f),
-                TxnOutcome::Committed(_) => return Err(bad("an aborted part that committed")),
-            },
-            Outcome::Locked(l) => CrossOutcome::Locked {
-                anchor: l.anchor,
-                id: id_from_pb(&l.id)?,
-                age: l.age,
-            },
-            Outcome::Decided(d) => CrossOutcome::Decided {
-                committed: d.committed,
-                outcomes: results(d.results)?,
-                ts: d.ts,
-            },
-            Outcome::Done(_) => CrossOutcome::Done,
-        },
-    )
 }
 
 /// An op of a stored batch: a write or a transaction.
 pub fn batch_op_from_pb(op: ipb::WriteOp) -> Result<BatchOp, Error> {
     match op.op {
         Some(ipb::write_op::Op::Txn(t)) => Ok(BatchOp::Txn(txn_from_pb(t)?)),
-        Some(ipb::write_op::Op::Cross(c)) => Ok(BatchOp::Cross(cross_from_pb(c)?.1)),
         _ => log_op_from_pb(op).map(BatchOp::Write),
     }
 }
@@ -731,7 +572,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
         L::Delete(d) => Op::Delete(d),
         L::Increment(a) => Op::Increment(a),
         L::SetTtl(s) => Op::SetTtl(s),
-        L::Txn(_) | L::Cross(_) => {
+        L::Txn(_) => {
             return Err(bad("a transaction where a write was expected"));
         }
     })
@@ -764,7 +605,6 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         | Op::CreateIndex(_)
         | Op::Topology(_)
         | Op::Nodes(_)
-        | Op::Cross(_)
         | Op::RegisterSession(_) => return None,
     })
 }
@@ -807,7 +647,6 @@ pub fn request_range(
         Ok(range)
     };
     match op {
-        Op::Cross(c) => return named(c.range),
         Op::RegisterSession(r) => return named(r.range),
         Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return Ok(META_RANGE),
         Op::Topology(_) => return Ok(0),
@@ -1117,8 +956,6 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         Error::NotLeader { .. } => (C::NotLeader, None),
         Error::SessionExpired => (C::SessionExpired, None),
         Error::OutOfRange { .. } => (C::OutOfRange, None),
-        Error::Conflict => (C::Conflict, None),
-        Error::Locked(_) => (C::Locked, None),
         Error::SnapshotExpired => (C::SnapshotExpired, None),
         Error::CursorExpired => (C::CursorExpired, None),
         Error::NotResolved { .. } => (C::NotResolved, None),
@@ -1134,11 +971,6 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         | Error::Storage(s)
         | Error::Corruption(s) => s.clone(),
         Error::NotLeader { leader } => leader.clone().unwrap_or_default(),
-        Error::Locked(HeldLock { key, holder }) => {
-            let Holder { age, id, anchor } = holder;
-            let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            format!("{anchor} {id:032x} {age} {key}")
-        }
         Error::NotResolved { resolved } => resolved.to_string(),
         _ => String::new(),
     };
@@ -1194,25 +1026,6 @@ pub fn error_from_pb(e: pb::Error) -> Error {
             Some(value) => Error::OutOfRange { value },
             None => Error::Unavailable("malformed OUT_OF_RANGE error".into()),
         },
-        C::Conflict => Error::Conflict,
-        C::Locked => {
-            let mut f = m.split(' ');
-            match (
-                f.next().and_then(|a| a.parse().ok()),
-                f.next().and_then(|i| u128::from_str_radix(i, 16).ok()),
-                f.next().and_then(|a| a.parse().ok()),
-                f.next().and_then(|k| {
-                    let byte = |i| u8::from_str_radix(k.get(i..i + 2)?, 16).ok();
-                    (0..k.len()).step_by(2).map(byte).collect()
-                }),
-            ) {
-                (Some(anchor), Some(id), Some(age), Some(key)) => Error::Locked(HeldLock {
-                    key,
-                    holder: Holder { age, id, anchor },
-                }),
-                _ => Error::Unavailable(format!("malformed LOCKED error: {m}")),
-            }
-        }
         C::SnapshotExpired => Error::SnapshotExpired,
         C::CursorExpired => Error::CursorExpired,
         C::NotResolved => match m.parse() {
@@ -1405,87 +1218,11 @@ mod tests {
             Error::NotLeader {
                 leader: Some("10.0.0.1:7400".into()),
             },
-            Error::Conflict,
-            Error::Locked(HeldLock {
-                key: vec![0, 1, 255],
-                holder: Holder {
-                    anchor: 7,
-                    id: u128::MAX - 1,
-                    age: 12,
-                },
-            }),
             Error::SnapshotExpired,
             Error::CursorExpired,
             Error::NotResolved { resolved: u64::MAX },
         ] {
             assert_eq!(error_from_pb(error_to_pb(&e)), e);
-        }
-    }
-
-    // spec: R-TXN-6
-    #[test]
-    fn cross_range_steps_roundtrip() {
-        let part = Txn {
-            conditions: Vec::new(),
-            ops: vec![WriteOp::Delete {
-                keyspace: "k".into(),
-                pk: Tuple(vec![Component::U64(1)]),
-                cond: None,
-            }],
-        };
-        let id = (7u128 << 100) | 5;
-        for op in [
-            CrossOp::Prepare {
-                id,
-                anchor: 3,
-                age: 99,
-                part,
-                participants: vec![3, 1],
-            },
-            CrossOp::Resolve {
-                id,
-                commit: true,
-                at: 12,
-                ts: 77,
-            },
-            CrossOp::Recover { id, at: 4 },
-            CrossOp::Forget { ids: vec![id, 1] },
-        ] {
-            assert_eq!(cross_from_pb(cross_to_pb(&op, 6)).unwrap(), (6, op.clone()));
-            let b = batch_op_from_pb(batch_op_to_pb(&BatchOp::Cross(op.clone()), None));
-            assert_eq!(b.unwrap(), BatchOp::Cross(op));
-        }
-        let out = WriteOutcome::Written { version: 4 };
-        for o in [
-            CrossOutcome::Prepared {
-                outcomes: vec![out.clone()],
-                participants: vec![1, 2],
-                ts: 5,
-                until_ms: 8,
-            },
-            CrossOutcome::Prepared {
-                outcomes: vec![],
-                participants: vec![],
-                ts: 5,
-                until_ms: u64::MAX,
-            },
-            CrossOutcome::Aborted(vec![(TxnPart::Op(1), Error::NotFound)]),
-            CrossOutcome::Locked {
-                anchor: 2,
-                id,
-                age: 3,
-            },
-            CrossOutcome::Decided {
-                committed: true,
-                outcomes: vec![out],
-                ts: 9,
-            },
-            CrossOutcome::Done,
-        ] {
-            assert_eq!(
-                cross_outcome_from_pb(cross_outcome_to_pb(o.clone())).unwrap(),
-                o
-            );
         }
     }
 

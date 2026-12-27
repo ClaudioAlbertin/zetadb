@@ -1,5 +1,5 @@
 //! Simulation of the order between groups (`zeta_replica::order`, step 3 of
-//! proposals/ordered-groups.md), an experiment the server does not run.
+//! proposals/ordered-groups.md).
 //!
 //! Three groups of three replicas run random transactions on few records,
 //! with unique keys, conditions and expiry. Messages are lost, repeated and
@@ -954,7 +954,7 @@ fn commit(g: &mut Group<History>, now: u64) -> Vec<Message> {
 
 /// An idle group's clock stops where the log has reserved time. What lives for
 /// a while must not begin there, or it is gone too early.
-// spec: R-API-9 (an experiment: proposals/ordered-groups.md)
+// spec: R-API-9
 #[test]
 fn a_record_lives_as_long_as_asked_in_an_idle_group() {
     let limits = Limits {
@@ -1049,7 +1049,7 @@ fn a_leader_that_hands_over_says_what_it_did_not_log() {
     assert!(said.iter().any(|(_, m)| not_yet(m)), "{said:?}");
 }
 
-// spec: R-TXN-1, R-VER-2 (an experiment: proposals/ordered-groups.md)
+// spec: R-TXN-1, R-VER-2
 #[test]
 fn transactions_run_in_one_order() {
     let mut stats = Stats::default();

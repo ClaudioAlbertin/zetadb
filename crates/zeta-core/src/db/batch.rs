@@ -181,7 +181,7 @@ impl Batch {
                 met_expired: false,
                 ..n
             };
-            let outcome = txn_in(&mut w, cat, (*j.txn).as_ref(), &mut own, j.ts, true)?;
+            let outcome = txn_in(&mut w, cat, (*j.txn).as_ref(), &mut own, j.ts)?;
             assert!(!own.met_expired, "expired records are deleted before");
             let works = matches!(outcome, TxnOutcome::Committed(_));
             if let Todo::Try = j.todo {

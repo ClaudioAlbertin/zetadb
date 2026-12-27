@@ -166,7 +166,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ReadMode":              "session bounded_ms as_of",
 		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
-			"get_many batch delete_range set_ttl cross",
+			"get_many batch delete_range set_ttl",
 		"TopologyRequest":        "keyspaces",
 		"TopologyResponse":       "ranges leaders placements max_request_bytes leads holders",
 		"Holders":                "slots",
@@ -187,7 +187,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ScanItem":               "key record",
 		"ScanResponse":           "items cursor",
 		"Error":                  "code message current_version value retry_after_ms",
-		"Response": "ts id error ok write get scan txn topology cross changes nodes get_many " +
+		"Response": "ts id error ok write get scan txn topology changes nodes get_many " +
 			"batch delete_range timing",
 		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us order_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
@@ -198,9 +198,6 @@ func TestEveryFieldIsHandled(t *testing.T) {
 	for i := range msgs.Len() {
 		m := msgs.Get(i)
 		name := string(m.Name())
-		if strings.HasPrefix(name, "Cross") {
-			continue // Between nodes only.
-		}
 		want, ok := known[name]
 		if !assert.True(t, ok, "message %s is new: handle it, then list it here", name) {
 			continue

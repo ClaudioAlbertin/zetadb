@@ -1,12 +1,16 @@
-//! What an ordered group asks of the engine (`Db::begin_order`), an
-//! experiment (proposals/ordered-groups.md): the cases that the simulation
-//! in zeta-replica does not reach.
+//! What an ordered group asks of the engine (`Db::begin_order`,
+//! proposals/ordered-groups.md): the cases that the simulation
+//! in zeta-replica does not reach. `ZETA_SEED=n` reproduces a randomized run;
+//! `ZETA_TEST_SCALE=k` runs k times as many.
+
+mod common;
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use common::seeds;
 use zeta_core::limits::{MAX_BATCH_OPS, SESSION_WINDOW};
 use zeta_core::lsm::Lsm;
 use zeta_core::rng::SimRng;
@@ -84,7 +88,7 @@ impl Workers for Shuffled {
     }
 }
 
-// spec: R-API-9, R-LAT-3 (an experiment)
+// spec: R-API-9, R-LAT-3
 #[test]
 fn the_commit_timestamp_waits_for_expired_records() {
     let db = open();
@@ -105,7 +109,7 @@ fn the_commit_timestamp_waits_for_expired_records() {
     db.check_changes().unwrap();
 }
 
-// spec: R-API-6 (an experiment)
+// spec: R-API-6
 #[test]
 fn a_late_reply_does_not_replace_a_later_one() {
     let db = open();
@@ -122,7 +126,7 @@ fn a_late_reply_does_not_replace_a_later_one() {
     assert!(matches!(db.replied(old).unwrap(), Some(Err(_))));
 }
 
-// spec: R-REPL-1, R-STOR-3 (an experiment)
+// spec: R-REPL-1, R-STOR-3
 #[test]
 fn a_snapshot_has_what_is_not_settled() {
     let db = open();
@@ -216,7 +220,7 @@ fn history_is_kept_until_it_settles() {
 
 /// A replica that is behind gets a change that has not settled to a record
 /// which was gone before: it must not go on showing what it had.
-// spec: R-REPL-3, R-CONS-3 (an experiment)
+// spec: R-REPL-3, R-CONS-3
 #[test]
 fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
     let open = || {
@@ -257,7 +261,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
     }
 }
 
-// spec: R-API-9 (an experiment)
+// spec: R-API-9
 #[test]
 fn ordering_begins_once_expired_records_are_gone() {
     let db = open();
@@ -278,7 +282,7 @@ fn ordering_begins_once_expired_records_are_gone() {
     assert_eq!((db.applied_index(), db.commit_ts()), (7, at(300)));
 }
 
-// spec: R-REPL-3 (an experiment)
+// spec: R-REPL-3
 #[test]
 fn a_snapshot_may_be_behind_what_it_replaces() {
     let (db, vfs) = (open(), SimVfs::new());
@@ -305,7 +309,7 @@ fn a_snapshot_may_be_behind_what_it_replaces() {
 
 /// A replica that ran transactions before the sender of its snapshot did runs
 /// them again, each as if none of them had happened yet.
-// spec: R-CONS-2, R-CDC-1 (an experiment)
+// spec: R-CONS-2, R-CDC-1
 #[test]
 fn a_snapshot_hides_every_version_it_does_not_have() {
     let stores: Vec<_> = (0..2)
@@ -385,7 +389,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     to.check_changes().unwrap();
 }
 
-// spec: R-REPL-3 (an experiment)
+// spec: R-REPL-3
 #[test]
 fn a_chunk_is_bounded_however_many_versions_a_record_has() {
     let open = || {
@@ -419,7 +423,7 @@ fn a_chunk_is_bounded_however_many_versions_a_record_has() {
     to.check_changes().unwrap();
 }
 
-// spec: R-API-6 (an experiment)
+// spec: R-API-6
 #[test]
 fn the_session_used_least_recently_is_forgotten() {
     let db = open();
@@ -447,9 +451,81 @@ fn the_session_used_least_recently_is_forgotten() {
     assert!(!gone(3));
 }
 
+/// A transaction that creates a record and deletes it again leaves the change
+/// feed as it was: what it shows of the record is the deletion before.
+// spec: R-CDC-1, R-CDC-2, R-TXN-10
+#[test]
+fn creating_and_deleting_a_record_at_once_is_no_change() {
+    let db = open();
+    db.begin_order(None).unwrap();
+    let delete = WriteOp::Delete {
+        keyspace: KS.into(),
+        pk: tuple![7u64],
+        cond: None,
+    };
+    let ops = |ops| Txn {
+        conditions: Vec::new(),
+        ops,
+    };
+    run(&db, at(100), 7, None);
+    db.settle(at(100), None).unwrap();
+    run_txn(&db, at(200), &ops(vec![delete.clone()]));
+    let mut both = put(7, None);
+    both.ops.push(delete);
+    run_txn(&db, at(300), &both);
+    db.settle(at(400), None).unwrap();
+    db.check_changes().unwrap();
+    let page = db
+        .changes(&ChangesRequest {
+            keyspace: KS.into(),
+            start: Bound::Unbounded,
+            end: Bound::Unbounded,
+            from: ChangesFrom::Timestamp(at(100)),
+            limit: 100,
+            upto: None,
+        })
+        .unwrap();
+    let seen = page.changes.iter().map(|c| (c.ts, c.record.is_none()));
+    assert_eq!(seen.collect::<Vec<_>>(), [(at(200), true)]);
+    assert_eq!(page.watermark, Some(at(400)));
+}
+
+/// A new time to live counts from the transaction's place, however late the
+/// transaction runs, and takes the place of the one before.
+// spec: R-API-10, R-API-9, R-TXN-10
+#[test]
+fn a_new_time_to_live_counts_from_the_place() {
+    let db = open();
+    db.begin_order(None).unwrap();
+    run(&db, at(1_000), 1, Some(100));
+    let renew = WriteOp::SetTtl {
+        keyspace: KS.into(),
+        pk: tuple![1u64],
+        ttl_ms: Some(500),
+        cond: None,
+    };
+    let renew = Txn {
+        conditions: Vec::new(),
+        ops: vec![renew],
+    };
+    // A later one on another record has run by then.
+    run(&db, at(2_000), 2, None);
+    run_txn(&db, at(1_050), &renew);
+    let expiry = |ts| {
+        let r = db.as_of(ts).unwrap().get(KS, &tuple![1u64]).unwrap();
+        r.map(|r| (r.version, r.expires_at_ms.unwrap()))
+    };
+    let begin = hlc::millis(at(0));
+    assert_eq!(expiry(at(1_060)), Some((at(1_000), begin + 1_550)));
+    assert!(expiry(at(1_549)).is_some());
+    assert!(expiry(at(1_550)).is_none());
+    db.settle(at(2_000), None).unwrap();
+    db.check_expiries().unwrap();
+}
+
 /// Transactions that run in one go may come in any order of their places. What
 /// the change feed's markers take is counted whichever comes last.
-// spec: R-CDC-5 (an experiment)
+// spec: R-CDC-5
 #[test]
 fn a_run_counts_markers_whatever_comes_last() {
     let db = open();
@@ -492,11 +568,11 @@ fn a_run_counts_markers_whatever_comes_last() {
 /// leaves: change feed, markers, replies, expiries and history included. So does
 /// storing what some of them came to when tried. They may share records, and may
 /// be on several cores, in any order.
-// spec: R-CDC-2, R-API-6, R-API-9, R-PERF-4 (an experiment)
+// spec: R-CDC-2, R-API-6, R-API-9, R-PERF-4
 #[test]
 fn running_together_is_running_one_by_one() {
     let (mut aborted, mut deleted, mut kept, mut shared, mut expired) = (0, 0, 0, 0, 0);
-    for seed in 0..300 {
+    for seed in seeds(300) {
         let mut rng = SimRng::new(seed);
         let open_at = |seed| {
             let store = Arc::new(Lsm::open(
@@ -719,7 +795,7 @@ impl Workers for Watched {
 /// A read after a record expired may be under way while a later transaction
 /// deletes it, as of when it expired. It finds the record gone, never its
 /// index entry alone.
-// spec: R-CONS-1, R-API-9 (an experiment)
+// spec: R-CONS-1, R-API-9
 #[test]
 fn a_read_sees_all_or_nothing_of_an_expired_record() {
     let keyed = |pk: u64, ttl_ms| {

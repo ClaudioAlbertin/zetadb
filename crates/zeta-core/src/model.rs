@@ -151,10 +151,9 @@ impl Model {
         Self::default()
     }
 
-    /// Apply `txn` with versions after `base`, as a cross-range transaction
-    /// does that reserved them when it prepared (R-TXN-6). The next version
-    /// assigned stays where it was. Its records' time to live counts from
-    /// `ts`, when it prepared (R-API-9).
+    /// Apply `txn` with versions after `base`, as a transaction at an earlier
+    /// place does (R-TXN-6). The next version assigned stays where it was. Its
+    /// records' time to live counts from `ts` (R-API-9).
     pub fn apply_txn_after(&mut self, base: u64, ts: u64, txn: &Txn) -> Result<TxnOutcome> {
         let now = self.version;
         self.version = base;
@@ -169,7 +168,7 @@ impl Model {
         r
     }
 
-    /// Skip `n` versions, as a prepare reserves them (R-TXN-6).
+    /// Skip `n` versions, for transactions placed before later ones (R-TXN-6).
     pub fn reserve_versions(&mut self, n: u64) {
         self.version += n;
     }
@@ -178,17 +177,11 @@ impl Model {
     /// that much later, and those due by then are gone (R-API-9). The
     /// model deletes them all at once, where the engine has a budget.
     pub fn begin_entry(&mut self, ts: u64) {
-        self.begin_entry_except(ts, |_, _| false);
-    }
-
-    /// [`Model::begin_entry`] while cross-range transactions hold locks:
-    /// the records that `locked` picks, by keyspace and primary key, stay.
-    pub fn begin_entry_except(&mut self, ts: u64, locked: impl Fn(&str, &Tuple) -> bool) {
         self.now_ms = crate::hlc::millis(ts);
-        for (name, ks) in &mut self.keyspaces {
-            ks.records.retain(|pk, r| {
-                r.expires_at_ms.is_none_or(|t| t > self.now_ms) || locked(name, pk)
-            });
+        let now = self.now_ms;
+        for ks in self.keyspaces.values_mut() {
+            ks.records
+                .retain(|_, r| r.expires_at_ms.is_none_or(|t| t > now));
         }
     }
 

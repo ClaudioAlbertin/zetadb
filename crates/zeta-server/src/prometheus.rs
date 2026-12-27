@@ -324,8 +324,7 @@ fn network(ctx: &Ctx, page: &mut Page) {
     }
     page.counter(
         "zeta_forwarded_requests_total",
-        "Requests, and steps of cross-range transactions, that this node sent on to the \
-         leader of their range.",
+        "Requests that this node sent on to the leader of their range.",
         g.forwarded.load(relaxed),
     );
     let mut links: BTreeMap<u64, _> = (ctx.peers.iter())

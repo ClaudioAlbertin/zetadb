@@ -99,91 +99,6 @@ pub struct Txn {
 pub enum BatchOp {
     Write(WriteOp),
     Txn(Txn),
-    Cross(CrossOp),
-}
-
-/// One attempt of a transaction across ranges (R-TXN-6). The older one is
-/// the lesser.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Holder {
-    pub age: u64,
-    pub id: u128,
-    pub anchor: u32,
-}
-
-impl From<Holder> for CrossOutcome {
-    fn from(Holder { age, id, anchor }: Holder) -> Self {
-        CrossOutcome::Locked { anchor, id, age }
-    }
-}
-
-/// A storage key that a transaction across ranges has locked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldLock {
-    pub key: Vec<u8>,
-    pub holder: Holder,
-}
-
-/// One step of a cross-range transaction at one of its ranges (R-TXN-6).
-/// `id` names one attempt of the transaction.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CrossOp {
-    /// Check this range's part of the transaction and lock every key it
-    /// reads or writes. `anchor` is the range that decides the outcome;
-    /// there, `participants` lists every range taking part. `age` orders
-    /// transactions for wait-die.
-    Prepare {
-        id: u128,
-        anchor: u32,
-        age: u64,
-        part: Txn,
-        participants: Vec<u32>,
-    },
-    /// Apply the part (`commit`) or drop it, and remember the outcome.
-    /// `at` is the proposer's clock in milliseconds, for forgetting it. A
-    /// commit writes the part at `ts`, the transaction's commit timestamp:
-    /// the highest of its parts' prepare timestamps (R-TXN-10).
-    Resolve {
-        id: u128,
-        commit: bool,
-        at: u64,
-        ts: u64,
-    },
-    /// For recovery: what this range knows of the transaction. If it has
-    /// not prepared, it never will: it is aborted here.
-    Recover { id: u128, at: u64 },
-    /// Forget decided transactions.
-    Forget { ids: Vec<u128> },
-}
-
-/// What became of a [`CrossOp`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CrossOutcome {
-    /// Prepared, or was already: the part's outcomes, with their versions.
-    /// At the anchor, `participants` as prepared. `ts` is the prepare's
-    /// commit timestamp. `until_ms` is the first expiry among the records
-    /// the part found, `u64::MAX` if none expires: a transaction that
-    /// would commit at or after it aborts (R-API-9).
-    Prepared {
-        outcomes: Vec<WriteOutcome>,
-        participants: Vec<u32>,
-        ts: u64,
-        until_ms: u64,
-    },
-    /// A condition or an operation of the part failed; nothing was locked.
-    Aborted(Vec<(TxnPart, Error)>),
-    /// A key is locked by another transaction; nothing was locked.
-    Locked { anchor: u32, id: u128, age: u64 },
-    /// Decided here already: committed, with the part's outcomes and the
-    /// transaction's commit timestamp `ts`, or aborted (resolved, refused
-    /// by a recovery, or never prepared; `ts` is 0).
-    Decided {
-        committed: bool,
-        outcomes: Vec<WriteOutcome>,
-        ts: u64,
-    },
-    /// Done (resolve, forget).
-    Done,
 }
 
 /// What became of a [`BatchOp`].
@@ -191,7 +106,6 @@ pub enum CrossOutcome {
 pub enum BatchResult {
     Write(Result<WriteOutcome, Error>),
     Txn(Result<TxnOutcome, Error>),
-    Cross(Result<CrossOutcome, Error>),
 }
 
 /// Which part of a transaction failed.

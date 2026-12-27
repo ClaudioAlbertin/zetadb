@@ -1,5 +1,5 @@
-//! What an ordered group (`zeta_replica::order`, which a server uses only if
-//! told to) needs of the engine: to run a transaction as of its place
+//! What an ordered group (`zeta_replica::order`, which every range but the
+//! meta range is) needs of the engine: to run a transaction as of its place
 //! in the order, whatever ran before it with a later place.
 //!
 //! Every change is written at a timestamp that all replicas agree on, however
@@ -50,14 +50,13 @@ impl Db {
     /// commit timestamp through [`Db::settle`], as the command at log index
     /// `at`. Every place must be above the commit timestamp now. Not while a
     /// record is stored that expired before that, as it can no longer be
-    /// deleted at the moment it expired, nor while a transaction holds locks:
-    /// whether it was begun.
+    /// deleted at the moment it expired: whether it was begun.
     pub fn begin_order(&self, at: Option<u64>) -> Result<bool> {
         let mut g = self.lock_writer();
         let ts = g.commit_ts;
         // Not `next_expiry_ms`, which replicas may differ in.
         let first = first_expiry(&self.store.read(), self.sys, 0)?;
-        if first <= crate::hlc::millis(ts) || g.locks > 0 {
+        if first <= crate::hlc::millis(ts) {
             drop(g);
             self.write_batch_at(&[], at)?;
             return Ok(false);

@@ -1,6 +1,5 @@
 //! Simulation of ordered groups (`zeta_replica::order`, step 3 of
-//! proposals/ordered-groups.md) on real Raft logs and the real engine, an
-//! experiment the server does not run.
+//! proposals/ordered-groups.md) on real Raft logs and the real engine.
 //!
 //! Three nodes hold three groups and the meta range on one engine and one log
 //! each, as in a server. An index is created on the way. Transactions, sessions' requests that are
@@ -1547,8 +1546,7 @@ impl<T: PartialEq> NoneOrSame<T> for Option<T> {
     }
 }
 
-// spec: R-TXN-1, R-API-6, R-CDC-1, R-CDC-3, R-VER-2 (an experiment:
-// proposals/ordered-groups.md)
+// spec: R-TXN-1, R-TXN-6, R-CONS-1, R-CONS-7, R-API-6, R-CDC-1, R-CDC-3, R-VER-2, R-VER-3
 #[test]
 fn ordered_groups_run_on_raft_and_the_engine() {
     let mut stats = Stats::new();

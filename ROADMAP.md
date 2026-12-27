@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions, the meta range; splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the checker for the R-CONS-7 anomaly and server push for change feeds to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -211,8 +211,8 @@ Still to do:
 - **Transactions.**
   - One order that all ranges agree on before a transaction runs, instead of
     locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else,
-    on the branch of the experiment (E-0317). Still to do: taking the locks out
-    of the engine and the protocol, a lower median within one range (E-0316),
+    on the branch of the experiment (E-0317). Still to do: a lower median within one
+    range (E-0316), more faults in the simulation of ordered groups (below),
     and deduplicating retries across ranges by session (T-059).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
@@ -220,14 +220,13 @@ Still to do:
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across ranges (R-DATA-10).
 - **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
-- **Verification.** A checker of R-CONS-1 for cross-range
-  transactions, with coordinator crashes injected. Today: a model-based
-  test of coordinators and recoveries over a faulty network (one range
-  per participant, no Raft), and a three-node e2e test that crashes the
-  busiest node during transfers, and the ranges simulation over Raft
-  running transfers with coordinators that crash (E-0121), and a checker
-  of what clients see across ranges, beyond balances and outcomes
-  (E-0287).
+- **Verification.** Done for the order of transactions: a simulation on Raft and
+  the engine runs the agreed order on the reference model and compares all
+  that anybody was told or read (E-0309), and a three-node e2e test crashes
+  the busiest node during transfers. Still to do in the simulation: more nodes
+  than replicas, replicas that move and nodes that lose their disks, which only
+  plain ranges have there today. And a check of what clients saw across
+  ranges that needs no logs, for real clusters (R-VER-3).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
@@ -254,8 +253,8 @@ Still to do:
   timestamps and history floors (E-0127), and entries that keep an idle
   range's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
-  drift in the simulators (E-0156). An R-CONS-1 checker allows the
-  R-CONS-7 anomaly and runs in the range simulator (E-0287). Still to do:
+  drift in the simulators (E-0156). The simulation of
+  ordered groups checks R-CONS-1 and allows the R-CONS-7 anomaly. Still to do:
   two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
