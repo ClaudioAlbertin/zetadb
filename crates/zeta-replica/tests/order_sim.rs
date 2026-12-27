@@ -331,6 +331,7 @@ impl Sim {
             remembered: 200,
             batch: if rng.chance(1, 4) { 2 } else { 100 },
             kept: 0,
+            unstored: 2048,
             ask_ms: 20,
             refuse_ms: 80,
             close_ms: 20,

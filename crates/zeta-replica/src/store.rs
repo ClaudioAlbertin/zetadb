@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
@@ -62,6 +62,9 @@ fn lock(m: &Mutex<Replica>) -> Guard<'_> {
     m.lock().expect("replica lock poisoned")
 }
 
+/// How often to put up with ranges that are at work before waiting for them.
+const MAX_MISSED: u32 = 20;
+
 pub struct Store {
     engine: Arc<Lsm>,
     log: SharedLog,
@@ -72,6 +75,8 @@ pub struct Store {
     /// The ranges this handle drives.
     own: Vec<u32>,
     freezes: Arc<Mutex<Freezes>>,
+    /// How often in a row [`Store::wants_freeze`] found a range at work.
+    missed: u32,
 }
 
 impl Store {
@@ -112,6 +117,7 @@ impl Store {
             log,
             own: ranges.iter().map(|(r, _)| *r).collect(),
             replicas: Arc::new(replicas),
+            missed: 0,
         })
     }
 
@@ -132,6 +138,7 @@ impl Store {
                     .filter(|r| r % parts == i)
                     .collect(),
                 freezes: self.freezes.clone(),
+                missed: 0,
             })
             .collect()
     }
@@ -206,8 +213,10 @@ impl Store {
         }
     }
 
-    /// Whether something calls for a freeze. Locks one range at a time.
-    fn wants_freeze(&self) -> bool {
+    /// Whether something calls for a freeze. Locks one range at a time. One
+    /// that is at work is asked next time instead, as whoever calls this has
+    /// ranges of its own to drive, but not forever.
+    fn wants_freeze(&mut self) -> bool {
         if self.engine.active_bytes() >= self.engine.memtable_bytes() {
             // Also while an earlier one waits for its flush; writers'
             // `make_room` bounds how many do.
@@ -215,11 +224,24 @@ impl Store {
         }
         // A checkpoint's freeze would only add a small memtable while one is
         // being flushed: let that finish, as `Db::checkpoint` does.
-        self.engine.frozen() == 0
-            && self.replicas.values().any(|m| {
-                let x = lock(m);
-                x.wants_checkpoint() || x.needs_flush()
-            })
+        if self.engine.frozen() > 0 {
+            return false;
+        }
+        let wait = self.missed >= MAX_MISSED;
+        let mut missed = false;
+        let wants = self.replicas.values().any(|m| {
+            let x = match m.try_lock() {
+                Ok(x) => x,
+                Err(TryLockError::WouldBlock) if !wait => {
+                    missed = true;
+                    return false;
+                }
+                Err(_) => lock(m),
+            };
+            x.wants_checkpoint() || x.needs_flush()
+        });
+        self.missed = if missed { self.missed + 1 } else { 0 };
+        wants
     }
 
     /// Freeze the engine when something calls for it, and tell each range
@@ -238,6 +260,9 @@ impl Store {
         let mut freezes = self.freezes.lock().expect("freeze lock poisoned");
         let mut replicas: Vec<(u32, Guard<'_>)> =
             self.replicas.iter().map(|(r, m)| (*r, lock(m))).collect();
+        for (_, x) in &mut replicas {
+            x.store_order()?;
+        }
         // The index the range's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
         // the log must not be compacted past what the state records.

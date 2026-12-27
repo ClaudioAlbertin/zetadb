@@ -77,7 +77,7 @@ impl Db {
         self.lock_writer().ordered
     }
 
-    /// The rows that [`Db::settle`] left.
+    /// The rows that [`Db::keep_order`] left.
     pub fn order_rows(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let prefix = layout::order_key(self.sys, &[]);
         let (lo, hi) = layout::prefix_range(&prefix);
@@ -117,12 +117,32 @@ impl Db {
         Ok(())
     }
 
-    /// Record the caller's rows that changed and, if it is one, the log entry
-    /// `at`, and move the commit timestamp up to `resolved`, at and below
+    /// Record the caller's rows that changed. They belong to the state as it is,
+    /// so nothing may become durable or be sent elsewhere without them. It never
+    /// waits for the disk.
+    pub fn keep_order(&self, rows: &[OrderRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let g = self.lock_writer();
+        assert!(g.ordered, "an ordered group");
+        self.commit(g.commit_ts, |w| {
+            for (k, v) in rows {
+                let k = layout::order_key(self.sys, k);
+                match v {
+                    Some(v) => w.insert(&k, v)?,
+                    None => w.remove(&k)?,
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Record, if there is one, the log entry `at`, and move the commit timestamp up to `resolved`, at and below
     /// which nothing will run any more. It stops before the first record that
     /// has expired and is still stored: some are deleted now, the rest next
     /// time.
-    pub fn settle(&self, rows: &[OrderRow], resolved: u64, at: Option<u64>) -> Result<()> {
+    pub fn settle(&self, resolved: u64, at: Option<u64>) -> Result<()> {
         let mut g = self.lock_writer();
         assert!(g.ordered, "an ordered group");
         self.store.make_room()?;
@@ -156,19 +176,12 @@ impl Db {
         let prev = g.commit_ts;
         let unseen = crate::hlc::from_millis(g.next_expiry_ms).saturating_sub(1);
         let ts = resolved.min(unseen).max(prev);
-        if at.is_none() && rows.is_empty() && ts == prev {
+        if at.is_none() && ts == prev {
             return Ok(());
         }
         let cat = self.catalog();
         let mut left = g.purge_behind;
         self.commit(ts, |w| {
-            for (k, v) in rows {
-                let k = layout::order_key(self.sys, k);
-                match v {
-                    Some(v) => w.insert(&k, v)?,
-                    None => w.remove(&k)?,
-                }
-            }
             if ts > prev {
                 let least = 2 * EXPIRE_WHEN_IDLE;
                 left = self.tend_markers(w, &cat, (prev, ts), least, left)?;

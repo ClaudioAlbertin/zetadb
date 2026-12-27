@@ -261,6 +261,7 @@ impl Sim {
             batch: if rng.chance(1, 4) { 2 } else { 100 },
             // About two small transactions, or all.
             kept: [2_000, 16 << 20][usize::from(!seed.is_multiple_of(4))],
+            unstored: [2, 2048][usize::from(rng.chance(3, 4))],
             ask_ms: 40,
             refuse_ms: 200,
             close_ms: 20,

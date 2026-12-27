@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -14,6 +14,7 @@ use zeta_core::{Error, Origin, TxnOutcome, coord, layout};
 use zeta_replica::intake;
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names};
 
+use crate::cross;
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
 use crate::net::PeerMsg;
@@ -46,6 +47,7 @@ pub(crate) const LIMITS: Limits = Limits {
     remembered: 1 << 20,
     batch: 1 << 14,
     kept: 16 << 20,
+    unstored: 2048,
     ask_ms: 100,
     refuse_ms: 1_000,
     close_ms: 1_000,
@@ -73,13 +75,36 @@ fn id_of(m: &Message) -> Option<Id> {
 
 const SHARDS: usize = 64;
 
-type Shard = Mutex<HashMap<u64, mpsc::Sender<Message>>>;
+type Shard = Mutex<HashMap<u64, Arc<Waiting>>>;
+
+/// A request that waits for its groups.
+struct Waiting {
+    /// How many there are.
+    groups: usize,
+    /// What they said.
+    said: Mutex<BTreeMap<u32, Answer>>,
+    /// When it has something to do unless they have, in milliseconds since
+    /// [`Clients::start`].
+    look_at: AtomicU64,
+    /// Woken once all of them have, or by anything else it is told.
+    wake: mpsc::Sender<Told>,
+}
+
+/// What wakes a request.
+enum Told {
+    /// What its groups said, of all of them.
+    All(BTreeMap<u32, Answer>),
+    /// Its time has come, or a group has another leader ([`watch`]).
+    Look,
+    Other(Message),
+}
 
 /// This node's requests that wait for ordered groups, by nonce.
 pub(crate) struct Clients {
     pub(crate) node: u64,
     next: AtomicU64,
     waiting: Vec<Shard>,
+    start: Instant,
     /// One of the node's threads has ended.
     stopped: AtomicBool,
 }
@@ -90,6 +115,7 @@ impl Clients {
             node,
             next: AtomicU64::new(0),
             waiting: (0..SHARDS).map(|_| Default::default()).collect(),
+            start: Instant::now(),
             stopped: AtomicBool::new(false),
         }
     }
@@ -110,7 +136,7 @@ impl Clients {
     }
 
     /// Those that still wait for one of these.
-    fn find(&self, all: Vec<Message>) -> impl Iterator<Item = (mpsc::Sender<Message>, Message)> {
+    fn find(&self, all: Vec<Message>) -> impl Iterator<Item = (Arc<Waiting>, Message)> {
         all.into_iter().filter_map(|m| {
             let nonce = id_of(&m)?.nonce;
             // Invariant: no code panics while holding this lock.
@@ -128,32 +154,122 @@ impl Clients {
         }
     }
 
-    fn register(&self) -> (Registered<'_>, mpsc::Receiver<Message>) {
+    fn register(&self, groups: usize) -> (Registered<'_>, mpsc::Receiver<Told>) {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let nonce = n << NODE_BITS | self.node;
-        let (tx, rx) = mpsc::channel(32);
+        let (wake, rx) = mpsc::channel(32);
+        let waiting = Arc::new(Waiting {
+            groups,
+            said: Mutex::default(),
+            look_at: AtomicU64::new(u64::MAX),
+            wake,
+        });
         let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
-        shard.insert(nonce, tx);
-        (Registered(self, nonce), rx)
+        shard.insert(nonce, waiting.clone());
+        let me = Registered {
+            clients: self,
+            nonce,
+            waiting: Arc::downgrade(&waiting),
+        };
+        (me, rx)
     }
 }
 
-fn deliver((tx, m): (mpsc::Sender<Message>, Message)) {
-    // A full one has more than it needs, or is sent it again.
-    let _ = tx.try_send(m);
+fn deliver((w, m): (Arc<Waiting>, Message)) {
+    match m {
+        Message::Answer { from, answer, .. } => {
+            // Invariant: no code panics while holding this lock.
+            let mut said = w.said.lock().expect("answers lock poisoned");
+            said.insert(from, answer);
+            if said.len() < w.groups {
+                return;
+            }
+            // It takes them along, as the node may stop before the request looks.
+            let all = Told::All(std::mem::take(&mut said));
+            if let Err(e) = w.wake.try_send(all)
+                && let Told::All(all) = e.into_inner()
+            {
+                // Too much to tell it: it finds them when it looks.
+                *said = all;
+            }
+        }
+        // A full one has more than it needs, or is sent it again.
+        m => {
+            let _ = w.wake.try_send(Told::Other(m));
+        }
+    }
 }
 
-struct Registered<'a>(&'a Clients, u64);
+struct Registered<'a> {
+    clients: &'a Clients,
+    nonce: u64,
+    /// Not held on to, so that it wakes once the node stops.
+    waiting: Weak<Waiting>,
+}
+
+impl Registered<'_> {
+    /// Be told to look at `t`, a little late.
+    fn look_at(&self, t: Instant) {
+        let ms = t.saturating_duration_since(self.clients.start).as_millis() as u64 + 1;
+        if let Some(w) = self.waiting.upgrade() {
+            w.look_at.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// The groups that have answered so far.
+    fn said(&self) -> Vec<u32> {
+        let w = self.waiting.upgrade();
+        // Invariant: as in `deliver`.
+        let keys = |w: Arc<Waiting>| {
+            let said = w.said.lock().expect("answers lock poisoned");
+            said.keys().copied().collect()
+        };
+        w.map(keys).unwrap_or_default()
+    }
+
+    /// What all of its groups said, if they have and it was not told.
+    fn all(&self) -> Option<BTreeMap<u32, Answer>> {
+        let w = self.waiting.upgrade()?;
+        // Invariant: as in `deliver`.
+        let mut said = w.said.lock().expect("answers lock poisoned");
+        (said.len() == w.groups).then(|| std::mem::take(&mut *said))
+    }
+}
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
-        let mut shard = self.0.shard(self.1).lock().expect("order lock poisoned");
-        shard.remove(&self.1);
+        let shard = self.clients.shard(self.nonce);
+        let mut shard = shard.lock().expect("order lock poisoned");
+        shard.remove(&self.nonce);
     }
 }
 
 /// When this node's thread took the first part of a transaction.
 type Taken = Arc<OnceLock<Instant>>;
+
+/// Tell those who wait when their time has come, and all of them once another
+/// node leads some range. One timer for everybody: with one for each of them,
+/// the runtime's threads mostly wait for each other to set theirs.
+pub(crate) async fn watch(ctx: Arc<Ctx>) {
+    let leaders = || (0..ctx.cfg.all_ranges()).map(|r| ctx.leader(r)).collect();
+    let mut before: Vec<u64> = leaders();
+    loop {
+        tokio::time::sleep(LOOK).await;
+        let now: Vec<u64> = leaders();
+        let moved = now != before;
+        before = now;
+        let ms = ctx.order.start.elapsed().as_millis() as u64;
+        for shard in &ctx.order.waiting {
+            // Invariant: no code panics while holding this lock.
+            let shard = shard.lock().expect("order lock poisoned");
+            let due = |w: &&Arc<Waiting>| moved || w.look_at.load(Ordering::Relaxed) <= ms;
+            for w in shard.values().filter(due) {
+                // One that is full has been told enough.
+                let _ = w.wake.try_send(Told::Look);
+            }
+        }
+    }
+}
 
 /// Send it to whoever leads the group. It may get lost on its way. An error
 /// says that it is not even that far.
@@ -179,8 +295,8 @@ fn send(ctx: &Ctx, range: u32, m: Message, taken: Option<&Taken>) -> Result<(), 
 const AGAIN: Duration = Duration::from_millis(500);
 /// How long to wait for a group to begin, or for its new leader.
 const NOT_YET: Duration = Duration::from_millis(20);
-/// How often one that waits looks whether another node leads now. The one
-/// before tells nobody what it dropped.
+/// How often to look whether another node leads now ([`watch`]). The one before
+/// tells nobody what it dropped.
 const LOOK: Duration = Duration::from_millis(20);
 
 pub(crate) fn name(keyspace: &str, index: Option<&str>, key: &zeta_core::Tuple) -> Names {
@@ -204,6 +320,12 @@ pub(crate) async fn run(
     let first = parts.iter().map(|p| p.range).find(|r| ctx.leads(*r));
     let first = first.unwrap_or(parts[0].range);
     let _held = intake::admit(ctx, first, bytes, ctx.since_epoch(deadline)).await?;
+    // With more at once, the groups have so many that they refuse some, which
+    // costs as much as running them.
+    let _turn = match parts.len() {
+        1 => None,
+        _ => Some(cross::take_turn(ctx, deadline).await?),
+    };
     let start = Instant::now();
     let taken = Taken::default();
     let r = attempts(ctx, parts, origin, deadline, &taken).await;
@@ -240,7 +362,7 @@ async fn attempts(
     // Whether a copy that nobody has answered for may be in the log.
     let mut unsure = false;
     'attempt: loop {
-        let (me, mut rx) = ctx.order.register();
+        let (me, mut rx) = ctx.order.register(groups.len());
         if ctx.order.stopped.load(Ordering::SeqCst) {
             return Err(match first {
                 true => Error::NotLeader { leader: None },
@@ -249,7 +371,7 @@ async fn attempts(
         }
         let id = Id {
             birth: ctx.hlc.now(),
-            nonce: me.1,
+            nonce: me.nonce,
         };
         let part = |g: u32| Message::Part {
             id,
@@ -265,18 +387,22 @@ async fn attempts(
             }
         }
         first = false;
-        let mut said: BTreeMap<u32, Answer> = BTreeMap::new();
         let mut again = Instant::now() + AGAIN;
         let leaders = || groups.iter().map(|g| ctx.leader(*g)).collect::<Vec<_>>();
         let mut asked = leaders();
-        while said.len() < groups.len() {
-            let until = again.min(deadline).min(Instant::now() + LOOK);
-            let m = match tokio::time::timeout_at(until.into(), rx.recv()).await {
-                Ok(m) => m,
-                Err(_) if Instant::now() >= deadline => {
+        let mut said = loop {
+            me.look_at(again.min(deadline));
+            let mut told = rx.recv().await;
+            if matches!(told, Some(Told::Look))
+                && let Some(all) = me.all()
+            {
+                told = Some(Told::All(all));
+            }
+            match told {
+                Some(Told::Look) if Instant::now() >= deadline => {
                     return Err(intake::unknown_outcome());
                 }
-                Err(_) => {
+                Some(Told::Look) => {
                     let now = leaders();
                     if single && origin.is_none() && now != asked {
                         // It may be in the log or not, and nobody will say.
@@ -290,27 +416,25 @@ async fn attempts(
                     unsure = true;
                     again = Instant::now() + AGAIN;
                     if !single {
-                        for g in groups.iter().filter(|g| !said.contains_key(g)) {
+                        let said = me.said();
+                        for g in groups.iter().filter(|g| !said.contains(g)) {
                             let _ = send(ctx, *g, part(*g), None);
                         }
                     } else if origin.is_some() {
                         // The session keeps it from running twice.
                         continue 'attempt;
                     }
-                    continue;
                 }
-            };
-            match m {
-                Some(Message::Answer { from, answer, .. }) => {
-                    said.insert(from, answer);
+                Some(Told::All(all)) => break all,
+                Some(Told::Other(Message::Replied { reply, ts, .. })) => {
+                    return reply.map(|o| (o, ts));
                 }
-                Some(Message::Replied { reply, ts, .. }) => return reply.map(|o| (o, ts)),
-                Some(Message::Overloaded { .. }) => {
+                Some(Told::Other(Message::Overloaded { .. })) => {
                     return Err(ctx.gauges.refuse(Refused::Transactions, None));
                 }
-                Some(Message::NotYet { from, .. }) => {
+                Some(Told::Other(Message::NotYet { from, .. })) => {
                     if Instant::now() + NOT_YET >= deadline {
-                        return Err(match unsure || !said.is_empty() {
+                        return Err(match unsure || !me.said().is_empty() {
                             true => intake::unknown_outcome(),
                             false => Error::DeadlineExceeded,
                         });
@@ -323,9 +447,9 @@ async fn attempts(
                 }
                 // The node is stopping.
                 None => return Err(intake::unknown_outcome()),
-                _ => {}
+                Some(Told::Other(_)) => {}
             }
-        }
+        };
         // One place, if it has one in every group.
         let mut places = said.values().map(|a| match a {
             Answer::Yes { place, .. } | Answer::No { place, .. } => Some(*place),
@@ -387,5 +511,49 @@ pub(crate) async fn read_ts(
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(crate::unavailable("replica dropped the request")),
         Err(_) => Err(Error::DeadlineExceeded),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(nonce: u64, from: u32) -> Message {
+        Message::Answer {
+            id: Id { birth: 1, nonce },
+            from,
+            answer: Answer::Never,
+        }
+    }
+
+    // spec: R-API-5
+    #[test]
+    fn a_node_that_stops_takes_no_answer_away() {
+        let clients = Clients::new(1);
+        let (me, mut rx) = clients.register(2);
+        clients.tell(vec![answer(me.nonce, 0), answer(me.nonce, 1)]);
+        clients.stop();
+        let Ok(Told::All(all)) = rx.try_recv() else {
+            panic!("the answers are gone");
+        };
+        assert_eq!(all.into_keys().collect::<Vec<_>>(), [0, 1]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    // spec: R-API-5
+    #[test]
+    fn answers_that_do_not_fit_are_found_by_looking() {
+        let clients = Clients::new(1);
+        let (me, mut rx) = clients.register(1);
+        let id = Id {
+            birth: 1,
+            nonce: me.nonce,
+        };
+        clients.tell((0..40).map(|_| Message::NotYet { id, from: 0 }).collect());
+        clients.tell(vec![answer(me.nonce, 0)]);
+        while let Ok(told) = rx.try_recv() {
+            assert!(matches!(told, Told::Other(_)));
+        }
+        assert_eq!(me.all().map(|all| all.len()), Some(1));
     }
 }

@@ -2,7 +2,7 @@
 //! encoded, what of it is stored, and its records in a [`Db`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -324,7 +324,11 @@ impl Ordered {
         self.store(Some(at))
     }
 
-    /// Store what changed, before anybody hears of it.
+    /// Record how far the group is, before anybody hears of it. What it knows
+    /// of its transactions stays in memory: most of them are over before it is
+    /// worth storing, and the log has them. It has to be stored before the
+    /// engine's state becomes durable or goes elsewhere
+    /// ([`Ordered::store_rows`]).
     pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
         let state = &mut self.group.queue.state;
         let sent = std::mem::take(&mut state.sent);
@@ -332,9 +336,25 @@ impl Ordered {
         if let Some(e) = self.group.queue.state.failed.get() {
             return Err(io_err(e));
         }
-        let rows = self.group.queue.take_rows();
+        // Never so many that storing the rest takes long.
+        let more = self
+            .group
+            .queue
+            .unstored()
+            .saturating_sub(self.group.limits.unstored);
+        if more > 0 {
+            let rows = self.group.queue.take_rows(more);
+            self.db.keep_order(&rows).map_err(io_err)?;
+        }
         let resolved = self.group.queue.resolved();
-        self.db.settle(&rows, resolved, at).map_err(io_err)
+        self.db.settle(resolved, at).map_err(io_err)
+    }
+
+    /// Store what the group knows of its transactions, so that the engine has
+    /// all of its state.
+    pub fn store_rows(&mut self) -> io::Result<()> {
+        let rows = self.group.queue.take_rows(usize::MAX);
+        self.db.keep_order(&rows).map_err(io_err)
     }
 
     /// Follow whoever leads the log: `term` if this replica does, whose log
@@ -669,19 +689,24 @@ fn row_key(id: &Id) -> Vec<u8> {
 const MARKS: &[u8] = &[];
 
 impl<S: State> Queue<S> {
-    /// What to store: the rows that changed since the last call.
-    pub fn take_rows(&mut self) -> Vec<OrderRow> {
+    /// How many rows changed since they were taken.
+    pub fn unstored(&self) -> usize {
+        self.changed.len()
+    }
+
+    /// What to store: the rows that changed, up to `max` of them, those of the
+    /// oldest transactions first, as the least still happens to them. What
+    /// belongs to none comes with the last.
+    pub fn take_rows(&mut self, max: usize) -> Vec<OrderRow> {
         use prost::Message as _;
         let mut rows = Vec::new();
-        for id in std::mem::take(&mut self.changed) {
+        while rows.len() < max
+            && let Some((id, _)) = self.changed.pop_first()
+        {
             let row = self.known.get(&id).map(|m| self.row(&id, m));
-            if row.is_none() && self.fresh.contains(&id) {
-                continue;
-            }
             rows.push((row_key(&id), row.map(|r| r.encode_to_vec())));
         }
-        self.fresh.clear();
-        if std::mem::take(&mut self.marks_changed) {
+        if self.changed.is_empty() && std::mem::take(&mut self.marks_changed) {
             let marks = ipb::OrderMarks {
                 top: self.top,
                 closed: self.closed,
@@ -788,7 +813,7 @@ impl<S: State> Queue<S> {
             };
             self.known.insert(id, m);
         }
-        self.changed = BTreeSet::new();
+        self.changed = BTreeMap::new();
         Ok(())
     }
 }

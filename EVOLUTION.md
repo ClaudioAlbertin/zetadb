@@ -9363,3 +9363,29 @@ Ranges with locks pay for the four trees with 1% to 3% of their plain writes (W3
 
 **Not measured:** three nodes after the change, where 2 CPUs each leave no core to help; other numbers of trees, another least amount of work for a second core than 16 transactions, and larger
 servers. **A known gap:** operations that rewrite a record without carrying its value do not count towards the size of a batch.
+
+## E-0315 · 2026-12-27 · Experiment · What transactions across ordered groups spend, and what they do not wait for
+
+Affects: R-TXN-6, R-LAT-3; step 4b of [proposals/ordered-groups.md](proposals/ordered-groups.md). Only on the branch of the experiment, and only
+with `ZETA_ORDER`, but for the freeze check, which concerns every range.
+
+All numbers are from one node, natively on a laptop with its data in memory, with every range ordered, from one to three runs of 2 or 3 s each: enough to see
+large effects, not differences of a few percent.
+
+- **They hardly wait for each other.** An idea was to answer before the outcome of the transactions ahead is known, if the answer is the
+  same either way. It would have been much work. But with three groups, W7 does 67,100/s over 1,000 accounts and 68,000/s
+  over 200,000, where hardly any two meet. So it was not built.
+- **Too many at once made most of the work useless.** With 512 at once W8 did 31,400/s, with 8,192 only 11,300/s with a p99 of
+  2.5 s: past 4,096 waiting, a group refuses its part, which is logged too, and the coordinator tried again at once. Now they
+  wait in the line that transactions with locks have (E-0298), 1,024 at once for each node. With 8,192 at once that gives 27,500/s and a p99
+  of 325 ms.
+- **Bookkeeping stays in memory.** What a group knows of a transaction was stored about three times, once with all it writes. The log
+  can give it again until the memtable freezes, so it is stored only then. With the smaller answers between groups and one wake-up for each request
+  instead of one for each group, a transaction takes 8% less processor time in both W7 and W8. W7 gained 5% of throughput, W8 nothing.
+- **Blocked threads do not show in a profile of processor time.** Every waiting request set a timer every 20 ms, and the runtime keeps
+  all timers behind one lock: its threads spent more than a quarter of their time waiting for it. One task now looks after everybody.
+  The thread that maintains the store waited as much for ranges at work, only to ask whether they need a freeze. Neither
+  fix raised throughput, as other threads had time to spare.
+
+**What is left.** A group's thread spends about twice as much on a transaction across two groups as on one within a group, spread over
+many small things of which none takes more than a tenth. The two busy threads are at work for about 65% of the time and wait for each other for the rest.

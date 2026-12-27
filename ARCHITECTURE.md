@@ -403,7 +403,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
 | Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, the latest one the range carried out, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
-| Ordered group (E-0309, only with `ZETA_ORDER`) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order |
+| Ordered group (E-0309, only with `ZETA_ORDER`) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
@@ -535,7 +535,16 @@ Sharing one engine and one log has consequences the `Store` handles:
   log write handed over. Ranges may have applied entries that their own
   log does not hold durably yet, so the flush waits for that log write
   before it installs (the freeze rule, E-0295). Once that freeze is
-  flushed, each range may compact its log up to its recorded index.
+  flushed, each range may compact its log up to its recorded index. To see
+  whether a range needs a freeze, the store looks at each in turn and passes
+  over one that is at work, at most 20 times in a row.
+- **What an ordered group knows of its transactions** (E-0315, only with
+  `ZETA_ORDER`) stays in the replica's memory. Most of them are over before
+  it is worth storing, and until the memtable freezes the log could give it
+  again anyway. The replica stores it before a freeze, before it pins a
+  snapshot for a follower, and before it pauses to receive one. Of more than
+  2048 transactions it stores the oldest at once, so that a freeze never has
+  many left to store.
 - **One flush for every group.** One log flush job covers every group's
   appends.
 - **Snapshots.** A range receiving a snapshot stops applying until it is
@@ -705,7 +714,8 @@ results and read permits to waiting requests).
   by one thread.
 - Thread 0 alone maintains the store (freezes and checkpoints), every
   5 ms or when the memtable is full. Whether there is anything to do, and
-  what a flush made durable, it handles by locking one range at a time.
+  what a flush made durable, it handles by locking one range at a time; to
+  see whether there is, it passes over ranges at work, 20 times at most.
   Only the freeze itself locks every range: none applies meanwhile, so the
   applied indexes it records are exact. Locking them all takes until each
   has ended its pass, but once they are locked it waits for no disk: the
@@ -773,10 +783,10 @@ the range's keys in chunks.
 sequenceDiagram
   participant L as leader
   participant F as follower
+  Note over L: pin a read view at its applied index
   L->>F: Raft MsgSnapshot (index, term, no data)
   Note over F: held back from Raft
   F->>L: SnapshotFetch (index, after = none)
-  Note over L: pin a read view at its applied index
   L->>F: SnapshotChunk (entries, last key)
   Note over F: check it, write it into new runs
   F->>L: SnapshotFetch (after = last key)
@@ -791,6 +801,8 @@ sequenceDiagram
   copy is made, and the runs it reads stay alive until it is released. One
   state is pinned at a time and reused for every follower while it is at
   or past the start of the log; it is released after 100 ticks unused.
+  An ordered group first stores what it has only in memory, so it pins
+  at its next pass, and Raft asks again.
 - **Chunks.** A chunk is the entries after the requested key, about
   1 MiB (`Tuning::snapshot_chunk_bytes`), read from the pinned view on the
   replica thread, at most 8 chunks per tick; requests past that wait for
@@ -1048,6 +1060,12 @@ flowchart LR
   in a commit that readers see all of or nothing.
 - The sizes of change-feed markers, which several cores may add to, are
   added up and stored in a small commit after the batch.
+- **Answers** (E-0315). Groups tell each other only whether their part
+  succeeded and at which place. Each sends its full results to the node the
+  client asked, where they are gathered (`zeta-server/src/order.rs`), and the
+  request wakes once all are there. One task wakes requests that have to ask
+  again or whose deadline has passed, and all of them when a range gets another
+  leader, so none needs a timer of its own.
 - A batch takes no more transactions once their values come to 4 MiB, and a
   core keeps at most 4 MiB of what undecided ones would write; the rest is
   worked out again. Operations that rewrite a record without carrying its
@@ -1633,6 +1651,7 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   (`take_turn`), as with thousands they keep giving way to each other
   (E-0298). One whose step gets no proper answer, as from a range without a
   leader, gives its turn back, and takes a new one if it starts again.
+  Transactions across ordered groups (`ZETA_ORDER`) take the same turns.
 - **Waiting in line** (`lines.rs`, E-0299). A prepare on its way to the log
   first looks for locks on the records it names (`Db::blocked`), so one that
   would meet a lock costs no log entry. If it may wait, it joins the line for that key
@@ -2104,7 +2123,8 @@ refuses or delays work instead of running out of memory.
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
-| Cross-range transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Cross-range transactions coordinated, with locks or ordered | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served, without locks; `Overloaded` after half of their time |
+| Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |
 | Wait in line for a cross-range lock | 100 ms at a time (`LINE_UP`); as many as there are requests in hand | the coordinator, or the single-range request itself, may recover the holder, and joins again; a request whose node no longer leads goes to who does. Reads wait beside the line, on the same terms |
 | Cross-range recoveries | 64 at once per node, none twice at once | the sweep resumes there next second; a request keeps waiting |
 | Abandoned-transaction sweep | each led range once a second, 1024 intents per round | the rest in later rounds |

@@ -684,7 +684,7 @@ pub(crate) const MAX_COORDINATED: usize = 1024;
 
 /// Wait for a turn to coordinate. One that does not come in half the time
 /// left is refused, so that whoever gets one has the time to use it.
-async fn take_turn(ctx: &Ctx, deadline: Instant) -> Result<SemaphorePermit<'_>, Error> {
+pub(crate) async fn take_turn(ctx: &Ctx, deadline: Instant) -> Result<SemaphorePermit<'_>, Error> {
     if let Ok(turn) = ctx.coordinating.try_acquire() {
         return Ok(turn);
     }

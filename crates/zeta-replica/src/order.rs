@@ -351,6 +351,23 @@ pub enum Answer {
     Never,
 }
 
+impl Answer {
+    /// What other groups need of it.
+    fn bare(&self) -> Answer {
+        match self {
+            Answer::Yes { place, .. } => Answer::Yes {
+                place: *place,
+                outcomes: Vec::new(),
+            },
+            Answer::No { place, .. } => Answer::No {
+                place: *place,
+                failed: Vec::new(),
+            },
+            Answer::Never => Answer::Never,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     /// A group's part, from the coordinator.
@@ -439,6 +456,8 @@ pub struct Limits {
     /// Most bytes to keep of what undecided transactions would write. Those
     /// beyond that are worked out again once they are decided.
     pub kept: usize,
+    /// Most transactions of which something is yet to be stored.
+    pub unstored: usize,
     /// How long to wait for another group before asking.
     pub ask_ms: u64,
     /// How long to wait for another group before refusing.
@@ -468,6 +487,7 @@ impl Default for Limits {
             remembered: 1 << 20,
             batch: 1024,
             kept: 16 << 20,
+            unstored: 2048,
             ask_ms: 100,
             refuse_ms: 1_000,
             close_ms: 200,
@@ -532,15 +552,14 @@ pub struct Queue<S> {
     known: BTreeMap<Id, Memory>,
     /// Finished ones whose outcome the log does not have.
     untold: BTreeSet<Id>,
-    /// Known since the rows were last taken: nothing is stored of them.
-    fresh: BTreeSet<Id>,
     /// The highest place in the log.
     top: u64,
     closed: u64,
     reserved: u64,
     too_old: u64,
-    /// What to store again: see [`Queue::take_rows`].
-    changed: BTreeSet<Id>,
+    /// What to store, and whether nothing is stored of it so far: see
+    /// [`Queue::take_rows`].
+    changed: BTreeMap<Id, bool>,
     marks_changed: bool,
 }
 
@@ -556,12 +575,11 @@ impl<S: State> Queue<S> {
             stuck: BTreeSet::new(),
             known: BTreeMap::new(),
             untold: BTreeSet::new(),
-            fresh: BTreeSet::new(),
             top: 0,
             closed: 0,
             reserved: 0,
             too_old: 0,
-            changed: BTreeSet::new(),
+            changed: BTreeMap::new(),
             marks_changed: false,
         }
     }
@@ -599,14 +617,6 @@ impl<S: State> Queue<S> {
     /// Take in a committed entry, which is `mine` if this leader logged it.
     /// Returns a transaction it refused.
     fn take(&mut self, e: &Entry, mine: Option<Mine>) -> Option<Id> {
-        match e {
-            Entry::Part { id, .. } | Entry::Refused(id) => {
-                self.changed.insert(*id);
-            }
-            Entry::Outcomes(all) => self.changed.extend(all.iter().map(|(id, _)| *id)),
-            Entry::Forgotten(ids) => self.changed.extend(ids),
-            Entry::Closed(_) | Entry::Reserved(_) | Entry::TooOld(_) => {}
-        }
         self.marks_changed = true;
         match e {
             Entry::Part {
@@ -660,7 +670,7 @@ impl<S: State> Queue<S> {
                     forgotten: false,
                 };
                 self.wait(*place, w);
-                self.fresh.insert(*id);
+                self.changed.insert(*id, true);
                 self.known.insert(
                     *id,
                     Memory {
@@ -674,6 +684,7 @@ impl<S: State> Queue<S> {
                 if self.known.contains_key(id) {
                     return None;
                 }
+                self.changed.insert(*id, true);
                 self.known.insert(
                     *id,
                     Memory {
@@ -691,6 +702,7 @@ impl<S: State> Queue<S> {
                         continue;
                     };
                     m.logged = true;
+                    self.changed.entry(*id).or_default();
                     match m.known {
                         Known::Waiting(p) => {
                             // Invariant: `known` and `waiting` agree.
@@ -720,13 +732,25 @@ impl<S: State> Queue<S> {
                         // knows less, has yet to.
                         // Invariant: `known` and `waiting` agree.
                         self.waiting.get_mut(p).expect("it waits").forgotten = true;
+                        self.changed.entry(*id).or_default();
                     } else {
-                        self.known.remove(id);
+                        self.forget(*id);
                     }
                 }
             }
         }
         None
+    }
+
+    /// It is as if this had never been. That often comes before anything is
+    /// stored of it.
+    fn forget(&mut self, id: Id) {
+        self.known.remove(&id);
+        if self.changed.get(&id) == Some(&true) {
+            self.changed.remove(&id);
+        } else {
+            self.changed.insert(id, false);
+        }
     }
 
     /// Let a part wait for its turn.
@@ -743,7 +767,7 @@ impl<S: State> Queue<S> {
             let w = self.waiting.get_mut(p).expect("it waits");
             if w.groups.contains(&from) {
                 w.answers.insert(from, answer);
-                self.changed.insert(id);
+                self.changed.entry(id).or_default();
             }
             Self::decide(*p, w);
             self.look.insert(*p);
@@ -880,7 +904,7 @@ impl<S: State> Queue<S> {
             let place = j.place;
             let Some(ran) = ran else { continue };
             if let Todo::Run(_) = j.todo {
-                self.known.remove(&j.id);
+                self.forget(j.id);
                 answered.alone.push((j.id, answer(place, ran)));
                 continue;
             }
@@ -906,7 +930,7 @@ impl<S: State> Queue<S> {
             if w.decided.is_some() {
                 self.look.insert(place);
             }
-            self.changed.insert(w.id);
+            self.changed.entry(w.id).or_default();
         }
     }
 
@@ -938,12 +962,12 @@ impl<S: State> Queue<S> {
                 };
                 self.state.remember(o, &outcome);
             }
-            self.known.remove(&w.id);
+            self.forget(w.id);
             answered.alone.push((w.id, answer));
             return job;
         }
         if w.forgotten {
-            self.known.remove(&w.id);
+            self.forget(w.id);
             return job;
         }
         if answer.is_none() {
@@ -966,7 +990,7 @@ impl<S: State> Queue<S> {
     fn leave(&mut self, p: Place) -> Waiting {
         // Invariant: the caller found it there.
         let w = self.waiting.remove(&p).expect("it waits");
-        self.changed.insert(w.id);
+        self.changed.entry(w.id).or_default();
         self.look.extend(self.line.leave(&w.named.keys, p));
         self.look.append(&mut self.stuck);
         w
@@ -1298,7 +1322,8 @@ impl<S: State> Group<S> {
         }
     }
 
-    /// Tell everybody concerned.
+    /// Tell everybody concerned: the client what came of it, and the other
+    /// groups only whether it did.
     fn say(&mut self, id: Id, answer: Answer) {
         self.reply(id, &answer);
         let from = self.queue.group;
@@ -1307,7 +1332,10 @@ impl<S: State> Group<S> {
         to.retain(|t| *t != To::Group(from));
         to.push(To::Client);
         for t in to {
-            let answer = answer.clone();
+            let answer = match t {
+                To::Group(_) => answer.bare(),
+                To::Client => answer.clone(),
+            };
             self.send(t, Message::Answer { id, from, answer });
         }
     }
@@ -1567,7 +1595,7 @@ impl<S: State> Group<S> {
                     Some(answer) => Message::Answer {
                         id,
                         from: me,
-                        answer,
+                        answer: answer.bare(),
                     },
                     None => return,
                 },
@@ -1692,7 +1720,7 @@ impl<S: State> Group<S> {
                 (Some(answer), _) => Message::Answer {
                     id,
                     from: me,
-                    answer,
+                    answer: answer.bare(),
                 },
                 (None, Known::Waiting(place)) => Message::Time {
                     id,

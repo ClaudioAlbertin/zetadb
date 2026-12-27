@@ -477,6 +477,12 @@ pub struct Replica {
     fetched: Option<zeta_core::db::SnapshotStage>,
     /// When a peer last used this replica's pinned snapshot state.
     pin_used: u64,
+    /// One more than the least index of a snapshot of an ordered group that
+    /// Raft asked for and that is not pinned yet, or 0.
+    pin_wanted: Arc<AtomicU64>,
+    /// Storing the group's rows failed where nobody could be told. The next
+    /// [`Replica::handle_ready`] says so.
+    order_failed: Option<io::Error>,
     /// As leader: the stamp of the last `Advance` entry proposed.
     advanced_at: u64,
     /// The change feed retention this replica writes into the entries it
@@ -700,7 +706,15 @@ impl Replica {
             log.apply_snapshot(si, st)?;
         }
         let snap_db = db.clone();
+        let pin_wanted = Arc::new(AtomicU64::new(0));
+        let wanted = pin_wanted.clone();
         log.set_snapshotter(Arc::new(move |min| {
+            // What an ordered group knows has to be stored first, which its
+            // replica does ([`Replica::pin_order`]). Raft asks again.
+            if snap_db.pinned_snapshot().is_none_or(|i| i < min) && snap_db.ordered() {
+                wanted.store(min + 1, Ordering::Relaxed);
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             let index = snap_db.pin_snapshot(min).map_err(io_err)?;
             Ok((index, STREAMED_SNAPSHOT.to_vec()))
         }));
@@ -775,6 +789,8 @@ impl Replica {
             fetch: None,
             fetched: None,
             pin_used: 0,
+            pin_wanted,
+            order_failed: None,
             advanced_at: 0,
             cdc_retention_ms: 0,
             order_as: None,
@@ -1490,6 +1506,11 @@ impl Replica {
             f.msg = msg;
             return;
         }
+        // From here on this range writes nothing until it is installed.
+        if let Err(e) = self.store_order() {
+            self.order_failed = Some(e);
+            return;
+        }
         let stage = self.db.begin_snapshot_stage(index, term);
         self.fetch = Some(Fetch {
             msg,
@@ -2107,6 +2128,8 @@ impl Replica {
     /// This is the replica of ordered group `group` (`crate::order`), if
     /// its log says that it is one. Call before anything else.
     pub fn order_as(&mut self, group: u32, limits: order::Limits) -> io::Result<()> {
+        // One with an engine of its own freezes it without `store_order`.
+        assert!(self.shared, "an ordered group shares the node's engine");
         self.order_as = Some((group, limits));
         self.open_order()
     }
@@ -2130,6 +2153,27 @@ impl Replica {
             entries: Vec::new(),
         }))
         .is_some()
+    }
+
+    /// Store what the ordered group keeps in memory, so that the engine has all
+    /// of its state: before the memtable freezes, and before a snapshot is
+    /// taken or replaces it.
+    pub fn store_order(&mut self) -> io::Result<()> {
+        self.order.as_mut().map_or(Ok(()), Ordered::store_rows)
+    }
+
+    /// Pin the snapshot that Raft asked for, if it has yet to be.
+    fn pin_order(&mut self) -> io::Result<()> {
+        if let Some(e) = self.order_failed.take() {
+            return Err(e);
+        }
+        let min = self.pin_wanted.swap(0, Ordering::Relaxed);
+        if min > 0 && !self.order_paused() {
+            self.store_order()?;
+            self.db.pin_snapshot(min - 1).map_err(io_err)?;
+            self.pin_used = self.ticks;
+        }
+        Ok(())
     }
 
     /// Whether [`Replica::handle_ready`] has more to do at once.
@@ -2303,6 +2347,7 @@ impl Replica {
             return Ok(());
         }
         self.order_unsent = false;
+        self.pin_order()?;
         self.try_install();
         self.start_read_round();
         loop {

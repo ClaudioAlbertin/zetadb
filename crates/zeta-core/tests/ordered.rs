@@ -94,12 +94,12 @@ fn the_commit_timestamp_waits_for_expired_records() {
         run(&db, at(100 + pk), pk, Some(all + 1_000));
     }
     let end = at(3 * all + 5_000);
-    db.settle(&[], end, None).unwrap();
+    db.settle(end, None).unwrap();
     // Not all at once, and nobody is told that the rest has settled.
     let first = db.commit_ts();
     assert!(first < end, "{first}");
     db.check_expiries().unwrap();
-    db.settle(&[], end, None).unwrap();
+    db.settle(end, None).unwrap();
     assert_eq!(db.commit_ts(), end);
     db.check_expiries().unwrap();
     db.check_changes().unwrap();
@@ -128,7 +128,7 @@ fn a_snapshot_has_what_is_not_settled() {
     let db = open();
     db.begin_order(None).unwrap();
     run(&db, at(100), 1, None);
-    db.settle(&[], at(150), Some(5)).unwrap();
+    db.settle(at(150), Some(5)).unwrap();
     run(&db, at(200), 1, None);
     run(&db, at(300), 2, None);
     let (index, data) = db.export_snapshot().unwrap();
@@ -161,7 +161,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
         db.create_keyspace(KS, &[]).unwrap();
         db.begin_order(None).unwrap();
         run(&db, at(100), 1, None);
-        db.settle(&[], at(150), Some(5)).unwrap();
+        db.settle(at(150), Some(5)).unwrap();
         (store, db)
     };
     let ((_, db), (store, to)) = (open(), open());
@@ -175,7 +175,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
     };
     let pk = tuple![1u64];
     run_txn(&db, at(200), &gone);
-    db.settle(&[], at(250), Some(6)).unwrap();
+    db.settle(at(250), Some(6)).unwrap();
     // Nobody reads as of the deletion any more, so its trace may go.
     run(&db, at(300), 1, None);
     let index = db.pin_snapshot(0).unwrap();
@@ -207,7 +207,7 @@ fn ordering_begins_once_expired_records_are_gone() {
     assert_eq!(db.applied_index(), 3);
     db.advance_at(Some(4)).unwrap();
     assert!(db.begin_order(Some(5)).unwrap());
-    db.settle(&[], at(300), Some(6)).unwrap();
+    db.settle(at(300), Some(6)).unwrap();
     // Writes that were on their way are refused, not lost sight of.
     assert!(db.write_txn_at(&put(2, None), Some(7)).unwrap().is_err());
     assert_eq!((db.applied_index(), db.commit_ts()), (7, at(300)));
@@ -219,17 +219,17 @@ fn a_snapshot_may_be_behind_what_it_replaces() {
     let (db, vfs) = (open(), SimVfs::new());
     db.begin_order(None).unwrap();
     run(&db, at(100), 1, None);
-    db.settle(&[], at(150), Some(5)).unwrap();
+    db.settle(at(150), Some(5)).unwrap();
     let (index, data) = db.export_snapshot().unwrap();
     let open = || Db::open(Arc::new(vfs.clone()), "db", DbOptions::default()).unwrap();
     let to = open();
     to.begin_order(None).unwrap();
-    to.settle(&[], at(900), Some(4)).unwrap();
+    to.settle(at(900), Some(4)).unwrap();
     to.import_snapshot(&data, index, 1).unwrap();
     assert_eq!(to.commit_ts(), at(150));
     // Merged with what the snapshot left, as time still lies behind.
     for i in 0..20 {
-        to.settle(&[], at(160 + i), Some(6 + i)).unwrap();
+        to.settle(at(160 + i), Some(6 + i)).unwrap();
         to.checkpoint().unwrap();
         while to.background_work().unwrap() {}
     }
@@ -256,7 +256,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
             db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
             db.begin_order(None).unwrap();
             run(&db, at(100), 0, None);
-            db.settle(&[], at(150), Some(5)).unwrap();
+            db.settle(at(150), Some(5)).unwrap();
             db
         })
         .collect();
@@ -317,7 +317,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     // Also once merged with what it replaced.
     flush();
     while stores[1].background_work().unwrap() {}
-    to.settle(&[], at(300), Some(6)).unwrap();
+    to.settle(at(300), Some(6)).unwrap();
     to.check_changes().unwrap();
 }
 
@@ -386,7 +386,7 @@ fn a_run_counts_markers_whatever_comes_last() {
     run(vec![(100, put(1))]);
     run(vec![(110, delete(1))]);
     run(vec![(120, put(1)), (105, put(2))]);
-    db.settle(&[], at(130), Some(1)).unwrap();
+    db.settle(at(130), Some(1)).unwrap();
     db.check_changes().unwrap();
 }
 
@@ -539,7 +539,7 @@ fn running_together_is_running_one_by_one() {
                 .filter(|o| matches!(o, TxnOutcome::Aborted(_)))
                 .count();
             for db in [&a, &b] {
-                db.settle(&[], at(now), Some(round)).unwrap();
+                db.settle(at(now), Some(round)).unwrap();
                 db.check_changes().unwrap();
                 db.check_expiries().unwrap();
             }
@@ -642,7 +642,7 @@ fn a_read_sees_all_or_nothing_of_an_expired_record() {
         for pk in 0..8 {
             run_txn(&db, at(100 + pk), &keyed(pk, Some(50 + round)));
         }
-        db.settle(&[], at(110), Some(1)).unwrap();
+        db.settle(at(110), Some(1)).unwrap();
         let before = db.as_of(at(120)).unwrap();
         let found = before.get_by(KS, "u", &tuple![3u64]).unwrap();
         assert!(found.is_some());

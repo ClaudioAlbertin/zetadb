@@ -109,6 +109,7 @@ pub struct Server {
     debt_report: tokio::task::JoinHandle<()>,
     deletions: tokio::task::JoinHandle<()>,
     stale_sweep: tokio::task::JoinHandle<()>,
+    order_watch: Option<tokio::task::JoinHandle<()>>,
     /// `Ack::Memory`: what a graceful stop needs to leave the log durable
     /// and say so.
     clean_stop: Option<CleanStop>,
@@ -335,6 +336,7 @@ impl Server {
         let debt_report = tokio::spawn(report_debt(ctx.clone()));
         let deletions = tokio::spawn(limit_deletions(ctx.clone()));
         let stale_sweep = tokio::spawn(sweep_stale(ctx.clone()));
+        let order_watch = order::on().then(|| tokio::spawn(order::watch(ctx.clone())));
         let zone_report = ctx
             .cfg
             .zone
@@ -369,6 +371,7 @@ impl Server {
             debt_report,
             deletions,
             stale_sweep,
+            order_watch,
         })
     }
 
@@ -427,6 +430,7 @@ impl Server {
             &self.announce,
             &self.zone_report,
             &self.removal_check,
+            &self.order_watch,
         ];
         for task in [
             &self.accept,
