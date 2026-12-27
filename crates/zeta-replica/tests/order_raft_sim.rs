@@ -148,7 +148,8 @@ struct Consumer {
 
 enum Event {
     Start,
-    Raft(usize, u32, raft::prelude::Message),
+    /// With the sender's clock, as every message between nodes.
+    Raft(usize, u32, raft::prelude::Message, u64),
     Peer(usize, u32, ipb::PeerMessage),
     Order(u32, Message),
     Client(Message),
@@ -229,7 +230,7 @@ impl Sim {
             ask_ms: 40,
             refuse_ms: 200,
             close_ms: 20,
-            reserve_ms: if rng.chance(1, 2) { 60 } else { 200 },
+            reserve_ms: [60, 200, 800][rng.below(3)],
             remember_ms: if rng.chance(1, 2) { 600 } else { 1_500 },
         };
         let nodes = (0..NODES).map(|_| Node {
@@ -380,6 +381,7 @@ impl Sim {
             let ts = r.db().commit_ts();
             self.first[g as usize] = Some((ts, records(r.db(), g, ts).unwrap()));
         }
+        let clock = r.clock();
         let installs = r.snapshots_installed();
         let new = installs - std::mem::replace(&mut m.installs, installs);
         let out = r.take_output();
@@ -400,7 +402,7 @@ impl Sim {
         }
         for m in out.messages {
             if let Some(ms) = self.delay() {
-                self.after(ms, Event::Raft(node, g, m));
+                self.after(ms, Event::Raft(node, g, m, clock));
             }
         }
         for m in out.peer_messages {
@@ -519,8 +521,13 @@ impl Sim {
     fn event(&mut self, e: Event) {
         match e {
             Event::Start => self.start(),
-            Event::Raft(from, g, m) => {
+            Event::Raft(from, g, m, clock) => {
                 let to = m.to as usize - 1;
+                // Else the server would drop it (R-TXN-7), and with it all
+                // that a leader sends.
+                let wall = self.now + self.nodes[to].skew;
+                let latest = hlc::from_millis(wall + hlc::MAX_CLOCK_JUMP_MS);
+                assert!(clock <= latest, "node {from}'s clock ran off");
                 if self.cut(to) || self.cut(from) {
                     return;
                 }

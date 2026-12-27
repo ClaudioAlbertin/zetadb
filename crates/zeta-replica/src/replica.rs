@@ -594,6 +594,15 @@ fn raft_node(t: &Tuning, id: u64, applied: u64, log: RaftLog) -> io::Result<RawN
     RawNode::new(&cfg, log, &logger).map_err(io_err)
 }
 
+/// The node never gives out a timestamp again that `db` committed at. Those
+/// of an ordered group come from the group and not from the node, and may be
+/// so far ahead that other nodes would refuse this one's clock.
+fn observe_commits(clock: &zeta_core::hlc::Hlc, db: &Db) {
+    if !db.ordered() {
+        clock.observe(db.commit_ts());
+    }
+}
+
 impl Replica {
     pub fn open(cfg: ReplicaConfig, vfs: Arc<dyn Vfs>) -> io::Result<Replica> {
         Self::open_with_writer(cfg, vfs.clone(), vfs, Arc::new(InlineWriter::default()))
@@ -702,7 +711,7 @@ impl Replica {
             log,
         )?;
         // Nor are commit timestamps applied before a restart (R-TXN-10).
-        cfg.hlc.observe(db.commit_ts());
+        observe_commits(&cfg.hlc, &db);
         let mut r = Replica {
             node,
             active,
@@ -2097,6 +2106,11 @@ impl Replica {
         }))
     }
 
+    /// What the node's clock last gave out or saw (R-TXN-7).
+    pub fn clock(&self) -> u64 {
+        self.hlc.peek()
+    }
+
     /// The ordered group, once it is one.
     pub fn ordered(&mut self) -> Option<&mut order::Group<order::Engine>> {
         self.order.as_mut().map(|o| &mut o.group)
@@ -2359,6 +2373,10 @@ impl Replica {
         }
     }
 
+    fn observe_commits(&self) {
+        observe_commits(&self.hlc, &self.db);
+    }
+
     /// Replace the state and the log with the snapshot Raft restored.
     fn install_snapshot(&mut self, s: &raft::prelude::Snapshot) -> io::Result<()> {
         let (index, term) = (s.get_metadata().index, s.get_metadata().term);
@@ -2393,7 +2411,7 @@ impl Replica {
         assert!(back.is_none(), "a snapshot install came back");
         // The installed state's commit timestamp, like an applied
         // entry's, is never given out again (R-TXN-10).
-        self.hlc.observe(self.db.commit_ts());
+        self.observe_commits();
         self.durable_applied = self.durable_applied.max(index);
         self.snapshots_installed += 1;
         self.node.mut_store().apply_snapshot(index, term)?;
@@ -2477,7 +2495,7 @@ impl Replica {
             };
             // No timestamp this node gives out again is at or below a
             // commit it applied (R-TXN-10).
-            self.hlc.observe(self.db.commit_ts());
+            self.observe_commits();
             match self.pending.remove(&index) {
                 Some(p) if p.term == e.term => {
                     let results = results.expect("our proposals are normal, non-empty entries");

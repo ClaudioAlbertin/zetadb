@@ -1348,10 +1348,16 @@ impl<S: State> Group<S> {
                 l.entries.push(Entry::Closed(to));
             }
         }
-        // Before the clock gets there, so that reads rarely wait.
-        let now = now.max(l.clock);
-        if now + hlc::from_millis(limits.reserve_ms / 2) > l.reserving {
-            l.reserving = now + hlc::from_millis(limits.reserve_ms);
+        // Before the clock gets there, so that reads rarely wait. A new
+        // leader starts where the one before it reserved, ahead of the clock.
+        // Until that catches up it needs little, or leaders that change often
+        // would get further ahead each time.
+        let ahead = |ms: u64| {
+            let few = hlc::from_millis((ms / 10).max(1));
+            (now + hlc::from_millis(ms)).max(l.clock + few)
+        };
+        if ahead(limits.reserve_ms / 2) > l.reserving {
+            l.reserving = ahead(limits.reserve_ms);
             l.entries.push(Entry::Reserved(l.reserving));
         }
     }
