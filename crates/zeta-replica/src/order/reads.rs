@@ -147,3 +147,69 @@ impl Drop for Busy {
         reads.anywhere.fetch_sub(anywhere.into(), SeqCst);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::Name;
+    use super::*;
+    use zeta_core::tuple;
+
+    /// Requests read while the group's thread gives out times and runs
+    /// transactions: whatever has a place at or below a read's timestamp has
+    /// run by then.
+    // spec: R-CONS-1
+    #[test]
+    fn a_read_on_another_thread_misses_nothing() {
+        const ALL: u64 = 100_000;
+        let names: Names = [Name {
+            keyspace: "k".into(),
+            index: None,
+            key: tuple![1u64],
+        }]
+        .into();
+        let named = Named {
+            keys: keys(&names),
+            unique: None,
+        };
+        let reads = Arc::new(Reads::default());
+        reads.reserve(u64::MAX);
+        reads.lead();
+        let ran = AtomicU64::new(0);
+        let (places, seen) = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut seen = Vec::new();
+                        while ran.load(SeqCst) < ALL {
+                            if let Some(ts) = reads.read_at(0, &names) {
+                                seen.push((ts, ran.load(SeqCst)));
+                            }
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            let mut places = Vec::new();
+            // Long enough for reads to meet every moment of it.
+            let pause = |n: u64| (0..n % 200).for_each(|_| std::hint::spin_loop());
+            for i in 0..ALL {
+                let busy = Busy::new(&reads, &named);
+                places.push(reads.tick(|now| Some(now + 1)).unwrap());
+                pause(i * 7);
+                ran.fetch_add(1, SeqCst);
+                drop(busy);
+                pause(i * 13);
+            }
+            let seen: Vec<_> = readers
+                .into_iter()
+                .flat_map(|r| r.join().unwrap())
+                .collect();
+            (places, seen)
+        });
+        assert!(!seen.is_empty());
+        for (ts, ran) in seen {
+            let next = places.get(ran as usize);
+            assert!(next.is_none_or(|p| *p > ts), "{ts} misses {next:?}");
+        }
+    }
+}

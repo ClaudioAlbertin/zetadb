@@ -181,6 +181,8 @@ struct Sim {
     /// Each group's records when it began to order.
     first: Vec<Option<(u64, Vec<Record>)>>,
     stats: Stats,
+    /// Answers that replicas gave before they were done with a pass.
+    early: Arc<Mutex<Vec<Message>>>,
 }
 
 fn config(node: usize, seed: u64, wall: &Arc<AtomicU64>) -> ReplicaConfig {
@@ -281,6 +283,7 @@ impl Sim {
             consumers: (0..GROUPS).map(|_| Consumer::default()).collect(),
             first: vec![None; GROUPS as usize],
             stats: Stats::new(),
+            early: Arc::default(),
         }
     }
 
@@ -322,6 +325,14 @@ impl Sim {
             let r = Replica::open_with_writer(cfg, vfs.clone(), vfs, m.writer.clone());
             let mut r = r.unwrap_or_else(|e| panic!("node {node}, group {g}: {e}"));
             r.order_as(g, limits).unwrap();
+            // Some answer as the server does, the others with the rest.
+            if (seed >> 32).is_multiple_of(2) {
+                let early = self.early.clone();
+                r.answer_orders(Arc::new(move |m| {
+                    early.lock().unwrap().push(m);
+                    None
+                }));
+            }
             m.replica = Some(r);
             m.installs = 0;
         }
@@ -386,6 +397,12 @@ impl Sim {
         let new = installs - std::mem::replace(&mut m.installs, installs);
         let out = r.take_output();
         *self.stats.entry("installs").or_default() += new as usize;
+        // They are gone even if the node stops here.
+        let early = std::mem::take(&mut *self.early.lock().unwrap());
+        for m in early {
+            self.stat("early answers");
+            self.send(To::Client, m);
+        }
         for a in out.applied {
             let log = &mut self.logs[g as usize];
             let was = log.entry(a.index).or_insert_with(|| a.data.clone());
@@ -1400,6 +1417,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("transfers", 50),
             ("installs", 10),
             ("strong reads", 200),
+            ("aside", 100),
+            ("early answers", 200),
             ("a read at a replica", 100),
             ("a change feed", 100),
             ("retries", 100),

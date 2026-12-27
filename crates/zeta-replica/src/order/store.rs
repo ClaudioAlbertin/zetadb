@@ -1,7 +1,7 @@
 //! An ordered group on a real log and a real engine: how its entries are
 //! encoded, what of it is stored, and its records in a [`Db`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -31,6 +31,10 @@ pub struct Engine {
     /// Whatever comes after it has not run. Filled in as sessions are asked
     /// about.
     newest: RefCell<HashMap<u128, u64>>,
+    /// Whether the next session not in there may be looked up. That reads
+    /// all its replies, so a new leader, which knows none, does one with
+    /// each run and not all at once (R-LAT-3).
+    look_up: Cell<bool>,
     failed: OnceLock<Error>,
 }
 
@@ -161,7 +165,7 @@ impl State for Engine {
         if newest.get(&o.session).is_some_and(|n| o.seq > *n) && self.db.knows_session(o.session) {
             return None;
         }
-        if !newest.contains_key(&o.session) {
+        if !newest.contains_key(&o.session) && self.look_up.replace(false) {
             if newest.len() >= MAX_NEWEST {
                 newest.clear();
             }
@@ -179,6 +183,7 @@ impl State for Engine {
         for o in all.iter().filter_map(|a| a.origin) {
             self.answered(o);
         }
+        self.look_up.set(true);
         let ran = self.or(self.db.run_all(&txns), None);
         let Some(ran) = ran else {
             return super::run_each(self, all);
@@ -228,6 +233,7 @@ impl Ordered {
             db: db.clone(),
             sent: Vec::new(),
             newest: RefCell::default(),
+            look_up: Cell::new(true),
             failed: OnceLock::new(),
         };
         let rows = db.order_rows().map_err(io_err)?;
