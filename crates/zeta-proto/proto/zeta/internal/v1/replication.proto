@@ -346,6 +346,9 @@ message OrderRow {
   bool happened = 5;
   bool logged = 6;
   bool forgotten = 7;
+  // What failed in the part as it was logged. The part above is then only what
+  // may fail before that.
+  OrderAnswer unfit = 8;
 }
 
 // How far its log is.

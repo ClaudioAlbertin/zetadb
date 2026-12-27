@@ -9251,3 +9251,37 @@ had run one by one in the order of their places.
 ran, so `Replica` refuses to order such a range. A snapshot sends all unsettled versions of a record at once,
 which nothing bounds. Neither moving spans nor speed is covered, and each transaction now writes some
 rows of its own to the engine.
+
+## E-0312 · 2026-12-27 · Experiment · Ordered groups do what ranges with locks do
+
+Affects: R-TXN-6, R-TXN-8, R-REPL-3, R-PART-6, R-CONS-3, R-LAT-4; step 5 of
+[proposals/ordered-groups.md](proposals/ordered-groups.md). Only on the branch of the experiment, and only with
+`ZETA_ORDER`.
+
+The trial of E-0310 left out what the benchmark did not need. Ordered groups now also take keyspaces and
+indexes that are created later, install snapshots in an engine that ranges share, delete ranges of keys, serve scans and
+reads in the past at once, and hold writes back when storage falls behind. All end-to-end tests of the server
+and those of the Go client pass with every range ordered, except two tests of locks themselves.
+
+- **A new index needs no place in the order,** other than E-0309 says. A schema only grows, so a transaction either
+  names something that is missing when it is logged, and fails for good, or no later change matters to it.
+- **A snapshot may be behind the replica that installs it.** A deposed leader can have run transactions that
+  the sender has not. So what an install writes has to hide versions with later timestamps, and the engine now lets the
+  newer source win whatever the timestamps say. The transactions then run again.
+- **A snapshot must say what was gone.** A change that had not settled, to a record deleted before, came without
+  the deletion, and a replica that was behind showed the old record. It took 193 seeds to see it.
+- **Every group checks its own conditions,** also once another has said no. Otherwise the client is not told of all
+  that failed (R-TXN-8). A test of the Go client found it, and no simulation looked. The same goes for a part that names
+  something missing: that is noted as it is logged, but its conditions are still looked at in its turn.
+- **Closing the order with everything that is logged** costs a few bytes, and makes followers and change feeds as fresh as with
+  locks. On a timer alone they were up to 100 ms behind.
+- **Time is reserved only while a group is used,** so an idle one logs one entry a second, as with locks. Reserving
+  further ahead instead would put a new leader's timestamps further ahead of the clock, past what other nodes accept.
+  The price: the clock of an idle group stops up to 0.8 s behind. That is harmless, unless a record is about to expire or
+  is written with a time to live. It would be gone early, or be read after its end (R-API-9). Then the group first
+  reserves up to now, one more round of the log. A review found this; no simulation compares places with the clock on the wall.
+- **A write that nobody will answer must end at once:** if no leader is known, the leader changed, or the node stops.
+  A leader that steps down says what it had not logged, so that can be sent again.
+
+**Known gaps:** the time from commit to apply is not a stage of its own (R-OBS-4). Behaviour under
+failures and at equal load has not been measured since.

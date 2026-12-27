@@ -21,6 +21,8 @@ if run storage; then
 fi
 if run transactions; then
   ZETA_TEST_SCALE=100 cargo test --release -p zeta-core --test coord --test cross
+  # Ordered groups, which are to replace the locks (proposals/ordered-groups.md).
+  ZETA_ORDER=2 cargo test --release -p zeta-server --test e2e
 fi
 if run replication; then
   ZETA_TEST_SCALE=20 cargo test --release -p zeta-replica

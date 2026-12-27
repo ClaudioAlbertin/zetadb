@@ -296,14 +296,18 @@ impl Retain {
 
 /// Merges sorted sources; on equal keys the earliest source (the newest
 /// data) wins. Visits tombstones too. A merge of `versions` (forward only)
-/// visits every version, by key and then newest first; on equal keys and
-/// timestamps the earliest source wins.
+/// visits every version, by key and then newest first. All of a source's
+/// versions of a key are newer than those of the next, as reads take it too:
+/// one that is not was replaced ([`super::Lsm::install_range`]), and is left
+/// out.
 pub(super) struct Merge<C: Cursor> {
     sources: Vec<C>,
     reverse: bool,
     versions: bool,
     /// The last key visited, reused to avoid an allocation per entry.
     last: Vec<u8>,
+    /// The timestamp of the last version visited.
+    last_ts: Option<u64>,
 }
 
 impl<C: Cursor> Merge<C> {
@@ -317,6 +321,7 @@ impl<C: Cursor> Merge<C> {
             reverse,
             versions,
             last: Vec::new(),
+            last_ts: None,
         })
     }
 
@@ -344,7 +349,8 @@ impl<C: Cursor> Merge<C> {
         })
     }
 
-    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
+    /// The source with the next entry.
+    fn best(&self) -> Option<usize> {
         let mut best: Option<usize> = None;
         for i in 0..self.sources.len() {
             let Some(k) = self.sources[i].key() else {
@@ -354,22 +360,31 @@ impl<C: Cursor> Merge<C> {
                 None => true,
                 Some(b) => {
                     let bk = self.sources[b].key().expect("best is positioned");
-                    if self.reverse {
-                        k > bk
-                    } else {
-                        k < bk
-                            || (self.versions
-                                && k == bk
-                                && self.sources[i].ts() > self.sources[b].ts())
-                    }
+                    if self.reverse { k > bk } else { k < bk }
                 }
             };
             if better {
                 best = Some(i);
             }
         }
-        let Some(b) = best else {
-            return Ok(None);
+        best
+    }
+
+    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
+        let b = loop {
+            let Some(b) = self.best() else {
+                return Ok(None);
+            };
+            let s = &mut self.sources[b];
+            // A version that a newer source replaced.
+            if self.versions
+                && self.last_ts.is_some_and(|ts| s.ts() >= ts)
+                && s.key() == Some(self.last.as_slice())
+            {
+                s.advance()?;
+                continue;
+            }
+            break b;
         };
         if resolve {
             self.sources[b].resolve()?;
@@ -380,10 +395,15 @@ impl<C: Cursor> Merge<C> {
         let out = f(winner);
         self.last.clear();
         self.last.extend_from_slice(key);
-        // Advance every source positioned at the same key (and, merging
-        // versions, the same timestamp).
+        self.last_ts = Some(ts);
+        if self.versions {
+            // Its older versions come next, and then those of the others.
+            self.sources[b].advance()?;
+            return Ok(Some(out));
+        }
+        // Advance every source positioned at the same key.
         for s in &mut self.sources {
-            if s.key() == Some(self.last.as_slice()) && (!self.versions || s.ts() == ts) {
+            if s.key() == Some(self.last.as_slice()) {
                 s.advance()?;
             }
         }

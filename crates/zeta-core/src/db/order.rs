@@ -1,5 +1,5 @@
-//! What an ordered group (`zeta_replica::order`, an experiment that only the
-//! simulator runs) needs of the engine: to run a transaction as of its place
+//! What an ordered group (`zeta_replica::order`, which a server uses only if
+//! told to) needs of the engine: to run a transaction as of its place
 //! in the order, whatever ran before it with a later place.
 //!
 //! Every change is written at a timestamp that all replicas agree on, however

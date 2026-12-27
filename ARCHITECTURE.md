@@ -78,7 +78,7 @@
 | lease | A time window in which a leader knows no other replica can be elected, so it can serve strong reads on its own. |
 | read gate | A per-range flag the replica thread publishes so a strong read can check the lease without waiting for that thread. |
 | read permit | What a strong read waits for when the gate is closed: the replica thread grants it once the read is safe. |
-| commit timestamp | The HLC time at which a log entry's writes take effect. A key's timestamps never go down. |
+| commit timestamp | The HLC time at which a log entry's writes take effect. A key's timestamps never go down, except when a snapshot replaces what an ordered group's replica ran too early (E-0312). |
 | resolved timestamp | The time up to which a range's commits are final: nothing can still commit at or below it. |
 | history floor | The oldest timestamp a range can still be read at. |
 | intent | A prepared write of a cross-range transaction, locked and not yet visible. |
@@ -254,7 +254,7 @@ Arrows point from a crate to what it depends on.
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), cross-range coordination (`coord.rs`, `cross.rs`), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs` and `order/store.rs`, an order between groups instead of locks (E-0308, E-0309), are an experiment that only simulations run: no server calls `Replica::order_as`, and `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are an order between groups instead of locks (E-0308, E-0309, E-0312). A server uses it only with `ZETA_ORDER`: `1` makes a range an ordered group once a transaction across ranges reaches it, `2` every range from its first write. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
@@ -399,7 +399,7 @@ indexes and system data are all keys in it. `ks_id` is the keyspace's id;
 | Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
 | Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
 | Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, the latest one the range carried out, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
-| Ordered group (an experiment, E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order |
+| Ordered group (E-0309, only with `ZETA_ORDER`) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
@@ -1008,14 +1008,18 @@ flowchart TD
 
 - A commit carries its commit timestamp (`Db` passes its range's,
   R-TXN-10), stored with each version in the memtable and in the run
-  entry's `ts` field. A key's timestamps never go down.
+  entry's `ts` field. A key's timestamps never go down, except where a
+  snapshot replaces what an ordered group's replica ran ahead of its sender
+  (E-0312).
 - Runs order entries by key, then newest first, and a level's runs are
   cut only between keys, so a key's versions stay in one run (they may
   span blocks).
 - `read_at(ts)` sees each key's newest version at or below `ts`. A key's
   versions are newer in each source than in the next (memtable, frozen,
   level 0 newest first, then levels), so a point read stops at the first
-  source that has one, and a merge takes the first source on equal keys.
+  source that has one, and a merge takes the first source on equal keys. A
+  merge that keeps old versions drops those of a source that are not older
+  than what a newer source has: that one replaced them.
 - The **history horizon** is the oldest timestamp that can still be read.
   Compactions and flushes keep, of each key, the versions newer than the
   horizon and the newest one at or below it (a tombstone there goes at
@@ -1024,10 +1028,11 @@ flowchart TD
 - `Db` raises the horizon to 30 s (`--history`) behind each commit it applies, but never
   past a snapshot a scan holds (`Lsm::pin`, E-0152). The horizon only
   grows, and the manifest (format 4) records it.
-- Range snapshots (format 3) carry each key's commit timestamp (and every
-  version above the range's own, which only ordered groups have, E-0309), and an
+- Range snapshots (format 3) carry each key's commit timestamp, and an
   install writes keys at them; a key it deletes takes the timestamp of the
-  version it hides (E-0125).
+  version it hides (E-0125). In ordered groups they carry every version above
+  the range's own timestamp too (E-0309), and a deletion at that one if the key
+  had none by then.
 - A batch with no operations, which only records a new leader's empty
   entries as applied, keeps the commit timestamp.
 
@@ -1642,7 +1647,7 @@ A prepare can also answer `Aborted` or `Locked`; see below.
   takes from a marker), unless a record that a part found expires by then:
   that aborts it (§3.11). The resolve writes the part at it
   (`WriteView::write_ts`) and its entry commits at or above it, so a
-  key's timestamps never go down.
+  key's timestamps never go down here.
 
 ### 3.8 Sessions and remembered replies (R-API-6)
 
@@ -2080,9 +2085,9 @@ flowchart LR
 | Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
-| Order between groups | `zeta-replica/tests/order_sim.rs` | the experiment in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
-| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same experiment on real Raft logs and the real engine: three nodes with three groups, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
-| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, a snapshot with versions that have not settled |
+| Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
+| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three nodes with three groups, keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
+| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |

@@ -250,7 +250,7 @@ fn send_order(
     }
     for ((node, group), all) in by {
         match (node == clients.node, group) {
-            (true, Some(g)) => wakers.send(Input::Order(g, all)),
+            (true, Some(g)) => wakers.send(Input::Order(g, all, None)),
             (true, None) => clients.tell(all),
             (false, _) => {
                 if let Some(p) = peers.get(&node) {
@@ -494,7 +494,14 @@ impl Driver {
         }
     }
 
-    pub(crate) fn run(mut self, rx: smpsc::Receiver<Input>) {
+    pub(crate) fn run(self, rx: smpsc::Receiver<Input>) {
+        let clients = self.order_clients.clone();
+        self.run_until_stopped(rx);
+        // Its thread answers nobody any more.
+        clients.stop();
+    }
+
+    fn run_until_stopped(mut self, rx: smpsc::Receiver<Input>) {
         if self.single {
             for (_, mut x) in self.store.replicas_mut() {
                 x.campaign();
@@ -955,22 +962,39 @@ impl Driver {
                 let t = self.token(Waiter::Read(reply));
                 self.replica(range).read(t);
             }
-            Input::Order(range, all) => self.orders.entry(range).or_default().extend(all),
-            Input::OrderRead(range, names, reply) => {
+            Input::Order(range, all, taken) => {
+                if let Some(taken) = taken {
+                    let _ = taken.set(Instant::now());
+                }
+                self.orders.entry(range).or_default().extend(all);
+            }
+            Input::OrderRead(range, names, at, reply) => {
                 // Only a leader that surely still leads knows of everything
                 // that was answered before now.
                 self.catch_up_clock();
                 let now = zeta_core::hlc::millis(self.hlc.wall());
                 let mut x = self.replica(range);
                 let ts = match x.orders() && x.lease_ticks_left() > 0 {
-                    true => x.ordered().and_then(|o| o.read_at(now, None)),
-                    false => None,
+                    true => {
+                        let clock = x.order_reads().clock();
+                        let now_ts = zeta_core::hlc::from_millis(now);
+                        if at.is_some_and(|at| at > clock.max(now_ts)) {
+                            // Nothing was read there, and a request must not
+                            // move the clock.
+                            let resolved = x.db().commit_ts();
+                            Err(Error::NotResolved { resolved })
+                        } else {
+                            let ts = x.ordered().and_then(|o| o.read_at(now, at));
+                            ts.ok_or(Error::NotLeader { leader: None })
+                        }
+                    }
+                    false => Err(Error::NotLeader { leader: None }),
                 };
                 drop(x);
                 match ts {
-                    Some(ts) => self.order_reads.push((range, ts, names, reply)),
-                    None => {
-                        let _ = reply.send(Err(Error::NotLeader { leader: None }));
+                    Ok(ts) => self.order_reads.push((range, ts, names, reply)),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
             }
@@ -1374,23 +1398,19 @@ impl Driver {
             }
             *unsent |= x.order_unsent();
             if x.is_ordered() && !s.ordered.load(Ordering::Acquire) {
-                if let Some(o) = x.ordered() {
-                    let _ = s.order_reads.set(o.reads().clone());
-                }
+                let _ = s.order_reads.set(x.order_reads().clone());
                 s.ordered.store(true, Ordering::Release);
                 tracing::info!(range, "a range is ordered");
             }
             if order_reads.iter().any(|r| r.0 == range) {
                 let leads = x.orders();
-                let resolved = x.db().commit_ts();
                 order_reads.retain_mut(|(r, ts, names, reply)| {
                     if *r != range || reply.is_closed() {
                         return *r != range;
                     }
                     let done = match names {
                         _ if !leads => Err(Error::NotLeader { leader: None }),
-                        Some(n) if x.ordered().is_some_and(|o| o.readable(*ts, n)) => Ok(*ts),
-                        None if resolved >= *ts => Ok(*ts),
+                        n if x.ordered().is_some_and(|o| o.readable(*ts, n.as_ref())) => Ok(*ts),
                         _ => return true,
                     };
                     let (tx, _) = oneshot::channel();

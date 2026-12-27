@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Acquire;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -460,15 +459,27 @@ impl Call<'_> {
         strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
-        let read = match fresh(self.ctx, self.db, self.range, self.mode, cursor)? {
+        let ordered = order::is(self.ctx, self.range);
+        let exact = cursor.or(match self.mode {
+            Some(Mode::AsOf(t)) => Some(t),
+            _ => None,
+        });
+        let served = match fresh(self.ctx, self.db, self.range, self.mode, cursor) {
+            // The leader of an ordered group knows when nothing can change
+            // there any more before its log says so.
+            Err(Error::NotResolved { .. }) if ordered && self.leads() => Fresh::Strong,
+            r => r?,
+        };
+        let read = match served {
             Fresh::At(snapshot) => trace::time(Stage::Read, || at(snapshot))?,
+            Fresh::Strong if ordered => {
+                let (ctx, range) = (self.ctx, self.range);
+                let ts = order::read_ts(ctx, range, names, exact, self.deadline).await?;
+                trace::time(Stage::Read, || at(self.db.as_of(ts)?))?
+            }
             // A scan's later pages read at their cursor's timestamp.
             Fresh::Strong if cursor.is_some() => {
                 strong_read(self.ctx, self.range, self.deadline, strong).await?
-            }
-            Fresh::Strong if self.ctx.status[self.range as usize].ordered.load(Acquire) => {
-                let ts = order::read_ts(self.ctx, self.range, names, self.deadline).await?;
-                trace::time(Stage::Read, || at(self.db.as_of(ts)?))?
             }
             Fresh::Strong => {
                 let (ctx, db) = (self.ctx, self.db);
@@ -638,7 +649,12 @@ impl Call<'_> {
             Some(b) => db.since(&b.moment)?.scan(&req),
             None => db.scan(&req),
         };
-        let page = strong_read(self.ctx, self.range, self.deadline, scan).await?;
+        let page = if order::is(self.ctx, self.range) {
+            let ts = order::read_ts(self.ctx, self.range, None, None, self.deadline).await?;
+            db.as_of(ts)?.scan(&req)?
+        } else {
+            strong_read(self.ctx, self.range, self.deadline, scan).await?
+        };
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -684,13 +700,34 @@ impl Call<'_> {
         let written = txn.ops.iter().map(|op| op.longest_value());
         let value = compared.chain(written).max().unwrap_or(0);
         let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
-        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(layout::META_RANGE));
+        let ordered = order::on();
+        // What names a keyspace that is nowhere goes with another part, whose
+        // range does not have it either: it says so in its turn.
+        let keyspaces = txn.conditions.iter().map(|c| c.keyspace.as_str());
+        let mut keyspaces = keyspaces.chain(txn.ops.iter().map(coord::op_keyspace));
+        let lost = match ordered {
+            true => keyspaces.find_map(|k| ctx.locate(k)),
+            false => None,
+        };
+        let lost = lost.unwrap_or(layout::META_RANGE);
+        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(lost));
         // One across ranges runs on any node, but a client that follows
         // leaders is better served by the anchor's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
         self.check_sizes(key, value, runs)?;
-        if parts.len() > 1 && order::takes(&parts) {
-            let (outcome, ts) = order::run(ctx, &parts, None, self.deadline).await?;
+        if ordered && (parts.len() > 1 || parts[0].range != self.range) {
+            let (outcome, ts) = order::run(ctx, &parts, None, bytes, self.deadline).await?;
+            // Created, but its range had not installed it, or it was nowhere
+            // when the parts were made: again (R-PART-6).
+            if let zeta_core::TxnOutcome::Aborted(failed) = &outcome {
+                for (_, e) in failed {
+                    if let Error::KeyspaceNotFound(k) = e
+                        && ctx.locate(k).is_some()
+                    {
+                        return Err(e.clone());
+                    }
+                }
+            }
             let outcome = wire::txn_outcome_to_pb(outcome);
             return Ok(response(ts, pb::response::Result::Txn(outcome)));
         }
@@ -762,8 +799,7 @@ impl Call<'_> {
         let (ctx, deadline) = (self.ctx, self.deadline);
         use zeta_core::{Txn, TxnOutcome};
         let again = order::on().then(|| op.clone());
-        let mut ordered =
-            order::always(self.range) || ctx.status[self.range as usize].ordered.load(Acquire);
+        let mut ordered = order::always(self.range) || order::is(ctx, self.range);
         if !ordered {
             let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
             // They land behind it in the log, and it leaves no lock.
@@ -788,8 +824,14 @@ impl Call<'_> {
             Some(BatchOp::Txn(t)) => (t, false),
             _ => return Err(Error::InvalidArgument("not in an ordered group".into())),
         };
+        if !ctx.leads(self.range) {
+            // Before any of it is sent, so that whoever asked can go elsewhere.
+            return Err(Error::NotLeader {
+                leader: ctx.leader_addr(self.range),
+            });
+        }
         let parts = coord::split(&txn, |_| self.range);
-        let (o, ts) = order::run(ctx, &parts, origin, deadline).await?;
+        let (o, ts) = order::run(ctx, &parts, origin, bytes, deadline).await?;
         let result = match (o, one) {
             (TxnOutcome::Committed(mut o), true) => {
                 pb::response::Result::Write(wire::write_outcome_to_pb(o.remove(0)))

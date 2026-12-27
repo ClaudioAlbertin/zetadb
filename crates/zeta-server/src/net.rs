@@ -464,7 +464,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                             ctx.order.tell(all);
                             continue;
                         }
-                        Some(Input::Order(range, all))
+                        Some(Input::Order(range, all, None))
                     }
                     Some(Kind::Debt(d)) => {
                         ctx.debts.hear(&d, std::time::Instant::now());

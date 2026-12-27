@@ -551,7 +551,7 @@ impl Sim {
         let Some(ts) = l.reads().read_at(now, &names) else {
             return;
         };
-        assert!(l.readable(ts, &names), "it overlooked a transaction");
+        assert!(l.readable(ts, Some(&names)), "it overlooked a transaction");
         let r = Read {
             ts,
             group,
@@ -572,7 +572,7 @@ impl Sim {
             }
             let l = &log.replicas[log.leader].group;
             let names = Names::from([r.name.clone()]);
-            if !l.readable(r.ts, &names) {
+            if !l.readable(r.ts, Some(&names)) {
                 self.waiting_reads.push(r);
                 continue;
             }
@@ -584,6 +584,15 @@ impl Sim {
     fn client(&mut self, m: Message) {
         let (id, from, answer) = match m {
             Message::Answer { id, from, answer } => (id, from, answer),
+            Message::NotYet { id, .. } => {
+                let tx = self.txns.get_mut(&id).unwrap();
+                if tx.parts.len() == 1 {
+                    // It was sent once, so nothing ever comes of it.
+                    assert!(tx.answers.is_empty(), "{id:?} was logged, then lost");
+                    tx.known.get_or_insert((false, self.now));
+                }
+                return;
+            }
             Message::Overloaded { id } => {
                 self.stats.overloaded += 1;
                 let tx = self.txns.get_mut(&id).unwrap();
@@ -811,14 +820,21 @@ impl Sim {
         for (p, id) in &order {
             let tx = &self.txns[id];
             let mut after = Vec::new();
+            // It has one place, so every group says what became of its part,
+            // also if another was the first to say no (R-TXN-8).
+            assert!(
+                !tx.answers.values().any(|a| *a == Answer::Never),
+                "{id:?} was not told every reason"
+            );
             for (g, part) in &tx.parts {
                 let mut m = now[*g as usize].clone();
                 match run(&mut m, *p, part) {
                     TxnOutcome::Committed(o) => after.push((*g, m, o)),
                     TxnOutcome::Aborted(f) => {
-                        if let Some(Answer::No { failed, .. }) = tx.answers.get(g) {
-                            assert_eq!(*failed, f, "{id:?} was told other reasons");
-                        }
+                        let told =
+                            |a: &Answer| matches!(a, Answer::No { failed, .. } if *failed == f);
+                        let a = tx.answers.get(g);
+                        assert!(a.is_none_or(told), "{id:?} was told other reasons: {a:?}");
                     }
                 }
             }
@@ -899,6 +915,84 @@ fn see(h: &History, r: &Read) -> Option<Record> {
         None => m.get(&r.name.keyspace, &r.name.key).unwrap(),
         Some(i) => m.get_by(&r.name.keyspace, i, &r.name.key).unwrap(),
     }
+}
+
+/// What the leader of a group that has been idle does at `now`, with the log
+/// an instant away.
+fn commit(g: &mut Group<History>, now: u64) -> Vec<Message> {
+    loop {
+        let entries = g.take_entries();
+        if entries.is_empty() {
+            return g.take_messages().into_iter().map(|(_, m)| m).collect();
+        }
+        g.committed(now, &entries);
+    }
+}
+
+/// An idle group's clock stops where the log has reserved time. What lives for
+/// a while must not begin there, or it is gone too early.
+// spec: R-API-9 (an experiment: proposals/ordered-groups.md)
+#[test]
+fn a_record_lives_as_long_as_asked_in_an_idle_group() {
+    let limits = Limits {
+        close_ms: 1_000,
+        ..Limits::default()
+    };
+    let part = |id, ttl_ms| Message::Part {
+        id: Id {
+            birth: hlc::from_millis(id),
+            nonce: id,
+        },
+        groups: vec![0],
+        part: Arc::new(
+            Txn {
+                conditions: Vec::new(),
+                ops: vec![WriteOp::Put {
+                    keyspace: keyspace(0),
+                    pk: tuple![1u64],
+                    value: vec![1],
+                    keys: None,
+                    cond: None,
+                    ttl_ms,
+                }],
+            }
+            .into(),
+        ),
+        origin: None,
+    };
+    let placed = |m: Vec<Message>| match &m[..] {
+        [
+            Message::Answer {
+                answer: Answer::Yes { place, .. },
+                ..
+            },
+        ] => hlc::millis(place.ts),
+        m => panic!("{m:?}"),
+    };
+    let mut g = Group::new(Queue::new(0, History::new(0)), limits);
+    g.lead();
+    let mut now = 10_000;
+    let mut idle = |g: &mut Group<History>| {
+        // Up to just before it closes again.
+        for _ in 0..29 {
+            g.tick(now);
+            assert!(commit(g, now).is_empty());
+            now += 100;
+        }
+        now - 1
+    };
+    let now = idle(&mut g);
+    // Nobody can tell when this was, so it does not wait for the log.
+    g.receive(now, part(now, None));
+    let at = placed(commit(&mut g, now));
+    assert!(at < now, "{at}, at {now}: the group was not idle");
+    let now = idle(&mut g);
+    g.receive(now, part(now, Some(100)));
+    // A read meanwhile does not go before it, to see what has expired by now.
+    let ts = g.read_at(now, None).unwrap();
+    assert!(hlc::millis(ts) >= now, "it reads at {ts}");
+    let at = placed(commit(&mut g, now));
+    assert!(at >= now, "{at}, at {now}");
 }
 
 // spec: R-TXN-1, R-VER-2 (an experiment: proposals/ordered-groups.md)

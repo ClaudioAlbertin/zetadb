@@ -315,6 +315,11 @@ async fn expired_requests_are_not_executed() {
     }
 }
 
+/// Whether the ranges are ordered groups (proposals/ordered-groups.md).
+fn ordered() -> bool {
+    std::env::var("ZETA_ORDER").is_ok_and(|v| v == "2")
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -2245,7 +2250,9 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
     // Each write waited for a thread, a majority and its turn to be applied
     // (R-OBS-4), and the client's trip to the node is not among the stages.
-    for stage in ["queue", "commit", "apply"] {
+    // In an ordered group the last is part of the commit.
+    let stages = ["queue", "commit", "apply"];
+    for stage in &stages[..if ordered() { 2 } else { 3 }] {
         let series = format!("zeta_request_stage_duration_seconds_count{{stage=\"{stage}\"}}");
         assert!(total(&series) >= 10, "{stage}: {metrics:?}");
     }
@@ -5553,6 +5560,10 @@ fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
 // spec: R-OBS-5
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
+    if ordered() {
+        // It is about locks.
+        return;
+    }
     use zeta_proto::pb;
     logged();
     let (peers, data) = three_peers();
@@ -6075,6 +6086,74 @@ async fn cross_range_transactions_are_paced() {
         }
     }
     panic!("no transaction was ever paced");
+}
+
+// spec: R-TXN-8, R-PART-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_ranges_says_all_that_failed() {
+    use zeta_core::{Condition, Target, Txn, TxnCondition, TxnPart};
+    let names = three_keyspaces_in_three_ranges();
+    let server = Server::start(Config {
+        ranges: 3,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let mut versions = Vec::new();
+    for ks in &names[..2] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        versions.push(c.put(ks, tuple![1u64], vec![1]).await.unwrap());
+    }
+    let absent = |ks: &str| TxnCondition {
+        keyspace: ks.into(),
+        target: Target::Pk(tuple![1u64]),
+        cond: Condition::NotExists,
+    };
+    let put = |ks: &str, keys| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![2u64],
+        value: vec![2],
+        keys,
+        cond: None,
+        ttl_ms: None,
+    };
+    let failed = |i: usize| {
+        let e = Error::ConditionFailed {
+            current_version: Some(versions[i]),
+        };
+        (TxnPart::Condition(i), e)
+    };
+    // Something names a keyspace that is nowhere, or an index that is not
+    // there: the conditions that do not hold are told all the same.
+    let index = Some(vec![IndexKey::new("nowhere", tuple![1u64])]);
+    for last in [put("nowhere", None), put(&names[1], index)] {
+        let t = Txn {
+            conditions: names[..2].iter().map(|ks| absent(ks)).collect(),
+            ops: vec![put(&names[0], None), last],
+        };
+        let o = c.txn(&t).await.unwrap();
+        assert_eq!(o, TxnOutcome::Aborted(vec![failed(0), failed(1)]));
+        let t = Txn {
+            conditions: Vec::new(),
+            ..t
+        };
+        let o = c.txn(&t).await.unwrap();
+        let TxnOutcome::Aborted(f) = o else {
+            panic!("{o:?}");
+        };
+        assert!(
+            matches!(
+                f[..],
+                [(
+                    TxnPart::Op(1),
+                    Error::KeyspaceNotFound(_) | Error::IndexNotFound(_)
+                )]
+            ),
+            "{f:?}"
+        );
+        assert_eq!(c.get(&names[0], &tuple![2u64]).await.unwrap(), None);
+    }
 }
 
 /// Cross-range transactions abandoned with a part prepared (a coordinator
@@ -6929,6 +7008,10 @@ async fn reads_recover_a_transaction(died: Died) {
 // spec: R-CONS-2, R-CONS-5
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_whose_snapshot_expired_at_the_leader_is_served_as_a_strong_one() {
+    if ordered() {
+        // It is about locks.
+        return;
+    }
     use zeta_core::{CrossOp, Txn};
     use zeta_proto::{self as wire, pb};
     let (nodes, peers, names, c) = read_cluster_with(zeta_core::DbOptions {
@@ -7672,7 +7755,10 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
     let expiry = expiry.expect("the records were gone each time");
     tokio::time::sleep(SHORT).await;
     let then = c.with_read_mode(ReadMode::AsOf(hlc::from_millis(expiry)));
-    assert_eq!(page_sizes(&then, ks, 10).await, [0, 2]);
+    let pages = page_sizes(&then, ks, 10).await;
+    // An ordered group may have deleted them already: as of the moment they
+    // expired, not of its next entry.
+    assert!(pages == [0, 2] || ordered() && pages == [2], "{pages:?}");
 
     // A range delete, which reads the latest state, while the leader deletes
     // the expired records a thousand at a time. It most likely meets a page

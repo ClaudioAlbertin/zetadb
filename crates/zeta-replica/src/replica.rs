@@ -485,6 +485,7 @@ pub struct Replica {
     /// Which ordered group this is, if it may be one ([`Replica::order_as`]),
     /// and the group once its log says so.
     order_as: Option<(u32, order::Limits)>,
+    order_reads: Arc<order::Reads>,
     order: Option<Ordered>,
     /// The tick of the group's last regular work.
     order_ticked: u64,
@@ -777,6 +778,7 @@ impl Replica {
             advanced_at: 0,
             cdc_retention_ms: 0,
             order_as: None,
+            order_reads: Arc::default(),
             order: None,
             order_ticked: 0,
             order_unsent: false,
@@ -886,6 +888,8 @@ impl Replica {
         let id = if active { log.replica().0 } else { NO_REPLICA };
         self.node = raft_node(&self.tuning, id, 0, log)?;
         self.active = active;
+        self.order = None;
+        self.order_ours.clear();
         self.db.set_held(active);
         self.just_recovered |= self.recovering;
         self.recovering = false;
@@ -2100,20 +2104,18 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// This is the replica of ordered group `group` (`crate::order`, an
-    /// experiment that only the simulator runs), if its log says that it is
-    /// one. Call before anything else.
+    /// This is the replica of ordered group `group` (`crate::order`), if
+    /// its log says that it is one. Call before anything else.
     pub fn order_as(&mut self, group: u32, limits: order::Limits) -> io::Result<()> {
-        // On this branch also with a shared engine, where a snapshot does not
-        // replace what a deposed leader ran: a run that installs one is void.
         self.order_as = Some((group, limits));
         self.open_order()
     }
 
     fn open_order(&mut self) -> io::Result<()> {
         self.order = match self.order_as {
-            Some((group, limits)) if self.db.ordered() => {
-                Some(Ordered::open(self.db.clone(), group, limits)?)
+            Some((group, limits)) if self.active && self.db.ordered() => {
+                let reads = self.order_reads.clone();
+                Some(Ordered::open(self.db.clone(), group, limits, reads)?)
             }
             _ => None,
         };
@@ -2133,6 +2135,18 @@ impl Replica {
     /// Whether [`Replica::handle_ready`] has more to do at once.
     pub fn order_unsent(&self) -> bool {
         self.order_unsent
+    }
+
+    /// For strong reads of the ordered group that do not go through this, also
+    /// once it was replaced by a snapshot's.
+    pub fn order_reads(&self) -> &Arc<order::Reads> {
+        &self.order_reads
+    }
+
+    /// Whether the ordered group may write to the engine. Not while a snapshot
+    /// is on its way in ([`Replica::paused`]), up to the moment it is there.
+    fn order_paused(&self) -> bool {
+        self.paused() || self.fetched.is_some()
     }
 
     /// Whether the ordered group can be asked to do something.
@@ -2168,6 +2182,9 @@ impl Replica {
 
     /// [`Replica::step_order`] for several.
     pub fn step_orders(&mut self, all: impl IntoIterator<Item = order::Message>) -> io::Result<()> {
+        if self.order_paused() {
+            return Ok(());
+        }
         let now = order::now_ms(&self.hlc);
         let Some(o) = &mut self.order else {
             return Ok(());
@@ -2185,17 +2202,30 @@ impl Replica {
     pub fn run_order(&mut self) -> io::Result<()> {
         let term = self.is_leader().then(|| self.term());
         let last = self.last_index();
+        let paused = self.order_paused();
         let Some(o) = &mut self.order else {
             return Ok(());
         };
-        o.role(term, last, self.applied);
+        o.role(term.filter(|_| !paused), last, self.applied);
+        if paused {
+            return Ok(());
+        }
         if self.order_ticked != self.ticks {
             self.order_ticked = self.ticks;
+            // As often as [`Replica::advance_if_idle`] has other groups do it.
+            let db = &self.db;
+            let left = db.next_expiry_ms() <= zeta_core::hlc::millis(db.commit_ts());
+            o.group.close_after(match self.fresh_wanted {
+                _ if left || db.purge_behind() => 0,
+                true => ADVANCE_WANTED_MS,
+                false => ADVANCE_AFTER_MS,
+            });
             o.group.tick(order::now_ms(&self.hlc));
         }
         o.store(None)?;
         self.out.order.extend(o.take_messages());
-        for (e, entries) in o.take_entries() {
+        let mut all = o.take_entries().into_iter();
+        while let Some((e, mut entries)) = all.next() {
             self.order_unsent = true;
             if let Some(ts) = self.propose_unawaited(ipb::command::Cmd::Order(e)) {
                 self.order_ours.push_back(OurOrder {
@@ -2207,8 +2237,9 @@ impl Replica {
                 });
             } else {
                 let last = self.last_index();
+                entries.extend(all.flat_map(|(_, entries)| entries));
                 if let Some(o) = &mut self.order {
-                    o.dropped(last);
+                    o.dropped(last, &entries);
                 }
                 break;
             }
@@ -2801,11 +2832,17 @@ impl Replica {
         if self.db.ordered() {
             use ipb::command::Cmd;
             // The others have no place in the order, and replicas may run a
-            // transaction before or after them.
+            // transaction before or after them. What a transaction cannot name
+            // yet is decided as it is logged ([`order::State::unfit`]), so the
+            // catalog needs none.
             let placed = |c: &Cmd| {
                 matches!(
                     c,
-                    Cmd::Order(_) | Cmd::RegisterSession(_) | Cmd::Advance(_) | Cmd::Write(_)
+                    Cmd::Order(_)
+                        | Cmd::RegisterSession(_)
+                        | Cmd::Advance(_)
+                        | Cmd::Write(_)
+                        | Cmd::InstallCatalog(_)
                 )
             };
             if !cmd.cmd.as_ref().is_some_and(placed) {

@@ -6,7 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-use zeta_core::{Db, Error, OrderRow, Origin, Target, Txn, TxnOutcome, WriteOp, WriteOutcome, hlc};
+use zeta_core::catalog::Catalog;
+use zeta_core::{
+    Db, Error, IndexKey, OrderRow, Origin, Target, Txn, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    hlc,
+};
 use zeta_proto::{self as wire, ipb};
 
 use super::line::record_key;
@@ -14,7 +18,7 @@ use prost::Message as _;
 
 use super::{
     Alone, Answer, Body, Entry, Failed, Group, Id, Known, Limits, Memory, Message, Name, Names,
-    Place, Queue, State, To, Waiting,
+    Place, Queue, Reads, State, To, Waiting,
 };
 
 /// How many sessions to know the latest request of.
@@ -61,13 +65,36 @@ fn record(keyspace: &str, key: &zeta_core::Tuple) -> Name {
     }
 }
 
+/// What is not there yet may be created as one before the part is logged.
+fn may_be_unique(cat: &Catalog, keyspace: &str, index: &str) -> bool {
+    let index = cat.get(keyspace).and_then(|ks| ks.index(index));
+    index.map_or(true, |i| i.unique)
+}
+
+fn pk_of(op: &WriteOp) -> &zeta_core::Tuple {
+    match op {
+        WriteOp::Put { pk, .. }
+        | WriteOp::AddKeys { pk, .. }
+        | WriteOp::RemoveKeys { pk, .. }
+        | WriteOp::Delete { pk, .. }
+        | WriteOp::Add { pk, .. }
+        | WriteOp::SetTtl { pk, .. } => pk,
+    }
+}
+
+/// The index keys that an operation names.
+fn keys_of(op: &WriteOp) -> &[IndexKey] {
+    match op {
+        WriteOp::Put { keys, .. } => keys.as_deref().unwrap_or_default(),
+        WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => keys,
+        WriteOp::Delete { .. } | WriteOp::Add { .. } | WriteOp::SetTtl { .. } => &[],
+    }
+}
+
 impl State for Engine {
     fn names(&self, part: &Txn) -> Names {
         let cat = self.db.catalog();
-        let unique = |keyspace: &str, index: &str| {
-            let ks = cat.get(keyspace);
-            ks.is_ok_and(|ks| ks.index(index).is_ok_and(|i| i.unique))
-        };
+        let unique = |keyspace: &str, index: &str| may_be_unique(&cat, keyspace, index);
         let entry = |keyspace: &str, index: &str, key: &zeta_core::Tuple| Name {
             index: Some(index.into()),
             ..record(keyspace, key)
@@ -81,17 +108,8 @@ impl State for Engine {
         }
         for op in &part.ops {
             let keyspace = op.keyspace();
-            let (pk, keys) = match op {
-                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
-                WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
-                    (pk, &keys[..])
-                }
-                WriteOp::Delete { pk, .. }
-                | WriteOp::Add { pk, .. }
-                | WriteOp::SetTtl { pk, .. } => (pk, &[][..]),
-            };
-            names.insert(record(keyspace, pk));
-            let keys = keys.iter().filter(|k| unique(keyspace, &k.index));
+            names.insert(record(keyspace, pk_of(op)));
+            let keys = keys_of(op).iter().filter(|k| unique(keyspace, &k.index));
             names.extend(keys.map(|k| entry(keyspace, &k.index, &k.key)));
         }
         names
@@ -108,27 +126,43 @@ impl State for Engine {
         }
         for op in &part.ops {
             let keyspace = op.keyspace();
-            let (pk, named) = match op {
-                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref().unwrap_or_default()),
-                WriteOp::AddKeys { pk, keys, .. } | WriteOp::RemoveKeys { pk, keys, .. } => {
-                    (pk, &keys[..])
-                }
-                WriteOp::Delete { pk, .. }
-                | WriteOp::Add { pk, .. }
-                | WriteOp::SetTtl { pk, .. } => (pk, &[][..]),
-            };
-            let unique = |index: &str| {
-                let ks = cat.get(keyspace);
-                ks.is_ok_and(|ks| ks.index(index).is_ok_and(|i| i.unique))
-            };
-            if named.iter().any(|k| unique(&k.index)) {
+            let unique = |k: &IndexKey| may_be_unique(&cat, keyspace, &k.index);
+            if keys_of(op).iter().any(unique) {
                 return None;
             }
-            keys.push(record_key(keyspace, pk));
+            keys.push(record_key(keyspace, pk_of(op)));
         }
         keys.sort_unstable();
         keys.dedup();
         Some(keys)
+    }
+
+    fn unfit(&self, part: &Txn) -> Option<Failed> {
+        let cat = self.db.catalog();
+        let missing = |keyspace: &str, index: Option<&str>| {
+            let ks = cat.get(keyspace);
+            let found = ks.and_then(|ks| index.map_or(Ok(()), |i| ks.index(i).map(drop)));
+            found.err()
+        };
+        let mut failed = Failed::new();
+        for (i, c) in part.conditions.iter().enumerate() {
+            let index = match &c.target {
+                Target::Pk(_) => None,
+                Target::Unique { index, .. } => Some(index.as_str()),
+            };
+            let e = missing(&c.keyspace, index);
+            failed.extend(e.map(|e| (TxnPart::Condition(i), e)));
+        }
+        if failed.is_empty() {
+            let first = part.ops.iter().enumerate().find_map(|(i, op)| {
+                let keys = keys_of(op).iter().map(|k| Some(k.index.as_str()));
+                let mut all = std::iter::once(None).chain(keys);
+                let e = all.find_map(|index| missing(op.keyspace(), index))?;
+                Some((TxnPart::Op(i), e))
+            });
+            failed.extend(first);
+        }
+        (!failed.is_empty()).then_some(failed)
     }
 
     fn found(&self, place: Place, names: &Names) -> Names {
@@ -204,6 +238,10 @@ impl State for Engine {
         self.or(self.db.remember(o, outcome), ());
     }
 
+    fn expires_by(&self, now_ms: u64) -> bool {
+        self.db.next_expiry_ms() <= now_ms
+    }
+
     fn sound(&self) -> bool {
         self.failed.get().is_none()
     }
@@ -228,7 +266,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 impl Ordered {
     /// As the engine has it, which is ordered.
-    pub fn open(db: Arc<Db>, group: u32, limits: Limits) -> io::Result<Ordered> {
+    pub fn open(db: Arc<Db>, group: u32, limits: Limits, reads: Arc<Reads>) -> io::Result<Ordered> {
         let state = Engine {
             db: db.clone(),
             sent: Vec::new(),
@@ -240,7 +278,7 @@ impl Ordered {
         let mut queue = Queue::after(group, state, db.commit_ts());
         queue.load(rows).map_err(io_err)?;
         Ok(Ordered {
-            group: Group::new(queue, limits),
+            group: Group::with_reads(queue, limits, reads),
             db,
             leads: None,
         })
@@ -291,10 +329,11 @@ impl Ordered {
         }
     }
 
-    /// Entries were not logged, those before them up to `last` may be: begin
+    /// These entries were not logged, those before up to `last` may be: begin
     /// again as a new leader would.
-    pub fn dropped(&mut self, last: u64) {
+    pub fn dropped(&mut self, last: u64, entries: &[Entry]) {
         self.group.follow();
+        self.group.not_logged(entries);
         if let Some((_, from)) = &mut self.leads {
             *from = last;
         }
@@ -648,6 +687,10 @@ impl<S: State> Queue<S> {
                     decided: w.decided.is_some(),
                     happened: w.decided == Some(true),
                     forgotten: w.forgotten,
+                    unfit: w.unfit.as_ref().map(|failed| {
+                        let (place, failed) = (*p, failed.clone());
+                        answer_to_pb(self.group, &Answer::No { place, failed })
+                    }),
                     ..row
                 }
             }
@@ -686,6 +729,11 @@ impl<S: State> Queue<S> {
                         part,
                         origin,
                         answers,
+                        unfit: match row.unfit.map(answer_from_pb).transpose()? {
+                            None => None,
+                            Some((_, Answer::No { failed, .. })) => Some(failed),
+                            Some(_) => return Err(bad("what failed")),
+                        },
                         decided: row.decided.then_some(row.happened),
                         forgotten: row.forgotten,
                     };

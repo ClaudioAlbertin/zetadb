@@ -11,9 +11,7 @@ use crate::lsm::ReadView;
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
 use super::placement::load_placement;
-use super::{
-    APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, WriterState, load_state, meta_u64_in,
-};
+use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, load_state, meta_u64_in};
 
 impl Db {
     /// Scan this range's keys in `view` after `after`, in order, with each
@@ -142,6 +140,11 @@ impl Db {
             (layout::meta_key(self.sys, HISTORY_FLOOR), Vec::new()),
         ];
         overrides.sort();
+        // Nothing is written between the two.
+        let w = self.lock_writer();
+        let old = self.shared.then(|| self.store.read());
+        let begun = self.shared.then(|| self.write_mark());
+        drop(w);
         SnapshotStage {
             index,
             // A shared engine keeps the other ranges' keys: the snapshot
@@ -151,13 +154,14 @@ impl Db {
             } else {
                 self.store.run_sink()
             },
-            // Nothing old is left to hide in an engine of its own. There an
-            // ordered group's commit timestamp may be above the snapshot's,
-            // and what is written after it must not be hidden either.
-            ts: if self.shared { self.commit_ts() } else { 0 },
+            // The range's commit timestamp may be above the snapshot's, if it
+            // is an ordered group, and what is written after the install must
+            // not be hidden. What the install replaces is, whatever its
+            // timestamps.
+            ts: 0,
             commit_ts: 0,
-            old: self.shared.then(|| self.store.read()),
-            begun: self.shared.then(|| self.write_mark()),
+            old,
+            begun,
             overrides,
             bytes: 0,
             done: false,
@@ -174,6 +178,7 @@ impl Db {
         // Invariant: only ranges of a shared engine leave a node.
         assert!(self.shared, "only a range of a shared engine is deleted");
         let mut stage = self.begin_snapshot_stage(0, 0);
+        stage.ts = self.commit_ts();
         stage.commit_ts = stage.ts;
         for (name, v) in [(COMMIT_TS, stage.ts), (WIPED_AT, self.applied_index())] {
             let key = layout::meta_key(self.sys, name);
@@ -229,11 +234,11 @@ impl Db {
     /// previous entry and `key`, or up to the end of the range if `key` is
     /// `None`.
     ///
-    /// Every key keeps its commit timestamp (E-0125): a replica's history
-    /// is a prefix of the sender's, so it is at least that of any version
-    /// the replica holds, and below every later write, a resolve's at its
-    /// transaction's timestamp included. A deletion takes the timestamp of
-    /// the version it hides, which is below any later write too.
+    /// Every key keeps its commit timestamp (E-0125), which is below every
+    /// later write, a resolve's at its transaction's timestamp included. A
+    /// deletion takes the timestamp of the version it hides. In an ordered
+    /// group a transaction may write there again: this replica ran it before
+    /// the sender did, and now runs it once more.
     fn stage_put(
         &self,
         stage: &mut SnapshotStage,
@@ -294,10 +299,8 @@ impl Db {
         })?;
         // Once checked, a write failure leaves the stage unusable: the
         // caller drops it and starts over.
-        // The overrides are this replica's own: at its last commit
-        // timestamp, or the sender's for the key if later, which is at
-        // least that of the version they replace and at most the next
-        // commit's.
+        // The overrides are this replica's own, at the sender's timestamp for
+        // the key if it has one, which is at most the next commit's.
         let own = stage.ts;
         let commit_key = layout::meta_key(self.sys, COMMIT_TS);
         for_each_pair(data, |k, ts, v| {
@@ -339,22 +342,6 @@ impl Db {
         Ok(())
     }
 
-    /// What changes whenever this range writes: its applied index, last
-    /// version, session clock and catalog.
-    fn write_mark(&self) -> (u64, u64, u64, u64) {
-        let w = self.lock_writer();
-        self.mark_of(&w)
-    }
-
-    fn mark_of(&self, w: &WriterState) -> (u64, u64, u64, u64) {
-        (
-            w.applied,
-            w.last_version,
-            w.sessions.clock,
-            w.catalog_changes,
-        )
-    }
-
     /// Whether a fully received `stage` can be installed now: always with
     /// an engine of its own; with a shared one, once no memtable holds keys
     /// of the range. An error if the range wrote since the stage began, as
@@ -363,8 +350,8 @@ impl Db {
         if !self.shared {
             return Ok(true);
         }
-        let w = self.lock_writer();
-        if stage.begun != Some(self.mark_of(&w)) {
+        let _w = self.lock_writer();
+        if stage.begun != Some(self.write_mark()) {
             return Err(Error::InvalidArgument(
                 "the range wrote while its snapshot arrived".into(),
             ));
@@ -386,7 +373,7 @@ impl Db {
         let index = stage.index;
         let mut w = self.lock_writer();
         if self.shared {
-            if stage.begun != Some(self.mark_of(&w)) {
+            if stage.begun != Some(self.write_mark()) {
                 return Err(Error::InvalidArgument(
                     "the range wrote while its snapshot arrived".into(),
                 ));
@@ -489,11 +476,12 @@ pub struct SnapshotStage {
     /// keys that the snapshot lacks are deleted.
     old: Option<ReadView>,
     /// With a shared engine, the range's write mark when the stage began.
-    begun: Option<(u64, u64, u64, u64)>,
+    begun: Option<u64>,
     /// Meta entries the installed state takes from the snapshot's own index
     /// and term, in key order, not yet written.
     overrides: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The range's last commit timestamp when the stage began.
+    /// When a range is wiped, its last commit timestamp; otherwise 0. What
+    /// the stage writes of its own is no older.
     ts: u64,
     /// The snapshot's commit timestamp, once its entry was read.
     commit_ts: u64,

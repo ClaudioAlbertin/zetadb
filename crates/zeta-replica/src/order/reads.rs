@@ -70,7 +70,8 @@ impl Reads {
         &self.busy[key as usize % COUNTERS]
     }
 
-    pub(super) fn clock(&self) -> u64 {
+    /// Above every timestamp given out, logged, heard of or read at.
+    pub fn clock(&self) -> u64 {
         self.clock.load(SeqCst)
     }
 

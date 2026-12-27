@@ -85,6 +85,8 @@ pub struct Db {
     locks: LockCount,
     /// Expired records deleted since the database was opened (R-OBS-1).
     expired: std::sync::atomic::AtomicU64,
+    /// Commits since then, to see whether anything was written meanwhile.
+    commits: std::sync::atomic::AtomicU64,
 }
 
 /// How many keys cross-range transactions hold locked, for readers to skip
@@ -150,8 +152,6 @@ impl LockCount {
 }
 
 struct WriterState {
-    /// Catalog changes since opened (none are undone without a reload).
-    catalog_changes: u64,
     /// Client sessions (R-API-6), indexed from their headers.
     sessions: Sessions,
     /// The last version assigned.
@@ -282,6 +282,7 @@ impl Db {
             locks: LockCount::new(state.locks),
             writer: Mutex::new(state),
             expired: std::sync::atomic::AtomicU64::new(0),
+            commits: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -291,6 +292,8 @@ impl Db {
     /// keys are its own, and its writes are serialized by `writer` or by
     /// the one thread applying it.
     fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.shared {
             self.store.write_disjoint(ts, f)
         } else {
@@ -349,7 +352,6 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             },
         )?;
         let state = WriterState {
-            catalog_changes: 0,
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
             next_expiry_ms: expiry::first_expiry(&view, sys, 0)?,
@@ -381,6 +383,12 @@ impl Db {
     /// (R-API-9, R-OBS-1).
     pub fn expired_records(&self) -> u64 {
         self.expired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Changes whenever this range writes. Two equal ones under the writer
+    /// lock say that it did not in between.
+    fn write_mark(&self) -> u64 {
+        self.commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn count_expired(&self, n: u64) {
@@ -528,7 +536,6 @@ impl Db {
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
     }
@@ -556,7 +563,6 @@ impl Db {
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        w.catalog_changes += 1;
         self.publish(cat, def);
         Ok(())
     }

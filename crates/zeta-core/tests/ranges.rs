@@ -134,10 +134,11 @@ fn a_range_snapshot_replaces_that_range_alone() {
         let src = Db::open_range(src_store.clone(), 1).unwrap();
         let src3 = Db::open_range(src_store.clone(), 3).unwrap();
         let (mut m1, mut m3) = (Model::new(), Model::new());
-        // The receiver's stale state stands in for an older prefix of the
-        // sender's history, so every commit timestamp the sender gives
-        // lies above the receiver's (E-0125).
+        // What the receiver holds may be older than the sender's. Or some of it
+        // is newer: a replica of an ordered group may run more than the one it
+        // gets a snapshot from. It is replaced all the same.
         src.stamp_next(1 << 40);
+        let newer = rng.chance(1, 2);
         setup_shuffled(&mut rng, &src, &mut m1);
         setup_shuffled(&mut rng, &src3, &mut m3);
         let (mut at1, mut at3) = (0, 0);
@@ -154,6 +155,9 @@ fn a_range_snapshot_replaces_that_range_alone() {
         let mut stale = Model::new();
         let mut om = [Model::new(), Model::new()];
         let mut oat = [0u64; 2];
+        if newer {
+            dst.stamp_next(1 << 41);
+        }
         setup_shuffled(&mut rng, &dst, &mut stale);
         let mut sat = 0;
         let n = rng.range(0, 80) as usize;

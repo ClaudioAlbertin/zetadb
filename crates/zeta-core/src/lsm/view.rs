@@ -102,8 +102,10 @@ impl ReadView {
 
     /// Visit the keys within the bounds in order until `f` returns
     /// `Ok(false)`, each with its versions, newest first: those above
-    /// `floor`, deletions included, and the newest at or below it unless
-    /// that is a deletion. A key without any is left out.
+    /// `floor`, deletions included, and the newest at or below it. A key
+    /// with only a deletion there is left out. One that has versions above
+    /// `floor` and none there comes with a deletion at it: whoever takes the
+    /// versions over an older state would find that one's there.
     #[allow(clippy::type_complexity)]
     pub fn scan_versions(
         &self,
@@ -126,8 +128,10 @@ impl ReadView {
                     None => break,
                 }
             }
-            versions.pop_if(|(t, v)| *t <= floor && v.is_none());
-            if versions.is_empty() {
+            if ts > floor {
+                versions.push((floor, None));
+            }
+            if matches!(versions[..], [(t, None)] if t <= floor) {
                 return Ok(true);
             }
             f(k, &versions)

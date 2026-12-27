@@ -5,7 +5,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak, mpsc as smpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc as smpsc};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -151,11 +151,16 @@ pub(crate) enum Input {
     /// Change the meta range's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
-    /// For the ordered group.
-    Order(u32, Vec<Message>),
+    /// For the ordered group. The last says when the thread took it.
+    Order(u32, Vec<Message>, Option<Arc<OnceLock<Instant>>>),
     /// When a strong read of an ordered group may read, of these records or,
     /// with none given, of all: as of which timestamp.
-    OrderRead(u32, Option<Names>, oneshot::Sender<Result<u64, Error>>),
+    OrderRead(
+        u32,
+        Option<Names>,
+        Option<u64>,
+        oneshot::Sender<Result<u64, Error>>,
+    ),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
@@ -279,7 +284,7 @@ impl Input {
     fn range(&self) -> Option<u32> {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
-            Input::Order(r, _) | Input::OrderRead(r, ..) => Some(*r),
+            Input::Order(r, ..) | Input::OrderRead(r, ..) => Some(*r),
             Input::Write(w, _) => Some(w.range),
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)

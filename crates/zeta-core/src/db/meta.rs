@@ -217,7 +217,6 @@ impl Db {
         self.committed(w, at, ts);
         self.catalog_version.store(version, Ordering::Release);
         if own {
-            w.catalog_changes += 1;
             self.publish(self.catalog(), def.clone());
         }
         let mut next = dir.clone();
@@ -346,7 +345,6 @@ impl Db {
         self.catalog_version.store(version, Ordering::Release);
         self.catalog_installs.store(installs + 1, Ordering::Release);
         if !defs.is_empty() {
-            w.catalog_changes += 1;
             let mut next = (*cat).clone();
             for d in defs {
                 next.by_name.insert(d.name.clone(), Arc::new(d.clone()));

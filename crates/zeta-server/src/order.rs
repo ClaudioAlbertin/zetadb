@@ -1,16 +1,17 @@
-//! An experiment (proposals/ordered-groups.md, step 5): with `ZETA_ORDER=1`,
-//! a range that a transaction across ranges reaches becomes an ordered group,
-//! and all its transactions, writes and strong reads go this way. Never for
-//! use: keyspaces and indexes created after that, range deletes and snapshot
-//! installs do not work in such a range.
+//! Transactions, writes and strong reads of ordered groups
+//! (proposals/ordered-groups.md), which are to replace locks. Until they do,
+//! `ZETA_ORDER=1` makes a range one once a transaction across ranges reaches
+//! it, and `ZETA_ORDER=2` every range from its first write.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::TrySendError;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::{Error, Origin, TxnOutcome, coord, layout};
+use zeta_replica::intake;
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names};
 
 use crate::ctx::Ctx;
@@ -38,6 +39,7 @@ fn level() -> u8 {
 }
 
 /// A tick is 100 ms here, so outcomes are logged ten times a second.
+/// `close_ms` is what `ADVANCE_AFTER_MS` is for a range without order.
 pub(crate) const LIMITS: Limits = Limits {
     waiting: 4096,
     early: 4096,
@@ -45,7 +47,7 @@ pub(crate) const LIMITS: Limits = Limits {
     batch: 1 << 14,
     ask_ms: 100,
     refuse_ms: 1_000,
-    close_ms: 100,
+    close_ms: 1_000,
     reserve_ms: 500,
     remember_ms: 10_000,
 };
@@ -77,6 +79,8 @@ pub(crate) struct Clients {
     pub(crate) node: u64,
     next: AtomicU64,
     waiting: Vec<Shard>,
+    /// One of the node's threads has ended.
+    stopped: AtomicBool,
 }
 
 impl Clients {
@@ -85,6 +89,7 @@ impl Clients {
             node,
             next: AtomicU64::new(0),
             waiting: (0..SHARDS).map(|_| Default::default()).collect(),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -102,6 +107,15 @@ impl Clients {
                 // A full one has more than it needs, or is sent it again.
                 let _ = tx.try_send(m);
             }
+        }
+    }
+
+    /// Nobody here is told anything any more: a thread of the node has ended.
+    pub(crate) fn stop(&self) {
+        // First, for those who register meanwhile.
+        self.stopped.store(true, Ordering::SeqCst);
+        for shard in &self.waiting {
+            shard.lock().expect("order lock poisoned").clear();
         }
     }
 
@@ -124,13 +138,27 @@ impl Drop for Registered<'_> {
     }
 }
 
-fn send(ctx: &Ctx, range: u32, m: Message) {
+/// When this node's thread took the first part of a transaction.
+type Taken = Arc<OnceLock<Instant>>;
+
+/// Send it to whoever leads the group. It may get lost on its way. An error
+/// says that it is not even that far.
+fn send(ctx: &Ctx, range: u32, m: Message, taken: Option<&Taken>) -> Result<(), Error> {
     let node = ctx.leader(range);
     if node == ctx.cfg.id {
-        let _ = ctx.input.try_send(Input::Order(range, vec![m]));
-    } else if let Some(p) = ctx.peers.get(&node) {
-        p.send(PeerMsg::Order(Some(range), vec![m]));
+        let sent = ctx
+            .input
+            .try_send(Input::Order(range, vec![m], taken.cloned()));
+        return sent.map_err(|e| match e {
+            TrySendError::Full(_) => ctx.gauges.refuse(Refused::Queue, None),
+            TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
+        });
     }
+    let Some(p) = ctx.peers.get(&node) else {
+        return Err(Error::NotLeader { leader: None });
+    };
+    p.send(PeerMsg::Order(Some(range), vec![m]));
+    Ok(())
 }
 
 /// How long before a part is sent again.
@@ -150,21 +178,29 @@ pub(crate) fn name(keyspace: &str, index: Option<&str>, key: &zeta_core::Tuple) 
     [name].into()
 }
 
-/// Whether [`run`] can run these.
-pub(crate) fn takes(parts: &[coord::Part]) -> bool {
-    on() && parts.iter().all(|p| p.range != layout::META_RANGE)
-}
-
-/// Run a transaction of these parts, and return its commit timestamp too.
+/// Run a transaction of these parts, of `bytes`, and return its commit
+/// timestamp too.
 pub(crate) async fn run(
     ctx: &Ctx,
     parts: &[coord::Part],
     origin: Option<Origin>,
+    bytes: usize,
     deadline: Instant,
 ) -> Result<(TxnOutcome, u64), Error> {
+    let first = parts.iter().map(|p| p.range).find(|r| ctx.leads(*r));
+    let first = first.unwrap_or(parts[0].range);
+    let _held = intake::admit(ctx, first, bytes, ctx.since_epoch(deadline)).await?;
     let start = Instant::now();
-    let r = attempts(ctx, parts, origin, deadline).await;
-    trace::spent(Stage::Commit, start, start.elapsed());
+    let taken = Taken::default();
+    let r = attempts(ctx, parts, origin, deadline, &taken).await;
+    let end = Instant::now();
+    // Running it is no stage of its own: the groups do that while they wait
+    // for each other.
+    let taken = taken.get().map_or(start, |t| (*t).clamp(start, end));
+    if ctx.leads(first) {
+        trace::spent(Stage::Queue, start, taken - start);
+    }
+    trace::spent(Stage::Commit, taken, end - taken);
     r
 }
 
@@ -180,13 +216,23 @@ async fn attempts(
     parts: &[coord::Part],
     origin: Option<Origin>,
     deadline: Instant,
+    taken: &Taken,
 ) -> Result<(TxnOutcome, u64), Error> {
     let mut groups: Vec<u32> = parts.iter().map(|p| p.range).collect();
     groups.sort_unstable();
     let bodies: BTreeMap<u32, _> = parts.iter().map(|p| (p.range, body(&p.txn))).collect();
     let single = groups.len() == 1;
+    let mut first = true;
+    // Whether a copy that nobody has answered for may be in the log.
+    let mut unsure = false;
     'attempt: loop {
         let (me, mut rx) = ctx.order.register();
+        if ctx.order.stopped.load(Ordering::SeqCst) {
+            return Err(match first {
+                true => Error::NotLeader { leader: None },
+                false => intake::unknown_outcome(),
+            });
+        }
         let id = Id {
             birth: ctx.hlc.now(),
             nonce: me.1,
@@ -198,8 +244,13 @@ async fn attempts(
             origin,
         };
         for g in &groups {
-            send(ctx, *g, part(*g));
+            let sent = send(ctx, *g, part(*g), Some(taken));
+            // One of several is sent again.
+            if single && first {
+                sent?;
+            }
         }
+        first = false;
         let mut said: BTreeMap<u32, Answer> = BTreeMap::new();
         let mut again = Instant::now() + AGAIN;
         let leaders = || groups.iter().map(|g| ctx.leader(*g)).collect::<Vec<_>>();
@@ -209,19 +260,24 @@ async fn attempts(
             let m = match tokio::time::timeout_at(until.into(), rx.recv()).await {
                 Ok(m) => m,
                 Err(_) if Instant::now() >= deadline => {
-                    return Err(zeta_replica::intake::unknown_outcome());
+                    return Err(intake::unknown_outcome());
                 }
                 Err(_) => {
                     let now = leaders();
+                    if single && origin.is_none() && now != asked {
+                        // It may be in the log or not, and nobody will say.
+                        return Err(intake::unknown_outcome());
+                    }
                     let moved = now != asked && !now.contains(&0);
                     if !moved && Instant::now() < again {
                         continue;
                     }
                     asked = now;
+                    unsure = true;
                     again = Instant::now() + AGAIN;
                     if !single {
                         for g in groups.iter().filter(|g| !said.contains_key(g)) {
-                            send(ctx, *g, part(*g));
+                            let _ = send(ctx, *g, part(*g), None);
                         }
                     } else if origin.is_some() {
                         // The session keeps it from running twice.
@@ -240,36 +296,42 @@ async fn attempts(
                 }
                 Some(Message::NotYet { from, .. }) => {
                     if Instant::now() + NOT_YET >= deadline {
-                        return Err(Error::DeadlineExceeded);
+                        return Err(match unsure || !said.is_empty() {
+                            true => intake::unknown_outcome(),
+                            false => Error::DeadlineExceeded,
+                        });
                     }
                     tokio::time::sleep(NOT_YET).await;
                     if single {
                         continue 'attempt;
                     }
-                    send(ctx, from, part(from));
+                    let _ = send(ctx, from, part(from), None);
                 }
+                // The node is stopping.
+                None => return Err(intake::unknown_outcome()),
                 _ => {}
             }
         }
-        let failed = said.values().any(|a| matches!(a, Answer::No { .. }));
-        if !failed && said.values().any(|a| matches!(a, Answer::Never)) {
+        // One place, if it has one in every group.
+        let mut places = said.values().map(|a| match a {
+            Answer::Yes { place, .. } | Answer::No { place, .. } => Some(*place),
+            Answer::Never => None,
+        });
+        let place = places.next().flatten();
+        let Some(place) = place.filter(|_| places.all(|p| p == place)) else {
             // It did nothing, and not for its own conditions.
             ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
             continue;
-        }
-        let mut ts = 0;
+        };
+        let failed = said.values().any(|a| matches!(a, Answer::No { .. }));
         let said = parts.iter().map(|p| match said.remove(&p.range) {
-            Some(Answer::Yes { place, outcomes }) => {
-                assert!(failed || ts == 0 || ts == place.ts, "one place");
-                ts = place.ts;
-                Ok(outcomes)
-            }
+            Some(Answer::Yes { outcomes, .. }) => Ok(outcomes),
             Some(Answer::No { failed, .. }) => Err(failed),
             _ => Err(Vec::new()),
         });
         let said = said.collect();
         let outcome = coord::merge(parts, said);
-        return Ok((outcome, if failed { 0 } else { ts }));
+        return Ok((outcome, if failed { 0 } else { place.ts }));
     }
 }
 
@@ -284,21 +346,29 @@ fn read_aside(ctx: &Ctx, range: u32, names: &Names) -> Option<u64> {
     gate.held(ticket, now()).then_some(ts)
 }
 
+/// Whether the range is an ordered group.
+pub(crate) fn is(ctx: &Ctx, range: u32) -> bool {
+    ctx.status[range as usize].ordered.load(Ordering::Acquire)
+}
+
 /// Wait until a strong read of ordered `range` may read these records, or all
-/// of them. Returns as of which timestamp.
+/// of them. Returns as of which timestamp, which is `at` if there is one: an
+/// earlier read's, that this one goes on with.
 pub(crate) async fn read_ts(
     ctx: &Ctx,
     range: u32,
     names: Option<Names>,
+    at: Option<u64>,
     deadline: Instant,
 ) -> Result<u64, Error> {
-    if let Some(names) = &names
+    if at.is_none()
+        && let Some(names) = &names
         && let Some(ts) = read_aside(ctx, range, names)
     {
         return Ok(ts);
     }
     let (tx, rx) = oneshot::channel();
-    submit(ctx, Input::OrderRead(range, names, tx))?;
+    submit(ctx, Input::OrderRead(range, names, at, tx))?;
     match tokio::time::timeout_at(deadline.into(), rx).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(crate::unavailable("replica dropped the request")),

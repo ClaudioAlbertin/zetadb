@@ -1376,8 +1376,9 @@ impl Lsm {
 
     /// Add a live entry to `sink` at commit timestamp `ts`; keys must come
     /// in increasing order, and the versions of one from the newest down.
-    /// Each key's timestamp must be at least that of every version of it the
-    /// sink replaces, and at most that of every later write of it (E-0125).
+    /// A key's timestamp must be at most that of every later write of it
+    /// (E-0125). It may be below that of versions it replaces: a replica of
+    /// an ordered group may have run more than the sender of its snapshot.
     pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], ts: u64, value: &[u8]) -> Result<()> {
         self.sink_add(sink, key, ts, Some(value))
     }
@@ -1487,7 +1488,8 @@ impl Lsm {
     /// what `sink` holds ([`Lsm::range_sink`]), durably and atomically:
     /// puts for the span's new state, and deletes for every key it no
     /// longer has. Keys outside the span are untouched. The new run goes on
-    /// top of level 0, so it hides everything older in the span. That is
+    /// top of level 0, so it hides everything older in the span, whatever its
+    /// timestamps: reads and merges take a newer source's versions first. That is
     /// right only if nothing newer exists: no memtable may hold a key in
     /// the span (freeze and flush first), and the caller writes nothing in
     /// the span until this returns. If a memtable does hold one, this

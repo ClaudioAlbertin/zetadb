@@ -1,6 +1,6 @@
-//! Order between groups, step 3 of `proposals/ordered-groups.md`: an
-//! experiment that only the simulator runs. The server still uses locks
-//! (`zeta_core::cross`, R-TXN-6).
+//! Order between groups (`proposals/ordered-groups.md`), which is to replace
+//! the locks of `zeta_core::cross` (R-TXN-6). A server uses it if told to
+//! with `ZETA_ORDER`.
 //!
 //! A transaction gets one place in an order that the groups it touches
 //! agree on before any of them logs it. Each then logs its part with the
@@ -123,6 +123,51 @@ type Unlogged<'a> = &'a dyn Fn(Place, &[u64]) -> bool;
 /// What a part did when checked.
 type Ran = Result<Vec<WriteOutcome>, Failed>;
 
+/// As much of `part`, which fails for `unfit` in any case, as may fail before
+/// that: its other conditions and, if none is among `unfit`, the operations up
+/// to the one that is. `None` if that is nothing.
+fn before_unfit(part: &Txn, unfit: &Failed) -> Txn {
+    let has = |p| unfit.iter().any(|(q, _)| *q == p);
+    let conditions = part.conditions.iter().enumerate();
+    let conditions = conditions.filter(|(i, _)| !has(TxnPart::Condition(*i)));
+    let conditions: Vec<_> = conditions.map(|(_, c)| c.clone()).collect();
+    let ops = match conditions.len() == part.conditions.len() {
+        true => part.ops.iter().enumerate(),
+        false => [].iter().enumerate(),
+    };
+    let ops = ops.take_while(|(i, _)| !has(TxnPart::Op(*i)));
+    Txn {
+        conditions,
+        ops: ops.map(|(_, op)| op.clone()).collect(),
+    }
+}
+
+/// Why a part failed: for `unfit`, and for what came of [`before_unfit`].
+fn why(unfit: &Failed, ran: Ran) -> Failed {
+    let known = |i: usize| unfit.iter().any(|(p, _)| *p == TxnPart::Condition(i));
+    let mut failed = match ran {
+        Ok(_) => return unfit.clone(),
+        Err(f) if !matches!(unfit[..], [(TxnPart::Condition(_), _), ..]) => return f,
+        Err(f) => f,
+    };
+    // The conditions as the whole part numbers them.
+    let mut rest = (0..).filter(|i| !known(*i));
+    let mut at = Vec::new();
+    for (p, _) in &mut failed {
+        if let TxnPart::Condition(i) = p {
+            while at.len() <= *i {
+                at.extend(rest.next());
+            }
+            *i = at[*i];
+        }
+    }
+    failed.extend(unfit.iter().cloned());
+    failed.sort_by_key(|(p, _)| match p {
+        TxnPart::Condition(i) | TxnPart::Op(i) => *i,
+    });
+    failed
+}
+
 /// [`State::run`], one after another.
 fn run_each<S: State>(state: &mut S, all: &[Alone]) -> Vec<Ran> {
     let run = all.iter().map(|a| {
@@ -234,6 +279,13 @@ pub trait State {
     /// also those that have expired but were not deleted yet. A part depends
     /// on them without naming them.
     fn found(&self, place: Place, names: &Names) -> Names;
+    /// Why `part` cannot work out whatever the records are, as it names what
+    /// does not exist by now. Asked as it is logged, so every replica says the
+    /// same, and it stays so if that is created later. If it is `None`,
+    /// nothing created later changes what the part does.
+    fn unfit(&self, _: &Txn) -> Option<Failed> {
+        None
+    }
     /// What `part` would do as of `place`, whatever later ones have done.
     fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed>;
     /// Do it. It worked out when checked.
@@ -256,6 +308,10 @@ pub trait State {
     fn sent(&mut self, _: Origin) {}
     /// It has run: keep the reply.
     fn remember(&mut self, _: Origin, _: &TxnOutcome) {}
+    /// Whether a record that it has may expire by then.
+    fn expires_by(&self, _now_ms: u64) -> bool {
+        false
+    }
     /// Whether what it said so far means something: not once it failed.
     fn sound(&self) -> bool {
         true
@@ -292,7 +348,7 @@ pub enum Entry {
 
 /// What a group says about a transaction, once that is final. Leaders of a
 /// group may differ in one way: one says [`Answer::Never`] if it heard that
-/// the transaction failed elsewhere before it came to its own part, and
+/// the groups do not have it at one place before it came to its own part, and
 /// another what that part would have done. The outcome is the same.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
@@ -367,8 +423,8 @@ pub enum Message {
     Overloaded {
         id: Id,
     },
-    /// To the client: this replica does not lead group `from`, or the group
-    /// is not ordered yet. It did nothing with the part.
+    /// To the client: this replica does not lead group `from`, or no longer,
+    /// or the group is not ordered yet. It logged nothing of the part.
     NotYet {
         id: Id,
         from: u32,
@@ -397,9 +453,10 @@ pub struct Limits {
     pub ask_ms: u64,
     /// How long to wait for another group before refusing.
     pub refuse_ms: u64,
-    /// How often to log how far the order is closed.
+    /// How long a group with nothing to log goes without closing its order
+    /// up to now. Whatever is logged closes it too.
     pub close_ms: u64,
-    /// How far ahead to reserve time for reads.
+    /// How far ahead to reserve time.
     pub reserve_ms: u64,
     /// How long after it started a transaction may still be logged.
     pub remember_ms: u64,
@@ -441,6 +498,9 @@ struct Waiting {
     busy: Busy,
     /// What each group said, this one included.
     answers: BTreeMap<u32, Answer>,
+    /// What failed in it as it was logged. `part` and `named` then are only
+    /// what is left to look at ([`before_unfit`]).
+    unfit: Option<Failed>,
     decided: Option<bool>,
     /// To be forgotten as soon as it has run.
     forgotten: bool,
@@ -584,7 +644,9 @@ impl<S: State> Queue<S> {
                     busy: Busy::default(),
                 });
                 assert_eq!(mine.place, *place, "logged as it was proposed");
-                let Mine { named, busy, .. } = mine;
+                let Mine {
+                    mut named, busy, ..
+                } = mine;
                 assert!(
                     !self.line.any_from(&named.keys, *place),
                     "parts on the same records are logged in order"
@@ -594,14 +656,21 @@ impl<S: State> Queue<S> {
                     assert!(groups.len() == 1, "a session's request has one group");
                     self.state.sent(*o);
                 }
+                let unfit = self.state.unfit(part);
+                let mut part = part.clone();
+                if let Some(unfit) = &unfit {
+                    part = Arc::new(before_unfit(&part, unfit).into());
+                    named = Named::of(&self.state, &part);
+                }
                 let w = Waiting {
                     id: *id,
                     groups: groups.clone(),
-                    part: part.clone(),
+                    part,
                     origin: *origin,
                     named,
                     busy,
                     answers: BTreeMap::new(),
+                    unfit,
                     decided: None,
                     forgotten: false,
                 };
@@ -718,6 +787,7 @@ impl<S: State> Queue<S> {
         let mut answered = Answered::default();
         self.look.append(&mut self.stuck);
         while let Some(next) = self.next(unlogged) {
+            let told = matches!(next, Next::Ran(..));
             let p = match next {
                 Next::Go(p) => p,
                 Next::Alone(p) => {
@@ -781,7 +851,7 @@ impl<S: State> Queue<S> {
                 self.known.remove(&w.id);
                 continue;
             }
-            if answer.is_none() {
+            if !told && !matches!(answer, Some(Answer::Yes { .. })) {
                 // Decided before its turn came.
                 answered.ids.push(w.id);
             }
@@ -845,7 +915,12 @@ impl<S: State> Queue<S> {
             let Some(w) = self.waiting.get(&p) else {
                 continue;
             };
-            if w.decided == Some(false) {
+            // If another said no, this group still says in its turn whether its
+            // own conditions hold: the client is told of all that do not
+            // (R-TXN-8). Not if nobody asks for its reasons.
+            let same = |a: &Answer| matches!(a, Answer::Yes { place, .. } | Answer::No { place, .. } if *place == p);
+            let own = w.answers.contains_key(&self.group);
+            if w.decided == Some(false) && (own || !w.answers.values().all(same)) {
                 return Some(Next::Go(p));
             }
             if self.line.any_before(&w.named.keys, p) {
@@ -858,7 +933,7 @@ impl<S: State> Queue<S> {
                 }
                 continue;
             }
-            if w.groups.len() == 1 && w.named.unique.is_none() {
+            if w.groups.len() == 1 && w.named.unique.is_none() && w.unfit.is_none() {
                 return Some(Next::Alone(p));
             }
             // From here on it reads what those before it did.
@@ -880,7 +955,12 @@ impl<S: State> Queue<S> {
                     continue;
                 }
             }
-            return Some(Next::Ran(p, self.state.check(p, &w.part)));
+            let ran = self.state.check(p, &w.part);
+            let ran = match &w.unfit {
+                None => ran,
+                Some(unfit) => Err(why(unfit, ran)),
+            };
+            return Some(Next::Ran(p, ran));
         }
         None
     }
@@ -919,6 +999,8 @@ struct Held {
     groups: Vec<u32>,
     part: Arc<Body>,
     origin: Option<Origin>,
+    /// It gets a time once the log has reserved up to here.
+    until: Option<u64>,
 }
 
 /// What only a leader holds. All of it is lost with the leader.
@@ -952,7 +1034,11 @@ struct Leader {
     /// Which groups have the outcome of a transaction in their logs.
     done: BTreeMap<Id, BTreeSet<u32>>,
     entries: Vec<Entry>,
+    /// The time at the last tick, and at the last one before a close.
+    now_ms: u64,
     closed_at: u64,
+    /// The clock after the last tick. Beyond that, somebody needed a time.
+    ticked: u64,
     /// When the others were last asked what may be forgotten.
     may_at: u64,
     /// The highest timestamps proposed for these entries.
@@ -968,6 +1054,8 @@ struct Leader {
 pub struct Group<S> {
     pub queue: Queue<S>,
     limits: Limits,
+    /// At most that of `limits`.
+    close_ms: u64,
     reads: Arc<Reads>,
     leader: Option<Leader>,
     messages: Vec<(To, Message)>,
@@ -975,10 +1063,18 @@ pub struct Group<S> {
 
 impl<S: State> Group<S> {
     pub fn new(queue: Queue<S>, limits: Limits) -> Group<S> {
+        Self::with_reads(queue, limits, Arc::default())
+    }
+
+    /// The same for whoever has the [`Group::reads`] of this replica as it was
+    /// before.
+    pub fn with_reads(queue: Queue<S>, limits: Limits, reads: Arc<Reads>) -> Group<S> {
+        reads.follow();
         Group {
             queue,
             limits,
-            reads: Arc::default(),
+            close_ms: limits.close_ms,
+            reads,
             leader: None,
             messages: Vec::new(),
         }
@@ -987,11 +1083,32 @@ impl<S: State> Group<S> {
     /// Another leads now.
     pub fn follow(&mut self) {
         self.reads.follow();
-        self.leader = None;
+        let l = self.leader.take();
         for w in self.queue.waiting.values_mut() {
             w.busy = Busy::default();
         }
         self.messages.clear();
+        if let Some(l) = l {
+            for id in l.reserved.keys().chain(l.held.iter().map(|h| &h.id)) {
+                self.lost(*id);
+            }
+            self.not_logged(&l.entries);
+        }
+    }
+
+    /// These entries, which a leader wanted to log, never will be.
+    pub fn not_logged(&mut self, entries: &[Entry]) {
+        for e in entries {
+            if let Entry::Part { id, .. } = e {
+                self.lost(*id);
+            }
+        }
+    }
+
+    /// Nothing comes of a part here, so whoever sent it can send it again.
+    fn lost(&mut self, id: Id) {
+        let from = self.queue.group;
+        self.send(To::Client, Message::NotYet { id, from });
     }
 
     /// For strong reads that do not go through this.
@@ -1035,7 +1152,9 @@ impl<S: State> Group<S> {
             asked: BTreeMap::new(),
             done: BTreeMap::new(),
             entries: Vec::new(),
+            now_ms: 0,
             closed_at: 0,
+            ticked: 0,
             may_at: 0,
             closing: q.closed,
             reserving: q.reserved,
@@ -1054,8 +1173,20 @@ impl<S: State> Group<S> {
 
     /// What to log, in this order, since the last call.
     pub fn take_entries(&mut self) -> Vec<Entry> {
-        let entries = self.leader.as_mut().map(|l| std::mem::take(&mut l.entries));
-        entries.unwrap_or_default()
+        let Some(l) = &mut self.leader else {
+            return Vec::new();
+        };
+        if !l.entries.is_empty() {
+            l.close();
+        }
+        std::mem::take(&mut l.entries)
+    }
+
+    /// Close the order at least this often while there is nothing to log, if
+    /// that is more often than the limits say: followers are to be fresher, or
+    /// the state has more to clean up.
+    pub fn close_after(&mut self, ms: u64) {
+        self.close_ms = ms.min(self.limits.close_ms);
     }
 
     fn send(&mut self, to: To, m: Message) {
@@ -1200,6 +1331,7 @@ impl<S: State> Group<S> {
                     groups,
                     part,
                     origin,
+                    until: None,
                 },
             ),
             Message::Time {
@@ -1317,9 +1449,23 @@ impl<S: State> Group<S> {
     }
 
     /// Reserve a time for a part, or let it wait until there is one.
-    fn reserve(&mut self, now_ms: u64, h: Held) {
+    fn reserve(&mut self, now_ms: u64, mut h: Held) {
         let me = self.queue.group;
+        if h.until.is_none() {
+            // A record would live for less long than its writer asked for.
+            let lives = |op: &zeta_core::WriteOp| {
+                use zeta_core::WriteOp::*;
+                matches!(op, Put { ttl_ms, .. } | Add { ttl_ms, .. } | SetTtl { ttl_ms, .. } if ttl_ms.is_some())
+            };
+            let any = h.part.ops.iter().any(lives) || !self.may_be_behind(now_ms);
+            let now = hlc::from_millis(now_ms);
+            h.until = Some(if any { self.reserve_up_to(now) } else { 0 });
+        }
         let (l, q, _) = self.lead_parts();
+        if h.until.is_some_and(|u| u > q.reserved) {
+            l.held.push(h);
+            return;
+        }
         let named = Named::of(&q.state, &h.part);
         // Before it has a time, so that no read overlooks it.
         let busy = Busy::new(&l.reads, &named);
@@ -1332,6 +1478,7 @@ impl<S: State> Group<S> {
             groups,
             part,
             origin,
+            ..
         } = h;
         let own = Place { ts, group: me };
         let single = groups.len() == 1;
@@ -1599,31 +1746,33 @@ impl<S: State> Group<S> {
         self.advance();
         self.log_outcomes();
         self.forget(now_ms);
+        let close_ms = self.close_ms;
         let (l, q, limits) = self.lead_parts();
         l.early
             .retain(|_, e| now_ms.saturating_sub(e.since) < 4 * limits.refuse_ms);
+        l.now_ms = now_ms;
         let now = hlc::from_millis(now_ms);
-        l.reads.raise(now.min(q.reserved));
-        if now_ms.saturating_sub(l.closed_at) >= limits.close_ms {
-            l.closed_at = now_ms;
-            let first = l.earliest.keys().next();
-            let to = l.reads.clock().min(first.map_or(u64::MAX, |p| p.ts - 1));
-            if to > l.closing {
-                l.closing = to;
-                l.entries.push(Entry::Closed(to));
-            }
-        }
-        // Before the clock gets there, so that reads rarely wait. A new
-        // leader starts where the one before it reserved, ahead of the clock.
-        // Until that catches up it needs little, or leaders that change often
-        // would get further ahead each time.
-        let ahead = |ms: u64| {
-            let few = hlc::from_millis((ms / 10).max(1));
-            (now + hlc::from_millis(ms)).max(l.reads.clock() + few)
-        };
-        if ahead(limits.reserve_ms / 2) > l.reserving {
+        let idle = now_ms.saturating_sub(l.closed_at) >= close_ms;
+        let clock = l.reads.clock();
+        let few = |part: u64| hlc::from_millis((limits.reserve_ms / part).max(1));
+        // Before the clock gets there, so that hardly anything has to wait. A
+        // new leader starts where the one before it reserved, ahead of the
+        // clock. Until that catches up it needs little, or leaders that change
+        // often would get further ahead each time.
+        let ahead = |ms: u64| (now + hlc::from_millis(ms)).max(clock + few(10));
+        let used = clock > l.ticked;
+        let due = (used || idle) && ahead(limits.reserve_ms / 2) > l.reserving;
+        if due || clock + few(20) > l.reserving {
             l.reserving = ahead(limits.reserve_ms);
             l.entries.push(Entry::Reserved(l.reserving));
+        }
+        // While nobody needs a time, no more is reserved, and a little is left
+        // for whoever comes next.
+        let left = q.reserved.saturating_sub(few(20));
+        l.reads.raise(if idle { now } else { now.min(left) });
+        l.ticked = l.reads.clock();
+        if idle {
+            l.close();
         }
     }
 
@@ -1746,18 +1895,57 @@ impl<S: State> Group<S> {
     /// of several groups takes the highest of theirs and tells it to each
     /// as `at`.
     pub fn read_at(&mut self, now_ms: u64, at: Option<u64>) -> Option<u64> {
-        let l = self.leader.as_mut()?;
-        let ts = at.unwrap_or_else(|| (l.reads.clock() + 1).max(hlc::from_millis(now_ms)));
-        l.reads.raise(ts);
+        let next = self.leader.as_ref()?.reads.clock() + 1;
+        let ts = at.unwrap_or_else(|| {
+            let now = next.max(hlc::from_millis(now_ms));
+            // Without waiting for the log, if possible.
+            match next <= self.queue.reserved && self.may_be_behind(now_ms) {
+                true if self.queue.reserved < now => next,
+                _ => {
+                    self.reserve_up_to(now);
+                    now
+                }
+            }
+        });
+        self.lead_parts().0.reads.raise(ts);
         Some(ts)
     }
 
+    /// Whether a time behind the clock on the wall is as good as one that
+    /// is not, for what comes in now. An idle group's clock stops at what the
+    /// log has reserved, and nobody can tell, unless a record expires
+    /// (R-API-9).
+    fn may_be_behind(&self, now_ms: u64) -> bool {
+        let l = self.leader.as_ref();
+        let idle = |l: &Leader| l.reserved.is_empty() && l.held.is_empty() && l.logging.is_empty();
+        l.is_some_and(idle) && self.queue.waiting.is_empty() && !self.queue.state.expires_by(now_ms)
+    }
+
+    /// See to it that the log reserves up to `now`, the clock on the wall.
+    /// Returns up to where it is about to, or has already.
+    fn reserve_up_to(&mut self, now: u64) -> u64 {
+        let (l, _, limits) = self.lead_parts();
+        if l.reserving < now {
+            l.reserving = now + hlc::from_millis(limits.reserve_ms);
+            l.entries.push(Entry::Reserved(l.reserving));
+        }
+        l.reserving
+    }
+
     /// Whether [`Queue::state`] has every change to these records up to
-    /// `ts`. The caller makes sure that this is still the leader, as for
-    /// every strong read (R-CONS-1).
-    pub fn readable(&self, ts: u64, names: &Names) -> bool {
+    /// `ts`, or to all records. The caller makes sure that this is still the
+    /// leader, as for every strong read (R-CONS-1).
+    pub fn readable(&self, ts: u64, names: Option<&Names>) -> bool {
         let Some(l) = &self.leader else { return false };
         let end = after(ts);
+        let Some(names) = names else {
+            let logging = l.logging.values().flatten().map(|m| &m.place);
+            let first = [l.earliest.keys().next(), self.queue.waiting.keys().next()];
+            let mut open = first.into_iter().flatten().chain(logging);
+            return self.queue.reserved >= ts
+                && !open.any(|p| *p < end)
+                && self.queue.state.sound();
+        };
         let settled = |names: &Names| {
             let keys = keys(names);
             let lines = [&l.reserved_line, &l.logging_line, &self.queue.line];
@@ -1776,6 +1964,19 @@ impl<S> Drop for Group<S> {
 }
 
 impl Leader {
+    /// Say in the log that nothing gets a place any more up to now, or up to
+    /// the first that may still get an earlier one.
+    fn close(&mut self) {
+        self.closed_at = self.now_ms;
+        let first = self.earliest.keys().next();
+        let clock = self.reads.clock();
+        let to = clock.min(first.map_or(u64::MAX, |p| p.ts - 1));
+        if to > self.closing {
+            self.closing = to;
+            self.entries.push(Entry::Closed(to));
+        }
+    }
+
     /// One that was reserved for `p` has left that place. Those that are first
     /// on one of its records now.
     fn left(&mut self, p: Place, keys: &[u64]) -> Vec<Id> {
@@ -1811,8 +2012,9 @@ impl Leader {
     }
 
     /// A new time, if there is one that the log lets this leader give out.
-    /// It may be behind the clock on the wall: if the log is slow, that is
-    /// always further than what is reserved.
+    /// It may be behind the clock on the wall, if that is further than what is
+    /// reserved: in an idle group ([`Group::may_be_behind`]), or if the log is
+    /// slow.
     fn tick(&mut self, now_ms: u64, reserved: u64) -> Option<u64> {
         // The group's first one at or after `from`.
         let own = u64::from(self.group) + 1;

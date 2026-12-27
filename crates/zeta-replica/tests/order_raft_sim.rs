@@ -2,7 +2,8 @@
 //! proposals/ordered-groups.md) on real Raft logs and the real engine, an
 //! experiment the server does not run.
 //!
-//! Three nodes hold three groups. Transactions, sessions' requests that are
+//! Three nodes hold three groups and the meta range on one engine and one log
+//! each, as in a server. An index is created on the way. Transactions, sessions' requests that are
 //! sent again, strong reads, reads at any replica's timestamp and change
 //! feeds run while messages are lost, repeated and late, clocks are off,
 //! disks are slow, nodes crash or are cut off, and leaders hand over. In the
@@ -26,12 +27,16 @@ use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::Members;
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, To};
-use zeta_replica::{Ack, Prepared, Proposal, Replica, ReplicaConfig, Tuning, raft};
+use zeta_replica::store::{Guard, Store};
+use zeta_replica::{Ack, Prepared, Proposal, ReplicaConfig, Tuning, raft};
 
 mod orders;
 use orders::{dump, env, indexes, keyspace, part, seeds};
 
 const GROUPS: u32 = 3;
+/// The meta range, by the numbers used here: group `g` is range `g + 1`.
+const META: u32 = GROUPS;
+const RANGES: u32 = GROUPS + 1;
 const NODES: usize = 3;
 const TICK_MS: u64 = 10;
 const START_MS: u64 = 1_000_000;
@@ -90,19 +95,15 @@ impl LogWriter for Writer {
     }
 }
 
-/// One group's replica on one node, with disks of its own.
-struct Member {
-    vfs: SimVfs,
-    writer: Arc<Writer>,
-    replica: Option<Replica>,
-    installs: u64,
-}
-
 struct Node {
     wall: Arc<AtomicU64>,
     /// How far its clock is ahead.
     skew: u64,
-    groups: Vec<Member>,
+    vfs: SimVfs,
+    writer: Arc<Writer>,
+    store: Option<Store>,
+    /// Snapshots each group has installed since the node was opened.
+    installs: Vec<u64>,
     /// While down.
     restart_at: Option<u64>,
 }
@@ -137,6 +138,8 @@ struct Read {
     term: u64,
     name: Name,
     started: u64,
+    /// It scans the group too.
+    all: bool,
 }
 
 /// A consumer of a group's change feed, and the records it has.
@@ -169,6 +172,8 @@ struct Sim {
     /// The node that nobody hears, until when.
     cut: Option<(usize, u64)>,
     calm: bool,
+    /// When an index may be created.
+    late_at: u64,
     /// Each group's agreed log.
     logs: Vec<BTreeMap<u64, Vec<u8>>>,
     txns: BTreeMap<Id, Tx>,
@@ -238,14 +243,10 @@ impl Sim {
         let nodes = (0..NODES).map(|_| Node {
             wall: Arc::new(AtomicU64::new(START_MS)),
             skew: rng.range(0, skew),
-            groups: (0..GROUPS)
-                .map(|_| Member {
-                    vfs: SimVfs::new(),
-                    writer: Arc::default(),
-                    replica: None,
-                    installs: 0,
-                })
-                .collect(),
+            vfs: SimVfs::new(),
+            writer: Arc::default(),
+            store: None,
+            installs: vec![0; RANGES as usize],
             restart_at: Some(0),
         });
         let nodes = nodes.collect();
@@ -264,6 +265,7 @@ impl Sim {
             at: 0,
         });
         let sessions = sessions.collect();
+        let late_at = START_MS + rng.range(0, 2 * LOAD_MS);
         Sim {
             rng,
             seed,
@@ -274,7 +276,8 @@ impl Sim {
             limits,
             cut: None,
             calm: true,
-            logs: vec![BTreeMap::new(); GROUPS as usize],
+            late_at,
+            logs: vec![BTreeMap::new(); RANGES as usize],
             txns: BTreeMap::new(),
             sessions,
             waiting_reads: Vec::new(),
@@ -296,17 +299,17 @@ impl Sim {
         self.events.insert((self.now + ms, self.count), e);
     }
 
-    fn replica(&mut self, node: usize, g: u32) -> Option<&mut Replica> {
-        self.nodes[node].groups[g as usize].replica.as_mut()
+    fn replica(&self, node: usize, g: u32) -> Option<Guard<'_>> {
+        self.nodes[node].store.as_ref()?.replica((g + 1) % RANGES)
     }
 
     /// The node that leads group `g`, as far as anybody can tell.
     fn leader(&self, g: u32) -> Option<usize> {
-        let term = |n: &Node| {
-            let r = n.groups[g as usize].replica.as_ref()?;
+        let term = |i| {
+            let r = self.replica(i, g)?;
             r.is_leader().then(|| r.term())
         };
-        let leads = (0..NODES).filter_map(|i| Some((term(&self.nodes[i])?, i)));
+        let leads = (0..NODES).filter_map(|i| Some((term(i)?, i)));
         leads.max().map(|(_, i)| i)
     }
 
@@ -314,28 +317,26 @@ impl Sim {
         let (seed, limits) = (self.rng.next_u64(), self.limits);
         let n = &mut self.nodes[node];
         n.wall.store(self.now + n.skew, Ordering::Relaxed);
-        for (g, m) in (0..).zip(&mut n.groups) {
-            let vfs = Arc::new(m.vfs.clone());
-            let cfg = config(
-                node,
-                seed / 7 * 5 + self.seed % 5 + u64::from(g) * 5,
-                &n.wall,
-            );
-            m.writer = Arc::default();
-            let r = Replica::open_with_writer(cfg, vfs.clone(), vfs, m.writer.clone());
-            let mut r = r.unwrap_or_else(|e| panic!("node {node}, group {g}: {e}"));
+        let vfs = Arc::new(n.vfs.clone());
+        let cfg = config(node, seed / 5 * 5 + self.seed % 5, &n.wall);
+        n.writer = Arc::default();
+        let ranges: Vec<_> = (0..RANGES).map(|r| (r, cfg.members.clone())).collect();
+        let store = Store::open(&cfg, &ranges, vfs.clone(), vfs, n.writer.clone());
+        let store = store.unwrap_or_else(|e| panic!("node {node}: {e}"));
+        for g in 0..GROUPS {
+            let mut r = store.replica(g + 1).unwrap();
             r.order_as(g, limits).unwrap();
             // Some answer as the server does, the others with the rest.
-            if (seed >> 32).is_multiple_of(2) {
+            if (seed >> 32 >> g).is_multiple_of(2) {
                 let early = self.early.clone();
                 r.answer_orders(Arc::new(move |m| {
                     early.lock().unwrap().push(m);
                     None
                 }));
             }
-            m.replica = Some(r);
-            m.installs = 0;
         }
+        n.store = Some(store);
+        n.installs.fill(0);
         n.restart_at = None;
     }
 
@@ -343,12 +344,10 @@ impl Sim {
         self.stat("crashes");
         let power = self.rng.chance(1, 2);
         let n = &mut self.nodes[node];
-        for m in &mut n.groups {
-            m.replica = None;
-            m.writer.crash(&mut self.rng);
-            if power {
-                m.vfs = m.vfs.crash(&mut self.rng);
-            }
+        n.store = None;
+        n.writer.crash(&mut self.rng);
+        if power {
+            n.vfs = n.vfs.crash(&mut self.rng);
         }
         n.restart_at = Some(self.now + self.rng.range(10, 900));
     }
@@ -383,19 +382,28 @@ impl Sim {
 
     fn ready(&mut self, node: usize, g: u32) {
         let cut = self.cut(node);
-        let m = &mut self.nodes[node].groups[g as usize];
-        let Some(r) = &mut m.replica else { return };
+        let Some(mut r) = self.replica(node, g) else {
+            return;
+        };
         r.handle_ready()
             .unwrap_or_else(|e| panic!("node {node}, group {g}: {e}"));
-        if self.first[g as usize].is_none() && r.db().ordered() {
-            // No transaction has a place yet.
+        // No transaction has a place yet.
+        let begins = g != META && self.first[g as usize].is_none() && r.db().ordered();
+        let first = begins.then(|| {
             let ts = r.db().commit_ts();
-            self.first[g as usize] = Some((ts, records(r.db(), g, ts).unwrap()));
-        }
+            (ts, records(r.db(), g, ts).unwrap())
+        });
         let clock = r.clock();
         let installs = r.snapshots_installed();
-        let new = installs - std::mem::replace(&mut m.installs, installs);
+        let ordered = r.is_ordered();
         let out = r.take_output();
+        drop(r);
+        if begins {
+            self.first[g as usize] = first;
+        }
+        let n = &mut self.nodes[node];
+        let new = installs - std::mem::replace(&mut n.installs[g as usize], installs);
+        let new = if ordered { new } else { 0 };
         *self.stats.entry("installs").or_default() += new as usize;
         // They are gone even if the node stops here.
         let early = std::mem::take(&mut *self.early.lock().unwrap());
@@ -457,25 +465,46 @@ impl Sim {
         }
         let tick = self.now.is_multiple_of(TICK_MS);
         for i in 0..NODES {
-            for g in 0..GROUPS {
-                let slow = self.rng.chance(1, 10);
-                let m = &mut self.nodes[i].groups[g as usize];
-                let Some(r) = &mut m.replica else { continue };
-                if slow {
-                    r.db().background_work().unwrap();
-                }
-                let wrote = !m.writer.slow.load(Ordering::Relaxed)
-                    && self.rng.chance(1, 2)
-                    && m.writer.run_one();
-                if tick {
-                    r.tick();
-                }
-                if tick || wrote {
-                    self.ready(i, g);
-                }
+            let slow = self.rng.chance(1, 10);
+            let n = &mut self.nodes[i];
+            let Some(store) = &mut n.store else { continue };
+            if slow {
+                store.background_work().unwrap();
             }
+            let wrote = !n.writer.slow.load(Ordering::Relaxed)
+                && self.rng.chance(1, 2)
+                && n.writer.run_one();
+            if !tick && !wrote {
+                continue;
+            }
+            for g in 0..RANGES {
+                if tick {
+                    self.replica(i, g).unwrap().tick();
+                }
+                self.ready(i, g);
+            }
+            if tick {
+                self.install_catalogs(i);
+            }
+            let store = self.nodes[i].store.as_mut();
+            store.unwrap().maintain().unwrap();
         }
         self.try_reads();
+    }
+
+    /// As a server's leaders do with what the meta range has.
+    fn install_catalogs(&mut self, node: usize) {
+        let dir = self.replica(node, META).unwrap().db().directory();
+        for g in 0..GROUPS {
+            let mut r = self.replica(node, g).unwrap();
+            if let Some(i) = r.db().catalog_behind(&dir).unwrap()
+                && r.is_leader()
+                && r.propose_install(&i)
+            {
+                drop(r);
+                self.ready(node, g);
+            }
+        }
     }
 
     fn faults(&mut self) {
@@ -499,10 +528,14 @@ impl Sim {
                     Some(Origin { session, seq: 1 }),
                 );
             }
-            let p = if self.rng.chance(1, 2) {
-                Proposal::RegisterSession(u64::MAX, self.rng.next_u64().into())
+            // An index that comes while others already name it.
+            let late = self.now > self.late_at && self.rng.chance(1, 2);
+            let (g, p) = if late {
+                let index = IndexDef::new("late", self.seed.is_multiple_of(2));
+                (META, Proposal::CreateIndex(u64::MAX, keyspace(g), index))
             } else {
-                Proposal::CreateIndex(u64::MAX, keyspace(g), IndexDef::new("late", true))
+                let id = self.rng.next_u64().into();
+                (g, Proposal::RegisterSession(u64::MAX, id))
             };
             if let Some(i) = self.leader(g) {
                 self.replica(i, g).unwrap().propose(p);
@@ -515,20 +548,17 @@ impl Sim {
             self.stat("cuts");
         }
         if self.rng.chance(1, 100) {
-            let (i, g) = (self.rng.below(NODES), self.rng.below(GROUPS as usize));
+            let i = self.rng.below(NODES);
             let slow = self.rng.chance(1, 3);
-            self.nodes[i].groups[g]
-                .writer
-                .slow
-                .store(slow, Ordering::Relaxed);
+            self.nodes[i].writer.slow.store(slow, Ordering::Relaxed);
         }
         if self.rng.chance(1, 400) {
             let g = self.rng.range(0, GROUPS.into()) as u32;
-            if let Some(i) = self.leader(g)
-                && let Some(r) = self.replica(i, g)
-                && let Some(to) = r.transfer_target()
-            {
+            let Some(i) = self.leader(g) else { return };
+            let mut r = self.replica(i, g).unwrap();
+            if let Some(to) = r.transfer_target() {
                 r.transfer_leader(to);
+                drop(r);
                 self.stat("transfers");
                 self.ready(i, g);
             }
@@ -548,20 +578,24 @@ impl Sim {
                 if self.cut(to) || self.cut(from) {
                     return;
                 }
-                if let Some(r) = self.replica(to, g) {
-                    r.step(m);
-                    self.ready(to, g);
-                }
+                let Some(mut r) = self.replica(to, g) else {
+                    return;
+                };
+                r.step(m);
+                drop(r);
+                self.ready(to, g);
             }
             Event::Peer(from, g, m) => {
                 let to = m.to as usize - 1;
                 if self.cut(to) || self.cut(from) {
                     return;
                 }
-                if let Some(r) = self.replica(to, g) {
-                    r.step_peer(m);
-                    self.ready(to, g);
-                }
+                let Some(mut r) = self.replica(to, g) else {
+                    return;
+                };
+                r.step_peer(m);
+                drop(r);
+                self.ready(to, g);
             }
             Event::Order(g, m) => {
                 // Mostly to the leader. The others may take it for theirs.
@@ -572,23 +606,26 @@ impl Sim {
                 if self.cut(to) {
                     return;
                 }
-                if let Some(r) = self.replica(to, g) {
-                    r.step_order(m).unwrap();
-                    if self.rng.chance(1, 2) {
-                        self.ready(to, g);
-                    }
+                let Some(mut r) = self.replica(to, g) else {
+                    return;
+                };
+                r.step_order(m).unwrap();
+                drop(r);
+                if self.rng.chance(1, 2) {
+                    self.ready(to, g);
                 }
             }
             Event::Client(m) => self.client(m),
             Event::Reads(reads) => {
                 for r in reads {
                     let now = self.now + self.nodes[r.node].skew;
-                    let Some(l) = self.replica(r.node, r.group) else {
+                    let Some(mut l) = self.replica(r.node, r.group) else {
                         continue;
                     };
-                    if l.term() == r.term
-                        && l.ordered().and_then(|o| o.read_at(now, Some(r.ts))) == Some(r.ts)
-                    {
+                    let at = l.ordered().and_then(|o| o.read_at(now, Some(r.ts)));
+                    let same = l.term() == r.term && at == Some(r.ts);
+                    drop(l);
+                    if same {
                         self.waiting_reads.push(r);
                     }
                 }
@@ -619,7 +656,7 @@ impl Sim {
         self.request(parts, None);
     }
 
-    /// One that may name the index that is never there.
+    /// One that may name the index that comes late.
     fn part(&mut self, g: u32) -> Txn {
         let mut txn = part(&mut self.rng, g);
         if self.rng.chance(1, 10)
@@ -627,6 +664,14 @@ impl Sim {
         {
             let key = IndexKey::new("late", tuple![self.rng.range(0, 3)]);
             keys.get_or_insert_default().push(key);
+            // Something else may fail before that.
+            let other = part(&mut self.rng, g);
+            if self.rng.chance(1, 2) {
+                txn.conditions = other.conditions;
+            }
+            if self.rng.chance(1, 2) {
+                txn.ops.splice(0..0, other.ops);
+            }
         }
         txn
     }
@@ -678,10 +723,10 @@ impl Sim {
             if !s.registered {
                 if self.now.is_multiple_of(100)
                     && let Some(l) = self.leader(group)
-                    && let Some(r) = self.replica(l, group)
-                    && r.db().ordered()
                 {
+                    let mut r = self.replica(l, group).unwrap();
                     r.propose(Proposal::RegisterSession(i as u64, id));
+                    drop(r);
                     self.ready(l, group);
                 }
                 continue;
@@ -723,6 +768,16 @@ impl Sim {
         let now = self.now;
         let (id, from, answer) = match m {
             Message::Answer { id, from, answer } => (id, from, answer),
+            Message::NotYet { id, .. } => {
+                self.stat("lost before the log");
+                let tx = self.txns.get_mut(&id).unwrap();
+                if tx.parts.len() == 1 && tx.origin.is_none() {
+                    // It was sent once, so nothing ever comes of it.
+                    assert!(tx.answers.is_empty(), "{id:?} was logged, then lost");
+                    tx.known.get_or_insert((false, now));
+                }
+                return;
+            }
             Message::Overloaded { id } => {
                 self.stat("overloaded");
                 let tx = self.txns.get_mut(&id).unwrap();
@@ -793,7 +848,7 @@ impl Sim {
             let key = tuple![self.rng.range(0, 3)];
             let index = self.rng.chance(1, 2).then(|| "u".to_string());
             let started = self.now;
-            let Some(r) = self.replica(node, group) else {
+            let Some(mut r) = self.replica(node, group) else {
                 return;
             };
             let term = r.term();
@@ -812,10 +867,12 @@ impl Sim {
                     key,
                 },
                 started,
+                all: false,
             });
         }
         for r in &mut reads {
             r.ts = ts;
+            r.all = self.rng.chance(1, 3);
         }
         let ms = self.rng.range(1, 9);
         self.after(ms, Event::Reads(reads));
@@ -834,7 +891,7 @@ impl Sim {
             index: None,
             key: tuple![self.rng.range(0, 3)],
         };
-        let Some(l) = self.replica(node, group) else {
+        let Some(mut l) = self.replica(node, group) else {
             return;
         };
         if !l.has_lease() {
@@ -846,9 +903,10 @@ impl Sim {
         let Some(ts) = o.reads().read_at(now, &names) else {
             return;
         };
-        assert!(o.readable(ts, &names), "it overlooked a transaction");
-        let at = l.db().as_of(ts).unwrap();
-        let saw = at.get(&name.keyspace, &name.key).unwrap();
+        assert!(o.readable(ts, Some(&names)), "it overlooked a transaction");
+        let saw = l.db().as_of(ts).unwrap();
+        let saw = saw.get(&name.keyspace, &name.key).unwrap();
+        drop(l);
         let r = Read {
             ts,
             group,
@@ -856,6 +914,7 @@ impl Sim {
             term,
             name,
             started,
+            all: false,
         };
         self.stat("aside");
         self.reads.push((r, saw));
@@ -864,7 +923,7 @@ impl Sim {
     fn try_reads(&mut self) {
         let now = self.now;
         for r in std::mem::take(&mut self.waiting_reads) {
-            let Some(l) = self.replica(r.node, r.group) else {
+            let Some(mut l) = self.replica(r.node, r.group) else {
                 continue;
             };
             if l.term() != r.term || !l.is_leader() {
@@ -880,11 +939,18 @@ impl Sim {
                 // A leader that began to hand over gets none in this term.
                 continue;
             }
-            if !lease || !o.readable(r.ts, &names) {
+            if !lease || !o.readable(r.ts, (!r.all).then_some(&names)) {
+                drop(l);
                 self.waiting_reads.push(r);
                 continue;
             }
-            let at = l.db().as_of(r.ts).unwrap();
+            let db = l.db().clone();
+            drop(l);
+            if r.all {
+                let all = scan(&db.as_of(r.ts).unwrap(), r.group);
+                self.states.push((r.group, r.ts, all, "scans"));
+            }
+            let at = db.as_of(r.ts).unwrap();
             let saw = match &r.name.index {
                 None => at.get(&r.name.keyspace, &r.name.key),
                 Some(i) => at.get_by(&r.name.keyspace, i, &r.name.key),
@@ -902,6 +968,7 @@ impl Sim {
         let back = hlc::from_millis(self.rng.range(0, 300));
         let Some(r) = self.replica(i, g) else { return };
         let db = r.db().clone();
+        drop(r);
         if !db.ordered() {
             return;
         }
@@ -925,10 +992,12 @@ impl Sim {
         let from = c.cursor.clone();
         let from = from.map_or(ChangesFrom::Beginning, ChangesFrom::Cursor);
         let Some(r) = self.replica(i, g) else { return };
-        if !r.db().ordered() {
+        let db = r.db().clone();
+        drop(r);
+        if !db.ordered() {
             return;
         }
-        let page = r.db().changes(&ChangesRequest {
+        let page = db.changes(&ChangesRequest {
             keyspace: keyspace(g),
             start: Bound::Unbounded,
             end: Bound::Unbounded,
@@ -965,26 +1034,33 @@ impl Sim {
             self.step();
             let mut all = true;
             for g in 0..GROUPS {
-                let ready = |n: &Node| {
-                    let db = n.groups[g as usize].replica.as_ref().unwrap().db();
+                let ready = |i| {
+                    let r = self.replica(i, g).unwrap();
+                    let db = r.db();
                     (
                         db.catalog().by_name.contains_key(&keyspace(g)),
                         db.ordered(),
                     )
                 };
-                let created = self.nodes.iter().all(|n| ready(n).0);
-                let ordered = self.nodes.iter().all(|n| ready(n).1);
+                let created = (0..NODES).all(|i| ready(i).0);
+                let ordered = (0..NODES).all(|i| ready(i).1);
                 all &= created && ordered;
                 let write = created && self.rng.chance(1, 20);
                 let txn = part(&mut self.rng, g);
+                if i % 50 == 0
+                    && !created
+                    && let Some(l) = self.leader(META)
+                {
+                    // In this order, so that each group's is in its range.
+                    let mut r = self.replica(l, META).unwrap();
+                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, RANGES);
+                    r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
+                    drop(r);
+                    self.ready(l, META);
+                }
                 let Some(l) = self.leader(g) else { continue };
-                let r = self.replica(l, g).unwrap();
                 if ordered || i % 50 != 0 && !write {
                     continue;
-                }
-                if i % 50 == 0 && !created {
-                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, 1);
-                    r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
                 }
                 if i % 50 == 0 && created && self.now >= from {
                     self.replica(l, g).unwrap().propose_order();
@@ -992,7 +1068,7 @@ impl Sim {
                 }
                 if write {
                     let p = Prepared::new(BatchOp::Txn(txn), None);
-                    let r = self.replica(l, g).unwrap();
+                    let mut r = self.replica(l, g).unwrap();
                     r.propose(Proposal::Write(vec![(u64::MAX, p)]));
                 }
                 self.ready(l, g);
@@ -1017,13 +1093,13 @@ impl Sim {
         }
         let idle = self.sessions.iter().all(|s| s.part.is_none());
         idle && self.waiting_reads.is_empty()
-            && self.nodes.iter_mut().all(|n| {
-                (0..).zip(&mut n.groups).all(|(g, m): (usize, _)| {
-                    let Some(r) = &mut m.replica else {
+            && (0..NODES).all(|i| {
+                (0..GROUPS).all(|g| {
+                    let Some(mut r) = self.replica(i, g) else {
                         return false;
                     };
                     let ts = r.db().commit_ts();
-                    let applied = last[g].is_none_or(|l| r.applied() + 3 >= l);
+                    let applied = last[g as usize].is_none_or(|l| r.applied() + 3 >= l);
                     let sizes = r.ordered().map(|o| o.queue.sizes());
                     applied && ts > top && sizes == Some((0, 0))
                 })
@@ -1043,9 +1119,7 @@ impl Sim {
         }
         self.calm = true;
         for n in &self.nodes {
-            for m in &n.groups {
-                m.writer.slow.store(false, Ordering::Relaxed);
-            }
+            n.writer.slow.store(false, Ordering::Relaxed);
         }
         for i in 0..CALM_MS {
             self.step();
@@ -1082,9 +1156,11 @@ impl Sim {
                 r.ts, r.group
             );
         }
-        for (i, n) in self.nodes.iter_mut().enumerate() {
-            for (g, m) in n.groups.iter_mut().enumerate() {
-                let Some(r) = &mut m.replica else { continue };
+        for i in 0..NODES {
+            for g in 0..GROUPS {
+                let Some(mut r) = self.replica(i, g) else {
+                    continue;
+                };
                 let (leads, applied, ts) = (r.is_leader(), r.applied(), r.db().commit_ts());
                 let (last, held) = (r.last_index(), [1, 2, 3].map(|id| r.matched(id)));
                 let transfer = r.transferring();
@@ -1101,14 +1177,24 @@ impl Sim {
         // Each part's place as the logs have it: the first of a part and a
         // refusal counts.
         let mut logged: BTreeMap<Id, BTreeMap<u32, Option<u64>>> = BTreeMap::new();
+        // The parts logged before the index was there that they name.
+        let mut unfit: BTreeSet<(Id, u32)> = BTreeSet::new();
         let mut sent: BTreeMap<Origin, Id> = BTreeMap::new();
         for (g, log) in (0..).zip(&self.logs) {
             let indexes: Vec<u64> = log.keys().copied().collect();
             assert!(indexes.windows(2).all(|w| w[0] + 1 == w[1]), "a hole");
+            let (mut installs, mut late) = (0, false);
             for data in log.values().filter(|d| !d.is_empty()) {
-                let cmd = ipb::Command::decode(&data[..]).unwrap().cmd;
-                let Some(ipb::command::Cmd::Order(o)) = cmd else {
-                    continue;
+                let o = match ipb::Command::decode(&data[..]).unwrap().cmd {
+                    Some(ipb::command::Cmd::Order(o)) => o,
+                    Some(ipb::command::Cmd::InstallCatalog(c)) if c.after == installs => {
+                        installs += 1;
+                        let defs = c.defs.iter();
+                        let mut defs = defs.map(|d| catalog::KeyspaceDef::decode(d).unwrap());
+                        late |= defs.any(|d| d.index("late").is_ok());
+                        continue;
+                    }
+                    _ => continue,
                 };
                 for e in o.entries {
                     use ipb::order_entry::Entry as E;
@@ -1133,6 +1219,15 @@ impl Sim {
                         nonce: id.nonce,
                     };
                     let of = logged.entry(id).or_default();
+                    if !of.contains_key(&g)
+                        && self.txns.get(&id).is_some_and(|t| names_late(&t.parts[&g]))
+                    {
+                        let what = ["named an index too early", "named a late index"];
+                        *self.stats.entry(what[usize::from(late)]).or_default() += 1;
+                        if !late {
+                            unfit.insert((id, g));
+                        }
+                    }
                     of.entry(g).or_insert(place);
                 }
             }
@@ -1153,9 +1248,10 @@ impl Sim {
         // One after another, each with versions of its own.
         let places: Vec<u64> = order.iter().map(|(ts, _)| *ts).collect();
         let first = self.first.iter().map(|f| f.as_ref().unwrap());
+        let late = IndexDef::new("late", self.seed.is_multiple_of(2));
         let mut now: Vec<Model> = (0..)
             .zip(first)
-            .map(|(g, (ts, all))| begun(g, *ts, all))
+            .map(|(g, (ts, all))| begun(g, *ts, all, late.clone()))
             .collect();
         let mut history: Vec<BTreeMap<u64, Model>> = now
             .iter()
@@ -1169,7 +1265,24 @@ impl Sim {
             for (g, part) in &tx.parts {
                 let mut m = now[*g as usize].clone();
                 m.begin_entry(*ts);
-                let o = m.apply_txn_after((i as u64 + 1) * STEP, *ts, part).unwrap();
+                let o = if unfit.contains(&(*id, *g)) {
+                    let mut txn = (**part).clone();
+                    let late = txn.ops.iter().position(op_names_late).unwrap();
+                    txn.ops.truncate(late);
+                    let before = match txn == Txn::default() {
+                        true => TxnOutcome::Committed(Vec::new()),
+                        false => m.apply_txn_after((i as u64 + 1) * STEP, *ts, &txn).unwrap(),
+                    };
+                    if matches!(before, TxnOutcome::Aborted(_)) {
+                        *self.stats.entry("failed before a late index").or_default() += 1;
+                        before
+                    } else {
+                        let e = Error::IndexNotFound("late".into());
+                        TxnOutcome::Aborted(vec![(TxnPart::Op(late), e)])
+                    }
+                } else {
+                    m.apply_txn_after((i as u64 + 1) * STEP, *ts, part).unwrap()
+                };
                 let o = placed_outcome(o, &places);
                 match (tx.answers.get(g), &o) {
                     (Some(Answer::Yes { outcomes, .. }), _) => {
@@ -1291,6 +1404,17 @@ impl Sim {
     }
 }
 
+fn names_late(part: &Txn) -> bool {
+    part.ops.iter().any(op_names_late)
+}
+
+fn op_names_late(op: &WriteOp) -> bool {
+    match op {
+        WriteOp::Put { keys, .. } => keys.iter().flatten().any(|k| k.index == "late"),
+        _ => false,
+    }
+}
+
 /// Versions that the model gives one transaction.
 const STEP: u64 = 1_000;
 
@@ -1304,9 +1428,10 @@ fn placed_version(v: u64, places: &[u64]) -> u64 {
 }
 
 /// The model of a group that has these records at `ts`.
-fn begun(g: u32, ts: u64, all: &[Record]) -> Model {
+fn begun(g: u32, ts: u64, all: &[Record], late: IndexDef) -> Model {
     let mut m = Model::new();
-    m.create_keyspace(&keyspace(g), &indexes()).unwrap();
+    let [u, n] = indexes();
+    m.create_keyspace(&keyspace(g), &[u, n, late]).unwrap();
     m.reserve_versions(1 << 40);
     m.begin_entry(ts);
     for r in all {
@@ -1371,9 +1496,13 @@ fn records(db: &Db, g: u32, ts: u64) -> Option<Vec<Record>> {
         Err(Error::SnapshotExpired) => return None,
         Err(e) => panic!("group {g} at {ts}: {e}"),
     };
+    Some(scan(&at, g))
+}
+
+fn scan(at: &At<'_>, g: u32) -> Vec<Record> {
     let req = ScanRequest::prefix(keyspace(g), None, Tuple::default(), 1_000);
     let page = at.scan(&req).unwrap();
-    Some(page.items.into_iter().map(|i| i.record).collect())
+    page.items.into_iter().map(|i| i.record).collect()
 }
 
 trait NoneOrSame<T> {
@@ -1391,7 +1520,7 @@ impl<T: PartialEq> NoneOrSame<T> for Option<T> {
 #[test]
 fn ordered_groups_run_on_raft_and_the_engine() {
     let mut stats = Stats::new();
-    for seed in seeds(40) {
+    for seed in seeds(80) {
         let run = std::panic::catch_unwind(|| Sim::new(seed).run());
         match run {
             Ok(s) => {
@@ -1416,7 +1545,11 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("cuts", 50),
             ("transfers", 50),
             ("installs", 10),
+            ("named an index too early", 20),
+            ("named a late index", 20),
+            ("failed before a late index", 5),
             ("strong reads", 200),
+            ("scans", 50),
             ("aside", 100),
             ("early answers", 200),
             ("a read at a replica", 100),

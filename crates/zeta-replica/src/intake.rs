@@ -173,7 +173,7 @@ impl Admission {
 
 /// Bytes a write holds of the admission budget while it waits in the
 /// pacer; given back on drop unless the write was queued.
-struct Reserved<'a> {
+pub struct Reserved<'a> {
     admission: &'a Admission,
     bytes: usize,
 }
@@ -191,6 +191,21 @@ impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         self.admission.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
     }
+}
+
+/// Wait until storage can take a transaction of `bytes` in ordered groups,
+/// the first of which this node leads. It holds its bytes of the budget until
+/// it is over, as the groups keep it until then.
+pub async fn admit<S: Shell>(
+    s: &S,
+    range: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<Reserved<'_>, Error> {
+    let held = Reserved::new(s.admission(), bytes);
+    let held = held.ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
+    pace(s, range, bytes, deadline).await?;
+    Ok(held)
 }
 
 /// Queue a write of `bytes` for this node's replica of `range`, once storage

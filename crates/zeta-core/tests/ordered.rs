@@ -6,6 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use zeta_core::limits::{MAX_BATCH_OPS, SESSION_WINDOW};
+use zeta_core::lsm::Lsm;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
@@ -104,6 +105,49 @@ fn a_snapshot_has_what_is_not_settled() {
         assert_eq!(version(db, at(250), 1), Some(at(200)));
         assert_eq!(version(db, at(250), 2), None);
         assert_eq!(version(db, at(350), 2), Some(at(300)));
+    }
+}
+
+/// A replica that is behind gets a change that has not settled to a record
+/// which was gone before: it must not go on showing what it had.
+// spec: R-REPL-3, R-CONS-3 (an experiment)
+#[test]
+fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
+    let open = || {
+        let vfs = Arc::new(SimVfs::new());
+        let store = Arc::new(Lsm::open(vfs, "db", DbOptions::default()).unwrap());
+        let db = Db::open_range(store.clone(), 1).unwrap();
+        db.create_keyspace(KS, &[]).unwrap();
+        db.begin_order(None).unwrap();
+        run(&db, at(100), 1, None);
+        db.settle(&[], at(150), Some(5)).unwrap();
+        (store, db)
+    };
+    let ((_, db), (store, to)) = (open(), open());
+    let gone = Txn {
+        conditions: Vec::new(),
+        ops: vec![WriteOp::Delete {
+            keyspace: KS.into(),
+            pk: tuple![1u64],
+            cond: None,
+        }],
+    };
+    let pk = tuple![1u64];
+    db.run_at(at(200), &gone, [(KS, &pk)].into_iter()).unwrap();
+    db.settle(&[], at(250), Some(6)).unwrap();
+    // Nobody reads as of the deletion any more, so its trace may go.
+    run(&db, at(300), 1, None);
+    let index = db.pin_snapshot(0).unwrap();
+    let c = db.snapshot_chunk(index, None, usize::MAX).unwrap().unwrap();
+    store.freeze(store.durable_tag() + 1);
+    while store.background_work().unwrap() {}
+    let mut stage = to.begin_snapshot_stage(index, 1);
+    to.append_snapshot_chunk(&mut stage, &c.data, true).unwrap();
+    assert!(to.install_snapshot_stage(stage).unwrap().is_none());
+    for db in [&db, &to] {
+        let get = |ts| db.as_of(ts).unwrap().get(KS, &pk).unwrap();
+        assert_eq!(get(at(250)), None);
+        assert_eq!(get(at(300)).map(|r| r.version), Some(at(300)));
     }
 }
 
