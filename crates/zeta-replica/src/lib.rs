@@ -7,6 +7,7 @@
 pub mod intake;
 pub mod log;
 pub mod membership;
+pub mod order;
 pub mod placement;
 pub mod replica;
 pub mod store;

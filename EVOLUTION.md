@@ -9178,3 +9178,38 @@ writes each changed record once. Only finding, deciding and the hand-overs are o
 below what one thread applies, so waiting limits it and not the cores. Handing work to threads was measured at
 its best, as they spun while they waited. The cost of flushing more memtables was not measured. One account in all
 transfers varied most with a divided memtable, from 312 k to 652 k with four threads.
+
+## E-0307 · 2026-12-27 · Experiment · An order between groups instead of locks holds in a simulation
+
+Affects: R-TXN-6, R-TXN-10, R-CONS-1; step 3 of
+[proposals/ordered-groups.md](proposals/ordered-groups.md). The server is unchanged.
+
+`zeta-replica/src/order.rs` has the rules of the proposal as a state machine, and `order_sim.rs` runs three
+groups of it against the reference model, with unique keys, conditions, expiry, snapshots, forgetting and
+overload. 10,000 seeds ended with the same results and records as running the transactions one by one in
+the order of their places. Reads and follower snapshots matched too, and nothing got stuck.
+
+- **A leader may not give out a time beyond what its log reserves.** The proposal asked this only of reads.
+  Otherwise a new leader can give out a time that the one before it had already sent to another group, and two transactions get
+  the same place. The simulation found it.
+- **"I have no such transaction" proves nothing to a deposed leader.** A group forgets a transaction once every
+  group has logged the outcome. A deposed leader that missed this still asks, took the reply for "it did not happen",
+  and answered later transactions wrongly. Now such a reply counts only once the leader's own log has it. Only
+  runs that remember for less time than a deposed leader goes on showed this.
+- **A follower may be told to forget a transaction that it has yet to run,** as it knows less than the leader
+  that proposed it. It forgets once it has run it.
+- **Two leaders of a group may give different answers,** one "never", as it heard first that another group refused, and one
+  what its own part would have done. That is harmless, as the outcome is the same, but nothing may rely on
+  the same answer twice.
+- **Reserved time must run ahead of a slow log.** A leader may give out times behind its clock. Otherwise,
+  once a commit takes longer than it reserves ahead, every reservation is too old when it arrives and nothing goes on. A
+  review found this, and the simulation now has logs that slow.
+- **A record found through a unique key needs its own wait,** as the proposal says. A follower
+  can run such a transaction only once the log closes that time or has the outcome.
+- **Planted mistakes:** of 30, 29 were noticed within 6,000 seeds, most within 240. The rarest needed 4,600: a read beyond the time
+  that the log reserves. So the 300 seeds of a normal run do not see every mistake, and a change to
+  these rules needs a longer run (`ZETA_TEST_SCALE`). The one not noticed lets a part count after a refusal, which
+  cannot reach the log when a new leader has read all of it.
+
+**Not covered:** real Raft and the engine, sessions, change feeds, moving spans, and speed. No run has a clock so far
+ahead that others refuse its times. Transactions without a common group are not checked against real time.
