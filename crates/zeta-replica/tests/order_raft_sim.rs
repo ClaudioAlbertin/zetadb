@@ -1175,6 +1175,14 @@ impl Sim {
                 let ts = db.commit_ts();
                 let has = records(&db, g, ts).unwrap();
                 assert_eq!(has, model(g, ts), "node {i}, group {g} in the end");
+                let here = sent
+                    .values()
+                    .filter(|id| self.txns[id].parts.contains_key(&g));
+                let used = here.count() + db.sessions();
+                assert!(
+                    db.session_clock() >= used as u64,
+                    "a session's use was not noted"
+                );
             }
         }
         self.check_clients(&sent, &happened, &outcomes);

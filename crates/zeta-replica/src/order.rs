@@ -83,6 +83,60 @@ type Unlogged<'a> = &'a dyn Fn(Place, &[u64]) -> bool;
 /// What a part did when checked.
 type Ran = Result<Vec<WriteOutcome>, Failed>;
 
+/// [`State::run`], one after another.
+fn run_each<S: State>(state: &mut S, all: &[Alone]) -> Vec<Ran> {
+    let run = all.iter().map(|a| {
+        let ran = state.check(a.place, &a.part);
+        if ran.is_ok() {
+            state.apply(a.place, &a.part);
+        }
+        if let Some(o) = a.origin {
+            state.remember(o, &outcome(&ran));
+        }
+        ran
+    });
+    run.collect()
+}
+
+fn outcome(ran: &Ran) -> TxnOutcome {
+    match ran {
+        Ok(outcomes) => TxnOutcome::Committed(outcomes.clone()),
+        Err(failed) => TxnOutcome::Aborted(failed.clone()),
+    }
+}
+
+/// A transaction of one group whose turn has come.
+#[derive(Clone)]
+pub struct Alone {
+    pub place: Place,
+    pub part: Arc<Txn>,
+    pub origin: Option<Origin>,
+    id: Id,
+    keys: Arc<[u64]>,
+}
+
+/// Most transactions to run in one go.
+const MAX_ALONE: usize = 256;
+
+/// What [`Queue::advance`] answered.
+#[derive(Default)]
+struct Answered {
+    ids: Vec<Id>,
+    /// Those of this group alone, which it forgets at once: each is sent to
+    /// it once, so nothing can ask about it again.
+    alone: Vec<(Id, Answer)>,
+}
+
+/// What comes next in a queue.
+enum Next {
+    /// Its answer or its outcome is there.
+    Go(Place),
+    /// This is its answer.
+    Ran(Place, Ran),
+    /// It waits for nobody.
+    Alone(Place),
+}
+
 /// Why a part did not work out, as in `TxnOutcome::Aborted`.
 pub type Failed = Vec<(TxnPart, Error)>;
 
@@ -99,6 +153,15 @@ pub trait State {
     fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed>;
     /// Do it. It worked out when checked.
     fn apply(&mut self, place: Place, part: &Txn);
+    /// Decide each of these and do it if it works out, and keep the replies
+    /// to the requests among them: no other group has a say in them. No two
+    /// name the same record, and none names a unique key.
+    fn run(&mut self, all: &[Alone]) -> Vec<Ran>
+    where
+        Self: Sized,
+    {
+        run_each(self, all)
+    }
     /// What a request sent in a client session gets instead of being run, if
     /// it was run before or cannot be (R-API-6).
     fn replied(&self, _: Origin) -> Option<Result<TxnOutcome, Error>> {
@@ -323,6 +386,10 @@ pub struct Queue<S> {
     known: BTreeMap<Id, Memory>,
     /// Finished ones whose outcome the log does not have.
     untold: BTreeSet<Id>,
+    /// Those whose turn has come, to run in one go. They share no record.
+    alone: Vec<Alone>,
+    /// Known since the rows were last taken: nothing is stored of them.
+    fresh: BTreeSet<Id>,
     /// The highest place in the log.
     top: u64,
     closed: u64,
@@ -345,6 +412,8 @@ impl<S: State> Queue<S> {
             stuck: BTreeSet::new(),
             known: BTreeMap::new(),
             untold: BTreeSet::new(),
+            alone: Vec::new(),
+            fresh: BTreeSet::new(),
             top: 0,
             closed: 0,
             reserved: 0,
@@ -432,6 +501,7 @@ impl<S: State> Queue<S> {
                     forgotten: false,
                 };
                 self.wait(*place, w);
+                self.fresh.insert(*id);
                 self.known.insert(
                     *id,
                     Memory {
@@ -553,50 +623,79 @@ impl<S: State> Queue<S> {
     /// Run whatever can. Only a leader knows what is `unlogged`; other
     /// replicas wait until the log says that nothing is. Returns the
     /// transactions this group has now answered.
-    fn advance(&mut self, unlogged: Option<Unlogged<'_>>) -> Vec<Id> {
-        let mut answered = Vec::new();
+    fn advance(&mut self, unlogged: Option<Unlogged<'_>>) -> Answered {
+        let mut answered = Answered::default();
         self.look.append(&mut self.stuck);
-        while let Some((p, checked)) = self.next(unlogged) {
-            // Invariant: `next` returns one that waits.
-            let w = self.waiting.get_mut(&p).expect("it waits");
-            if let Some(c) = checked {
-                let answer = match c {
-                    Ok(outcomes) => Answer::Yes { place: p, outcomes },
-                    Err(failed) => Answer::No { place: p, failed },
-                };
-                assert!(
-                    w.decided != Some(true) || matches!(answer, Answer::Yes { .. }),
-                    "it happened, so this group said yes"
-                );
-                w.answers.insert(self.group, answer);
-                Self::decide(p, w);
-                answered.push(w.id);
-                self.changed.insert(w.id);
-            }
-            let Some(happened) = w.decided else { continue };
-            let w = self.waiting.remove(&p).expect("it waits");
-            self.changed.insert(w.id);
-            self.look.extend(self.line.leave(&w.keys, p));
-            self.look.append(&mut self.stuck);
+        while let Some(next) = self.next(unlogged, &mut answered) {
+            let p = match next {
+                Next::Go(p) => p,
+                Next::Alone(p) => {
+                    // Its outcome follows.
+                    let w = self.leave(p);
+                    let shares = |a: &Alone| a.keys.iter().any(|k| w.keys.contains(k));
+                    if self.alone.len() >= MAX_ALONE || self.alone.iter().any(shares) {
+                        self.run_alone(&mut answered);
+                    }
+                    self.alone.push(Alone {
+                        place: p,
+                        part: w.part,
+                        origin: w.origin,
+                        id: w.id,
+                        keys: w.keys,
+                    });
+                    continue;
+                }
+                Next::Ran(p, ran) => {
+                    let answer = match ran {
+                        Ok(outcomes) => Answer::Yes { place: p, outcomes },
+                        Err(failed) => Answer::No { place: p, failed },
+                    };
+                    // Invariant: `next` returns one that waits.
+                    let w = self.waiting.get_mut(&p).expect("it waits");
+                    assert!(
+                        w.decided != Some(true) || matches!(answer, Answer::Yes { .. }),
+                        "it happened, so this group said yes"
+                    );
+                    w.answers.insert(self.group, answer);
+                    Self::decide(p, w);
+                    if w.groups.len() > 1 {
+                        answered.ids.push(w.id);
+                    }
+                    self.changed.insert(w.id);
+                    p
+                }
+            };
+            // Invariant: as above.
+            let Some(happened) = self.waiting[&p].decided else {
+                continue;
+            };
+            let w = self.leave(p);
             if happened {
+                self.run_alone(&mut answered);
                 self.state.apply(p, &w.part);
             }
-            if let Some(o) = w.origin {
-                let outcome = match w.answers.get(&self.group) {
-                    Some(Answer::Yes { outcomes, .. }) => TxnOutcome::Committed(outcomes.clone()),
-                    Some(Answer::No { failed, .. }) => TxnOutcome::Aborted(failed.clone()),
-                    a => unreachable!("invariant: the only group answers itself, not {a:?}"),
-                };
-                self.state.remember(o, &outcome);
+            let answer = w.answers.get(&self.group).cloned();
+            if w.groups.len() == 1 {
+                let answer = answer.unwrap_or(Answer::Never);
+                if let Some(o) = w.origin {
+                    let outcome = match &answer {
+                        Answer::Yes { outcomes, .. } => TxnOutcome::Committed(outcomes.clone()),
+                        Answer::No { failed, .. } => TxnOutcome::Aborted(failed.clone()),
+                        a => unreachable!("invariant: the only group answers itself, not {a:?}"),
+                    };
+                    self.state.remember(o, &outcome);
+                }
+                self.known.remove(&w.id);
+                answered.alone.push((w.id, answer));
+                continue;
             }
             if w.forgotten {
                 self.known.remove(&w.id);
                 continue;
             }
-            let answer = w.answers.get(&self.group).cloned();
             if answer.is_none() {
                 // Decided before its turn came.
-                answered.push(w.id);
+                answered.ids.push(w.id);
             }
             // Invariant: `known` and `waiting` agree.
             let m = self.known.get_mut(&w.id).expect("it is known");
@@ -608,18 +707,46 @@ impl<S: State> Queue<S> {
                 answer: answer.unwrap_or(Answer::Never),
             };
         }
+        self.run_alone(&mut answered);
         answered
     }
 
-    /// The next to answer or to finish, and what it does if that is new.
-    fn next(&mut self, unlogged: Option<Unlogged<'_>>) -> Option<(Place, Option<Ran>)> {
+    /// It no longer waits, and those behind it are looked at again.
+    fn leave(&mut self, p: Place) -> Waiting {
+        // Invariant: the caller found it there.
+        let w = self.waiting.remove(&p).expect("it waits");
+        self.changed.insert(w.id);
+        self.look.extend(self.line.leave(&w.keys, p));
+        self.look.append(&mut self.stuck);
+        w
+    }
+
+    /// Run those that nobody else has a say in.
+    fn run_alone(&mut self, answered: &mut Answered) {
+        if self.alone.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.alone);
+        for (a, ran) in all.iter().zip(self.state.run(&all)) {
+            let place = a.place;
+            let answer = match ran {
+                Ok(outcomes) => Answer::Yes { place, outcomes },
+                Err(failed) => Answer::No { place, failed },
+            };
+            self.known.remove(&a.id);
+            answered.alone.push((a.id, answer));
+        }
+    }
+
+    /// The next to answer or to finish.
+    fn next(&mut self, unlogged: Option<Unlogged<'_>>, answered: &mut Answered) -> Option<Next> {
         while let Some(p) = self.look.pop_first() {
             // It may have finished since.
             let Some(w) = self.waiting.get(&p) else {
                 continue;
             };
             if w.decided == Some(false) {
-                return Some((p, None));
+                return Some(Next::Go(p));
             }
             if self.line.any_before(&w.keys, p) {
                 // Looked at again when it is first.
@@ -627,10 +754,17 @@ impl<S: State> Queue<S> {
             }
             if w.answers.contains_key(&self.group) {
                 if w.decided.is_some() {
-                    return Some((p, None));
+                    return Some(Next::Go(p));
                 }
                 continue;
             }
+            if w.groups.len() == 1 && w.names.iter().all(|n| n.index.is_none()) {
+                return Some(Next::Alone(p));
+            }
+            // From here on it reads what those before it did.
+            self.run_alone(answered);
+            // Invariant: that takes none away.
+            let w = &self.waiting[&p];
             let found = self.state.found(p, &w.names);
             if !found.is_empty() {
                 // A record it found through a unique key: another part may
@@ -645,7 +779,7 @@ impl<S: State> Queue<S> {
                     continue;
                 }
             }
-            return Some((p, Some(self.state.check(p, &w.part))));
+            return Some(Next::Ran(p, self.state.check(p, &w.part)));
         }
         None
     }
@@ -868,7 +1002,12 @@ impl<S: State> Group<S> {
             l.reserved_line.any_before(keys, p) || l.logging_line.any_before(keys, p)
         };
         let answered = self.queue.advance(Some(&unlogged));
-        for id in answered {
+        for (id, answer) in answered.alone {
+            self.reply(id, &answer);
+            let from = self.queue.group;
+            self.send(To::Client, Message::Answer { id, from, answer });
+        }
+        for id in answered.ids {
             if let Some(a) = self.answer(id) {
                 self.say(id, a);
             }
