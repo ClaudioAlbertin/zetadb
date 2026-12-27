@@ -3119,11 +3119,14 @@ fn a_leader_that_applies_its_own_removal_steps_down() {
         }
         let l = l.unwrap_or_else(|| panic!("seed {seed}: no leader"));
         let x = if l == 1 { 2 } else { 1 };
+        // The leader asks the others first whether they are there.
+        let asked = (0..2_000).any(|_| {
+            sim.step();
+            let r = sim.nodes[(l - 1) as usize].replica.as_mut();
+            r.is_some_and(|r| r.propose_conf_change(MemberChange::Remove(x), 0))
+        });
+        assert!(asked, "seed {seed}: the removal is never proposed");
         let r = sim.nodes[(l - 1) as usize].replica.as_mut().unwrap();
-        assert!(
-            r.propose_conf_change(MemberChange::Remove(x), 0),
-            "seed {seed}"
-        );
         r.transfer_leader(x);
         sim.ready(l);
         ran += 1;

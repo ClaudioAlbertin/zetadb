@@ -507,6 +507,9 @@ pub struct Replica {
     /// As leader: when a message of each member last arrived, if that was
     /// within an election timeout.
     heard: BTreeMap<u64, u64>,
+    /// As leader: the voter it was last asked to remove, when it was asked
+    /// first, and when last.
+    removing: Option<(u64, u64, u64)>,
     /// Chunks still to serve this tick, and requests waiting for the next
     /// (one per peer).
     chunk_budget: u32,
@@ -803,6 +806,7 @@ impl Replica {
             fresh_wanted: false,
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
+            removing: None,
             deferred_fetches: BTreeMap::new(),
             applied,
             conf_changes: 0,
@@ -914,6 +918,7 @@ impl Replica {
         self.unsynced.clear();
         self.snapshots_sent.clear();
         self.heard.clear();
+        self.removing = None;
         self.deferred_fetches.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
         self.written = 0;
@@ -1865,7 +1870,9 @@ impl Replica {
     /// As leader, with no configuration change in progress: propose one
     /// change to the group's members (R-REPL-4): add a learner, make a
     /// learner a voter, remove a member, or swap one for another. Returns
-    /// whether it was proposed; it then takes effect once applied.
+    /// whether it was proposed; it then takes effect once applied. To remove a
+    /// voter takes asking again every tick: it waits until a majority of those
+    /// that stay has answered since it was first asked.
     ///
     /// A swap changes two voters, so it takes a joint configuration: until the
     /// leader ends it ([`Replica::tick`]), whatever needs a majority needs one
@@ -1900,6 +1907,9 @@ impl Replica {
                 if id != self.id()
                     && (learners.contains(&id) || (voters.contains(&id) && voters.len() > 1)) =>
             {
+                if voters.contains(&id) && !self.others_answer(id, &voters) {
+                    return false;
+                }
                 (ConfChangeType::RemoveNode, id)
             }
             // raft-rs changes nothing for the node 0.
@@ -1922,6 +1932,24 @@ impl Replica {
             cc.set_transition(ConfChangeTransition::Explicit);
         }
         self.propose_members(cc, placed)
+    }
+
+    /// Whether a majority of the voters besides `id` answered since this was
+    /// first asked. That a voter answered lately is not enough to remove
+    /// another: it may have been lost since, and then the range could be left
+    /// without a majority for good.
+    fn others_answer(&mut self, id: u64, voters: &[u64]) -> bool {
+        let (now, lately) = (self.ticks, self.tuning.election_ticks as u64);
+        let since = match self.removing {
+            Some((of, since, last)) if of == id && now <= last + lately => since,
+            _ => now,
+        };
+        self.removing = Some((id, since, now));
+        // What arrives before that may have been on its way already.
+        let after = since + self.tuning.heartbeat_ticks as u64;
+        let answers = |v: &u64| *v == self.id() || self.heard.get(v).is_some_and(|at| *at > after);
+        let stay = voters.iter().filter(|v| **v != id);
+        stay.clone().filter(|v| answers(v)).count() * 2 > stay.count()
     }
 
     fn propose_members(&mut self, mut cc: ConfChangeV2, placed: u64) -> bool {
@@ -3090,6 +3118,7 @@ impl Replica {
         }
         if !leader {
             self.heard.clear();
+            self.removing = None;
         }
         self.was_leader = leader;
     }

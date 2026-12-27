@@ -1205,7 +1205,10 @@ The system tolerates, with no data loss:
   final, whatever it remembers of what was committed, and one that knows of a
   final change that it has not carried out neither stands for election nor starts
   another, though it votes (E-0269): otherwise the members from before could elect a second
-  leader. A learner becomes a voter only once it has nearly
+  leader. A leader removes a voter only after a majority of those that stay has
+  answered it since it was to do so: one that answered shortly before may be lost
+  by now, and the range would be left without a majority for good.
+  A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
   short that log is. A replica whose data was lost never rejoins under its
   old identity: having forgotten its votes and its log, it could elect

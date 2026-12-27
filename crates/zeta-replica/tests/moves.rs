@@ -245,6 +245,31 @@ impl Cluster {
     }
 }
 
+/// A node is lost, and before its range's leader notices, the range is to do
+/// without another one. The leader keeps that, or the range would be left with
+/// two voters, one of them gone, and never commit again (#169).
+// spec: R-REPL-4, R-HA-1
+#[test]
+fn no_healthy_voter_goes_just_after_another_was_lost() {
+    let mut c = Cluster::new();
+    c.put(1, 1);
+    let l = c.leader();
+    let others: Vec<u64> = (1..=3).filter(|n| *n != l).collect();
+    let (lost, healthy) = (others[0], others[1]);
+    c.nodes.remove(&lost);
+    assert!(c.at(l).matched(lost).is_some(), "the leader knows already");
+    for _ in 0..50 {
+        c.at(l)
+            .propose_conf_change(MemberChange::Remove(healthy), 0);
+        c.run(1);
+    }
+    assert_eq!(c.at(l).conf().0, [1, 2, 3]);
+    c.put(1, 2);
+    // The one that is gone can go.
+    c.change(MemberChange::Remove(lost));
+    c.put(1, 3);
+}
+
 /// A range leaves node 3, which deletes its replica, and comes back as
 /// another. Whenever the node crashes meanwhile, the deleted replica takes
 /// no part again, nothing stays of its state, and the new one holds every
