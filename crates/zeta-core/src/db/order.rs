@@ -9,6 +9,8 @@
 //! more. Whatever ran above it is stored and not yet to be read
 //! ([`Db::at`]), except by a leader that knows better ([`Db::as_of`]).
 
+use std::ops::Bound;
+
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
@@ -184,6 +186,9 @@ impl Db {
                 }
                 outcomes.push(outcome);
             }
+            // The last one here need not have the highest place, and those
+            // before it may have changed markers above its own.
+            w.read_as_of(last);
             crate::feed::count_markers(w, self.sys)?;
             Ok(outcomes)
         })?;
@@ -313,6 +318,23 @@ impl Db {
             return Err(Error::SnapshotExpired);
         }
         Ok(self.at_view(view.at(ts), ts))
+    }
+
+    pub fn knows_session(&self, id: u128) -> bool {
+        self.lock_writer().sessions.contains(id)
+    }
+
+    /// The highest number of a session's requests that has a reply.
+    pub fn newest_reply(&self, session: u128) -> Result<Option<u64>> {
+        let mut newest = None;
+        let ends = [0, u16::MAX].map(|slot| layout::reply_key(self.sys, session, slot));
+        let [lo, hi] = [&ends[0][..], &ends[1][..]].map(Bound::Included);
+        self.store.read().scan(lo, hi, false, |_, v| {
+            let seq = Tuple::first_u64(v).ok_or_else(|| Error::Corruption("a reply".into()))?;
+            newest = newest.max(Some(seq));
+            Ok(true)
+        })?;
+        Ok(newest)
     }
 
     /// What a request sent in a session gets instead of being run (R-API-6),

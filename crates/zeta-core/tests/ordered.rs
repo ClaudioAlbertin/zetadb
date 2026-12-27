@@ -181,6 +181,42 @@ fn the_session_used_least_recently_is_forgotten() {
     assert!(!gone(3));
 }
 
+/// Transactions that run in one go may come in any order of their places. What
+/// the change feed's markers take is counted whichever comes last.
+// spec: R-CDC-5 (an experiment)
+#[test]
+fn a_run_counts_markers_whatever_comes_last() {
+    let db = open();
+    db.begin_order(None).unwrap();
+    let put = |k: u64| WriteOp::Put {
+        keyspace: KS.into(),
+        pk: tuple![k],
+        value: vec![1],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let delete = |k: u64| WriteOp::Delete {
+        keyspace: KS.into(),
+        pk: tuple![k],
+        cond: None,
+    };
+    let run = |all: Vec<(u64, WriteOp)>| {
+        let txn = |op| Txn {
+            conditions: Vec::new(),
+            ops: vec![op],
+        };
+        let all: Vec<_> = all.into_iter().map(|(ts, op)| (at(ts), txn(op))).collect();
+        let refs: Vec<_> = all.iter().map(|(ts, txn)| (*ts, txn, None)).collect();
+        db.run_all(&refs).unwrap().unwrap();
+    };
+    run(vec![(100, put(1))]);
+    run(vec![(110, delete(1))]);
+    run(vec![(120, put(1)), (105, put(2))]);
+    db.settle(&[], at(130), Some(1)).unwrap();
+    db.check_changes().unwrap();
+}
+
 /// Running transactions in one go leaves exactly what running them one by one
 /// leaves: change feed, markers, replies and expiries included.
 // spec: R-CDC-2, R-API-6, R-API-9 (an experiment)
