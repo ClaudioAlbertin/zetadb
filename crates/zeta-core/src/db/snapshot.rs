@@ -216,7 +216,7 @@ impl Db {
         let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
         let sink = &mut stage.sink;
         let mut left = keys;
-        old.scan_ts(Bound::Excluded(&from), hi, false, |k, ts, _| {
+        old.scan_to_hide(Bound::Excluded(&from), hi, own, |k, ts| {
             if left == 0 {
                 return Ok(false);
             }
@@ -236,9 +236,11 @@ impl Db {
     ///
     /// Every key keeps its commit timestamp (E-0125), which is below every
     /// later write, a resolve's at its transaction's timestamp included. A
-    /// deletion takes the timestamp of the version it hides. In an ordered
-    /// group a transaction may write there again: this replica ran it before
-    /// the sender did, and now runs it once more.
+    /// deletion takes the timestamp of the version it hides, or the snapshot's
+    /// commit timestamp if that is lower: in an ordered group this replica may
+    /// have run transactions before the sender did, and now runs them once
+    /// more, each as of its own timestamp, where it must find nothing of what
+    /// they and later ones wrote the first time.
     fn stage_put(
         &self,
         stage: &mut SnapshotStage,
@@ -258,8 +260,14 @@ impl Db {
                 Some(k) => Bound::Excluded(k),
                 None => hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             };
+            // Unknown only for the few keys before it, which nobody reads as
+            // of a time.
+            let floor = match stage.commit_ts {
+                0 => u64::MAX,
+                ts => ts,
+            };
             let sink = &mut stage.sink;
-            old.scan_ts(lo, hi, false, |ok, ots, _| {
+            old.scan_to_hide(lo, hi, floor, |ok, ots| {
                 self.store.sink_delete(sink, ok, ots)?;
                 Ok(true)
             })?;

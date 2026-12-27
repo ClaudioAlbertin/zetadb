@@ -138,6 +138,27 @@ impl ReadView {
         })
     }
 
+    /// Visit the keys within the bounds in order until `f` returns
+    /// `Ok(false)`, each with the timestamp of a deletion that hides it, once
+    /// written over this state, from every read at or above `floor`: its
+    /// newest version's, but no higher than `floor`, or a read between the two
+    /// would find an older version. A key that is gone at `floor` and since is
+    /// left out.
+    pub fn scan_to_hide(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        floor: u64,
+        mut f: impl FnMut(&[u8], u64) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_newest(lo, hi, false, |k, ts, v| {
+            if v.is_none() && ts <= floor {
+                return Ok(true);
+            }
+            f(k, ts.min(floor))
+        })
+    }
+
     /// Visit entries within the bounds in order (or reverse order) until
     /// `f` returns `Ok(false)`.
     pub fn scan(

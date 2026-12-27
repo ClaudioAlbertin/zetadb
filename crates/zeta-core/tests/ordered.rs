@@ -197,6 +197,92 @@ fn a_snapshot_may_be_behind_what_it_replaces() {
     assert_eq!((to.applied_index(), to.commit_ts()), (25, at(179)));
 }
 
+/// A replica that ran transactions before the sender of its snapshot did runs
+/// them again, each as if none of them had happened yet.
+// spec: R-CONS-2, R-CDC-1 (an experiment)
+#[test]
+fn a_snapshot_hides_every_version_it_does_not_have() {
+    let stores: Vec<_> = (0..2)
+        .map(|_| {
+            let vfs = Arc::new(SimVfs::new());
+            Arc::new(Lsm::open(vfs, "state", DbOptions::default()).unwrap())
+        })
+        .collect();
+    let dbs: Vec<_> = stores
+        .iter()
+        .map(|s| {
+            let db = Db::open_range(s.clone(), 1).unwrap();
+            db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
+            db.begin_order(None).unwrap();
+            run(&db, at(100), 0, None);
+            db.settle(&[], at(150), Some(5)).unwrap();
+            db
+        })
+        .collect();
+    let delete = |pk: u64| {
+        let mut t = put(pk, None);
+        t.ops = vec![WriteOp::Delete {
+            keyspace: KS.into(),
+            pk: tuple![pk],
+            cond: None,
+        }];
+        t
+    };
+    // The first is there in the end, the second is gone again.
+    let new = |pk| {
+        let mut t = put(pk, None);
+        t.conditions = vec![TxnCondition {
+            keyspace: KS.into(),
+            target: Target::Pk(tuple![pk]),
+            cond: Condition::NotExists,
+        }];
+        t
+    };
+    let all = [
+        (at(200), new(1)),
+        (at(210), new(2)),
+        (at(220), put(1, None)),
+        (at(230), delete(2)),
+        (at(240), delete(0)),
+    ];
+    let run_them = |db: &Db| {
+        for (ts, t) in &all {
+            let outcome = db.try_at(*ts, t).unwrap();
+            assert!(matches!(outcome, TxnOutcome::Committed(_)), "{outcome:?}");
+            let pks = [tuple![0u64], tuple![1u64], tuple![2u64]];
+            db.run_at(*ts, t, pks.iter().map(|pk| (KS, pk))).unwrap();
+        }
+    };
+    let (from, to) = (&dbs[0], &dbs[1]);
+    run_them(to);
+    let flush = || {
+        stores[1].freeze(stores[1].durable_tag() + 1);
+        while stores[1].frozen() > 0 {
+            stores[1].background_work().unwrap();
+        }
+    };
+    flush();
+    let index = from.pin_snapshot(0).unwrap();
+    let mut stage = to.begin_snapshot_stage(index, 2);
+    // In many chunks.
+    while !stage.is_done() {
+        let after = stage.after().map(<[u8]>::to_vec);
+        let c = from.snapshot_chunk(index, after.as_deref(), 64);
+        let c = c.unwrap().expect("pinned");
+        to.append_snapshot_chunk(&mut stage, &c.data, c.done)
+            .unwrap();
+    }
+    assert!(to.install_snapshot_stage(stage).unwrap().is_none());
+    to.check_changes().unwrap();
+    run_them(to);
+    to.check_changes().unwrap();
+    // Also once merged with what it replaced.
+    flush();
+    while stores[1].background_work().unwrap() {}
+    to.settle(&[], at(300), Some(6)).unwrap();
+    to.check_changes().unwrap();
+}
+
 // spec: R-API-6 (an experiment)
 #[test]
 fn the_session_used_least_recently_is_forgotten() {

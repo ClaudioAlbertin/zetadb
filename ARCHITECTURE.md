@@ -1030,7 +1030,9 @@ flowchart TD
   grows, and the manifest (format 4) records it.
 - Range snapshots (format 3) carry each key's commit timestamp, and an
   install writes keys at them; a key it deletes takes the timestamp of the
-  version it hides (E-0125). In ordered groups they carry every version above
+  version it hides (E-0125), or the snapshot's if that is lower: a replica of
+  an ordered group may have run transactions that the snapshot does not have,
+  and runs them again. In ordered groups they carry every version above
   the range's own timestamp too (E-0309), and a deletion at that one if the key
   had none by then.
 - A batch with no operations, which only records a new leader's empty
@@ -2087,7 +2089,7 @@ flowchart LR
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
 | Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three nodes with three groups, keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
-| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled |
+| Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace |
 | Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |
