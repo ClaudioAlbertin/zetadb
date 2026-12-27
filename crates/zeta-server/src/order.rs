@@ -137,6 +137,9 @@ fn send(ctx: &Ctx, range: u32, m: Message) {
 const AGAIN: Duration = Duration::from_millis(500);
 /// How long to wait for a group to begin, or for its new leader.
 const NOT_YET: Duration = Duration::from_millis(20);
+/// How often one that waits looks whether another node leads now. The one
+/// before tells nobody what it dropped.
+const LOOK: Duration = Duration::from_millis(20);
 
 pub(crate) fn name(keyspace: &str, index: Option<&str>, key: &zeta_core::Tuple) -> Names {
     let name = zeta_replica::order::Name {
@@ -195,15 +198,23 @@ async fn attempts(
         }
         let mut said: BTreeMap<u32, Answer> = BTreeMap::new();
         let mut again = Instant::now() + AGAIN;
+        let leaders = || groups.iter().map(|g| ctx.leader(*g)).collect::<Vec<_>>();
+        let mut asked = leaders();
         while said.len() < groups.len() {
-            let until = again.min(deadline);
+            let until = again.min(deadline).min(Instant::now() + LOOK);
             let m = match tokio::time::timeout_at(until.into(), rx.recv()).await {
                 Ok(m) => m,
                 Err(_) if Instant::now() >= deadline => {
                     return Err(zeta_replica::intake::unknown_outcome());
                 }
                 Err(_) => {
-                    again += AGAIN;
+                    let now = leaders();
+                    let moved = now != asked && !now.contains(&0);
+                    if !moved && Instant::now() < again {
+                        continue;
+                    }
+                    asked = now;
+                    again = Instant::now() + AGAIN;
                     if !single {
                         for g in groups.iter().filter(|g| !said.contains_key(g)) {
                             send(ctx, *g, part(*g));

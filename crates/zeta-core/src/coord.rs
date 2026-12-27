@@ -91,12 +91,12 @@ pub fn split(txn: &Txn, range_of: impl Fn(&str) -> u32) -> Vec<Part> {
     parts
 }
 
+/// What one part came to: its outcomes, or why it did not work out.
+type Said = std::result::Result<Vec<WriteOutcome>, Vec<(TxnPart, Error)>>;
+
 /// The outcome of a transaction in ordered groups, from those of its parts,
 /// as [`Attempt`] would give it.
-pub fn merge(
-    parts: &[Part],
-    said: Vec<std::result::Result<Vec<WriteOutcome>, Vec<(TxnPart, Error)>>>,
-) -> TxnOutcome {
+pub fn merge(parts: &[Part], said: Vec<Said>) -> TxnOutcome {
     let (mut done, mut conds, mut ops) = (Vec::new(), Vec::new(), Vec::new());
     for (p, s) in parts.iter().zip(said) {
         match s {
