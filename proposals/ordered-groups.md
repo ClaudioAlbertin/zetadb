@@ -12,7 +12,7 @@ Three changes to what Zeta does today:
 2. **Order instead of locks** between groups. Popular records stop being limited by the log.
 3. **Many cores per group.** A group runs transactions that do not depend on each other at the same time, with the result of running them one by one. With fewer groups, each has to do more. It comes last, as a server mostly waits today (§4).
 
-What stays: the operations and every guarantee, the format of storage files, raft-rs, the shared physical log and the simulator. The clients gain one hint (§4).
+What stays: the operations and every guarantee, the format of storage files, raft-rs, the shared physical log and the simulator.
 
 ## 2. Why
 
@@ -39,7 +39,7 @@ How radical could this be? Nothing is released, so everything but the API and it
 
 ### Groups and spans
 
-A span is a whole keyspace with its indexes, for now. The directory says which group owns it, with a number that rises whenever it moves, so that an old owner is refused. How many groups there are follows from nodes and cores, never from the amount of data. Several groups are the default even on three nodes, so that every node leads and a failover stops only a part. A hint when a keyspace is created places it with another.
+A span is a whole keyspace with its indexes, for now. The directory says which group owns it, with a number that rises whenever it moves, so that an old owner is refused. How many groups there are follows from nodes and cores, never from the amount of data. Several groups are the default even on three nodes, so that every node leads and a failover stops only a part. How keyspaces that are used together get into one group is open. The owner does not want applications to have to say so, for now.
 
 ### A transaction in one group
 
@@ -191,7 +191,7 @@ Grouping comes before order between groups, because it changes how much still cr
 |---|---|---|
 | 0, done | Measure 1, 3, 6 and 12 ranges on one build, with W7's two keyspaces together and apart, and a new case with accounts in different ranges (#52) | What crossing costs, and roughly how many groups |
 | 1, done | Replay recorded batches without network or Raft: one thread against the scheduler, one memtable against one per group, records loaded early or not, results only. With popular records, also one pass against one by one, and against a bare loop that only computes, as the ceiling | How to use many cores; what a popular record can reach; whether F is worth a thought |
-| 2 | Separate span and group in the code, then let a group own several spans and place keyspaces together. The locks stay for what still crosses | How much crossing is left |
+| 2 | Separate span and group in the code, then let a group own several spans. How keyspaces that are used together end up in one group has to be decided first (§4). The locks stay for what still crosses | How much crossing is left |
 | 3 | At the same time: order between groups in the simulator, starting with what the model left out (§5) | Whether the rules are safe, and what the scheduler has to do, one pass over popular records included |
 | 4 | Give each group its own memtable, load records early, and build the scheduler in the server. Then try one log for everything, on many cores | How many groups by default |
 | 5 | Order between groups in the server, against the locks on the same build, with #116 and #117 fixed in both. The deciding case is one popular account with partners in **other groups**. If order wins, then try choosing the order (§4) | Whether order replaces locks, and whether arrival order is good enough |
