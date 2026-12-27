@@ -112,7 +112,6 @@ pub struct Alone {
     pub part: Arc<Txn>,
     pub origin: Option<Origin>,
     id: Id,
-    keys: Arc<[u64]>,
 }
 
 /// Most transactions to run in one go.
@@ -388,6 +387,8 @@ pub struct Queue<S> {
     untold: BTreeSet<Id>,
     /// Those whose turn has come, to run in one go. They share no record.
     alone: Vec<Alone>,
+    /// The keys of their records.
+    alone_keys: BTreeSet<u64>,
     /// Known since the rows were last taken: nothing is stored of them.
     fresh: BTreeSet<Id>,
     /// The highest place in the log.
@@ -413,6 +414,7 @@ impl<S: State> Queue<S> {
             known: BTreeMap::new(),
             untold: BTreeSet::new(),
             alone: Vec::new(),
+            alone_keys: BTreeSet::new(),
             fresh: BTreeSet::new(),
             top: 0,
             closed: 0,
@@ -552,20 +554,6 @@ impl<S: State> Queue<S> {
             Entry::Reserved(ts) => self.reserved = self.reserved.max(*ts),
             Entry::TooOld(ts) => {
                 self.too_old = self.too_old.max(*ts);
-                // Nobody asks about a transaction of this group alone, and
-                // one that is too old cannot come again.
-                let upto = Id {
-                    birth: *ts,
-                    nonce: u64::MAX,
-                };
-                let old = self.known.range(..=upto);
-                let old = old
-                    .filter(|(_, m)| m.groups.len() == 1 && !matches!(m.known, Known::Waiting(_)));
-                let old: Vec<Id> = old.map(|(id, _)| *id).collect();
-                for id in &old {
-                    self.known.remove(id);
-                }
-                self.changed.extend(old);
             }
             Entry::Forgotten(ids) => {
                 for id in ids {
@@ -632,16 +620,16 @@ impl<S: State> Queue<S> {
                 Next::Alone(p) => {
                     // Its outcome follows.
                     let w = self.leave(p);
-                    let shares = |a: &Alone| a.keys.iter().any(|k| w.keys.contains(k));
-                    if self.alone.len() >= MAX_ALONE || self.alone.iter().any(shares) {
+                    let shares = w.keys.iter().any(|k| self.alone_keys.contains(k));
+                    if self.alone.len() >= MAX_ALONE || shares {
                         self.run_alone(&mut answered);
                     }
+                    self.alone_keys.extend(w.keys.iter());
                     self.alone.push(Alone {
                         place: p,
                         part: w.part,
                         origin: w.origin,
                         id: w.id,
-                        keys: w.keys,
                     });
                     continue;
                 }
@@ -727,6 +715,7 @@ impl<S: State> Queue<S> {
             return;
         }
         let all = std::mem::take(&mut self.alone);
+        self.alone_keys.clear();
         for (a, ran) in all.iter().zip(self.state.run(&all)) {
             let place = a.place;
             let answer = match ran {
