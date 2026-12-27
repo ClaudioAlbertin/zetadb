@@ -229,6 +229,9 @@ pub struct Lsm {
     /// Serializes writers (one writer at a time), and holds the chunk their
     /// keys and values are copied into (see [`memtable::Chunk`]).
     write: Mutex<memtable::Chunk>,
+    /// Held shared while a [`Lsm::write_disjoint`] commits, and exclusively
+    /// by whoever replaces the memtable it commits to.
+    swap: RwLock<()>,
     /// Chunks for [`Lsm::write_disjoint`], which builds writes outside the
     /// write lock: one per writer building at once, so as many as threads
     /// that write.
@@ -452,6 +455,7 @@ impl Lsm {
             })),
             seq: AtomicU64::new(1),
             write: Mutex::new(memtable::Chunk::default()),
+            swap: RwLock::new(()),
             chunks: Mutex::new(Vec::new()),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
@@ -605,12 +609,10 @@ impl Lsm {
         *w = std::mem::take(&mut view.chunk);
         let out = out?;
         if !view.writes.is_empty() {
-            let seq = self.seq.load(Ordering::Acquire) + 1;
             view.base
                 .version
                 .mem
-                .apply(seq, ts, view.writes, &view.ts_of, &mut w);
-            self.seq.store(seq, Ordering::Release);
+                .apply(&self.seq, ts, view.writes, &view.ts_of, &mut w);
         }
         Ok(out)
     }
@@ -620,9 +622,9 @@ impl Lsm {
         WriteView::new(self.read(), Default::default())
     }
 
-    /// As [`Lsm::write`], but `f` runs outside the write lock, which is
-    /// held only to commit what it wrote, so writers on several threads
-    /// build their writes at once (R-PERF-4). The caller guarantees that
+    /// As [`Lsm::write`], but without the write lock, so writers on several
+    /// threads build their writes at once (R-PERF-4), and commit them at once
+    /// too if they are of different ranges ([`Memtable::apply`]). The caller guarantees that
     /// no two writers in progress read or write the same keys: ranges
     /// sharing the engine own disjoint keys, and each range's writes come
     /// from one thread. Nothing may freeze the memtable while such a
@@ -643,7 +645,7 @@ impl Lsm {
             ..
         } = view;
         if out.is_ok() && !writes.is_empty() {
-            let _w = self.write.lock().expect("write lock poisoned");
+            let _s = self.swap.read().expect("swap lock poisoned");
             let mem = self.version().mem.clone();
             // Invariant: no freeze runs while a disjoint write builds (the
             // caller's), so it commits to the memtable it read.
@@ -651,9 +653,7 @@ impl Lsm {
                 Arc::ptr_eq(&mem, &base.version.mem),
                 "the memtable froze during a disjoint write"
             );
-            let seq = self.seq.load(Ordering::Acquire) + 1;
-            mem.apply(seq, ts, writes, &ts_of, &mut chunk);
-            self.seq.store(seq, Ordering::Release);
+            mem.apply(&self.seq, ts, writes, &ts_of, &mut chunk);
         }
         // What an aborted write copied stays in the chunk, counted by the
         // next commit that uses it.
@@ -692,6 +692,7 @@ impl Lsm {
 
     fn freeze_held(&self, tag: u64, hold: Option<Hold>) {
         let _w = self.write.lock().expect("write lock poisoned");
+        let _s = self.swap.write().expect("swap lock poisoned");
         if self.version().mem.is_empty() {
             return;
         }
@@ -1439,6 +1440,7 @@ impl Lsm {
             _f = self.flushed.wait(_f).expect("flush lock poisoned");
         }
         let _w = self.write.lock().expect("write lock poisoned");
+        let _s = self.swap.write().expect("swap lock poisoned");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
@@ -1508,6 +1510,7 @@ impl Lsm {
         }
         // Held only to check the memtables and commit.
         let _w = self.write.lock().expect("write lock poisoned");
+        let _s = self.swap.write().expect("swap lock poisoned");
         if self.span_in_memtables(lo, hi) {
             return Err(Error::InvalidArgument(
                 "a memtable holds keys in the span; flush it first".into(),

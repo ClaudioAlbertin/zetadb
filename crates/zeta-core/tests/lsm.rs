@@ -1887,3 +1887,90 @@ fn the_engine_counts_its_work() {
     lsm.make_room().unwrap();
     assert_eq!(lsm.stats().write_stalls, 1);
 }
+
+/// Ranges that share an engine commit at once. A reader sees each commit
+/// whole or not at all, never loses one it saw, and finds in one range all
+/// that came before what it sees in another, also while memtables freeze.
+// spec: R-PERF-4, R-TXN-1
+#[test]
+fn ranges_commit_at_once() {
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const RANGES: u16 = 4;
+    const KEYS: u8 = 24;
+    const COMMITS: u64 = 4_000;
+    let opts = LsmOptions {
+        memtable_bytes: 256 << 10,
+        ..LsmOptions::default()
+    };
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "t", opts).unwrap();
+    let key = |r: u16, i: u8| [&r.to_be_bytes()[..], &[i]].concat();
+    // Shared while a commit is built, as the node does it.
+    let building = RwLock::new(());
+    let done = AtomicBool::new(false);
+    let latest: Vec<_> = (0..RANGES).map(|_| AtomicU64::new(0)).collect();
+    std::thread::scope(|s| {
+        let writers: Vec<_> = (0..RANGES)
+            .map(|r| {
+                let (lsm, building, latest) = (&lsm, &building, &latest);
+                s.spawn(move || {
+                    for n in 1..=COMMITS {
+                        let _b = building.read().unwrap();
+                        let write = |w: &mut zeta_core::lsm::WriteView| {
+                            (0..KEYS).try_for_each(|i| w.insert(&key(r, i), &n.to_be_bytes()))
+                        };
+                        lsm.write_disjoint(n, write).unwrap();
+                        latest[usize::from(r)].store(n, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            s.spawn(|| {
+                let mut seen = [0; RANGES as usize];
+                while !done.load(Ordering::SeqCst) {
+                    let least: Vec<_> = latest.iter().map(|l| l.load(Ordering::SeqCst)).collect();
+                    let view = lsm.read();
+                    for r in 0..RANGES {
+                        let at = |i| {
+                            let v = view.get(&key(r, i)).unwrap();
+                            v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))
+                        };
+                        let n = at(0);
+                        assert!((1..KEYS).all(|i| at(i) == n), "range {r} has part of {n}");
+                        let had = seen[usize::from(r)].max(least[usize::from(r)]);
+                        assert!(n >= had, "range {r} went back from {had} to {n}");
+                        seen[usize::from(r)] = n;
+                    }
+                    // The same state in one scan over all of them.
+                    let mut all = Vec::new();
+                    view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
+                        all.push((k.to_vec(), u64::from_be_bytes(v.try_into().unwrap())));
+                        Ok(true)
+                    })
+                    .unwrap();
+                    assert!(all.is_sorted_by(|a, b| a.0 < b.0));
+                    for (k, n) in all {
+                        let r = usize::from(u16::from_be_bytes([k[0], k[1]]));
+                        assert_eq!(n, seen[r], "the scan at {k:?}");
+                    }
+                }
+            });
+        }
+        s.spawn(|| {
+            let mut tag = 0;
+            while !done.load(Ordering::SeqCst) {
+                if lsm.active_bytes() > lsm.memtable_bytes() {
+                    let _b = building.write().unwrap();
+                    tag += 1;
+                    lsm.freeze(tag);
+                }
+                lsm.background_work().unwrap();
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+}

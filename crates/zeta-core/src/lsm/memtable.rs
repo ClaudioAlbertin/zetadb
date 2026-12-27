@@ -1,14 +1,19 @@
 //! The in-memory write buffer: every version of every key written since the
 //! last freeze, tagged with the commit sequence number that wrote it, so a
 //! reader sees exactly the commits up to its snapshot.
+//!
+//! Ranges that share an engine write at once, each into its own part of the
+//! memtable. A storage key starts with its range's number, so the parts in
+//! order hold the keys in order, and the memtable is one to everybody else:
+//! it freezes and is flushed as a whole.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as MapEntry;
 use std::ops::Bound;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock, RwLockWriteGuard};
 
 use bytes::{Bytes, BytesMut};
 
@@ -208,13 +213,28 @@ impl<'a> Borrow<dyn View + 'a> for Key {
     }
 }
 
+/// The keys that start with the same two bytes, those of a range
+/// ([`crate::layout::range_of`]).
 #[derive(Default)]
-struct Inner {
-    map: BTreeMap<Key, Versions>,
+struct Part {
+    map: RwLock<BTreeMap<Key, Versions>>,
+}
+
+/// The number of a key's part. Parts are in the order of their keys.
+fn part_of(key: &[u8]) -> u16 {
+    let at = |i| key.get(i).copied().unwrap_or(0);
+    u16::from_be_bytes([at(0), at(1)])
+}
+
+type Parts = Box<[OnceLock<Part>]>;
+
+fn slots<T>() -> Box<[OnceLock<T>]> {
+    (0..256).map(|_| OnceLock::new()).collect()
 }
 
 pub struct Memtable {
-    inner: RwLock<Inner>,
+    /// By the two bytes of their number, made when first written to.
+    parts: Box<[OnceLock<Parts>]>,
     bytes: AtomicUsize,
     /// A filter over the hashes ([`super::run::hash`]) of the keys
     /// written: two bits in one word per key. Most lookups are of keys a
@@ -234,7 +254,7 @@ impl Memtable {
     /// more bits per key (about 4% false positives).
     pub fn sized(bytes: usize) -> Memtable {
         Memtable {
-            inner: RwLock::default(),
+            parts: slots(),
             bytes: AtomicUsize::new(0),
             filter: (0..(bytes / 16 / 64).max(64))
                 .map(|_| AtomicU64::new(0))
@@ -257,27 +277,65 @@ impl Memtable {
         self.bytes() == 0
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
-        // Invariant: no code panics while holding this lock.
-        self.inner.read().expect("memtable lock poisoned")
+    fn part(&self, n: u16) -> Option<&Part> {
+        let [hi, lo] = n.to_be_bytes().map(usize::from);
+        self.parts[hi].get()?[lo].get()
     }
 
-    /// Add one commit's writes, all at sequence number `seq` and commit
-    /// timestamp `ts`, but for the keys `ts_of` gives a timestamp of their
+    /// The parts from `lo` to `hi` that exist, in order.
+    fn parts(&self, lo: u16, hi: u16) -> impl DoubleEndedIterator<Item = &Part> {
+        let [first, last] = [lo, hi].map(|n| usize::from(n >> 8));
+        let some = (first..=last).filter_map(|i| Some((i, self.parts[i].get()?)));
+        some.flat_map(move |(i, parts)| {
+            let all = parts.iter().enumerate();
+            all.filter(move |(j, _)| (usize::from(lo)..=usize::from(hi)).contains(&(i << 8 | j)))
+                .filter_map(|(_, p)| p.get())
+        })
+    }
+
+    fn lock(&self, n: u16) -> RwLockWriteGuard<'_, BTreeMap<Key, Versions>> {
+        let [hi, lo] = n.to_be_bytes().map(usize::from);
+        let part = self.parts[hi].get_or_init(slots)[lo].get_or_init(Part::default);
+        // Invariant: no code panics while holding this lock.
+        part.map.write().expect("memtable lock poisoned")
+    }
+
+    /// Add one commit's writes, all at the sequence number after `last` and
+    /// at commit timestamp `ts`, but for the keys `ts_of` gives a timestamp of their
     /// own (no higher). They are slices of `chunk`, kept as they are, and
     /// the memory the chunk has taken since it was last applied counts
     /// towards this memtable.
+    ///
+    /// Commits to different parts go on at once. Each takes its sequence
+    /// number once it holds its parts' locks and the filter has its keys, so
+    /// a reader that sees the number finds all of the commit: it waits for
+    /// the lock until everything is there.
     pub fn apply(
         &self,
-        seq: u64,
+        last: &AtomicU64,
         ts: u64,
         writes: BTreeMap<Bytes, Option<Bytes>>,
         ts_of: &BTreeMap<Bytes, u64>,
         chunk: &mut Chunk,
     ) {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
-        let mut inner = self.inner.write().expect("memtable lock poisoned");
+        for k in writes.keys() {
+            let (w, bits) = self.filter_bits(super::run::hash(k));
+            self.filter[w].fetch_or(bits, Ordering::Relaxed);
+        }
+        // In the order of the keys, so that commits never wait in a circle.
+        let mut parts: Vec<_> = Vec::with_capacity(1);
+        for n in writes.keys().map(|k| part_of(k)) {
+            if parts.last().is_none_or(|(m, _)| *m != n) {
+                parts.push((n, self.lock(n)));
+            }
+        }
+        let seq = last.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut at = 0;
         for (k, v) in writes {
+            while parts[at].0 != part_of(&k) {
+                at += 1;
+            }
             let t = match ts_of.get(&k) {
                 Some(t) => {
                     assert!(*t <= ts, "a write's timestamp is at most its commit's");
@@ -285,12 +343,7 @@ impl Memtable {
                 }
                 None => ts,
             };
-            let (w, bits) = self.filter_bits(super::run::hash(&k));
-            // Before the commit's sequence number is published (with
-            // release ordering), so a reader that sees the commit sees
-            // the bits.
-            self.filter[w].fetch_or(bits, Ordering::Relaxed);
-            match inner.map.entry(Key::new(k)) {
+            match parts[at].1.entry(Key::new(k)) {
                 MapEntry::Occupied(e) => e.into_mut().push((seq, t, v)),
                 MapEntry::Vacant(e) => {
                     e.insert(Versions::One((seq, t, v)));
@@ -316,10 +369,11 @@ impl Memtable {
         if self.filter[w].load(Ordering::Relaxed) & bits != bits {
             return None;
         }
-        let inner = self.read();
+        let part = self.part(part_of(key))?;
+        // Invariant: no code panics while holding this lock.
+        let map = part.map.read().expect("memtable lock poisoned");
         let probe = Probe::new(key);
-        let (_, t, v) = inner
-            .map
+        let (_, t, v) = map
             .get(&probe as &dyn View)?
             .as_slice()
             .iter()
@@ -343,20 +397,38 @@ impl Memtable {
         if is_empty(lo, hi) {
             return Vec::new();
         }
-        let inner = self.read();
+        let part = |b: Bound<&[u8]>, open| match b {
+            Bound::Included(k) | Bound::Excluded(k) => part_of(k),
+            Bound::Unbounded => open,
+        };
+        let parts = self.parts(part(lo, 0), part(hi, u16::MAX));
         let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
-        let range = inner.map.range::<dyn View, _>((
-            lo.as_ref().map(|p| p as &dyn View),
-            hi.as_ref().map(|p| p as &dyn View),
-        ));
-        let pick = |(k, vs): (&Key, &Versions)| {
-            visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
+        let mut found = Vec::new();
+        let mut visit = |part: &Part| {
+            // Invariant: no code panics while holding this lock.
+            let map = part.map.read().expect("memtable lock poisoned");
+            let range = map.range::<dyn View, _>((
+                lo.as_ref().map(|p| p as &dyn View),
+                hi.as_ref().map(|p| p as &dyn View),
+            ));
+            let pick = |(k, vs): (&Key, &Versions)| {
+                visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
+            };
+            let left = max - found.len();
+            if reverse {
+                found.extend(range.rev().filter_map(pick).take(left));
+            } else {
+                found.extend(range.filter_map(pick).take(left));
+            }
+            found.len() < max
         };
         if reverse {
-            range.rev().filter_map(pick).take(max).collect()
+            parts.rev().all(&mut visit);
         } else {
-            range.filter_map(pick).take(max).collect()
+            let mut parts = parts;
+            parts.all(&mut visit);
         }
+        found
     }
 
     /// Visit, in key order and newest first, the versions of every key a
@@ -368,14 +440,17 @@ impl Memtable {
         horizon: u64,
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
-        for (k, vs) in self.read().map.iter() {
-            let mut last = None;
-            for (_, t, v) in vs.as_slice().iter().rev() {
-                if last.is_some_and(|l| l == *t || l <= horizon) {
-                    continue;
+        for part in self.parts(0, u16::MAX) {
+            // Invariant: no code panics while holding this lock.
+            for (k, vs) in part.map.read().expect("memtable lock poisoned").iter() {
+                let mut last = None;
+                for (_, t, v) in vs.as_slice().iter().rev() {
+                    if last.is_some_and(|l| l == *t || l <= horizon) {
+                        continue;
+                    }
+                    last = Some(*t);
+                    f(&k.bytes, *t, v.as_deref())?;
                 }
-                last = Some(*t);
-                f(&k.bytes, *t, v.as_deref())?;
             }
         }
         Ok(())
@@ -450,7 +525,7 @@ mod tests {
                 .iter()
                 .map(|k| (Bytes::from(k.clone()), Some(Bytes::from(k.clone()))))
                 .collect();
-            m.apply(1, 0, writes, &BTreeMap::new(), &mut chunk);
+            m.apply(&AtomicU64::new(0), 0, writes, &BTreeMap::new(), &mut chunk);
             let mut want = ks.clone();
             want.sort();
             want.dedup();
