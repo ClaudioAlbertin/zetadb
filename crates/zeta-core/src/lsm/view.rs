@@ -265,6 +265,37 @@ pub struct WriteView {
     pub(super) work: std::cell::Cell<Work>,
 }
 
+/// What a write that did not commit wrote, by key; `None` is a removal. It
+/// lies in one buffer of just its size, so that keeping it keeps nothing else.
+pub struct Writes {
+    all: Vec<(Bytes, Option<Bytes>)>,
+    len: usize,
+}
+
+impl Writes {
+    pub(super) fn of(writes: &BTreeMap<Bytes, Option<Bytes>>) -> Writes {
+        let size = |(k, v): (&Bytes, &Option<Bytes>)| k.len() + v.as_ref().map_or(0, Bytes::len);
+        let len = writes.iter().map(size).sum();
+        let mut buf = Vec::with_capacity(len);
+        for (k, v) in writes {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v.as_deref().unwrap_or_default());
+        }
+        let mut buf = Bytes::from(buf);
+        let all = writes.iter().map(|(k, v)| {
+            let k = buf.split_to(k.len());
+            (k, v.as_ref().map(|v| buf.split_to(v.len())))
+        });
+        let all = all.collect();
+        Writes { all, len }
+    }
+
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.len + self.all.len() * 64
+    }
+}
+
 /// See [`WriteView::work`].
 #[derive(Clone, Copy, Default)]
 pub struct Work {
@@ -336,6 +367,14 @@ impl WriteView {
         let v = self.chunk.copy(value);
         self.put(k, Some(v));
         Ok(())
+    }
+
+    /// Write what [`super::Lsm::try_out`] returned.
+    pub fn adopt(&mut self, writes: &Writes) {
+        self.chunk.count(writes.len);
+        for (k, v) in &writes.all {
+            self.put(k.clone(), v.clone());
+        }
     }
 
     /// How much was read and written since the last savepoint was opened.

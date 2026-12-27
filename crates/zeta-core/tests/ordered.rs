@@ -2,6 +2,7 @@
 //! experiment (proposals/ordered-groups.md): the cases that the simulation
 //! in zeta-replica does not reach.
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -247,7 +248,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     ];
     let run_them = |db: &Db| {
         for (ts, t) in &all {
-            let outcome = db.try_at(*ts, t).unwrap();
+            let (outcome, _) = db.try_at(*ts, t).unwrap();
             assert!(matches!(outcome, TxnOutcome::Committed(_)), "{outcome:?}");
             let pks = [tuple![0u64], tuple![1u64], tuple![2u64]];
             db.run_at(*ts, t, pks.iter().map(|pk| (KS, pk))).unwrap();
@@ -338,7 +339,7 @@ fn a_run_counts_markers_whatever_comes_last() {
         };
         let all: Vec<_> = all.into_iter().map(|(ts, op)| (at(ts), txn(op))).collect();
         let refs: Vec<_> = all.iter().map(|(ts, txn)| (*ts, txn, None)).collect();
-        db.run_all(&refs).unwrap().unwrap();
+        db.run_all(&refs, &[]).unwrap().unwrap();
     };
     run(vec![(100, put(1))]);
     run(vec![(110, delete(1))]);
@@ -348,11 +349,12 @@ fn a_run_counts_markers_whatever_comes_last() {
 }
 
 /// Running transactions in one go leaves exactly what running them one by one
-/// leaves: change feed, markers, replies and expiries included.
+/// leaves: change feed, markers, replies and expiries included. So does storing
+/// what some of them came to when tried.
 // spec: R-CDC-2, R-API-6, R-API-9 (an experiment)
 #[test]
 fn running_together_is_running_one_by_one() {
-    let (mut together, mut aborted, mut deleted) = (0, 0, 0);
+    let (mut together, mut aborted, mut deleted, mut kept) = (0, 0, 0, 0);
     for seed in 0..300 {
         let mut rng = SimRng::new(seed);
         let (a, b) = (open(), open());
@@ -380,7 +382,11 @@ fn running_together_is_running_one_by_one() {
                             keyspace,
                             pk,
                             value: rng.bytes(1),
-                            keys: None,
+                            keys: rng.chance(1, 3).then(|| {
+                                let keys = 0..rng.range(0, 2);
+                                let key = |_| tuple![2 * i + rng.range(0, 2)];
+                                keys.map(key).map(|k| IndexKey::new("u", k)).collect()
+                            }),
                             cond: rng.chance(1, 5).then_some(Condition::NotExists),
                             ttl_ms: rng.chance(1, 10).then(|| rng.range(100, 900)),
                         }
@@ -395,14 +401,23 @@ fn running_together_is_running_one_by_one() {
                 })
                 .collect();
             let refs: Vec<_> = all.iter().map(|(ts, txn, o)| (*ts, txn, *o)).collect();
-            let one_by_one = |db: &Db| -> Vec<TxnOutcome> {
+            let one_by_one = |db: &Db, refs: &[(u64, &Txn, Option<Origin>)]| {
                 let run = refs.iter().map(|(ts, txn, origin)| {
-                    let outcome = db.try_at(*ts, txn).unwrap();
+                    let (outcome, _) = db.try_at(*ts, txn).unwrap();
                     if let TxnOutcome::Committed(_) = outcome {
-                        let records = txn.ops.iter().map(|op| match op {
-                            WriteOp::Put { pk, .. } | WriteOp::Delete { pk, .. } => (KS, pk),
-                            op => unreachable!("{op:?}"),
-                        });
+                        let mut records = Vec::new();
+                        for op in &txn.ops {
+                            let (pk, keys) = match op {
+                                WriteOp::Put { pk, keys, .. } => (pk, keys.as_deref()),
+                                WriteOp::Delete { pk, .. } => (pk, None),
+                                op => unreachable!("{op:?}"),
+                            };
+                            records.push(pk.clone());
+                            for k in keys.unwrap_or_default() {
+                                records.extend(db.holder_at(*ts, KS, "u", &k.key).unwrap());
+                            }
+                        }
+                        let records = records.iter().map(|pk| (KS, pk));
                         db.run_at(*ts, txn, records).unwrap();
                     }
                     if let Some(o) = origin {
@@ -410,16 +425,37 @@ fn running_together_is_running_one_by_one() {
                     }
                     outcome
                 });
-                run.collect()
+                run.collect::<Vec<TxnOutcome>>()
             };
-            let want = one_by_one(&b);
-            let got = match a.run_all(&refs).unwrap() {
-                Some(got) => {
-                    together += refs.len();
-                    got
+            let want = one_by_one(&b, &refs);
+            // Some are tried first, and only stored with the others.
+            let (mut got, mut tried) = (BTreeMap::new(), Vec::new());
+            for (ts, txn, origin) in &refs {
+                if origin.is_none()
+                    && rng.chance(1, 2)
+                    && let (outcome, Some(t)) = a.try_at(*ts, txn).unwrap()
+                {
+                    assert!(matches!(outcome, TxnOutcome::Committed(_)));
+                    got.insert(*ts, outcome);
+                    tried.push(t);
                 }
-                None => one_by_one(&a),
+            }
+            kept += tried.len();
+            let open = refs.iter().filter(|(ts, ..)| !got.contains_key(ts));
+            let open: Vec<_> = open.copied().collect();
+            let ran = match a.run_all(&open, &tried).unwrap() {
+                Some(ran) => {
+                    together += refs.len();
+                    ran
+                }
+                None => {
+                    // Nothing was done, so what was tried still holds.
+                    assert_eq!(a.run_all(&[], &tried).unwrap(), Some(Vec::new()));
+                    one_by_one(&a, &open)
+                }
             };
+            got.extend(open.iter().map(|(ts, ..)| *ts).zip(ran));
+            let got: Vec<TxnOutcome> = got.into_values().collect();
             assert_eq!(got, want, "seed {seed}");
             aborted += got
                 .iter()
@@ -460,6 +496,6 @@ fn running_together_is_running_one_by_one() {
             from = ChangesFrom::Cursor(stored[0].1.cursor.clone());
         }
     }
-    let enough = together > 1_000 && aborted > 100 && deleted > 100;
-    assert!(enough, "{together}, {aborted}, {deleted}");
+    let enough = together > 1_000 && aborted > 100 && deleted > 100 && kept > 500;
+    assert!(enough, "{together}, {aborted}, {deleted}, {kept}");
 }

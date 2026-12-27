@@ -54,7 +54,7 @@ use manifest::Manifest;
 use memtable::Memtable;
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
 pub use stats::{CacheStats, EngineStats, Work};
-pub use view::{ReadView, Savepoint, WriteView};
+pub use view::{ReadView, Savepoint, WriteView, Writes};
 
 #[derive(Clone, Debug)]
 pub struct LsmOptions {
@@ -623,9 +623,16 @@ impl Lsm {
         Ok(out)
     }
 
-    /// A write that is never committed: to see what one would do.
-    pub fn trial(&self) -> WriteView {
-        WriteView::new(self.read(), Default::default())
+    /// See what a write would do. Returns what `f` wrote, for a later commit
+    /// to take over ([`WriteView::adopt`]).
+    pub fn try_out<T>(&self, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<(T, Writes)> {
+        let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
+        let mut view = WriteView::new(self.read(), chunk.unwrap_or_default());
+        let out = f(&mut view);
+        let WriteView { writes, chunk, .. } = view;
+        let out = out.map(|t| (t, Writes::of(&writes)));
+        self.chunks.lock().expect("chunk lock poisoned").push(chunk);
+        out
     }
 
     /// As [`Lsm::write`], but without the write lock, so writers on several

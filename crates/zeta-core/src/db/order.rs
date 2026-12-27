@@ -14,7 +14,7 @@ use std::ops::Bound;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
-use crate::lsm::{ReadView, WriteView};
+use crate::lsm::{ReadView, WriteView, Writes};
 use crate::record::StoredRecord;
 use crate::session::{self, Admission, Remembered};
 use crate::tuple::Tuple;
@@ -44,6 +44,21 @@ impl Due {
 
 /// A caller's row of [`Db::order_rows`], and what it is now.
 pub type OrderRow = (Vec<u8>, Option<Vec<u8>>);
+
+/// What a transaction that works out would write ([`Db::try_at`]).
+pub struct Tried {
+    ts: u64,
+    writes: Writes,
+    /// When the first of its records expires, `u64::MAX` if none does.
+    next_expiry_ms: u64,
+}
+
+impl Tried {
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.writes.bytes()
+    }
+}
 
 impl Db {
     /// From here on the group's changes go through [`Db::run_at`] and its
@@ -91,12 +106,27 @@ impl Db {
         Ok(rows)
     }
 
-    /// What `txn` would do as of `ts`.
-    pub fn try_at(&self, ts: u64, txn: &Txn) -> Result<TxnOutcome> {
+    /// What `txn` would do as of `ts`. If it works out, also what it would
+    /// write, for [`Db::run_all`] to do so without working it out again. Not
+    /// if it came across a record that has expired: that has to be deleted
+    /// at the moment it expired, which [`Db::run_at`] sees to.
+    pub fn try_at(&self, ts: u64, txn: &Txn) -> Result<(TxnOutcome, Option<Tried>)> {
         let g = self.lock_writer();
-        let mut w = self.store.trial();
-        w.read_as_of(ts);
-        txn_in(&mut w, &self.catalog(), txn, &mut placed(&g, ts), ts, true)
+        let mut n = Counters {
+            next_expiry_ms: u64::MAX,
+            ..placed(&g, ts)
+        };
+        let (outcome, writes) = self.store.try_out(|w| {
+            w.read_as_of(ts);
+            txn_in(w, &self.catalog(), txn, &mut n, ts, true)
+        })?;
+        let whole = matches!(outcome, TxnOutcome::Committed(_)) && !n.met_expired;
+        let tried = whole.then_some(Tried {
+            ts,
+            writes,
+            next_expiry_ms: n.next_expiry_ms,
+        });
+        Ok((outcome, tried))
     }
 
     /// Run `txn` as of `ts`, above the commit timestamp. It committed when
@@ -150,20 +180,39 @@ impl Db {
     /// same record, or the later one would replace the version of the other,
     /// and none may name a unique key. `None`, with nothing done, if a record
     /// may have expired by then, which takes more care.
-    pub fn run_all(&self, all: &[(u64, &Txn, Option<Origin>)]) -> Result<Option<Vec<TxnOutcome>>> {
+    ///
+    /// Those `tried` before, and decided since, are written along with them.
+    /// None of them may share a record or a unique key with another one here,
+    /// and whatever ran since they were tried changed none of what they depend
+    /// on.
+    pub fn run_all(
+        &self,
+        all: &[(u64, &Txn, Option<Origin>)],
+        tried: &[Tried],
+    ) -> Result<Option<Vec<TxnOutcome>>> {
         let mut g = self.lock_writer();
         let last = all.iter().map(|(ts, ..)| *ts).max().unwrap_or(0);
         let settled = g.commit_ts;
-        if g.next_expiry_ms <= crate::hlc::millis(last) {
+        if !all.is_empty() && g.next_expiry_ms <= crate::hlc::millis(last) {
             return Ok(None);
         }
-        let above = all.iter().all(|(ts, ..)| *ts > settled);
-        assert!(above, "nothing changes in the settled past");
+        let places = all.iter().map(|(ts, ..)| *ts);
+        let mut places = places.chain(tried.iter().map(|t| t.ts));
+        assert!(
+            places.all(|ts| ts > settled),
+            "nothing changes in the settled past"
+        );
+        let last = tried.iter().map(|t| t.ts).fold(last, u64::max);
         let cat = self.catalog();
         self.store.make_room()?;
         let mut next = g.next_expiry_ms;
         let outcomes = self.commit(last.max(settled), |w| {
             let mut outcomes = Vec::with_capacity(all.len());
+            for t in tried {
+                w.write_ts(Some(t.ts));
+                w.adopt(&t.writes);
+                next = next.min(t.next_expiry_ms);
+            }
             for (ts, txn, origin) in all {
                 w.read_as_of(*ts);
                 w.write_ts(Some(*ts));
@@ -189,6 +238,7 @@ impl Db {
             // The last one here need not have the highest place, and those
             // before it may have changed markers above its own.
             w.read_as_of(last);
+            w.write_ts(Some(settled));
             crate::feed::count_markers(w, self.sys)?;
             Ok(outcomes)
         })?;

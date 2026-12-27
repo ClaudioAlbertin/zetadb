@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use zeta_core::catalog::Catalog;
 use zeta_core::{
-    Db, Error, IndexKey, OrderRow, Origin, Target, Txn, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
-    hlc,
+    Db, Error, IndexKey, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, WriteOp,
+    WriteOutcome, hlc,
 };
 use zeta_proto::{self as wire, ipb};
 
@@ -23,6 +23,30 @@ use super::{
 
 /// How many sessions to know the latest request of.
 const MAX_NEWEST: usize = 1 << 16;
+
+/// What undecided transactions would write, by place.
+struct Kept {
+    all: BTreeMap<Place, Tried>,
+    bytes: usize,
+    /// See [`Limits::kept`].
+    most: usize,
+}
+
+impl Kept {
+    fn put(&mut self, p: Place, t: Tried) {
+        let bytes = t.bytes();
+        if self.bytes + bytes <= self.most && !self.all.contains_key(&p) {
+            self.bytes += bytes;
+            self.all.insert(p, t);
+        }
+    }
+
+    fn take(&mut self, p: Place) -> Option<Tried> {
+        let t = self.all.remove(&p)?;
+        self.bytes -= t.bytes();
+        Some(t)
+    }
+}
 
 /// A group's records in the engine. A storage error is kept, and what is
 /// returned instead means nothing: [`Ordered`] looks for one before anything
@@ -39,6 +63,7 @@ pub struct Engine {
     /// all its replies, so a new leader, which knows none, does one with
     /// each run and not all at once (R-LAT-3).
     look_up: Cell<bool>,
+    kept: RefCell<Kept>,
     failed: OnceLock<Error>,
 }
 
@@ -180,13 +205,33 @@ impl State for Engine {
 
     fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed> {
         let aborted = TxnOutcome::Aborted(Vec::new());
-        match self.or(self.db.try_at(place.ts, part), aborted) {
+        let (outcome, tried) = self.or(self.db.try_at(place.ts, part), (aborted, None));
+        if let Some(t) = tried {
+            self.kept.borrow_mut().put(place, t);
+        }
+        match outcome {
             TxnOutcome::Committed(o) => Ok(o),
             TxnOutcome::Aborted(f) => Err(f),
         }
     }
 
+    fn kept(&self, place: Place) -> bool {
+        self.kept.borrow().all.contains_key(&place)
+    }
+
+    fn drop_kept(&mut self, place: Place) {
+        self.kept.get_mut().take(place);
+    }
+
+    fn keeps_any(&self) -> bool {
+        !self.kept.borrow().all.is_empty()
+    }
+
     fn apply(&mut self, place: Place, part: &Txn) {
+        if let Some(t) = self.kept.get_mut().take(place) {
+            self.or(self.db.run_all(&[], &[t]), None);
+            return;
+        }
         let mut names = self.names(part);
         names.extend(self.found(place, &names));
         let records = names.iter().filter(|n| n.index.is_none());
@@ -210,17 +255,25 @@ impl State for Engine {
     }
 
     fn run(&mut self, all: &[Alone]) -> Vec<Result<Vec<WriteOutcome>, Failed>> {
-        let txns: Vec<_> = all
+        let (decided, open): (Vec<&Alone>, Vec<&Alone>) = all.iter().partition(|a| a.decided);
+        let kept = self.kept.get_mut();
+        // Invariant: only those kept are decided here ([`State::kept`]).
+        let tried = decided.iter().map(|a| kept.take(a.place).expect("kept"));
+        let tried: Vec<Tried> = tried.collect();
+        let txns: Vec<_> = open
             .iter()
             .map(|a| (a.place.ts, &**a.part, a.origin))
             .collect();
-        for o in all.iter().filter_map(|a| a.origin) {
+        for o in open.iter().filter_map(|a| a.origin) {
             self.answered(o);
         }
         self.look_up.set(true);
-        let ran = self.or(self.db.run_all(&txns), None);
+        let ran = self.or(self.db.run_all(&txns, &tried), None);
         let Some(ran) = ran else {
-            return super::run_each(self, all);
+            if !tried.is_empty() {
+                self.or(self.db.run_all(&[], &tried), None);
+            }
+            return super::run_each(self, &open);
         };
         let ran = ran.into_iter().map(|o| match o {
             TxnOutcome::Committed(o) => Ok(o),
@@ -272,6 +325,11 @@ impl Ordered {
             sent: Vec::new(),
             newest: RefCell::default(),
             look_up: Cell::new(true),
+            kept: RefCell::new(Kept {
+                all: BTreeMap::new(),
+                bytes: 0,
+                most: limits.kept,
+            }),
             failed: OnceLock::new(),
         };
         let rows = db.order_rows().map_err(io_err)?;

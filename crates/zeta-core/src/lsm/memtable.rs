@@ -65,6 +65,11 @@ impl Chunk {
         self.buf.extend_from_slice(b);
         self.buf.split().freeze()
     }
+
+    /// Count `bytes` that the commit takes over from elsewhere.
+    pub fn count(&mut self, bytes: usize) {
+        self.used += bytes;
+    }
 }
 
 /// A version: the commit's sequence number, its commit timestamp (MVCC,

@@ -40,7 +40,7 @@ use meta::{load_catalog_version, load_directory, validate_keyspace};
 use nodes::load_nodes;
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo, Nodes};
 pub(crate) use ops::{Counters, txn_in};
-pub use order::OrderRow;
+pub use order::{OrderRow, Tried};
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
 pub(crate) use read::read_record;
@@ -195,6 +195,7 @@ impl WriterState {
             next_expiry_ms: self.next_expiry_ms,
             expiry_passed_locked: self.expiry_passed_locked,
             expired: 0,
+            met_expired: false,
         }
     }
 

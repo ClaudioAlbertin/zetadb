@@ -33,6 +33,8 @@ pub(crate) struct Counters {
     pub expiry_passed_locked: bool,
     /// Expired records this commit deleted.
     pub expired: u64,
+    /// Whether an operation came across an expired record and deleted it.
+    pub met_expired: bool,
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;
@@ -225,6 +227,7 @@ pub(super) fn apply(
     // An expired record is not there (R-API-9): delete it for good.
     if let Some(r) = current.take_if(|r| expired(r.expires_at_ms, ts)) {
         let at = current_ts.take().flatten();
+        n.met_expired = true;
         delete_record(w, ks, &pk_enc, &r, at, feed_ts, n)?;
     }
     let current_version = current.as_ref().map(|r| r.version);
@@ -433,6 +436,7 @@ fn claim_unique_keys<'a>(
                 b.map(|(at, b)| StoredRecord::decode(b).map(|r| (r, at)))
             })?
             .expect("invariant: read just above")?;
+        n.met_expired = true;
         delete_record(w, ks, &owner, &r, at, feed, n)?;
     }
     Ok(())

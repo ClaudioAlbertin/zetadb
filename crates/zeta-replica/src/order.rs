@@ -125,7 +125,7 @@ type Ran = Result<Vec<WriteOutcome>, Failed>;
 
 /// As much of `part`, which fails for `unfit` in any case, as may fail before
 /// that: its other conditions and, if none is among `unfit`, the operations up
-/// to the one that is. `None` if that is nothing.
+/// to the one that is.
 fn before_unfit(part: &Txn, unfit: &Failed) -> Txn {
     let has = |p| unfit.iter().any(|(q, _)| *q == p);
     let conditions = part.conditions.iter().enumerate();
@@ -169,7 +169,7 @@ fn why(unfit: &Failed, ran: Ran) -> Failed {
 }
 
 /// [`State::run`], one after another.
-fn run_each<S: State>(state: &mut S, all: &[Alone]) -> Vec<Ran> {
+fn run_each<S: State>(state: &mut S, all: &[&Alone]) -> Vec<Ran> {
     let run = all.iter().map(|a| {
         let ran = state.check(a.place, &a.part);
         if ran.is_ok() {
@@ -229,12 +229,15 @@ impl PartialEq for Body {
     }
 }
 
-/// A transaction of one group whose turn has come.
+/// A transaction that waits for nothing any more: of one group, whose turn has
+/// come, or one that has happened.
 #[derive(Clone)]
 pub struct Alone {
     pub place: Place,
     pub part: Arc<Body>,
     pub origin: Option<Origin>,
+    /// It has happened, and somebody else sees to its answer.
+    pub decided: bool,
     id: Id,
     /// Dropped once it has run.
     _busy: Busy,
@@ -290,14 +293,27 @@ pub trait State {
     fn check(&self, place: Place, part: &Txn) -> Result<Vec<WriteOutcome>, Failed>;
     /// Do it. It worked out when checked.
     fn apply(&mut self, place: Place, part: &Txn);
+    /// Whether [`State::check`] kept what the one at `place` would do, so
+    /// that [`State::run`] can do it along with others.
+    fn kept(&self, _: Place) -> bool {
+        false
+    }
+    /// The one at `place` did not happen.
+    fn drop_kept(&mut self, _: Place) {}
+    /// Whether any is kept.
+    fn keeps_any(&self) -> bool {
+        false
+    }
     /// Decide each of these and do it if it works out, and keep the replies
-    /// to the requests among them: no other group has a say in them. No two
-    /// name the same record, and none names a unique key.
+    /// to the requests among them: no other group has a say in them. Those that
+    /// are decided already were kept, and are only done. No two name the same
+    /// record or unique key, and only decided ones name any unique key.
+    /// Returns what came of the others.
     fn run(&mut self, all: &[Alone]) -> Vec<Ran>
     where
         Self: Sized,
     {
-        run_each(self, all)
+        run_each(self, &all.iter().collect::<Vec<_>>())
     }
     /// What a request sent in a client session gets instead of being run, if
     /// it was run before or cannot be (R-API-6).
@@ -449,6 +465,9 @@ pub struct Limits {
     pub remembered: usize,
     /// Most transactions in one entry of outcomes, or forgotten at once.
     pub batch: usize,
+    /// Most bytes to keep of what undecided transactions would write. Those
+    /// beyond that are worked out again once they are decided.
+    pub kept: usize,
     /// How long to wait for another group before asking.
     pub ask_ms: u64,
     /// How long to wait for another group before refusing.
@@ -477,6 +496,7 @@ impl Default for Limits {
             early: 4096,
             remembered: 1 << 20,
             batch: 1024,
+            kept: 16 << 20,
             ask_ms: 100,
             refuse_ms: 1_000,
             close_ms: 200,
@@ -539,7 +559,7 @@ pub struct Queue<S> {
     known: BTreeMap<Id, Memory>,
     /// Finished ones whose outcome the log does not have.
     untold: BTreeSet<Id>,
-    /// Those whose turn has come, to run in one go. They share no record.
+    /// Those to run in one go. They share no record.
     alone: Vec<Alone>,
     /// The keys of their records.
     alone_keys: BTreeSet<u64>,
@@ -797,6 +817,7 @@ impl<S: State> Queue<S> {
                         place: p,
                         part: w.part,
                         origin: w.origin,
+                        decided: false,
                         id: w.id,
                         _busy: w.busy,
                     };
@@ -827,8 +848,20 @@ impl<S: State> Queue<S> {
             let Some(happened) = self.waiting[&p].decided else {
                 continue;
             };
-            let w = self.leave(p);
-            if happened {
+            let mut w = self.leave(p);
+            if !happened {
+                self.state.drop_kept(p);
+            } else if self.state.kept(p) {
+                let a = Alone {
+                    place: p,
+                    part: w.part.clone(),
+                    origin: None,
+                    decided: true,
+                    id: w.id,
+                    _busy: std::mem::take(&mut w.busy),
+                };
+                self.run_soon(a, &w.named.keys);
+            } else {
                 self.run_alone();
                 self.state.apply(p, &w.part);
             }
@@ -866,6 +899,10 @@ impl<S: State> Queue<S> {
             };
         }
         self.run_alone();
+        assert!(
+            !self.waiting.is_empty() || !self.state.keeps_any(),
+            "only what waits is kept"
+        );
         answered.alone = std::mem::take(&mut self.ran);
         answered
     }
@@ -880,24 +917,30 @@ impl<S: State> Queue<S> {
         w
     }
 
-    /// Run this one with the others that nobody else has a say in.
+    /// Run this one with the others that wait for nothing.
     fn run_soon(&mut self, a: Alone, keys: &[u64]) {
-        let shares = keys.iter().any(|k| self.alone_keys.contains(k));
-        if self.alone.len() >= MAX_ALONE || shares {
+        if self.alone.len() >= MAX_ALONE || self.is_about(keys) {
             self.run_alone();
         }
         self.alone_keys.extend(keys);
         self.alone.push(a);
     }
 
-    /// Run those that nobody else has a say in.
+    /// Whether one of those to run soon names any of these.
+    fn is_about(&self, keys: &[u64]) -> bool {
+        keys.iter().any(|k| self.alone_keys.contains(k))
+    }
+
+    /// Run those that wait for nothing.
     fn run_alone(&mut self) {
         if self.alone.is_empty() {
             return;
         }
         let all = std::mem::take(&mut self.alone);
         self.alone_keys.clear();
-        for (a, ran) in all.iter().zip(self.state.run(&all)) {
+        let ran = self.state.run(&all);
+        let open = all.iter().filter(|a| !a.decided);
+        for (a, ran) in open.zip(ran) {
             let place = a.place;
             let answer = match ran {
                 Ok(outcomes) => Answer::Yes { place, outcomes },
@@ -936,8 +979,11 @@ impl<S: State> Queue<S> {
             if w.groups.len() == 1 && w.named.unique.is_none() && w.unfit.is_none() {
                 return Some(Next::Alone(p));
             }
-            // From here on it reads what those before it did.
-            self.run_alone();
+            // It reads what those before it did. Which record has a unique key
+            // may be up to any of them, also if it does not name the key.
+            if w.named.unique.is_some() || self.is_about(&w.named.keys) {
+                self.run_alone();
+            }
             // Invariant: that takes none away.
             let w = &self.waiting[&p];
             let names = w.named.unique.as_deref();
