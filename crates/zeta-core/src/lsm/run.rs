@@ -17,7 +17,7 @@
 //!           versions are next to each other, newest first, and may span
 //!           blocks.
 //! index  := (klen:u32 first_key offset:u64 len:u32)*
-//! bloom  := k:u8 bits*
+//! bloom  := line*, of 64 bytes each (see [`Bloom`])
 //! footer := index_off:u64 index_len:u64 bloom_off:u64 bloom_len:u64
 //!           entries:u64 crc32c(index ‖ bloom ‖ footer[..40]):u32
 //!           format:u32 magic:u64
@@ -29,7 +29,7 @@
 
 use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
@@ -37,12 +37,13 @@ use super::memtable::head;
 
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
+use crate::map::Map;
 use crate::vfs::VfsFile;
 
 const MAGIC: u64 = 0x7a65_7461_5255_4e31; // "zetaRUN1"
-/// Format 2 adds blob pointers (entry kind 3); format 1 runs read as they
-/// are.
-const FORMAT: u32 = 2;
+/// Format 2 added blob pointers (entry kind 3), format 3 the lines of the
+/// bloom filter. Older ones are refused.
+const FORMAT: u32 = 3;
 const FOOTER: usize = 56;
 const PUT: u8 = 0;
 const DELETE: u8 = 1;
@@ -85,7 +86,10 @@ const SYNC_EVERY: u64 = 8 << 20;
 /// large sequential chunks (E-0054).
 const MAX_READAHEAD: usize = 64;
 const BLOOM_BITS_PER_KEY: usize = 10;
-const BLOOM_K: u8 = 7;
+/// Bits set for each key, in one line.
+const BLOOM_K: u32 = 7;
+/// Bytes in a line of a bloom filter.
+const LINE: usize = 64;
 
 fn se(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -255,8 +259,7 @@ impl RunWriter {
         }
         let index_len = meta.len() as u64;
         let bloom = Bloom::build(&self.hashes);
-        meta.push(bloom.k);
-        meta.extend_from_slice(&bloom.bits);
+        bloom.write(&mut meta);
         let bloom_len = meta.len() as u64 - index_len;
         let mut footer = Vec::with_capacity(FOOTER);
         footer.extend_from_slice(&self.off.to_le_bytes());
@@ -432,7 +435,7 @@ impl Run {
         file.read(size - FOOTER as u64, &mut f).map_err(se)?;
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().expect("8 bytes"));
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().expect("4 bytes"));
-        if u64_at(48) != MAGIC || !(1..=FORMAT).contains(&u32_at(44)) {
+        if u64_at(48) != MAGIC || u32_at(44) != FORMAT {
             return Err(corrupt("bad footer", num));
         }
         let (index_off, index_len) = (u64_at(0), u64_at(8));
@@ -444,7 +447,8 @@ impl Run {
             .and_then(|e| e.checked_add(FOOTER as u64))
             != Some(size)
             || index_off.checked_add(index_len) != Some(bloom_off)
-            || bloom_len < 9
+            || bloom_len == 0
+            || !bloom_len.is_multiple_of(LINE as u64)
         {
             return Err(corrupt("bad layout", num));
         }
@@ -470,11 +474,7 @@ impl Run {
             ));
             rest = r;
         }
-        let b = &meta[index_len as usize..];
-        let bloom = Bloom {
-            k: b[0],
-            bits: b[1..].to_vec(),
-        };
+        let bloom = Bloom::read(&meta[index_len as usize..]);
         if !blocks_in_order(&index, index_off) {
             return Err(corrupt("bad block index", num));
         }
@@ -823,30 +823,7 @@ pub struct BlockCache {
     seen_max: usize,
 }
 
-/// Hashes the cache's keys, two integers, with a multiply and a rotate:
-/// they are file numbers and offsets chosen by the engine, not by clients,
-/// so SipHash's protection against chosen keys buys nothing here, and it
-/// was a measurable part of every cached read (T-003).
-#[derive(Default)]
-struct KeyHasher(u64);
-
-impl std::hash::Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u64(u64::from(*b));
-        }
-    }
-    fn write_u64(&mut self, x: u64) {
-        self.0 = (self.0 ^ x)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(29);
-    }
-}
-
-type KeyMap<V> = HashMap<(u64, u64), V, std::hash::BuildHasherDefault<KeyHasher>>;
+type KeyMap<V> = Map<(u64, u64), V>;
 
 #[derive(Default)]
 struct CacheShard {
@@ -1493,50 +1470,74 @@ fn index_heads(index: &[(Vec<u8>, u64, u32)]) -> Vec<u128> {
     index.iter().map(|(k, _, _)| head(&k[skip..])).collect()
 }
 
-/// A bloom filter over key hashes.
-struct Bloom {
-    k: u8,
-    bits: Vec<u8>,
+/// A bloom filter over key hashes. All bits of a key are in one line of the
+/// CPU's caches, so to ask for a key waits for memory once.
+struct Bloom(Vec<Line>);
+
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Line([u64; LINE / 8]);
+
+impl Line {
+    /// Whether it has all bits of a key. It looks at all of them: to guess
+    /// which one is missing costs more.
+    fn has(&self, h: u64) -> bool {
+        bits(h).fold(1, |all, (w, b)| all & (self.0[w] >> b)) == 1
+    }
 }
 
 impl Bloom {
     fn build(hashes: &[u64]) -> Bloom {
-        let nbits = (hashes.len() * BLOOM_BITS_PER_KEY).max(64);
-        let mut bits = vec![0u8; nbits.div_ceil(8)];
-        let m = (bits.len() * 8) as u64;
+        let lines = (hashes.len() * BLOOM_BITS_PER_KEY).div_ceil(8 * LINE);
+        let mut all = Bloom(vec![Line([0; LINE / 8]); lines.max(1)]);
         for &h in hashes {
-            for p in probes(h, BLOOM_K, m) {
-                bits[(p / 8) as usize] |= 1 << (p % 8);
+            let i = all.line(h);
+            for (w, b) in bits(h) {
+                all.0[i].0[w] |= 1 << b;
             }
         }
-        Bloom { k: BLOOM_K, bits }
+        all
+    }
+
+    fn read(from: &[u8]) -> Bloom {
+        let line = |b: &[u8; LINE]| {
+            let mut l = Line([0; LINE / 8]);
+            for (w, b) in l.0.iter_mut().zip(b.as_chunks().0) {
+                *w = u64::from_le_bytes(*b);
+            }
+            l
+        };
+        Bloom(from.as_chunks().0.iter().map(line).collect())
+    }
+
+    fn write(&self, to: &mut Vec<u8>) {
+        let words = self.0.iter().flat_map(|l| l.0);
+        to.extend(words.flat_map(u64::to_le_bytes));
+    }
+
+    fn line(&self, h: u64) -> usize {
+        ((u128::from(h) * self.0.len() as u128) >> 64) as usize
     }
 
     fn may_contain(&self, h: u64) -> bool {
-        let m = (self.bits.len() * 8) as u64;
-        probes(h, self.k, m).all(|p| self.bits[(p / 8) as usize] & (1 << (p % 8)) != 0)
+        self.0[self.line(h)].has(h)
     }
 }
 
-fn probes(h: u64, k: u8, m: u64) -> impl Iterator<Item = u64> {
-    let h1 = h & 0xFFFF_FFFF;
-    let h2 = (h >> 32) | 1;
-    (0..k as u64).map(move |i| (h1.wrapping_add(i.wrapping_mul(h2))) % m)
+/// The bits of a key in its line, as the word and the bit in it. The line
+/// comes from the high bits of the hash, so these are of another one.
+fn bits(h: u64) -> impl Iterator<Item = (usize, u32)> {
+    let h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1;
+    (0..BLOOM_K).map(move |i| {
+        let at = (h >> (9 * i)) as usize % (8 * LINE);
+        (at / 64, at as u32 % 64)
+    })
 }
 
-/// A stable 64-bit hash (FNV-1a, then a splitmix finalizer). Stored in
-/// files, so it must never change.
+/// A key's hash, by an algorithm that is fixed for good (XXH3), as the filters
+/// in files depend on it.
 pub fn hash(key: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in key {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+    xxhash_rust::xxh3::xxh3_64(key)
 }
 
 #[cfg(test)]
@@ -1545,6 +1546,26 @@ mod tests {
 
     fn cached(n: usize) -> Arc<Block> {
         Arc::new(Block::parse(block(&[(PUT, &[0; 8], &vec![0; n])]), 0).unwrap())
+    }
+
+    /// It has every key it was made of, also once it was written and read,
+    /// and few others.
+    #[test]
+    fn a_filter_knows_its_keys_and_few_others() {
+        let hashes = |from: u64, n: u64| -> Vec<u64> {
+            (from..from + n).map(|i| hash(&i.to_be_bytes())).collect()
+        };
+        for n in [0, 1, 50, 100_000] {
+            let mine = hashes(0, n);
+            let mut stored = Vec::new();
+            Bloom::build(&mine).write(&mut stored);
+            assert!(stored.len().is_multiple_of(LINE) && !stored.is_empty());
+            let filter = Bloom::read(&stored);
+            assert!(mine.iter().all(|h| filter.may_contain(*h)));
+            let others = hashes(1 << 40, 100_000);
+            let wrong = others.iter().filter(|h| filter.may_contain(**h)).count();
+            assert!(wrong < 2_000, "{wrong} of 100,000, with {n} keys");
+        }
     }
 
     // spec: R-DATA-5, R-DATA-6 (keys order as their bytes); E-0171: the

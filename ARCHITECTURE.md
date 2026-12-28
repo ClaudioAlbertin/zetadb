@@ -265,7 +265,7 @@ Arrows point from a crate to what it depends on.
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries of the meta group in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, what else ordering needs in `db/order.rs`, shards that change hands in `db/shard.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`, the table of placements in `db/placement.rs`, where each kind of key lies in `layout.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over groups (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries of the meta group in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, what else ordering needs in `db/order.rs`, shards that change hands in `db/shard.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`, the table of placements in `db/placement.rs`, where each kind of key lies in `layout.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over groups (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the one hash map and set that the whole server uses (`map.rs`: a fast hash, the same in every run), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
@@ -1266,16 +1266,16 @@ flowchart LR
 
 #### Runs and blob files
 
-- A run is blocks with a CRC each, then a block index and a bloom filter
-  (10 bits per key), which stay in memory, then a footer. A block holds
+- A run is blocks with a CRC each, then a block index and a bloom filter,
+  which stay in memory, then a footer. The filter has 10 bits per key, and the
+  7 that a key sets are all in one cache line, so to ask it waits for memory
+  once (E-0329). A block holds
   at most 4 KiB, unless one entry is larger: an entry that would overflow
   a block starts the next, and one larger than 4 KiB has a block of its
   own. Each block starts on a 4 KiB boundary of its file, zeros filling
   the gap, so reading a block of 4 KiB or less reads one page, not two
   (E-0176). No CRC covers the padding, and no read parses it; it counts
-  in a run's size, where output runs are cut. Opening a run accepts gaps
-  of 0-4095 bytes, so runs written before E-0176, end to end, stay
-  readable.
+  in a run's size, where output runs are cut.
 - Run and blob files are opened with a hint that they are read at random
   (`File::advise_random`, E-0177): on Linux the server's `Vfs` passes
   `POSIX_FADV_RANDOM`, and on macOS turns readahead off with

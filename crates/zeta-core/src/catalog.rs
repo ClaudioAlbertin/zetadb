@@ -1,13 +1,12 @@
 //! Keyspace and index definitions (SPEC R-DATA-1, R-DATA-7).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use foldhash::fast::FixedState;
-
 use crate::error::{Error, Result};
 use crate::limits::check_indexes;
+use crate::map::Map;
 use crate::types::IndexDef;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,7 +338,7 @@ impl<'a> Reader<'a> {
 /// The in-memory catalog: an immutable snapshot, replaced wholesale on change.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
-    pub by_name: HashMap<String, Arc<KeyspaceDef>, FixedState>,
+    pub by_name: Map<String, Arc<KeyspaceDef>>,
     /// The shards that the group had once and gave to another, by id.
     pub given: BTreeMap<u32, Given>,
 }

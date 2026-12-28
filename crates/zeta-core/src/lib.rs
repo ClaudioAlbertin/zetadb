@@ -15,6 +15,7 @@ pub mod layout;
 pub mod limits;
 pub mod linearize;
 pub mod lsm;
+pub mod map;
 pub mod model;
 pub mod record;
 pub mod rng;

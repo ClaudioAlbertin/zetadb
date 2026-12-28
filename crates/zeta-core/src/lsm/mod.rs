@@ -41,12 +41,13 @@ mod run;
 mod stats;
 mod view;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::error::{Error, Result};
+use crate::map::{Map, Set};
 use crate::vfs::Vfs;
 use crate::workers::{Caller, Workers, each};
 use compaction::Unclaim;
@@ -277,14 +278,14 @@ pub struct Lsm {
     failed: std::sync::atomic::AtomicBool,
     /// The live blob files: those the manifest names, and those being
     /// written.
-    blob_files: Mutex<HashMap<u64, BlobFile>>,
+    blob_files: Mutex<Map<u64, BlobFile>>,
     /// The history horizon (R-STOR-4): flushes and compactions keep, of
     /// each key, every version newer than it and the newest at or below
     /// it, so reads are exact at any timestamp from it on. It only grows,
     /// and the manifest records it with the runs it shaped.
     horizon: AtomicU64,
     /// Those that keep more of some keys ([`Lsm::hold`]).
-    held: Mutex<HashMap<Prefix, Arc<AtomicU64>>>,
+    held: Mutex<Map<Prefix, Arc<AtomicU64>>>,
     /// Snapshots that running scans hold (R-CONS-2, E-0152): each
     /// snapshot timestamp, and until when (a timestamp) it is held. The
     /// horizon never passes one that is held.
@@ -316,7 +317,7 @@ struct BlobFile {
 }
 
 /// Give `run` the files of the blob files it points into.
-fn attach_blobs(run: &mut Run, files: &HashMap<u64, BlobFile>) -> Result<()> {
+fn attach_blobs(run: &mut Run, files: &Map<u64, BlobFile>) -> Result<()> {
     for b in &mut run.blobs {
         let f = files.get(&b.num).ok_or_else(|| {
             Error::Corruption(format!(
@@ -330,8 +331,8 @@ fn attach_blobs(run: &mut Run, files: &HashMap<u64, BlobFile>) -> Result<()> {
 }
 
 /// Bytes of each blob file that the runs of `v` still point to.
-fn blob_live(v: &Version) -> HashMap<u64, u64> {
-    let mut live = HashMap::new();
+fn blob_live(v: &Version) -> Map<u64, u64> {
+    let mut live = Map::default();
     for r in v.l0.iter().chain(v.levels.iter().flatten()) {
         for b in &r.blobs {
             *live.entry(b.num).or_default() += b.bytes;
@@ -386,7 +387,7 @@ impl Lsm {
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
         let cache = BlockCache::new(opts.cache_bytes);
-        let mut blob_files = HashMap::new();
+        let mut blob_files = Map::default();
         for (num, total) in &m.blobs {
             let name = blob_name(prefix, *num);
             if names.binary_search(&name).is_err() {
@@ -1074,7 +1075,7 @@ impl Lsm {
         &self,
         split: u64,
         blobs: bool,
-        relocate: HashSet<u64>,
+        relocate: Set<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
         let mut s = Splitter {
@@ -1193,7 +1194,7 @@ impl Lsm {
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
         let horizons = self.horizons();
-        let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
+        let new = self.write_runs(u64::MAX, true, Set::default(), |s| {
             mem.for_each_retained(|k| horizons.of(k), |k, ts, v| s.add(k, ts, v))
         })?;
         // The runs are only files until the manifest names them: a crash
@@ -1323,7 +1324,7 @@ impl Lsm {
         // out (within its budget) and the file goes once nothing points
         // to it.
         let live = blob_live(&v);
-        let garbage: HashSet<u64> = {
+        let garbage: Set<u64> = {
             let files = self.blob_files.lock().expect("blob files lock poisoned");
             files
                 .iter()

@@ -514,7 +514,7 @@ pub(super) fn validate_keyspace(name: &str, indexes: &[IndexDef]) -> Result<()> 
     validate_name(name)?;
     let sizes = indexes.iter().map(|d| d.name.len());
     check_indexes(indexes.len(), sizes)?;
-    let mut names = std::collections::HashSet::new();
+    let mut names = crate::map::Set::default();
     for d in indexes {
         validate_name(&d.name)?;
         if !names.insert(&d.name) {

@@ -13,7 +13,7 @@
 //! Because it needs nothing but client-side records, the same checker runs
 //! on histories from the simulator and from real clusters.
 
-use std::collections::HashSet;
+use crate::map::Set;
 use std::hash::Hash;
 
 /// The sequential specification: what one operation does to a state.
@@ -187,7 +187,7 @@ pub fn check<M: Model>(
         out
     };
 
-    let mut cache: HashSet<(Vec<u64>, M::State)> = HashSet::new();
+    let mut cache: Set<(Vec<u64>, M::State)> = Set::default();
     let mut path: Vec<Choice<M::State>> = Vec::new();
     let mut state = init;
     let mut placed_known = 0usize;

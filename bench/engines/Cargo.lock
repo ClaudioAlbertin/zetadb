@@ -2116,6 +2116,7 @@ dependencies = [
  "crc32c",
  "foldhash 0.2.0",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2147,7 +2148,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "foldhash 0.2.0",
  "nix",
  "opentelemetry",
  "opentelemetry-http",

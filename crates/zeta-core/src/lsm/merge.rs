@@ -257,7 +257,7 @@ impl Cursor for Source<'_> {
 pub(super) struct Horizons {
     pub(super) all: u64,
     /// The same for keys with these prefixes, if that is earlier.
-    pub(super) held: std::collections::HashMap<Prefix, u64>,
+    pub(super) held: crate::map::Map<Prefix, u64>,
 }
 
 impl Horizons {
@@ -296,9 +296,13 @@ impl Retain {
     /// Whether to keep this version; versions come by key, newest first.
     pub(super) fn keep(&mut self, key: &[u8], ts: u64, tombstone: bool) -> bool {
         if !self.started || key != self.key.as_slice() {
+            // Most have the prefix of the one before.
+            let prefix = |k: &[u8]| k.first_chunk::<{ size_of::<Prefix>() }>().copied();
+            if !self.started || prefix(key) != prefix(&self.key) {
+                self.horizon = self.horizons.of(key);
+            }
             self.key.clear();
             self.key.extend_from_slice(key);
-            self.horizon = self.horizons.of(key);
             self.started = true;
             self.floor_seen = false;
         }
@@ -427,5 +431,31 @@ impl<C: Cursor> Merge<C> {
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shard that is read at an old timestamp keeps its old versions, and
+    /// those before and after it do not.
+    // spec: R-STOR-4, R-PART-8
+    #[test]
+    fn each_shard_keeps_what_its_own_horizon_asks_for() {
+        let held = [(*b"bbbb", 5)].into_iter().collect();
+        let mut retain = Retain::new(Horizons { all: 20, held }, false);
+        let keys = ["aaaa1", "aaaa2", "bbbb1", "bbbb2", "cc", "cccc1", "cccc2"];
+        for key in keys {
+            let kept: Vec<u64> = [30, 10, 6, 4, 2]
+                .into_iter()
+                .filter(|ts| retain.keep(key.as_bytes(), *ts, false))
+                .collect();
+            let want: &[u64] = match key.starts_with("bbbb") {
+                true => &[30, 10, 6, 4],
+                false => &[30, 10],
+            };
+            assert_eq!(kept, want, "{key}");
+        }
     }
 }

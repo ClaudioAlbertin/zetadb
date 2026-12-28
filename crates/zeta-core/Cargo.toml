@@ -11,4 +11,5 @@ license.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 foldhash.workspace = true
+xxhash-rust.workspace = true
 uuid.workspace = true

@@ -1,12 +1,12 @@
 //! Writing new runs: a compaction's, and those built from sorted entries,
 //! such as a snapshot's.
 
-use std::collections::HashSet;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::Result;
+use crate::map::Set;
 use crate::vfs::Vfs;
 
 use super::memtable::Memtable;
@@ -48,7 +48,7 @@ pub struct Splitter<'a> {
     pub(super) blob_num: Option<u64>,
     /// Blob files mostly garbage: values pointed into them are copied to
     /// this output's own blob file (compactions).
-    pub(super) relocate: HashSet<u64>,
+    pub(super) relocate: Set<u64>,
     /// Bytes of values this output may still relocate: one output file's
     /// worth, which bounds the work of one compaction (R-LAT-3).
     pub(super) budget: u64,
@@ -243,7 +243,7 @@ impl Compaction<'_> {
         } else {
             // Collect blob files at least half garbage: copy the values the
             // inputs still point to into this output's own blob file.
-            let relocate: HashSet<u64> = {
+            let relocate: Set<u64> = {
                 let live = blob_live(&lsm.version());
                 let files = lsm.blob_files.lock().expect("blob files lock poisoned");
                 self.inputs
