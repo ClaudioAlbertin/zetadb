@@ -1168,8 +1168,10 @@ impl Sim {
             );
         }
         if tx.replied.is_some() {
-            // It did not run again.
-            assert!(!yes(&answer), "{id:?} was told before, and ran");
+            // It did not run again: the group that told says never, whatever the
+            // others would have done (R-TXN-6).
+            let ran = tx.answers.len() == tx.groups.len() && tx.answers.values().all(yes);
+            assert!(!ran, "{id:?} was told before, and ran");
             return;
         }
         if let Some((happened, _)) = tx.known {

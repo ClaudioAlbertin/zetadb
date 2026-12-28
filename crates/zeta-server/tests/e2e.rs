@@ -6865,19 +6865,28 @@ async fn session_reads_see_a_cross_group_transaction() {
         cond: None,
         ttl_ms: None,
     };
-    let mut last = 0;
+    let (mut last, mut written) = (0, 0);
     for i in 1..=40u64 {
         let t = zeta_core::Txn {
             conditions: vec![],
             ops: vec![put(&names[0], i), put(&names[1], i)],
         };
-        assert!(matches!(
-            c.txn(&t).await.unwrap(),
-            zeta_core::TxnOutcome::Committed(_)
-        ));
+        let zeta_core::TxnOutcome::Committed(did) = c.txn(&t).await.unwrap() else {
+            panic!("write {i} has no condition");
+        };
+        // The client's timestamp may already be later than the write: that
+        // of an idle group is behind the clock, which the answer to creating a
+        // keyspace went by.
         let ts = c.session_ts();
-        assert!(ts > last, "a transaction's timestamp is reported");
-        last = ts;
+        for o in did {
+            let zeta_core::WriteOutcome::Written { version } = o else {
+                panic!("write {i}: {o:?}");
+            };
+            assert!(version > last, "write {i} is not after the last");
+            assert!(ts >= version, "write {i}'s timestamp is reported");
+            written = version;
+        }
+        last = written;
         let want = Some(i.to_be_bytes().to_vec());
         for ks in &names[..2] {
             let r = session.get(ks, &tuple![1u64]).await.unwrap();
