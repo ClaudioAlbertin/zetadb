@@ -471,6 +471,9 @@ struct ModeRead {
     mode: &'static str,
 }
 
+/// The number of the only keyspace.
+const SHARD: u32 = zeta_core::layout::FIRST_SHARD;
+
 /// Client `c`'s session id.
 fn session_of(c: usize) -> u128 {
     c as u128 + 1
@@ -2085,6 +2088,7 @@ impl Sim {
                     client.origin = matches!(r, Req::Write(_) | Req::Txn(_)).then(|| {
                         client.next_seq += 1;
                         Origin {
+                            shard: SHARD,
                             session: session_of(c),
                             seq: client.next_seq - 1,
                         }
@@ -2211,7 +2215,7 @@ impl Sim {
             if self.now.is_multiple_of(50) {
                 for id in 1..=NODES {
                     let r = self.nodes[(id - 1) as usize].replica.as_mut().unwrap();
-                    if r.is_leader() {
+                    if r.is_leader() && r.db().catalog().get(KS).is_err() {
                         r.propose(Proposal::CreateKeyspace(
                             0,
                             KS.into(),
@@ -2220,9 +2224,11 @@ impl Sim {
                             // One group, the meta group: placed there.
                             1,
                         ));
+                        self.ready(id);
+                    } else if r.is_leader() {
                         // Each client's session (R-API-6).
                         for c in 0..CLIENTS {
-                            r.propose(Proposal::RegisterSession(0, session_of(c)));
+                            r.propose(Proposal::RegisterSession(0, SHARD, session_of(c)));
                         }
                         self.ready(id);
                     }
@@ -2325,7 +2331,7 @@ fn replay(
             | ipb::command::Cmd::Nodes(_)
             | ipb::command::Cmd::Placement(_) => {}
             ipb::command::Cmd::RegisterSession(r) => {
-                model.register_session(wire::session_from_pb(&r.session).unwrap());
+                model.register_session(r.shard, wire::session_from_pb(&r.session).unwrap());
             }
             ipb::command::Cmd::CreateIndex(_)
             | ipb::command::Cmd::InstallCatalog(_)

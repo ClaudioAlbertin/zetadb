@@ -72,7 +72,7 @@ What a move needs beyond that:
 - **Ownership is a condition.** The move names the term it expects. A late or repeated copy finds another one and does nothing, also after r has moved back.
 - **Reads.** A's leader answers no read of r above P. Without this, a read there could miss what B writes.
 - **Time and history go with the shard.** Up to which time r is complete, how far back it can be read, and which records are due to expire are facts about r. B may be ahead of A in all of them. B serves r only once it has caught up on what is due.
-- **Sessions go with the shard.** A client that sends a write again after a move must get the first answer, not a second write. Answers are stored per log today and do not say which data they were about. A transaction on several shards keeps its answer with the first shard it names. This also gives transactions across groups the protection from running twice that they lack today (T-059). What a leader remembers of r beside that, it forgets when r leaves.
+- **Sessions go with the shard.** A client that sends a write again after a move must get the first answer, not a second write. Answers are therefore stored with the shard, and a transaction on several shards keeps its answer with the first one it names (E-0320). This also protects transactions across groups from running twice, which they were not before. What a leader remembers of r beside that, it forgets when r leaves.
 - **Whoever is turned away is told so by the log.** A part of a transaction for a shard that A no longer owns is refused by a log entry, as others are. Otherwise a late copy of it could still run beside the second try.
 - **Clients notice a short wait.** The server sends a request on to the new owner, as with a new leader today, and the answer tells the client. Clients keep what they learned for ever at present, so both need a change.
 
@@ -124,7 +124,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 
 - **Recovery of nodes that lag** has the most cases, as listed in §3. The simulation has to move shards while nodes are rebuilt before any of this counts as working.
 - **Many keyspaces** mean many shards, each with some memory of its own: definition, sessions, next expiry. To be measured with 10,000.
-- **More sessions.** A client registers one for each keyspace it writes to with retries, not for each log. It needs a round trip on first use, and memory on the servers.
+- **More sessions.** A client registers one for each keyspace it writes to, not for each log. It needs a round trip on first use, and memory on the servers.
 - **One busy keyspace** still cannot do more than one group. Only splitting changes that.
 - **Three groups must do what 12 logs do today.** On three nodes seven groups were 1.5 times as fast as one while they shared a memtable (E-0307), which they no longer do in the same way (E-0314). The number stays a setting until this is measured.
 
@@ -133,7 +133,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 | Step | What | Done when |
 |---|---|---|
 | 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour. **Done (E-0318)** | Tests pass unchanged |
-| 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done but for the sessions (E-0319)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8 |
+| 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done (E-0319, E-0320)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8. Met, but for transactions across groups, which now keep their replies: W7 on three groups loses 16 %, W8 7 % (E-0320) |
 | 3 | A shard moves between groups on the same nodes, by hand | The simulation moves shards all the time, with every fault it has, and finds nothing |
 | 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
 | 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |

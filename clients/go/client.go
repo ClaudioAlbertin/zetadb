@@ -95,10 +95,10 @@ type shared struct {
 	// keyspace never moves until groups split, so an entry never goes
 	// stale. At most maxPlacements entries.
 	placements map[string]uint32
-	// sessions holds the client session in each group, once registered,
+	// sessions holds the client session of each keyspace, once registered,
 	// and registering the registrations under way.
-	sessions    map[uint32]*session
-	registering map[uint32]chan struct{}
+	sessions    map[string]*session
+	registering map[string]chan struct{}
 }
 
 // Connect connects to a cluster. The seeds are the client addresses
@@ -116,8 +116,8 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 			dials:       make(map[string]*dial),
 			leaders:     make([]string, 1),
 			placements:  make(map[string]uint32),
-			sessions:    make(map[uint32]*session),
-			registering: make(map[uint32]chan struct{}),
+			sessions:    make(map[string]*session),
+			registering: make(map[string]chan struct{}),
 		},
 	}
 	// Learn the groups, and fail fast if no seed is reachable at all.
@@ -323,10 +323,6 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 // The requirements are checked before any operation, wherever they stand. Txn
 // returns each operation's outcome. An aborted transaction fails with an
 // [*AbortedError] that says which parts failed; nothing was applied.
-//
-// One whose keyspaces lie in several groups is not sent again once it may
-// have run, as it could then be applied twice: if its answer is lost, it
-// fails with [ErrUnknownOutcome] at once.
 func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, error) {
 	var e encoder
 	txn := &pb.TxnRequest{}
@@ -352,26 +348,10 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	if len(keyspaces) == 0 {
 		return nil, invalid("an empty transaction")
 	}
-	// It goes to its anchor's group: that of its first condition, or else
-	// of its first operation (R-TXN-6).
-	anchor := keyspaces[0]
+	// It goes to its anchor: the keyspace of its first condition, or else of
+	// its first operation (R-TXN-6).
 	req := &pb.Request{Op: &pb.Request_Txn{Txn: txn}}
-	deadline := c.deadline(ctx)
-	crosses, err := c.crossesGroups(ctx, deadline, keyspaces)
-	if err != nil {
-		return nil, err
-	}
-	var resp *pb.Response
-	if crosses {
-		// The server does not know such a transaction again (T-059), so it
-		// is not sent again once it may have run.
-		var group uint32
-		if group, err = c.groupOf(ctx, deadline, anchor); err == nil {
-			resp, err = c.send(ctx, req, group, deadline, new(bool))
-		}
-	} else {
-		resp, err = c.callInSession(ctx, anchor, req, deadline)
-	}
+	resp, err := c.callInSession(ctx, keyspaces[0], req, c.deadline(ctx))
 	if err != nil {
 		return nil, err
 	}

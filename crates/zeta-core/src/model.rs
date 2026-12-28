@@ -20,8 +20,9 @@ pub struct Model {
     version: u64,
     /// The wall-clock part of the current log entry's timestamp.
     now_ms: u64,
-    /// Client sessions (R-API-6) and the clock that orders their use.
-    sessions: BTreeMap<u128, Session>,
+    /// Client sessions (R-API-6), by shard and id, and the clock that orders
+    /// their use.
+    sessions: BTreeMap<(u32, u128), Session>,
     session_clock: u64,
 }
 
@@ -189,14 +190,14 @@ impl Model {
         self.version
     }
 
-    /// Register a client session (R-API-6); when the table is full, evict
-    /// the session used least recently.
-    pub fn register_session(&mut self, id: u128) {
+    /// Register a client session of a shard (R-API-6); when it has too many,
+    /// evict the one used least recently.
+    pub fn register_session(&mut self, shard: u32, id: u128) {
         self.session_clock += 1;
-        if !self.sessions.contains_key(&id) && self.sessions.len() >= MAX_SESSIONS {
-            let oldest = self
-                .sessions
-                .iter()
+        let id = (shard, id);
+        let of_shard = || self.sessions.range((shard, 0)..=(shard, u128::MAX));
+        if !self.sessions.contains_key(&id) && of_shard().count() >= MAX_SESSIONS {
+            let oldest = of_shard()
                 .map(|(id, s)| (s.last_used, *id))
                 .min()
                 .map(|(_, id)| id);
@@ -214,7 +215,7 @@ impl Model {
     /// What a request in a session gets before it is executed: `Some` if
     /// it is not to be executed.
     fn admit(&mut self, o: Origin) -> Option<Result<Remembered>> {
-        let Some(s) = self.sessions.get_mut(&o.session) else {
+        let Some(s) = self.sessions.get_mut(&(o.shard, o.session)) else {
             return Some(Err(Error::SessionExpired));
         };
         self.session_clock += 1;
@@ -229,7 +230,7 @@ impl Model {
     }
 
     fn remember(&mut self, o: Origin, r: Remembered) {
-        if let Some(s) = self.sessions.get_mut(&o.session) {
+        if let Some(s) = self.sessions.get_mut(&(o.shard, o.session)) {
             s.replies.insert(o.seq % SESSION_WINDOW, (o.seq, r));
         }
     }

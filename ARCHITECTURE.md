@@ -171,8 +171,8 @@ flowchart TD
 ```
 
 A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
-a leader hint and a session per group, and its session timestamp
-(R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
+a leader hint per group, a session per keyspace it writes to, and its session
+timestamp (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Which
 nodes hold a group it learns from the topology answer, on connecting and
 with its list of live nodes (E-0258). Reads
@@ -401,13 +401,13 @@ starts with a number of four bytes: that of a shard, or that of a group.
 | Marker purge (R-CDC-5) | `ks · 0xFFF3` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
 | Size of delete markers | `ks · 0xFFF4 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
 | Expiry (R-API-9, §3.11) | `ks · 0xFFF5 · expiry ms(u64 BE) · enc(pk)` | empty |
+| Session (R-API-6, §3.8) | `ks · 0xFFF6 · id(u128 BE)` | the clock of the shard's sessions at its last use (u64 BE) |
+| Remembered reply | `ks · 0xFFF7 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 
 | Entry of a group | Key | Value |
 |---|---|---|
 | Shard it owns | `sys(u32) · 0u16 · ks(u32)` | empty |
-| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
-| Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
-| Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Directory (R-PART-6) | `0 · 11u16 · name`, meta group only | `KeyspaceDef`, which names the group that owns the keyspace |
 | Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), then the zone it reported (§3.6) |
 | Table of placements (R-PART-7) | `0 · 15u16 · group(u32 BE)`, meta group only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version and the replication factor |
@@ -436,7 +436,7 @@ each shard (`layout::span`). Those of other groups lie between them.
 
 ```text
 0x0000_0000               the meta group's own: directory, tables
-0x0000_0001               group 1's own: applied index, sessions, its shards
+0x0000_0001               group 1's own: applied index, its shards
 0x0000_0002               group 2's own
 0x0001_0000               shard 65,536, of group 1
 0x0001_0001               shard 65,537, of group 2
@@ -1086,7 +1086,9 @@ flowchart LR
 - The sizes of change-feed markers, which several cores may add to, are
   added up and stored in a small commit after the batch.
 - **Answers** (E-0315). Groups tell each other only whether their part
-  succeeded and at which place. Each sends its full results to the node the
+  succeeded and at which place, but for the first group of a transaction sent in
+  a session, which puts together the reply to keep and so hears everything
+  (E-0320). Each sends its full results to the node the
   client asked, where they are gathered (`zeta-server/src/order.rs`), and the
   request wakes once all are there. One task wakes requests that have to ask
   again or whose deadline has passed, and all of them when a group gets another
@@ -1668,7 +1670,8 @@ sequenceDiagram
   soon as a group has another leader. Each copy says how long the client still
   waits, and a replica thread that gets to it later drops it (R-API-3). The other groups ask for an answer that
   has not come after 100 ms, and refuse a part that has no place after a
-  second, by a log entry. The transaction then did nothing, and is tried again
+  second, by a log entry, or at once if it is a copy of a session's request that
+  is still under way. The transaction then did nothing, and is tried again
   under a new id while its deadline allows, after a pause that doubles from 1 ms
   to 50 ms (`zeta_cross_retries_total`).
 - **A deadline that passes** once parts were sent leaves the outcome unknown to
@@ -1687,9 +1690,10 @@ server remembers the reply to each recent request, so a retry gets the
 same answer.
 
 A write or transaction may carry an origin, `(session, seq)`. The server
-refuses an origin on anything else, and does not use that of a
-transaction across groups, which clients therefore do not retry (T-059).
-Applying the request
+refuses an origin on anything else. A session belongs to a shard: that of the
+first keyspace the request names, which the server adds to the origin
+(`zeta_core::Origin`). Its header and replies lie among the shard's keys, so
+that they go wherever the shard goes. Applying the request
 (`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
 (`session::admit`):
 
@@ -1707,26 +1711,45 @@ Because the reply and the effects are one engine write, a crash keeps
 both or neither. A storage failure is not remembered: it stops the
 replica rather than answering.
 
+**Across groups** (E-0320). The reply is not known where the session is until every
+group has answered, so it cannot be written with the effects:
+
+- Only the **first group** of the transaction, the one with the session, gets
+  the origin, and with it what each group has of the whole (`order::Sent`).
+  The other groups send it their full answers, and one another only whether
+  their part can happen.
+- Once all are there, it puts the reply together (`coord::merge`) and logs it as
+  `Entry::Reply`, in place of the outcome alone. Every replica that applies the
+  entry writes the reply to the slot (`Db::remember`). Until then the reply is
+  part of what a replica remembers of the transaction, also in snapshots, and a
+  new leader logs what is missing.
+- A **copy under another id** that comes meanwhile does not run. One within a
+  single group waits for the reply. One across groups is refused in the log,
+  as its other groups have it too and are not to wait, and the node that
+  coordinates it tries again until the reply is there.
+- One that no group logged at the same place as the others came to nothing.
+  Its outcome is logged without a reply, and a copy may run.
+
 **Eviction.** Every registration and every request in a known session
-ticks the replicated `session_clock` and stamps the session with it.
-Registering the 16,385th session evicts the one with the oldest stamp,
-header and reply slots together. The writer keeps the stamps in memory
-(`Sessions`, two ordered maps) and rebuilds them from the session headers
+ticks its shard's clock, which is the highest stamp there is, and stamps the
+session with it. Registering a shard's 16,385th session evicts the one with
+the oldest stamp, header and reply slots together. The writer keeps the stamps
+in memory (`Sessions`, two ordered maps for each shard) and rebuilds them from the session headers
 on open, so eviction needs no scan. A batch of writes ticks the clock once
 per request, and its in-memory stamps change only after the batch commits.
 
 **The client side.**
 
-- The client registers a random session on its first write to each group,
-  and gives each write a new sequence number in its group's session.
+- The client registers a random session on its first write to each keyspace,
+  and gives each write a new sequence number in its keyspace's session, and
+  each transaction one in that of the first keyspace it names. It never learns
+  the numbers of shards. A batch takes a number for each of its writes.
 - It retries a write with an unknown outcome (a dropped connection, a
   failover) with the same origin until its deadline. That includes
   `Overloaded` once an earlier attempt may have run.
 - A number is released when its request ends, even if the caller drops
   it. The client never takes one 1,024 or more past the oldest it may
   still retry.
-- A transaction whose keyspaces lie in several groups, or may, goes
-  without an origin and is not sent again once it may have run (T-059).
 - Looking up a keyspace's group and creating a keyspace or an index are
   tried again until the deadline as well.
 - On `SessionExpired` it resends the write in a new session, but only if
@@ -1735,9 +1758,7 @@ per request, and its in-memory stamps change only after the batch commits.
   client makes.
 - Before that resend it pauses, 5 ms and then twice as long each time up
   to 200 ms, and looks the keyspace's group up again if the node asked did
-  not know it. Such a write went to the meta group, with a session there; a
-  node that has learned of the keyspace meanwhile passes it to the
-  keyspace's own group, which lacks that session and refuses it.
+  not know it.
 
 ### 3.9 Atomic increment (R-API-7)
 
@@ -1998,7 +2019,7 @@ a varint takes 8 or 9 bytes.
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
-| `batch` | 27 | up to 1024 single writes, as many as a session has numbers, each with its own origin; one response per item |
+| `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
 
@@ -2046,7 +2067,7 @@ refuses or delays work instead of running out of memory.
 | Delete marker purge | per group, about once a second, 1024 feed entries visited or twice what the commit added; while some are left, in each batch of writes twice what it added (at least 32) and in each `Advance` 2000; 16 MiB of keys | the rest wait for the next entry |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
-| Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-group transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |
@@ -2090,7 +2111,7 @@ flowchart LR
 | raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
 | Core integration | `zeta-core/tests/{groups,commit_ts,read_at,snapshot,changes,expiry}.rs` | groups in one engine; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, and how many at a time |
-| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each group (its session, window and leader), and that one group's trouble leaves the others alone |
+| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each keyspace (its session and window) and group (its leader), and that one group's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
 | End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three groups holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle group fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |

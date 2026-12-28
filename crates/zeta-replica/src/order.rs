@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use prost::Message as _;
+use zeta_core::coord::{self, Share};
 use zeta_core::hlc;
 use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 
@@ -212,6 +213,25 @@ impl PartialEq for Body {
     }
 }
 
+/// Where a client session sent a transaction (R-API-6). Only the first group
+/// that it names knows, and keeps the reply: the one that has the session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub origin: Origin,
+    /// What each of its groups has of the whole, if there are several, to put
+    /// the reply together.
+    pub shares: Arc<[Share]>,
+}
+
+impl From<Origin> for Sent {
+    fn from(origin: Origin) -> Sent {
+        Sent {
+            origin,
+            shares: [].into(),
+        }
+    }
+}
+
 /// A part whose turn has come.
 pub struct Job {
     pub place: Place,
@@ -311,15 +331,22 @@ pub enum Entry {
     Part {
         id: Id,
         place: Place,
+        /// The first is that of what the transaction names first.
         groups: Vec<u32>,
         part: Arc<Body>,
-        /// Where a client session sent it, if it is of this group alone.
-        origin: Option<Origin>,
+        /// Where a client session sent it, if this is the first group.
+        origin: Option<Sent>,
     },
     /// The group will never log a part of this transaction.
     Refused(Id),
     /// Which transactions of several groups happened.
     Outcomes(Vec<(Id, bool)>),
+    /// The same for one that a session sent, with the reply to keep.
+    Reply {
+        id: Id,
+        origin: Origin,
+        outcome: TxnOutcome,
+    },
     /// No later part has a place at or below this timestamp.
     Closed(u64),
     /// Later leaders start above this timestamp. This one gives out times and
@@ -350,7 +377,15 @@ pub enum Answer {
 }
 
 impl Answer {
-    /// What other groups need of it.
+    /// What group `to` of a transaction's needs of it: all of it if that is the
+    /// first, which may have to keep the reply.
+    fn told(&self, groups: &[u32], to: u32) -> Answer {
+        match groups.first() {
+            Some(g) if *g == to => self.clone(),
+            _ => self.bare(),
+        }
+    }
+
     fn bare(&self) -> Answer {
         match self {
             Answer::Yes { place, .. } => Answer::Yes {
@@ -373,7 +408,7 @@ pub enum Message {
         id: Id,
         groups: Vec<u32>,
         part: Arc<Body>,
-        origin: Option<Origin>,
+        origin: Option<Sent>,
     },
     /// What a session's request was told before under another id, or why it
     /// is refused: it was not run again.
@@ -502,7 +537,7 @@ struct Waiting {
     id: Id,
     groups: Vec<u32>,
     part: Arc<Body>,
-    origin: Option<Origin>,
+    origin: Option<Sent>,
     named: Named,
     /// While this replica leads.
     busy: Busy,
@@ -516,6 +551,21 @@ struct Waiting {
     trying: bool,
     /// To be forgotten as soon as it has run.
     forgotten: bool,
+}
+
+impl Waiting {
+    /// The reply to keep of one at `p` of several groups, if a session sent it
+    /// and they all have it there.
+    fn reply(&self, p: Place) -> Option<(Origin, TxnOutcome)> {
+        let sent = self.origin.as_ref().filter(|_| self.groups.len() > 1)?;
+        let said = self.groups.iter().map(|g| match self.answers.get(g)? {
+            Answer::Yes { place, outcomes } if *place == p => Some(Ok(outcomes.clone())),
+            Answer::No { place, failed } if *place == p => Some(Err(failed.clone())),
+            _ => None,
+        });
+        let said: Vec<_> = said.collect::<Option<_>>()?;
+        Some((sent.origin, coord::merge(&*sent.shares, said)))
+    }
 }
 
 /// What a replica remembers of a transaction in its log.
@@ -532,6 +582,8 @@ struct Memory {
     groups: Vec<u32>,
     /// The log has the outcome, or can always give it again.
     logged: bool,
+    /// Until then, the reply to keep, if this group is to and there is one.
+    reply: Option<(Origin, TxnOutcome)>,
 }
 
 /// What a replica works out from its group's log, and nothing else but
@@ -646,8 +698,8 @@ impl<S: State> Queue<S> {
                 );
                 self.top = self.top.max(place.ts);
                 if let Some(o) = origin {
-                    assert!(groups.len() == 1, "a session's request has one group");
-                    self.state.sent(*o);
+                    assert_eq!(groups[0], self.group, "the first has the session");
+                    self.state.sent(o.origin);
                 }
                 let unfit = self.state.unfit(part);
                 let mut part = part.clone();
@@ -659,7 +711,7 @@ impl<S: State> Queue<S> {
                     id: *id,
                     groups: groups.clone(),
                     part,
-                    origin: *origin,
+                    origin: origin.clone(),
                     named,
                     busy,
                     answers: BTreeMap::new(),
@@ -676,6 +728,7 @@ impl<S: State> Queue<S> {
                         known: Known::Waiting(*place),
                         groups: groups.clone(),
                         logged: groups.len() == 1,
+                        reply: None,
                     },
                 );
             }
@@ -690,32 +743,24 @@ impl<S: State> Queue<S> {
                         known: Known::Refused,
                         groups: Vec::new(),
                         logged: true,
+                        reply: None,
                     },
                 );
                 return Some(*id);
             }
             Entry::Outcomes(all) => {
                 for (id, happened) in all {
-                    // Forgotten since, if it was logged twice.
-                    let Some(m) = self.known.get_mut(id) else {
-                        continue;
-                    };
-                    m.logged = true;
-                    self.changed.entry(*id).or_default();
-                    match m.known {
-                        Known::Waiting(p) => {
-                            // Invariant: `known` and `waiting` agree.
-                            let w = self.waiting.get_mut(&p).expect("it waits");
-                            assert!(w.decided.is_none_or(|d| d == *happened));
-                            w.decided = Some(*happened);
-                            self.look.insert(p);
-                        }
-                        Known::Finished { happened: h, .. } => {
-                            assert_eq!(h, *happened);
-                            self.untold.remove(id);
-                        }
-                        Known::Refused => panic!("a refused part has no outcome"),
-                    }
+                    self.logged(*id, *happened);
+                }
+            }
+            Entry::Reply {
+                id,
+                origin,
+                outcome,
+            } => {
+                let happened = matches!(outcome, TxnOutcome::Committed(_));
+                if self.logged(*id, happened) {
+                    self.state.remember(*origin, outcome);
                 }
             }
             Entry::Closed(ts) => self.closed = self.closed.max(*ts),
@@ -740,6 +785,32 @@ impl<S: State> Queue<S> {
             }
         }
         None
+    }
+
+    /// The log has the outcome of a transaction. Returns whether it is
+    /// remembered: it was forgotten since if this is there twice.
+    fn logged(&mut self, id: Id, happened: bool) -> bool {
+        let Some(m) = self.known.get_mut(&id) else {
+            return false;
+        };
+        m.logged = true;
+        m.reply = None;
+        self.changed.entry(id).or_default();
+        match m.known {
+            Known::Waiting(p) => {
+                // Invariant: `known` and `waiting` agree.
+                let w = self.waiting.get_mut(&p).expect("it waits");
+                assert!(w.decided.is_none_or(|d| d == happened));
+                w.decided = Some(happened);
+                self.look.insert(p);
+            }
+            Known::Finished { happened: h, .. } => {
+                assert_eq!(h, happened);
+                self.untold.remove(&id);
+            }
+            Known::Refused => panic!("a refused part has no outcome"),
+        }
+        true
     }
 
     /// It is as if this had never been. That often comes before anything is
@@ -776,15 +847,19 @@ impl<S: State> Queue<S> {
 
     /// It happened if every group said yes at the place it has here. One
     /// that has another place in another group did not: that group lost its
-    /// leader in between.
+    /// leader in between. The group that keeps the reply hears all of them
+    /// first, as the client is told of every condition that does not hold.
     fn decide(p: Place, w: &mut Waiting) {
         if w.decided.is_some() {
             return;
         }
         let yes = |a: &Answer| matches!(a, Answer::Yes { place, .. } if *place == p);
-        if w.answers.values().any(|a| !yes(a)) {
+        let here = |a: &Answer| matches!(a, Answer::No { place, .. } if *place == p) || yes(a);
+        let all = w.answers.len() == w.groups.len();
+        let enough = all || w.origin.is_none() || !w.answers.values().all(here);
+        if enough && w.answers.values().any(|a| !yes(a)) {
             w.decided = Some(false);
-        } else if w.answers.len() == w.groups.len() {
+        } else if all {
             w.decided = Some(true);
         }
     }
@@ -879,7 +954,7 @@ impl<S: State> Queue<S> {
             let (todo, busy) = if alone {
                 // Its outcome follows, and those behind it may run with it.
                 let w = self.leave(p);
-                (Todo::Run(w.origin), w.busy)
+                (Todo::Run(w.origin.map(|o| o.origin)), w.busy)
             } else {
                 // Invariant: as above.
                 self.waiting.get_mut(&p).expect("it waits").trying = true;
@@ -951,10 +1026,11 @@ impl<S: State> Queue<S> {
         if !happened {
             self.state.drop_kept(p);
         }
+        let reply = w.reply(p);
         let answer = w.answers.remove(&self.group);
         if w.groups.len() == 1 {
             let answer = answer.unwrap_or(Answer::Never);
-            if let Some(o) = w.origin {
+            if let Some(o) = w.origin.map(|o| o.origin) {
                 let outcome = match &answer {
                     Answer::Yes { outcomes, .. } => TxnOutcome::Committed(outcomes.clone()),
                     Answer::No { failed, .. } => TxnOutcome::Aborted(failed.clone()),
@@ -978,6 +1054,7 @@ impl<S: State> Queue<S> {
         let m = self.known.get_mut(&w.id).expect("it is known");
         if !m.logged {
             self.untold.insert(w.id);
+            m.reply = reply;
         }
         m.known = Known::Finished {
             happened,
@@ -1009,7 +1086,7 @@ fn answer(place: Place, ran: Ran) -> Answer {
 struct Reserved {
     groups: Vec<u32>,
     part: Arc<Body>,
-    origin: Option<Origin>,
+    origin: Option<Sent>,
     named: Named,
     busy: Busy,
     own: Place,
@@ -1037,7 +1114,7 @@ struct Held {
     id: Id,
     groups: Vec<u32>,
     part: Arc<Body>,
-    origin: Option<Origin>,
+    origin: Option<Sent>,
     /// It gets a time once the log has reserved up to here.
     until: Option<u64>,
 }
@@ -1064,8 +1141,9 @@ struct Leader {
     /// Proposed and not committed yet: parts with place and names.
     logging: BTreeMap<Id, Option<Mine>>,
     logging_line: Line,
-    /// Those of `logging` that are refused as their session is not known.
-    expired: BTreeSet<Id>,
+    /// Those of `logging` that are refused as they came, with their other
+    /// groups, and whether it is as their session is not known.
+    turned_away: BTreeMap<Id, (Vec<u32>, bool)>,
     early: BTreeMap<Id, Early>,
     /// When each undecided transaction began to wait here, and when the
     /// others were last asked.
@@ -1185,16 +1263,17 @@ impl<S: State> Group<S> {
         let q = &self.queue;
         self.reads.raise(q.top.max(q.closed).max(q.reserved));
         self.reads.reserve(q.reserved);
-        let sent = q.waiting.values();
-        let sent = sent.filter_map(|w| Some((w.origin?, (w.id, Vec::new()))));
+        // Also those whose reply is yet to be logged.
+        let waiting = q.waiting.values();
+        let waiting = waiting.filter_map(|w| Some((w.id, w.origin.as_ref()?.origin)));
+        let untold = q.untold.iter();
+        let untold = untold.filter_map(|id| Some((*id, q.known.get(id)?.reply.as_ref()?.0)));
+        let sent_as: BTreeMap<Id, Origin> = waiting.chain(untold).collect();
+        let sent = sent_as.iter().map(|(id, o)| (*o, (*id, Vec::new())));
         self.leader = Some(Leader {
             group: q.group,
-            sent_as: q
-                .waiting
-                .values()
-                .filter_map(|w| Some((w.id, w.origin?)))
-                .collect(),
             sent: sent.collect(),
+            sent_as,
             reads: self.reads.clone(),
             reserved: BTreeMap::new(),
             earliest: BTreeMap::new(),
@@ -1202,7 +1281,7 @@ impl<S: State> Group<S> {
             held: Vec::new(),
             logging: BTreeMap::new(),
             logging_line: Line::default(),
-            expired: BTreeSet::new(),
+            turned_away: BTreeMap::new(),
             early: BTreeMap::new(),
             asked: BTreeMap::new(),
             done: BTreeMap::new(),
@@ -1259,13 +1338,25 @@ impl<S: State> Group<S> {
             if let Some(id) = refused
                 && let Some(l) = &mut self.leader
             {
-                if l.expired.remove(&id) {
-                    let reply = Err(Error::SessionExpired);
-                    let ts = self.queue.top;
-                    self.send(To::Client, Message::Replied { id, reply, ts });
-                } else {
-                    self.say(id, Answer::Never);
+                let (groups, expired) = l.turned_away.remove(&id).unwrap_or_default();
+                let from = self.queue.group;
+                let answer = Answer::Never;
+                for g in groups.into_iter().filter(|g| *g != from) {
+                    let answer = answer.clone();
+                    self.send(To::Group(g), Message::Answer { id, from, answer });
                 }
+                self.send(
+                    To::Client,
+                    match expired {
+                        true => Message::Replied {
+                            id,
+                            reply: Err(Error::SessionExpired),
+                            ts: self.queue.top,
+                        },
+                        false => Message::Answer { id, from, answer },
+                    },
+                );
+                self.reply(id, None);
             }
             let Some(l) = &mut self.leader else { continue };
             match e {
@@ -1283,6 +1374,13 @@ impl<S: State> Group<S> {
                     for (id, _) in all {
                         l.telling.remove(id);
                     }
+                    for (id, _) in all {
+                        self.reply(*id, None);
+                    }
+                }
+                Entry::Reply { id, outcome, .. } => {
+                    l.telling.remove(id);
+                    self.reply(*id, Some(outcome));
                 }
                 Entry::Forgotten(ids) => {
                     for id in ids {
@@ -1313,7 +1411,15 @@ impl<S: State> Group<S> {
         };
         let answered = self.queue.advance(Some(&unlogged));
         for (id, answer) in answered.alone {
-            self.reply(id, &answer);
+            self.reply(
+                id,
+                match &answer {
+                    Answer::Yes { outcomes, .. } => Some(TxnOutcome::Committed(outcomes.clone())),
+                    Answer::No { failed, .. } => Some(TxnOutcome::Aborted(failed.clone())),
+                    Answer::Never => None,
+                }
+                .as_ref(),
+            );
             let from = self.queue.group;
             self.send(To::Client, Message::Answer { id, from, answer });
         }
@@ -1338,38 +1444,40 @@ impl<S: State> Group<S> {
         }
     }
 
-    /// Tell everybody concerned: the client what came of it, and the other
-    /// groups only whether it did.
+    /// Tell everybody concerned: the client and the first group what came of it,
+    /// and the other groups only whether it did.
     fn say(&mut self, id: Id, answer: Answer) {
-        self.reply(id, &answer);
         let from = self.queue.group;
-        let m = &self.queue.known[&id];
-        let mut to: Vec<To> = m.groups.iter().copied().map(To::Group).collect();
-        to.retain(|t| *t != To::Group(from));
-        to.push(To::Client);
-        for t in to {
-            let answer = match t {
-                To::Group(_) => answer.bare(),
-                To::Client => answer.clone(),
-            };
-            self.send(t, Message::Answer { id, from, answer });
+        let groups = &self.queue.known[&id].groups;
+        for to in groups.iter().filter(|g| **g != from) {
+            let answer = answer.told(groups, *to);
+            let m = Message::Answer { id, from, answer };
+            self.messages.push((To::Group(*to), m));
         }
+        self.send(To::Client, Message::Answer { id, from, answer });
     }
 
-    /// Tell the later copies of a session's request, if this is one.
-    fn reply(&mut self, id: Id, answer: &Answer) {
+    /// Tell the later copies of a session's request, if this is one, its reply,
+    /// or that it did not happen and there is none.
+    fn reply(&mut self, id: Id, outcome: Option<&TxnOutcome>) {
         let Some(l) = &mut self.leader else { return };
         let origin = l.sent_as.remove(&id);
         let sent = origin.and_then(|o| l.sent.remove(&o));
         let same = sent.map_or(Vec::new(), |(_, again)| again);
         for id in same {
-            let reply = match answer {
-                Answer::Yes { outcomes, .. } => Ok(TxnOutcome::Committed(outcomes.clone())),
-                Answer::No { failed, .. } => Ok(TxnOutcome::Aborted(failed.clone())),
-                Answer::Never => unreachable!("invariant: a session's request has one group"),
+            let m = match outcome {
+                Some(o) => Message::Replied {
+                    id,
+                    reply: Ok(o.clone()),
+                    ts: self.queue.top,
+                },
+                None => Message::Answer {
+                    id,
+                    from: self.queue.group,
+                    answer: Answer::Never,
+                },
             };
-            let ts = self.queue.top;
-            self.send(To::Client, Message::Replied { id, reply, ts });
+            self.send(To::Client, m);
         }
     }
 
@@ -1425,7 +1533,10 @@ impl<S: State> Group<S> {
     fn part(&mut self, now_ms: u64, h: Held) {
         let id = h.id;
         let me = self.queue.group;
-        if !h.groups.contains(&me) || h.origin.is_some() && h.groups.len() != 1 {
+        let fits = |o: &Sent| {
+            h.groups[0] == me && (h.groups.len() == 1 || o.shares.len() == h.groups.len())
+        };
+        if !h.groups.contains(&me) || !h.origin.as_ref().is_none_or(fits) {
             // Nobody sends this, and no log may have it.
             return;
         }
@@ -1453,18 +1564,24 @@ impl<S: State> Group<S> {
         if l.held.iter().any(|h| h.id == id) || id.birth > limits.latest(now_ms) {
             return;
         }
-        if let Some(o) = h.origin {
+        let single = h.groups.len() == 1;
+        if let Some(o) = h.origin.as_ref().map(|o| o.origin) {
             // Not if it has run since and was forgotten at once, as the
             // leader before had run it: then nobody was told.
             let on_way = |id: &Id| {
-                let known = q.known.get(id).map(|m| &m.known);
+                let known = q.known.get(id);
+                let open = |m: &Memory| matches!(m.known, Known::Waiting(_)) || m.reply.is_some();
                 l.reserved.contains_key(id)
                     || l.logging.contains_key(id)
                     || l.held.iter().any(|h| h.id == *id)
-                    || matches!(known, Some(Known::Waiting(_)))
+                    || known.is_some_and(open)
             };
             if let Some((_, again)) = l.sent.get_mut(&o).filter(|(first, _)| on_way(first)) {
-                if again.len() < limits.batch && !again.contains(&id) {
+                if !single {
+                    // The other groups have it too, and are not to wait. It
+                    // comes again under another id.
+                    self.turn_away(id, h.groups, false);
+                } else if again.len() < limits.batch && !again.contains(&id) {
                     again.push(id);
                 }
                 return;
@@ -1473,38 +1590,47 @@ impl<S: State> Group<S> {
             if matches!(reply, Some(Err(Error::SessionExpired))) {
                 // A deposed leader may not have heard of the session. So this
                 // is said only once the refusal is committed.
-                self.refuse(id);
-                if let Some(l) = &mut self.leader
-                    && l.logging.contains_key(&id)
-                {
-                    l.expired.insert(id);
-                }
+                self.turn_away(id, h.groups, true);
                 return;
             }
             if let Some(reply) = reply {
                 let ts = self.queue.top;
                 self.send(To::Client, Message::Replied { id, reply, ts });
+                if !single {
+                    self.turn_away(id, h.groups, false);
+                }
                 return;
             }
         }
         let all = l.reserved.len() + l.held.len() + l.logging.len() + q.waiting.len();
         if all >= limits.waiting || q.known.len() >= limits.remembered {
-            if h.groups.len() == 1 {
+            if single {
                 self.send(To::Client, Message::Overloaded { id });
             } else {
                 // Another group may have it already, and a late copy of this
                 // part could still be logged, so the refusal must be too.
-                self.refuse(id);
+                self.turn_away(id, h.groups, false);
             }
             return;
         }
-        if let Some(o) = h.origin {
-            if let Some((first, _)) = l.sent.insert(o, (id, Vec::new())) {
-                l.sent_as.remove(&first);
-            }
+        if let Some(o) = h.origin.as_ref().map(|o| o.origin) {
+            // Whoever waited for one that came to nothing waits for this one.
+            let (first, _) = l.sent.entry(o).or_insert((id, Vec::new()));
+            let first = std::mem::replace(first, id);
+            l.sent_as.remove(&first);
             l.sent_as.insert(id, o);
         }
         self.reserve(now_ms, h);
+    }
+
+    /// Refuse a part as it comes, and tell its other groups once that is final.
+    fn turn_away(&mut self, id: Id, groups: Vec<u32>, expired: bool) {
+        self.refuse(id);
+        if let Some(l) = &mut self.leader
+            && l.logging.contains_key(&id)
+        {
+            l.turned_away.insert(id, (groups, expired));
+        }
     }
 
     /// Reserve a time for a part, or let it wait until there is one.
@@ -1600,7 +1726,8 @@ impl<S: State> Group<S> {
                 return;
             }
             // It has a new leader, which lacks what we agreed before.
-            let reply = match m.known {
+            let (known, groups) = (m.known.clone(), m.groups.clone());
+            let reply = match known {
                 Known::Waiting(place) => Message::Time {
                     id,
                     from: me,
@@ -1611,7 +1738,7 @@ impl<S: State> Group<S> {
                     Some(answer) => Message::Answer {
                         id,
                         from: me,
-                        answer: answer.bare(),
+                        answer: answer.told(&groups, from),
                     },
                     None => return,
                 },
@@ -1728,15 +1855,16 @@ impl<S: State> Group<S> {
 
     fn asked(&mut self, id: Id, from: u32, refuse: bool) {
         let me = self.queue.group;
-        let known = self.queue.known.get(&id).map(|m| m.known.clone());
+        let known = self.queue.known.get(&id);
+        let known = known.map(|m| (m.known.clone(), m.groups.clone()));
         let answer = self.answer(id);
         let (l, q, _) = self.lead_parts();
-        let reply = if let Some(known) = known {
+        let reply = if let Some((known, groups)) = known {
             match (answer, known) {
                 (Some(answer), _) => Message::Answer {
                     id,
                     from: me,
-                    answer: answer.bare(),
+                    answer: answer.told(&groups, from),
                 },
                 (None, Known::Waiting(place)) => Message::Time {
                     id,
@@ -1879,15 +2007,28 @@ impl<S: State> Group<S> {
     fn log_outcomes(&mut self) {
         let (l, q, limits) = self.lead_parts();
         let new = q.untold.iter().filter(|id| !l.telling.contains(id));
-        let new = new.filter_map(|id| match q.known.get(id)?.known {
-            Known::Finished { happened, .. } => Some((*id, happened)),
+        let new: Vec<Id> = new.take(limits.batch).copied().collect();
+        l.telling.extend(&new);
+        // Invariant: `known` has all of `untold`.
+        let (with, new): (Vec<_>, Vec<_>) = (new.into_iter())
+            .map(|id| (id, &q.known[&id]))
+            .partition(|(_, m)| m.reply.is_some());
+        for (id, m) in with {
+            let (origin, outcome) = m.reply.clone().expect("just found");
+            l.entries.push(Entry::Reply {
+                id,
+                origin,
+                outcome,
+            });
+        }
+        let new = new.into_iter().filter_map(|(id, m)| match m.known {
+            Known::Finished { happened, .. } => Some((id, happened)),
             _ => None,
         });
-        let mut new: Vec<(Id, bool)> = new.take(limits.batch).collect();
+        let mut new: Vec<(Id, bool)> = new.collect();
         if !new.is_empty() {
             // As the log has them, and so every replica.
             new.sort_by_key(|(_, happened)| !happened);
-            l.telling.extend(new.iter().map(|(id, _)| *id));
             l.entries.push(Entry::Outcomes(new));
         }
     }
@@ -2044,14 +2185,7 @@ impl Leader {
         first.iter().map(|p| self.earliest[p]).collect()
     }
 
-    fn log(
-        &mut self,
-        id: Id,
-        mine: Mine,
-        groups: Vec<u32>,
-        part: Arc<Body>,
-        origin: Option<Origin>,
-    ) {
+    fn log(&mut self, id: Id, mine: Mine, groups: Vec<u32>, part: Arc<Body>, origin: Option<Sent>) {
         self.entries.push(Entry::Part {
             id,
             place: mine.place,

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prost::Message as _;
+use zeta_core::coord::Share;
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
@@ -28,7 +29,7 @@ use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::{Members, founding_members, slot_of};
-use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, To};
+use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, Sent, To};
 use zeta_replica::store::{Guard, Store};
 use zeta_replica::{Ack, Prepared, Proposal, ReplicaConfig, Tuning, raft};
 
@@ -138,6 +139,8 @@ struct Node {
 }
 
 struct Tx {
+    /// In the order that it names them.
+    groups: Vec<u32>,
     parts: BTreeMap<u32, Arc<Body>>,
     origin: Option<Origin>,
     started: u64,
@@ -145,16 +148,21 @@ struct Tx {
     replied: Option<TxnOutcome>,
     /// What the client knows, and since when.
     known: Option<(bool, u64)>,
+    /// It came to nothing, though not for its conditions: a session sends it
+    /// again.
+    nothing: bool,
 }
 
-/// Sends one request after another in a session to one group, each until it
-/// has a reply. The session's other sender has the other sequence numbers.
+/// Sends one request after another in a session, each until it has a reply.
+/// They name the group that has the session first, and others or not. The
+/// session's other sender has the other sequence numbers.
 struct Sender {
     id: u128,
     group: u32,
     registered: bool,
     seq: u64,
-    part: Option<Arc<Body>>,
+    /// By group, that of the session first.
+    part: Option<Vec<(u32, Arc<Body>)>>,
     attempt: Option<Id>,
     /// When to try again, or to send the next.
     at: u64,
@@ -198,6 +206,8 @@ struct Sim {
     events: BTreeMap<(u64, u64), Event>,
     count: u64,
     nodes: Vec<Node>,
+    /// The number of each group's keyspace.
+    shards: Vec<u32>,
     /// If replicas move.
     mover: Option<Mover>,
     limits: Limits,
@@ -310,6 +320,7 @@ impl Sim {
             events: BTreeMap::new(),
             count: 0,
             nodes,
+            shards: vec![0; GROUPS as usize],
             mover,
             limits,
             cut: None,
@@ -617,12 +628,13 @@ impl Sim {
             let g = self.rng.range(0, GROUPS.into()) as u32;
             if self.rng.chance(1, 3) {
                 // One whose session was never registered, or is forgotten.
-                let session = self.rng.next_u64().into();
-                let part = Arc::new(self.part(g).into());
-                self.request(
-                    BTreeMap::from([(g, part)]),
-                    Some(Origin { session, seq: 1 }),
-                );
+                let origin = Origin {
+                    shard: self.shards[g as usize],
+                    session: self.rng.next_u64().into(),
+                    seq: 1,
+                };
+                let parts = self.from(g);
+                self.request(parts, Some(origin));
             }
             // An index that comes while others already name it.
             let late = self.now > self.late_at && self.rng.chance(1, 2);
@@ -631,7 +643,8 @@ impl Sim {
                 (META, Proposal::CreateIndex(u64::MAX, keyspace(g), index))
             } else {
                 let id = self.rng.next_u64().into();
-                (g, Proposal::RegisterSession(u64::MAX, id))
+                let shard = self.shards[g as usize];
+                (g, Proposal::RegisterSession(u64::MAX, shard, id))
             };
             if let Some(i) = self.leader(g) {
                 self.replica(i, g).unwrap().propose(p);
@@ -761,6 +774,17 @@ impl Sim {
         self.request(parts, None);
     }
 
+    /// The parts of one that names `g` first, and others or not.
+    fn from(&mut self, g: u32) -> Vec<(u32, Arc<Body>)> {
+        let mut others: Vec<u32> = (0..GROUPS).filter(|o| *o != g).collect();
+        if self.rng.chance(1, 2) {
+            others.reverse();
+        }
+        others.truncate(self.rng.below(others.len() + 1));
+        let all = std::iter::once(g).chain(others);
+        all.map(|g| (g, Arc::new(self.part(g).into()))).collect()
+    }
+
     /// One that may name the index that comes late.
     fn part(&mut self, g: u32) -> Txn {
         let mut txn = part(&mut self.rng, g);
@@ -781,19 +805,27 @@ impl Sim {
         txn
     }
 
-    fn request(&mut self, parts: BTreeMap<u32, Arc<Body>>, origin: Option<Origin>) -> Id {
+    fn request(&mut self, parts: Vec<(u32, Arc<Body>)>, origin: Option<Origin>) -> Id {
         let skew = self.rng.range(0, 30);
         let id = Id {
             birth: hlc::from_millis(self.now + skew),
             nonce: self.rng.next_u64(),
         };
-        let groups: Vec<u32> = parts.keys().copied().collect();
+        let groups: Vec<u32> = parts.iter().map(|(g, _)| *g).collect();
+        // One part after another is the whole.
+        let (mut conds, mut ops) = (0.., 0..);
+        let shares = parts.iter().map(|(_, p)| Share {
+            conds: conds.by_ref().take(p.conditions.len()).collect(),
+            ops: ops.by_ref().take(p.ops.len()).collect(),
+        });
+        let shares: Arc<[Share]> = shares.collect();
+        let sent = origin.map(|origin| Sent { origin, shares });
         for (g, part) in &parts {
             let m = Message::Part {
                 id,
                 groups: groups.clone(),
                 part: part.clone(),
-                origin,
+                origin: sent.clone().filter(|_| *g == groups[0]),
             };
             if groups.len() == 1 {
                 // Sent once: a refusal for too much work is not logged.
@@ -809,12 +841,14 @@ impl Sim {
             }
         }
         let tx = Tx {
-            parts,
+            groups,
+            parts: parts.into_iter().collect(),
             origin,
             started: self.now,
             answers: BTreeMap::new(),
             replied: None,
             known: None,
+            nothing: false,
         };
         self.txns.insert(id, tx);
         id
@@ -830,19 +864,26 @@ impl Sim {
                     && let Some(l) = self.leader(group)
                 {
                     let mut r = self.replica(l, group).unwrap();
-                    r.propose(Proposal::RegisterSession(i as u64, id));
+                    let shard = self.shards[group as usize];
+                    r.propose(Proposal::RegisterSession(i as u64, shard, id));
                     drop(r);
                     self.ready(l, group);
                 }
                 continue;
             }
-            let answered = s.attempt.is_some_and(|a| self.txns[&a].known.is_some());
+            let shard = self.shards[group as usize];
+            let o = Origin {
+                shard,
+                session: id,
+                seq,
+            };
+            let done = |t: &Tx| t.known.is_some() && !t.nothing;
+            let answered = s.attempt.is_some_and(|a| done(&self.txns[&a]));
             if answered {
                 // A copy of an old request must not run again either.
                 let again = self.rng.chance(1, 8);
                 if again && let Some(part) = self.sessions[i].part.clone() {
-                    let o = Origin { session: id, seq };
-                    self.request(BTreeMap::from([(group, part)]), Some(o));
+                    self.request(part, Some(o));
                 }
                 let at = self.now + self.rng.range(0, 60);
                 let s = &mut self.sessions[i];
@@ -859,10 +900,9 @@ impl Sim {
                     self.stat("retries");
                     p
                 }
-                None => Arc::new(part(&mut self.rng, group).into()),
+                None => self.from(group),
             };
-            let o = Origin { session: id, seq };
-            let attempt = self.request(BTreeMap::from([(group, part.clone())]), Some(o));
+            let attempt = self.request(part.clone(), Some(o));
             let at = self.now + self.rng.range(5, 250);
             let s = &mut self.sessions[i];
             (s.attempt, s.part, s.at) = (Some(attempt), Some(part), at);
@@ -905,8 +945,13 @@ impl Sim {
                 let reply = reply.unwrap_or_else(|e| panic!("{id:?}, sent again: {e}"));
                 let yes = matches!(reply, TxnOutcome::Committed(_));
                 assert!(tx.replied.is_none_or_same(&reply), "{id:?}: two replies");
+                if tx.parts.len() > 1 {
+                    *self.stats.entry("deduplicated across groups").or_default() += 1;
+                }
                 tx.replied = Some(reply);
-                tx.known.get_or_insert((yes, now));
+                if tx.known.is_none() || std::mem::take(&mut tx.nothing) {
+                    tx.known = Some((yes, now));
+                }
                 return;
             }
             m => panic!("sent to a client: {m:?}"),
@@ -920,6 +965,11 @@ impl Sim {
                 "{id:?} in group {from}: {before:?}, then {answer:?}"
             );
         }
+        if tx.replied.is_some() {
+            // It did not run again.
+            assert!(!yes(&answer), "{id:?} was told before, and ran");
+            return;
+        }
         if let Some((happened, _)) = tx.known {
             assert!(!happened || yes(&answer), "{id:?} happened, then not");
             return;
@@ -929,6 +979,19 @@ impl Sim {
             _ => None,
         };
         let places: BTreeSet<_> = tx.answers.values().map(place).collect();
+        if tx.origin.is_some() {
+            // As a server does: it says what the session keeps.
+            let at = |a: &Answer| match a {
+                Answer::Yes { place, .. } | Answer::No { place, .. } => Some(*place),
+                Answer::Never => None,
+            };
+            if tx.answers.len() == tx.parts.len() {
+                let all: BTreeSet<_> = tx.answers.values().map(at).collect();
+                tx.nothing = all.len() > 1 || all.contains(&None);
+                tx.known = Some((!places.contains(&None) && !tx.nothing, now));
+            }
+            return;
+        }
         if places.contains(&None) || places.len() > 1 {
             tx.known = Some((false, now));
         } else if tx.answers.len() == tx.parts.len() {
@@ -1184,6 +1247,13 @@ impl Sim {
                 self.ready(l, g);
             }
             if all {
+                for g in 0..GROUPS {
+                    let i = (0..self.nodes.len()).find(|i| self.holds(*i, g));
+                    let r = self.replica(i.unwrap(), g).unwrap();
+                    let id = r.db().catalog().by_name[&keyspace(g)].id;
+                    drop(r);
+                    self.shards[g as usize] = id;
+                }
                 return;
             }
         }
@@ -1315,7 +1385,7 @@ impl Sim {
         let mut logged: BTreeMap<Id, BTreeMap<u32, Option<u64>>> = BTreeMap::new();
         // The parts logged before the index was there that they name.
         let mut unfit: BTreeSet<(Id, u32)> = BTreeSet::new();
-        let mut sent: BTreeMap<Origin, Id> = BTreeMap::new();
+        let mut sent: Vec<(Origin, Id)> = Vec::new();
         for (g, log) in (0..).zip(&self.logs) {
             let indexes: Vec<u64> = log.keys().copied().collect();
             assert!(indexes.windows(2).all(|w| w[0] + 1 == w[1]), "a hole");
@@ -1342,8 +1412,7 @@ impl Sim {
                                     birth: id.birth,
                                     nonce: id.nonce,
                                 };
-                                let other = sent.insert(o, id);
-                                assert_eq!(other, None, "{o:?} is in the log twice");
+                                sent.push((o, id));
                             }
                             (id, Some(p.place.unwrap().ts))
                         }
@@ -1381,6 +1450,14 @@ impl Sim {
         }
         order.sort();
         assert!(order.windows(2).all(|w| w[0].0 < w[1].0), "one place twice");
+        // One that came to nothing may be there again.
+        let mut ran: BTreeMap<Origin, Id> = BTreeMap::new();
+        let came: BTreeSet<Id> = order.iter().map(|(_, id)| *id).collect();
+        for (o, id) in sent.iter().filter(|(_, id)| came.contains(id)) {
+            if let Some(other) = ran.insert(*o, *id) {
+                assert_eq!(other, *id, "{o:?} ran twice");
+            }
+        }
         // One after another, each with versions of its own.
         let places: Vec<u64> = order.iter().map(|(ts, _)| *ts).collect();
         let first = self.first.iter().map(|f| f.as_ref().unwrap());
@@ -1398,7 +1475,9 @@ impl Sim {
         for (i, (ts, id)) in order.iter().enumerate() {
             let tx = &self.txns[id];
             let mut after = Vec::new();
-            for (g, part) in &tx.parts {
+            let mut said = Vec::new();
+            for g in &tx.groups {
+                let part = &tx.parts[g];
                 let mut m = now[*g as usize].clone();
                 m.begin_entry(*ts);
                 let o = if unfit.contains(&(*id, *g)) {
@@ -1434,8 +1513,9 @@ impl Sim {
                 if matches!(o, TxnOutcome::Committed(_)) {
                     after.push((*g, m));
                 }
-                outcomes.insert(*id, o);
+                said.push((part.conditions.len(), part.ops.len(), o));
             }
+            outcomes.insert(*id, whole(said));
             if after.len() < tx.parts.len() {
                 *self.stats.entry("refused by conditions").or_default() += 1;
                 continue;
@@ -1485,9 +1565,7 @@ impl Sim {
                 let ts = db.commit_ts();
                 let has = records(&db, g, ts).unwrap();
                 assert_eq!(has, model(g, ts), "node {i}, group {g} in the end");
-                let here = sent
-                    .values()
-                    .filter(|id| self.txns[id].parts.contains_key(&g));
+                let here = sent.iter().filter(|(_, id)| self.txns[id].groups[0] == g);
                 let used = here.count() + db.sessions();
                 assert!(
                     db.session_clock() >= used as u64,
@@ -1495,7 +1573,7 @@ impl Sim {
                 );
             }
         }
-        self.check_clients(&sent, &happened, &outcomes);
+        self.check_clients(&ran, &happened, &outcomes);
     }
 
     /// What clients were told is so, and whatever began after that comes
@@ -1515,6 +1593,11 @@ impl Sim {
                 *self.stats.entry("unanswered").or_default() += 1;
                 continue;
             };
+            if tx.nothing {
+                assert!(!outcomes.contains_key(id), "{id:?} came to something");
+                *self.stats.entry("came to nothing").or_default() += 1;
+                continue;
+            }
             // The one of a session's attempts that ran.
             let ran = tx.origin.map_or(Some(id), |o| sent.get(&o));
             let ran = ran.unwrap_or_else(|| panic!("{id:?} was told {yes} and never ran"));
@@ -1540,6 +1623,33 @@ impl Sim {
                 );
             }
         }
+    }
+}
+
+/// What its parts, with so many conditions and operations each, came to as one
+/// after another.
+fn whole(parts: Vec<(usize, usize, TxnOutcome)>) -> TxnOutcome {
+    let (mut done, mut conds, mut ops) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut c0, mut o0) = (0, 0);
+    for (c, o, said) in parts {
+        match said {
+            TxnOutcome::Committed(all) => done.extend(all),
+            TxnOutcome::Aborted(why) => {
+                for (part, e) in why {
+                    match part {
+                        TxnPart::Condition(i) => conds.push((TxnPart::Condition(c0 + i), e)),
+                        TxnPart::Op(i) => ops.push((TxnPart::Op(o0 + i), e)),
+                    }
+                }
+            }
+        }
+        (c0, o0) = (c0 + c, o0 + o);
+    }
+    ops.truncate(1);
+    match (conds.is_empty(), ops.is_empty()) {
+        (true, true) => TxnOutcome::Committed(done),
+        (true, false) => TxnOutcome::Aborted(ops),
+        _ => TxnOutcome::Aborted(conds),
     }
 }
 
@@ -1679,6 +1789,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("a change feed", 100),
             ("retries", 100),
             ("deduplicated", 20),
+            ("deduplicated across groups", 10),
+            ("came to nothing", 10),
             ("unknown sessions", 20),
         ],
     );

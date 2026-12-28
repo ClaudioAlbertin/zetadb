@@ -212,9 +212,10 @@ Still to do:
   - One order that all groups agree on before a transaction runs, instead of
     locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else,
     on the branch of the experiment (E-0317). Still to do: a lower median within one
-    group (E-0316), and deduplicating retries across groups by session (T-059).
+    group (E-0316).
   - The `txn` API (R-TXN-1..4): done within one group (E-0073).
-  - Idempotent writes through client sessions (R-API-6): done (E-0075).
+  - Idempotent writes through client sessions (R-API-6): done (E-0075), also
+    for transactions across groups (E-0320).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a
     transfer is one round trip with no conflicts: done (E-0076).
   - Global secondary indexes that stay consistent across groups (R-DATA-10).

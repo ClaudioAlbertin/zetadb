@@ -220,7 +220,7 @@ impl Db {
         self.committed(w, at, ts);
         self.catalog_version.store(version, Ordering::Release);
         if own {
-            self.publish(self.catalog(), def.clone());
+            self.publish(w, self.catalog(), def.clone());
         }
         let mut next = dir.clone();
         next.version = version;
@@ -348,6 +348,9 @@ impl Db {
         }
         self.catalog_version.store(version, Ordering::Release);
         self.catalog_installs.store(installs + 1, Ordering::Release);
+        for d in &defs {
+            w.sessions.entry(d.id).or_default();
+        }
         if !defs.is_empty() {
             let mut next = (*cat).clone();
             for d in defs {

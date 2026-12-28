@@ -11,7 +11,7 @@ use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use zeta_core::{Error, Origin};
+use zeta_core::Error;
 use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
 use super::route::unavailable;
@@ -225,7 +225,7 @@ impl Conn {
     pub(super) async fn call(
         &self,
         op: pb::request::Op,
-        origin: Option<Origin>,
+        origin: Option<pb::Origin>,
         read: Option<pb::ReadMode>,
         trace: Bytes,
         timeout: Duration,
@@ -240,7 +240,7 @@ impl Conn {
         };
         let req = pb::Request {
             timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
-            origin: origin.map(wire::origin_to_pb),
+            origin,
             read,
             trace,
             op: Some(op),

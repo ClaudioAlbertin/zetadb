@@ -197,8 +197,8 @@ pub(crate) enum Input {
     Peer(u32, ipb::PeerMessage),
     CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
     CreateIndex(u32, String, IndexDef, ReplyTx),
-    /// Register a client session (R-API-6).
-    RegisterSession(u32, u128, ReplyTx),
+    /// Register a client session of a shard (R-API-6).
+    RegisterSession(u32, u32, u128, ReplyTx),
     /// Change the meta group's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),

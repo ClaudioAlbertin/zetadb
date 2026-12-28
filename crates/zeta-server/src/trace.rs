@@ -572,12 +572,12 @@ const SLOW: Duration = Duration::from_millis(100);
 pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
     let keyspace = RefCell::new(None);
     let group = match decode_node_frame(raw.clone()) {
-        Some(Body::Request(req)) => req.op.as_ref().and_then(|op| {
+        Some(Body::Request(req)) => req.op.as_ref().map(|op| {
             let locate = |k: &str| {
                 keyspace.replace(Some(k.chars().take(256).collect()));
                 ctx.locate(k)
             };
-            wire::request_group(op, ctx.cfg.all_groups(), locate).ok()
+            wire::request_group(op, ctx.cfg.all_groups(), locate)
         }),
         _ => None,
     };

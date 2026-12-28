@@ -60,9 +60,8 @@ pub struct Node {
 ///
 /// Requests follow `NotLeader` redirects and survive failover within their
 /// deadline (R-HA-3). Reads are retried freely. Writes and transactions are
-/// sent in a client session (R-API-6), one per group, registered on the
-/// group's first write, so a
-/// write whose outcome is unknown is retried too, and takes effect exactly
+/// sent in a client session (R-API-6), one per keyspace, registered on the
+/// first write to it, so a write whose outcome is unknown is retried too, and takes effect exactly
 /// once. Only if no answer comes before the deadline, or the session
 /// expires after a send, does a write fail with `UnknownOutcome`: it may or
 /// may not have been applied. After any other error it was not, except in
@@ -118,10 +117,10 @@ struct Shared {
     /// moves until groups split, so an entry never goes stale. At most
     /// [`MAX_PLACEMENTS`] entries.
     placements: Mutex<HashMap<String, u32>>,
-    /// The client session in each group, once registered.
-    sessions: Mutex<HashMap<u32, Session>>,
-    /// One registration at a time.
-    registering: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
+    /// The client session for each keyspace it wrote to, once registered.
+    sessions: Mutex<HashMap<Arc<str>, Session>>,
+    /// One registration at a time for each.
+    registering: Mutex<HashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>>>,
     /// A sequence number was released.
     seq_freed: Notify,
 }
@@ -550,11 +549,9 @@ impl Client {
 
     /// A transaction (R-TXN-1): if every condition holds, its operations
     /// are applied in order, all or nothing. An aborted transaction is an
-    /// `Ok` outcome that says which parts failed (R-TXN-4).
-    ///
-    /// One whose keyspaces lie in several groups is not sent again once it
-    /// may have run, as it could then be applied twice: if its answer is
-    /// lost, it fails with `UnknownOutcome` at once.
+    /// `Ok` outcome that says which parts failed (R-TXN-4). It is sent in a
+    /// session of the first keyspace it names, and executed at most once
+    /// (R-API-6).
     pub async fn txn(&self, txn: &Txn) -> Result<TxnOutcome, Error> {
         match self
             .call(pb::request::Op::Txn(wire::txn_to_pb(txn)))
@@ -1159,9 +1156,10 @@ pub(crate) mod tests {
             }
             assert_eq!(lookups.load(Ordering::Relaxed), 2);
             assert_eq!(writes.load(Ordering::Relaxed), 2);
-            // The refused session is forgotten, the new one is in its group.
+            // The refused session is forgotten.
             let sessions = c.shared.sessions.lock().unwrap();
-            assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
+            let all: Vec<&str> = sessions.keys().map(|k| &**k).collect();
+            assert_eq!(all, ["far"]);
         }
     }
 
@@ -1244,35 +1242,44 @@ pub(crate) mod tests {
         c.put("late", tuple![1], "").await.unwrap();
     }
 
-    /// A transaction across groups is sent once: after a lost answer its
-    /// outcome is unknown, as sent again it could be applied twice. One
-    /// within a group is sent again in its session.
+    /// A transaction that may have run is sent again with the same number of its
+    /// first keyspace's session, also one across groups.
     // spec: R-API-5, R-API-6, R-PART-5
     #[tokio::test]
-    async fn a_transaction_across_groups_is_not_sent_again() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let seen = calls.clone();
-        let addr = fake_server(move |_| match seen.fetch_add(1, Ordering::Relaxed) {
-            0 | 1 => lost(),
-            _ => pb::response::Result::Txn(wire::txn_outcome_to_pb(TxnOutcome::Committed(vec![]))),
-        })
-        .await;
-        let c = Client::connect(addr).await.unwrap();
-        let txn = |other: &str| Txn {
-            conditions: vec![],
-            ops: ["k", other]
-                .map(|k| WriteOp::Delete {
-                    keyspace: k.into(),
-                    pk: tuple![1],
-                    cond: None,
-                })
-                .into(),
+    async fn a_transaction_across_groups_is_sent_again_in_its_session() {
+        let seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let calls = seen.clone();
+        let answer = move |req: pb::Request| {
+            let mut seen = calls.lock().unwrap();
+            if let Some(pb::request::Op::RegisterSession(r)) = req.op {
+                seen.0.push(r.keyspace);
+                return Some(registered());
+            }
+            seen.1.push(req.origin.expect("a transaction in a session"));
+            Some(match seen.1.len() {
+                1 | 2 => lost(),
+                _ => {
+                    let done = TxnOutcome::Committed(vec![]);
+                    pb::response::Result::Txn(wire::txn_outcome_to_pb(done))
+                }
+            })
         };
-        let r = c.txn(&txn("far")).await;
-        assert!(matches!(r, Err(Error::UnknownOutcome(_))), "{r:?}");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        c.txn(&txn("near")).await.unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let addr = fake_node_seeing(answer, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        let ops = ["far", "k"].map(|k| WriteOp::Delete {
+            keyspace: k.into(),
+            pk: tuple![1],
+            cond: None,
+        });
+        let txn = Txn {
+            conditions: vec![],
+            ops: ops.into(),
+        };
+        c.txn(&txn).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.0, ["far"]);
+        assert_eq!(seen.1.len(), 3);
+        assert!(seen.1.iter().all(|o| *o == seen.1[0]), "{:?}", seen.1);
     }
 
     /// A change to the nodes is not sent again after a lost answer; listing

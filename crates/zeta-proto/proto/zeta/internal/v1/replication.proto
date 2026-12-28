@@ -18,7 +18,7 @@ message Command {
     // written before.
     zeta.v1.TxnRequest txn = 4;
     // Register a client session (R-API-6).
-    zeta.v1.RegisterSessionRequest register_session = 5;
+    RegisterSession register_session = 5;
     // Nothing but a commit timestamp: an idle group's leader proposes one
     // so that the group's resolved timestamp keeps up with its clock
     // (R-TXN-10).
@@ -34,7 +34,7 @@ message Command {
     Order order = 14;
   }
   // The transaction's place in its client session, if sent in one.
-  zeta.v1.Origin origin = 10;
+  Origin origin = 10;
   // The leader's HLC when it proposed the entry. Its commit timestamp is
   // this, or one above the previous entry's if that is higher (R-TXN-10).
   uint64 ts = 11;
@@ -45,6 +45,19 @@ message Command {
   // leader was configured; 0 means the default day (R-CDC-5). Every
   // replica purges by the entry's value, so all keep the same markers.
   uint64 cdc_retention_ms = 13;
+}
+
+// Where a request was sent: zeta.v1.Origin, and the shard that keeps the
+// session.
+message Origin {
+  uint32 shard = 1;
+  bytes session = 2; // 16 bytes, big-endian
+  uint64 seq = 3;
+}
+
+message RegisterSession {
+  uint32 shard = 1;
+  bytes session = 2; // 16 bytes, big-endian
 }
 
 // Install keyspace definitions, and record that the catalog matches the
@@ -117,7 +130,7 @@ message WriteOp {
     zeta.v1.SetTtlRequest set_ttl = 9;
   }
   // The op's place in its client session, if sent in one (R-API-6).
-  zeta.v1.Origin origin = 5;
+  Origin origin = 5;
 }
 
 // A frame as nodes send it (SPEC R-WIRE-1). It extends the public
@@ -297,6 +310,7 @@ message OrderEntry {
     uint64 reserved = 5;
     uint64 too_old = 6;
     OrderIds forgotten = 7;
+    OrderReply reply = 8;
   }
 }
 
@@ -320,7 +334,24 @@ message OrderPart {
   repeated uint32 groups = 3;
   // A zeta.v1.TxnRequest, encoded once where the request came in.
   bytes part = 4;
-  zeta.v1.Origin origin = 5;
+  // For the first group only.
+  Origin origin = 5;
+  // With an origin, if there are several groups: what each has of the whole.
+  repeated OrderShare shares = 6;
+}
+
+// Where a part's conditions and operations sit in the whole transaction.
+message OrderShare {
+  repeated uint32 conditions = 1;
+  repeated uint32 ops = 2;
+}
+
+// What to answer a request of a session with when it comes again. The first
+// group of a transaction logs it as the outcome.
+message OrderReply {
+  OrderId id = 1;
+  Origin origin = 2;
+  zeta.v1.TxnResponse outcome = 3;
 }
 
 message OrderOutcomes {
@@ -350,6 +381,8 @@ message OrderRow {
   // What failed in the part as it was logged. The part above is then only what
   // may fail before that.
   OrderAnswer unfit = 8;
+  // Once finished, the reply that is yet to be logged. Without an id.
+  OrderReply reply = 9;
 }
 
 // How far its log is.

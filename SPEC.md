@@ -230,7 +230,7 @@ value size.
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
 | Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
-| Max client sessions (R-API-6), per group | 16,384 *(tbd)* |
+| Max client sessions (R-API-6), per shard | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
 
@@ -348,7 +348,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     and reused only to retry that same request, unchanged.
   - **Remembered replies.** The replicated state keeps the reply to each
     of the last 1,024 sequence numbers of a session, in slot `seq mod
-    1024`, written in the same commit as the request's effects. A request
+    1024`, written in the same commit as the request's effects if one group
+    has them all. A request
     whose reply is remembered is not executed again; the remembered reply
     is returned, whatever the retry contains, except that a write numbered
     like a remembered transaction, or the reverse, is refused as an invalid
@@ -362,20 +363,28 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     it may still retry `s`, so the reply to a request it may still retry
     is never overwritten. A retry whose slot holds a newer request is
     answered `UNAVAILABLE`: its outcome is unknown.
-  - **Per group.** With several groups, each keeps its own sessions, up to
-    the limit, and a client registers one in each group it writes to
-    (R-PART-5).
+  - **Per keyspace.** A session belongs to one keyspace, and is part of its
+    shard (R-PART-1): each shard has its own, up to the limit. A client
+    registers one for each keyspace it writes to, and sends a transaction in
+    that of the first keyspace it names, which is that of its first condition
+    or else of its first operation.
+  - **Across groups.** A transaction whose keyspaces lie in several groups is
+    executed once as well. The reply is kept with the session, in the group of
+    the first keyspace. It is written once every group's part has been decided,
+    so not in the same commit as the effects: a retry before that does not
+    run, and is answered once the outcome is known. A transaction that came to
+    nothing has no reply, and a retry may run: its groups could not agree on a
+    place for it, or one of them did not have a keyspace yet (R-PART-6).
   - **Eviction.** The number of sessions is bounded (§2.3). Registering
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
     an unknown or evicted session is refused with `SESSION_EXPIRED` and
     not executed. The client then looks up the keyspace's group again if it
-    was not known before (R-PART-6), and registers a new session there;
+    was not known before (R-PART-6), and registers a new session;
     requests it sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
-    does not retry after it may have been sent, and so not a transaction
-    across groups until those are deduplicated (R-PART-5): its outcome is
+    does not retry after it may have been sent: its outcome is
     reported unknown (R-API-5). If its deadline passes after any attempt
     may have run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
@@ -414,11 +423,10 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     would do alone, and succeeds or fails on its own: it has its own result,
     in the order of `ops`. The operations run in no particular order and
     share neither a snapshot nor an outcome; the group is not atomic, which
-    is what `txn` is for. Each write is idempotent within the client's
-    session (R-API-6). The client sends the batch to every group concerned
+    is what `txn` is for. Each write is idempotent within the session of its
+    keyspace (R-API-6). The client sends the batch to every group concerned
     at once, with the writes for a group in one request, or in several where
-    one would be too large (R-WIRE-1) or have more writes than a session has
-    numbers.
+    one would be too large (R-WIRE-1) or have more than 1,024 writes.
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with
@@ -1086,11 +1094,9 @@ The system tolerates, with no data loss:
   - **Transactions.** A transaction whose keyspaces lie in different
     groups goes to the group of its first condition or else of its first
     operation, and the node that receives it coordinates
-    it across the groups (R-TXN-6). Until T-059 it is not deduplicated by
-    its session, so a client does not send it again once it may have run.
-  - **Sessions and versions.** Each group keeps its own client sessions
-    (R-API-6): a client registers a session in each group it writes to.
-    Versions are commit timestamps (R-DATA-11), comparable across groups.
+    it across the groups (R-TXN-6). It is sent in a session as any other
+    (R-API-6).
+  - **Versions** are commit timestamps (R-DATA-11), comparable across groups.
   - **Leaders.** A group's preferred leader is the first replica that the
     table of placements names for it and that votes, and the table makes every
     node that of about as many groups (R-PART-3, R-PART-7). The meta group's is
@@ -1356,7 +1362,9 @@ The system tolerates, with no data loss:
     answered yes at the same place. The client is told then, and the outcome
     is logged later, on a budget (R-LAT-3). Deadlock is impossible, as a
     transaction waits only for earlier ones, and, for a limited time, for
-    those that may yet turn out to be earlier.
+    those that may yet turn out to be earlier. One no decides it, but for the
+    group that keeps the reply for a session (R-API-6): that one waits for all
+    answers.
   - **Reads.** A strong read takes a timestamp later than any place that may
     have been acknowledged, and waits for the undecided transactions before it
     on the records it reads. It holds up nobody.
@@ -1519,7 +1527,7 @@ The system tolerates, with no data loss:
     restart. A node refuses to start with values that contradict each
     other. What must be equal on every node, or is part of the replicated
     state, is not a setting yet: the election timeout, the clock
-    difference allowed, and the sessions remembered per group.
+    difference allowed, and the sessions remembered per shard.
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.

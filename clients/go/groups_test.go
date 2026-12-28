@@ -41,19 +41,19 @@ func originOf(req *pb.Request) numbered {
 	return numbered{string(req.GetOrigin().GetSession()), req.GetOrigin().GetSeq()}
 }
 
-// Each group has a session of its own, with its own numbers, and one that
+// Each keyspace has a session of its own, with its own numbers, and one that
 // expires is replaced without touching the others.
 // spec: R-API-6, R-PART-5
-func TestEachGroupHasItsOwnSession(t *testing.T) {
+func TestEachKeyspaceHasItsOwnSession(t *testing.T) {
 	var mu sync.Mutex
-	var groups []uint32
+	var keyspaces []string
 	var sessions []string
 	var origins []numbered
 	addr, _ := fakeNodeSeeing(t, func(req *pb.Request) *pb.Response {
 		mu.Lock()
 		defer mu.Unlock()
 		if r := req.GetRegisterSession(); r != nil {
-			groups = append(groups, r.Group)
+			keyspaces = append(keyspaces, r.Keyspace)
 			sessions = append(sessions, string(r.Session))
 			return registered()
 		}
@@ -69,7 +69,7 @@ func TestEachGroupHasItsOwnSession(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	require.Equal(t, []uint32{0, 1, 0}, groups, "registered in groups")
+	require.Equal(t, []string{"k", "far", "k"}, keyspaces, "registered for")
 	near, far, renewed := sessions[0], sessions[1], sessions[2]
 	require.NotEqual(t, near, far)
 	require.NotEqual(t, near, renewed)
@@ -78,15 +78,15 @@ func TestEachGroupHasItsOwnSession(t *testing.T) {
 	require.Equal(t, want, origins)
 }
 
-// A full window holds up the writes of its own group only.
+// A full window holds up the writes of its own keyspace only.
 // spec: R-API-6
-func TestSessionWindowIsItsGroupsOwn(t *testing.T) {
+func TestSessionWindowIsItsKeyspacesOwn(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return wrote(1) })
 	c := connect(t, addr)
 	putIn(t, c, "k")
 	var held []seqHeld
 	for range sessionWindow {
-		h, ok := c.shared.tryTakeSeq(0)
+		h, ok := c.shared.tryTakeSeq("k")
 		require.True(t, ok, "no number free")
 		held = append(held, h)
 	}
@@ -118,25 +118,25 @@ func TestASessionExpiresOnce(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return wrote(1) })
 	c := connect(t, addr)
 	putIn(t, c, "k")
-	old, _ := c.shared.tryTakeSeq(0)
-	c.shared.expire(0, old.s)
-	_, ok := c.shared.tryTakeSeq(0)
+	old, _ := c.shared.tryTakeSeq("k")
+	c.shared.expire(old.s)
+	_, ok := c.shared.tryTakeSeq("k")
 	require.False(t, ok, "still a session")
 	putIn(t, c, "k")
-	renewed, ok := c.shared.tryTakeSeq(0)
+	renewed, ok := c.shared.tryTakeSeq("k")
 	require.True(t, ok, "no new session")
 	require.NotSame(t, old.s, renewed.s)
-	c.shared.expire(0, old.s)
-	h, ok := c.shared.tryTakeSeq(0)
+	c.shared.expire(old.s)
+	h, ok := c.shared.tryTakeSeq("k")
 	require.True(t, ok, "the new session is gone")
 	require.Same(t, renewed.s, h.s)
 	require.Equal(t, renewed.seq+1, h.seq)
 }
 
-// First writes to a group at once register one session between them, and one
-// that cannot register yet holds up no other group.
+// First writes to a keyspace at once register one session between them, and one
+// that cannot register yet holds up no other.
 // spec: R-API-6
-func TestAGroupRegistersOnceAndHoldsUpNoOther(t *testing.T) {
+func TestAKeyspaceRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	var mu sync.Mutex
 	electing := true
 	sessions := make(map[string]bool)
@@ -146,7 +146,7 @@ func TestAGroupRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r := req.GetRegisterSession(); r != nil {
-			if r.Group == 0 {
+			if r.Keyspace == "k" {
 				if len(sessions) == 0 {
 					close(first)
 				}
@@ -172,7 +172,7 @@ func TestAGroupRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	<-first
 	putIn(t, c, "far")
 	mu.Lock()
-	assert.Len(t, origins, 1, "not only the other group's write")
+	assert.Len(t, origins, 1, "not only the other keyspace's write")
 	electing = false
 	mu.Unlock()
 	wg.Wait()

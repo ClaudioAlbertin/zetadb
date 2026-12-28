@@ -540,6 +540,8 @@ struct Bulk {
     asked: u64,
     /// Its session's registration, until it is answered (R-API-6).
     registering: Option<Token>,
+    /// The number of its keyspace, once registered.
+    shard: u32,
     registered: bool,
     next_seq: u64,
     /// When to send again, if no answer comes.
@@ -557,6 +559,7 @@ impl Bulk {
             guess: 1,
             asked: 1,
             registering: None,
+            shard: 0,
             registered: false,
             next_seq: 0,
             deadline: 0,
@@ -566,10 +569,14 @@ impl Bulk {
         }
     }
 
-    /// Its session, one per group.
+    /// Its session, one for its keyspace.
     fn origin(&self, seq: u64) -> Origin {
         let session = 0xb01c_0000 + u128::from(self.group);
-        Origin { session, seq }
+        Origin {
+            shard: self.shard,
+            session,
+            seq,
+        }
     }
 
     /// Give up on the attempt at a delete step under way, if any: some of
@@ -1126,8 +1133,15 @@ impl Sim {
     fn bulk_register(&mut self, b: usize) {
         let t = self.token();
         self.bulk[b].registering = Some(t);
-        let session = self.bulk[b].origin(0).session;
-        self.bulk_send(b, |x| x.propose(Proposal::RegisterSession(t, session)));
+        let ks = bulk_ks(self.bulk[b].group);
+        let (guess, group) = (self.bulk[b].guess, self.bulk[b].group);
+        let x = self.store(guess).and_then(|s| s.replica_mut(group));
+        let shard = x.and_then(|x| Some(x.db().catalog().get(&ks).ok()?.id));
+        self.bulk[b].shard = shard.unwrap_or(0);
+        let Origin { shard, session, .. } = self.bulk[b].origin(0);
+        self.bulk_send(b, |x| {
+            x.propose(Proposal::RegisterSession(t, shard, session))
+        });
     }
 
     /// A batch of new writes to different keys: a batch's writes run in no

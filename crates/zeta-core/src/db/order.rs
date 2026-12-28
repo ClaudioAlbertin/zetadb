@@ -24,7 +24,7 @@ use crate::types::{Origin, TxnOutcome};
 
 use super::expiry::{EXPIRE_WHEN_IDLE, first_expiry, visit_due};
 use super::ops::delete_record;
-use super::{At, Db, ORDERED, SESSION_CLOCK, WriterState, record_applied};
+use super::{At, Db, ORDERED, WriterState, record_applied};
 
 /// An expired record that is still stored.
 struct Due {
@@ -221,14 +221,16 @@ impl Db {
         Ok(self.at_view(view.at(ts), ts))
     }
 
-    pub fn knows_session(&self, id: u128) -> bool {
-        self.lock_writer().sessions.contains(id)
+    /// Whether the session that `o` was sent in is known.
+    pub fn knows_session(&self, o: Origin) -> bool {
+        self.lock_writer().knows(&o)
     }
 
-    /// The highest number of a session's requests that has a reply.
-    pub fn newest_reply(&self, session: u128) -> Result<Option<u64>> {
+    /// The highest number that has a reply of the requests of a session of a
+    /// shard.
+    pub fn newest_reply(&self, shard: u32, session: u128) -> Result<Option<u64>> {
         let mut newest = None;
-        let ends = [0, u16::MAX].map(|slot| layout::reply_key(self.sys, session, slot));
+        let ends = [0, u16::MAX].map(|slot| layout::reply_key(shard, session, slot));
         let [lo, hi] = [&ends[0][..], &ends[1][..]].map(Bound::Included);
         self.store.read().scan(lo, hi, false, |_, v| {
             let seq = Tuple::first_u64(v).ok_or_else(|| Error::Corruption("a reply".into()))?;
@@ -241,8 +243,8 @@ impl Db {
     /// What a request sent in a session gets instead of being run (R-API-6),
     /// if it is not to be run.
     pub fn replied(&self, o: Origin) -> Result<Option<Result<TxnOutcome>>> {
-        let known = self.lock_writer().sessions.contains(o.session);
-        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
+        let known = self.lock_writer().knows(&o);
+        let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
         let view = self.store.read();
         Ok(
             match view.get_with(&key, |slot| session::admit(known, o, slot))?? {
@@ -254,48 +256,54 @@ impl Db {
         )
     }
 
-    /// Requests of these sessions are in the log now, in this order.
-    pub fn touch_sessions(&self, ids: &[u128]) -> Result<()> {
+    /// These requests of sessions are in the log now, in this order.
+    pub fn touch_sessions(&self, sent: &[Origin]) -> Result<()> {
         let mut g = self.lock_writer();
-        let known = ids.iter().filter(|id| g.sessions.contains(**id));
-        let first = g.sessions.clock + 1;
-        let known: Vec<(u64, u128)> = (first..).zip(known.copied()).collect();
-        let Some((last, _)) = known.last().copied() else {
-            return Ok(());
-        };
-        self.commit(g.commit_ts, |w| {
-            for (clock, id) in &known {
-                let header = session::encode_header(*clock);
-                w.insert(&layout::session_key(self.sys, *id), &header)?;
+        let mut known = Vec::with_capacity(sent.len());
+        for o in sent {
+            let sessions = g.sessions.get_mut(&o.shard);
+            if let Some(s) = sessions.filter(|s| s.contains(o.session)) {
+                let clock = s.clock() + 1;
+                s.touch(o.session, clock);
+                known.push((o, clock));
             }
-            let key = layout::meta_key(self.sys, SESSION_CLOCK);
-            w.insert(&key, &last.to_be_bytes())
-        })?;
-        g.sessions.clock = last;
-        for (clock, id) in known {
-            g.sessions.touch(id, clock);
         }
-        Ok(())
+        if known.is_empty() {
+            return Ok(());
+        }
+        // The group ends if this fails, and with it what it has in memory.
+        self.commit(g.commit_ts, |w| {
+            for (o, clock) in &known {
+                let key = layout::session_key(o.shard, o.session);
+                w.insert(&key, &session::encode_header(*clock))?;
+            }
+            Ok(())
+        })
     }
 
     /// Keep the reply to a request for its retries, unless the slot has that
     /// of a later one: requests of a session may finish in any order.
     pub fn remember(&self, o: Origin, outcome: &TxnOutcome) -> Result<()> {
         let g = self.lock_writer();
-        if !g.sessions.contains(o.session) {
+        if !g.knows(&o) {
             return Ok(());
         }
-        self.commit(g.commit_ts, |w| remember_in(w, self.sys, o, outcome))
+        self.commit(g.commit_ts, |w| remember_in(w, o, outcome))
     }
 }
 
-pub(super) fn remember_in(
-    w: &mut WriteView,
-    sys: u32,
-    o: Origin,
-    outcome: &TxnOutcome,
-) -> Result<()> {
-    let key = layout::reply_key(sys, o.session, session::slot(o.seq));
+/// One that named a keyspace the group did not have came to nothing, and is
+/// not kept: the group may have it by the time the request comes again
+/// (R-PART-6).
+pub(super) fn remember_in(w: &mut WriteView, o: Origin, outcome: &TxnOutcome) -> Result<()> {
+    if let TxnOutcome::Aborted(failed) = outcome
+        && failed
+            .iter()
+            .any(|(_, e)| matches!(e, Error::KeyspaceNotFound(_)))
+    {
+        return Ok(());
+    }
+    let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
     let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
     if has.is_some_and(|seq| seq > o.seq) {
         return Ok(());

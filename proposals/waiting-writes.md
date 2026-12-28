@@ -230,7 +230,7 @@ stateDiagram-v2
   deadline, since cutting it off would turn a plain failure into an unknown
   outcome.
 - **If the coordinator dies,** the client cannot know whether an attempt was
-  under way, and reports an unknown outcome. That is so today (T-059), but
+  under way, and reports an unknown outcome. That was so when this was written (T-059, solved in E-0320), but
   waiting makes it likelier. A node that is stopped in an orderly way answers
   those between attempts with `NOT_LEADER`, so that they are sent elsewhere.
 

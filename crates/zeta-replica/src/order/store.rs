@@ -7,6 +7,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 
 use zeta_core::catalog::Catalog;
+use zeta_core::coord::Share;
 use zeta_core::{
     Db, Did, Error, IndexKey, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, hlc,
 };
@@ -17,7 +18,7 @@ use prost::Message as _;
 
 use super::{
     Answer, Body, Entry, Failed, Group, Id, Job, Known, Limits, Memory, Message, Name, Names,
-    Place, Queue, Ran, Reads, State, To, Todo, Waiting,
+    Place, Queue, Ran, Reads, Sent, State, To, Todo, Waiting,
 };
 
 /// How many sessions to know the latest request of.
@@ -52,12 +53,12 @@ impl Kept {
 /// comes of it.
 pub struct Engine {
     db: Arc<Db>,
-    /// Sessions whose requests came since they were last noted, in order.
-    sent: Vec<u128>,
-    /// The latest request of a session that has a reply, or a later number.
-    /// Whatever comes after it has not run. Filled in as sessions are asked
-    /// about.
-    newest: RefCell<HashMap<u128, u64>>,
+    /// The requests of sessions that came since they were last noted, in order.
+    sent: Vec<Origin>,
+    /// The latest request of a session, by shard and id, that has a reply, or a
+    /// later number. Whatever comes after it has not run. Filled in as sessions
+    /// are asked about.
+    newest: RefCell<HashMap<(u32, u128), u64>>,
     /// Whether the next session not in there may be looked up. That reads
     /// all its replies, so a new leader, which knows none, does one with
     /// each run and not all at once (R-LAT-3).
@@ -75,7 +76,7 @@ impl Engine {
     }
 
     fn answered(&mut self, o: Origin) {
-        if let Some(n) = self.newest.get_mut().get_mut(&o.session) {
+        if let Some(n) = self.newest.get_mut().get_mut(&(o.shard, o.session)) {
             *n = o.seq.max(*n);
         }
     }
@@ -195,15 +196,16 @@ impl State for Engine {
 
     fn replied(&self, o: Origin) -> Option<Result<TxnOutcome, Error>> {
         let mut newest = self.newest.borrow_mut();
-        if newest.get(&o.session).is_some_and(|n| o.seq > *n) && self.db.knows_session(o.session) {
+        let session = (o.shard, o.session);
+        if newest.get(&session).is_some_and(|n| o.seq > *n) && self.db.knows_session(o) {
             return None;
         }
-        if !newest.contains_key(&o.session) && self.look_up.replace(false) {
+        if !newest.contains_key(&session) && self.look_up.replace(false) {
             if newest.len() >= MAX_NEWEST {
                 newest.clear();
             }
-            let last = self.or(self.db.newest_reply(o.session), None);
-            newest.insert(o.session, last.unwrap_or(0));
+            let last = self.or(self.db.newest_reply(o.shard, o.session), None);
+            newest.insert(session, last.unwrap_or(0));
         }
         self.or(self.db.replied(o), None)
     }
@@ -254,7 +256,7 @@ impl State for Engine {
     }
 
     fn sent(&mut self, o: Origin) {
-        self.sent.push(o.session);
+        self.sent.push(o);
     }
 
     fn remember(&mut self, o: Origin, outcome: &TxnOutcome) {
@@ -466,22 +468,58 @@ fn place_from_pb(p: Option<ipb::OrderPlace>) -> Result<Place, Error> {
 
 fn part_to_pb(
     id: &Id,
-    place: Place,
+    place: Option<Place>,
     groups: &[u32],
     part: &Body,
-    origin: Option<Origin>,
+    sent: Option<&Sent>,
 ) -> ipb::OrderPart {
+    let shares = sent.into_iter().flat_map(|o| &*o.shares);
     ipb::OrderPart {
         id: Some(id_to_pb(id)),
-        place: Some(place_to_pb(place)),
+        place: place.map(place_to_pb),
         groups: groups.to_vec(),
         part: part.encoded().clone(),
-        origin: origin.map(wire::origin_to_pb),
+        origin: sent.map(|o| wire::origin_to_pb(o.origin)),
+        shares: shares.map(share_to_pb).collect(),
     }
 }
 
+fn share_to_pb(s: &Share) -> ipb::OrderShare {
+    ipb::OrderShare {
+        conditions: s.conds.clone(),
+        ops: s.ops.clone(),
+    }
+}
+
+fn sent_from_pb(
+    origin: Option<ipb::Origin>,
+    shares: Vec<ipb::OrderShare>,
+) -> Result<Option<Sent>, Error> {
+    let shares = shares.into_iter().map(|s| Share {
+        conds: s.conditions,
+        ops: s.ops,
+    });
+    let shares: Arc<[Share]> = shares.collect();
+    Ok(wire::origin_from_pb(origin)?.map(|origin| Sent { origin, shares }))
+}
+
+fn reply_to_pb(id: Option<&Id>, origin: Origin, outcome: &TxnOutcome) -> ipb::OrderReply {
+    ipb::OrderReply {
+        id: id.map(id_to_pb),
+        origin: Some(wire::origin_to_pb(origin)),
+        outcome: Some(wire::txn_outcome_to_pb(outcome.clone())),
+    }
+}
+
+fn reply_from_pb(r: ipb::OrderReply) -> Result<(Origin, TxnOutcome), Error> {
+    let origin = wire::origin_from_pb(r.origin)?;
+    let outcome = r.outcome.ok_or_else(|| bad("no reply"))?;
+    let origin = origin.ok_or_else(|| bad("a reply to nobody"))?;
+    Ok((origin, wire::txn_outcome_from_pb(outcome)?))
+}
+
 /// A part with its id, its place and where a session sent it.
-type Part = (Id, Place, Vec<u32>, Arc<Body>, Option<Origin>);
+type Part = (Id, Place, Vec<u32>, Arc<Body>, Option<Sent>);
 
 fn body_from(part: &[u8]) -> Result<Arc<Body>, Error> {
     let part = zeta_proto::pb::TxnRequest::decode(part).map_err(|_| bad("a part"))?;
@@ -494,7 +532,7 @@ fn part_from_pb(p: ipb::OrderPart) -> Result<Part, Error> {
         place_from_pb(p.place)?,
         p.groups,
         body_from(&p.part)?,
-        wire::origin_from_pb(p.origin)?,
+        sent_from_pb(p.origin, p.shares)?,
     ))
 }
 
@@ -511,12 +549,17 @@ fn entry_to_pb(e: &Entry) -> ipb::OrderEntry {
             groups,
             part,
             origin,
-        } => E::Part(part_to_pb(id, *place, groups, part, *origin)),
+        } => E::Part(part_to_pb(id, Some(*place), groups, part, origin.as_ref())),
         Entry::Refused(id) => E::Refused(id_to_pb(id)),
         Entry::Outcomes(all) => E::Outcomes(ipb::OrderOutcomes {
             happened: ids(all, true),
             not: ids(all, false),
         }),
+        Entry::Reply {
+            id,
+            origin,
+            outcome,
+        } => E::Reply(reply_to_pb(Some(id), *origin, outcome)),
         Entry::Closed(ts) => E::Closed(*ts),
         Entry::Reserved(ts) => E::Reserved(*ts),
         Entry::TooOld(ts) => E::TooOld(*ts),
@@ -545,6 +588,15 @@ fn entry_from_pb(e: ipb::OrderEntry) -> Result<Entry, Error> {
             let happened = o.happened.into_iter().map(|id| (id_from_pb(id), true));
             let not = o.not.into_iter().map(|id| (id_from_pb(id), false));
             Entry::Outcomes(happened.chain(not).collect())
+        }
+        E::Reply(mut r) => {
+            let id = r.id.take().ok_or_else(|| bad("a reply without an id"))?;
+            let (origin, outcome) = reply_from_pb(r)?;
+            Entry::Reply {
+                id: id_from_pb(id),
+                origin,
+                outcome,
+            }
         }
         E::Closed(ts) => Entry::Closed(ts),
         E::Reserved(ts) => Entry::Reserved(ts),
@@ -595,13 +647,7 @@ pub fn message_to_pb(m: &Message) -> ipb::OrderMessage {
             groups,
             part,
             origin,
-        } => M::Part(ipb::OrderPart {
-            id: Some(id_to_pb(id)),
-            place: None,
-            groups: groups.clone(),
-            part: part.encoded().clone(),
-            origin: origin.map(wire::origin_to_pb),
-        }),
+        } => M::Part(part_to_pb(id, None, groups, part, origin.as_ref())),
         Message::Replied { id, reply, ts } => M::Replied(ipb::OrderReplied {
             ts: *ts,
             id: Some(id_to_pb(id)),
@@ -645,7 +691,7 @@ pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
             id: id(p.id)?,
             groups: p.groups,
             part: body_from(&p.part)?,
-            origin: wire::origin_from_pb(p.origin)?,
+            origin: sent_from_pb(p.origin, p.shares)?,
         },
         M::Replied(r) => Message::Replied {
             id: id(r.id)?,
@@ -733,6 +779,7 @@ impl<S: State> Queue<S> {
         let row = ipb::OrderRow {
             groups: m.groups.clone(),
             logged: m.logged,
+            reply: m.reply.as_ref().map(|(o, r)| reply_to_pb(None, *o, r)),
             ..Default::default()
         };
         match &m.known {
@@ -747,7 +794,13 @@ impl<S: State> Queue<S> {
                 // Invariant: `known` and `waiting` agree.
                 let w = &self.waiting[p];
                 ipb::OrderRow {
-                    part: Some(part_to_pb(id, *p, &w.groups, &w.part, w.origin)),
+                    part: Some(part_to_pb(
+                        id,
+                        Some(*p),
+                        &w.groups,
+                        &w.part,
+                        w.origin.as_ref(),
+                    )),
                     answers: w.answers.iter().map(|(g, a)| answer_to_pb(*g, a)).collect(),
                     decided: w.decided.is_some(),
                     happened: w.decided == Some(true),
@@ -821,6 +874,7 @@ impl<S: State> Queue<S> {
                 known,
                 groups: row.groups,
                 logged: row.logged,
+                reply: row.reply.map(reply_from_pb).transpose()?,
             };
             self.known.insert(id, m);
         }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
-use zeta_core::{Error, Origin};
+use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
 use super::conn::{CONNECT_TIMEOUT, CallError, Conn};
@@ -54,9 +54,11 @@ impl Client {
         if let Some(ks) = wire::request_keyspace(op) {
             self.locate(ks, deadline).await?;
         }
-        wire::request_group(op, self.shared.groups.load(Ordering::Relaxed), |k| {
-            self.placement(k)
-        })
+        Ok(wire::request_group(
+            op,
+            self.shared.groups.load(Ordering::Relaxed),
+            |k| self.placement(k),
+        ))
     }
 
     /// The group that holds `keyspace`, looked up if this client has not
@@ -67,23 +69,6 @@ impl Client {
         }
         self.look_up(keyspace, deadline).await?;
         Ok(self.placement(keyspace))
-    }
-
-    /// Whether a transaction's keyspaces lie in several groups, or may.
-    async fn crosses_groups(&self, t: &pb::TxnRequest, deadline: Instant) -> Result<bool, Error> {
-        let names: std::collections::BTreeSet<&str> = wire::txn_keyspaces(t).collect();
-        if names.len() < 2 {
-            return Ok(false);
-        }
-        let mut before = None;
-        for name in names {
-            let at = self.locate(name, deadline).await?;
-            if at.is_none() || before.is_some_and(|b| b != at) {
-                return Ok(true);
-            }
-            before = Some(at);
-        }
-        Ok(false)
     }
 
     pub(super) fn placement(&self, keyspace: &str) -> Option<u32> {
@@ -258,11 +243,6 @@ impl Client {
         let deadline = self.deadline();
         let group = self.group(&op, deadline).await?;
         match op {
-            // The server does not know such a transaction again (T-059), so
-            // it is not sent again once it may have run.
-            Op::Txn(ref t) if self.crosses_groups(t, deadline).await? => {
-                self.send(op, group, None, deadline, &mut false).await
-            }
             Op::Put(_)
             | Op::AddKeys(_)
             | Op::RemoveKeys(_)
@@ -301,7 +281,7 @@ impl Client {
         &self,
         op: pb::request::Op,
         group: u32,
-        origin: Option<Origin>,
+        origin: Option<pb::Origin>,
         deadline: Instant,
         maybe_executed: &mut bool,
     ) -> Result<(pb::response::Result, u64), Error> {
@@ -412,7 +392,7 @@ impl Client {
         &self,
         op: pb::request::Op,
         group: u32,
-        origin: Option<Origin>,
+        origin: Option<pb::Origin>,
         mode: Option<pb::ReadMode>,
         to: Option<String>,
         deadline: Instant,
@@ -470,7 +450,7 @@ impl Client {
                     if left.is_zero() {
                         return Err(gave_up(*maybe_executed));
                     }
-                    c.call(op.clone(), origin, mode, self.trace.clone(), left)
+                    c.call(op.clone(), origin.clone(), mode, self.trace.clone(), left)
                         .await
                 }
                 Err(e) => Err(e),

@@ -202,6 +202,12 @@ impl Ctx {
         self.dbs[layout::META_GROUP as usize].locate(name).ok()
     }
 
+    /// The number of keyspace `name`'s shard.
+    pub(crate) fn shard(&self, name: &str) -> Option<u32> {
+        let dir = self.dbs[layout::META_GROUP as usize].directory();
+        Some(dir.keyspaces.get(name).ok()?.id)
+    }
+
     /// Whether keyspace `name` of directory `dir` is in place in its group:
     /// this node's replica holds its definition, or the group's leader
     /// announced that it does.

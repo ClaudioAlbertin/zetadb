@@ -646,11 +646,16 @@ async fn malformed_transactions_are_refused() {
     ));
 }
 
+fn in_session(session: u128, seq: u64) -> Option<zeta_proto::pb::Origin> {
+    let session = zeta_proto::session_to_pb(session);
+    Some(zeta_proto::pb::Origin { session, seq })
+}
+
 /// One request over a raw connection, as a client that controls its own
 /// session and sequence numbers would send it.
 async fn raw_call(
     addr: std::net::SocketAddr,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -659,7 +664,7 @@ async fn raw_call(
 
 async fn raw_call_on(
     s: &mut tokio::net::TcpStream,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     raw_call_flags(s, origin, op, false).await
@@ -667,14 +672,14 @@ async fn raw_call_on(
 
 async fn raw_call_flags(
     s: &mut tokio::net::TcpStream,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
     no_forward: bool,
 ) -> zeta_proto::pb::Response {
-    use zeta_proto::{self as wire, pb};
+    use zeta_proto::pb;
     let req = pb::Request {
         timeout_ms: 5000,
-        origin: origin.map(wire::origin_to_pb),
+        origin,
         op: Some(op),
         ..Default::default()
     };
@@ -731,7 +736,7 @@ async fn a_retried_write_is_applied_once() {
             ttl_ms: None,
         })
     };
-    let unregistered = raw_call(server.addr, Some(Origin { session, seq: 0 }), put(1)).await;
+    let unregistered = raw_call(server.addr, in_session(session, 0), put(1)).await;
     let Some(pb::response::Result::Error(e)) = unregistered.result else {
         panic!("{unregistered:?}");
     };
@@ -739,7 +744,7 @@ async fn a_retried_write_is_applied_once() {
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap(), None);
 
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-        group: FIRST,
+        keyspace: "k".into(),
         session: wire::session_to_pb(session),
     });
     for _ in 0..2 {
@@ -749,9 +754,9 @@ async fn a_retried_write_is_applied_once() {
             "{r:?}"
         );
     }
-    let o = Some(Origin { session, seq: 7 });
-    let first = raw_call(server.addr, o, put(1)).await;
-    let retry = raw_call(server.addr, o, put(2)).await;
+    let o = in_session(session, 7);
+    let first = raw_call(server.addr, o.clone(), put(1)).await;
+    let retry = raw_call(server.addr, o.clone(), put(2)).await;
     assert!(matches!(first.result, Some(pb::response::Result::Write(_))));
     // The answer, with the group's timestamp then: no earlier (R-CONS-6).
     assert_eq!(
@@ -762,7 +767,7 @@ async fn a_retried_write_is_applied_once() {
     let rec = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
     assert_eq!(rec.value, vec![1]);
     // The next sequence number is a new request.
-    let next = raw_call(server.addr, Some(Origin { session, seq: 8 }), put(3)).await;
+    let next = raw_call(server.addr, in_session(session, 8), put(3)).await;
     assert_ne!(next, first);
     assert_eq!(
         c.get("k", &tuple![1u64]).await.unwrap().unwrap().value,
@@ -869,7 +874,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             for i in 0..per {
                 let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-                    group: 0,
+                    keyspace: "k".into(),
                     session: wire::session_to_pb((1 << 100) + t * per + i),
                 });
                 let r = raw_call_on(&mut s, None, op).await;
@@ -1464,12 +1469,12 @@ async fn a_group_count_is_recorded_once() {
 /// leader moved by balancing). A simple client's only duty (R-WIRE-2).
 async fn raw_call_retrying(
     addr: std::net::SocketAddr,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     use zeta_proto::pb;
     for _ in 0..100 {
-        let r = raw_call(addr, origin, op.clone()).await;
+        let r = raw_call(addr, origin.clone(), op.clone()).await;
         match &r.result {
             Some(pb::response::Result::Error(e)) if e.code == pb::ErrorCode::NotLeader as i32 => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2018,10 +2023,9 @@ async fn a_forwarded_retry_is_applied_once() {
         matches!(r.result, Some(pb::response::Result::Ok(_))),
         "{r:?}"
     );
-    let group = placed(addr(1), &ks).await;
     let session = 0x5eed_u128;
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-        group,
+        keyspace: ks.clone(),
         session: wire::session_to_pb(session),
     });
     let r = raw_call_retrying(addr(2), None, register).await;
@@ -2039,15 +2043,15 @@ async fn a_forwarded_retry_is_applied_once() {
             ttl_ms: None,
         })
     };
-    let o = Some(Origin { session, seq: 7 });
+    let o = in_session(session, 7);
     // Sent through every node in turn: whichever leads, the others forward.
-    let first = raw_call_retrying(addr(1), o, put(1)).await;
+    let first = raw_call_retrying(addr(1), o.clone(), put(1)).await;
     assert!(
         matches!(first.result, Some(pb::response::Result::Write(_))),
         "{first:?}"
     );
     for id in [2, 3] {
-        let retry = raw_call_retrying(addr(id), o, put(id as u8)).await;
+        let retry = raw_call_retrying(addr(id), o.clone(), put(id as u8)).await;
         assert_eq!(
             first.result, retry.result,
             "the retry through node {id} gets the first answer"
@@ -2065,12 +2069,106 @@ async fn a_forwarded_retry_is_applied_once() {
     assert_eq!(g.record.map(|r| r.value.to_vec()), Some(vec![1]));
 }
 
-/// Sessions are per group: evicting a client's session in one group
-/// leaves its others alone, and the client registers again only where it
-/// must; its writes everywhere go through.
+/// A transaction across groups, sent again in its session through any node, gets
+/// its first answer, whether it was applied or not, and does not run again. A
+/// session that its first keyspace does not know is refused, and nothing of the
+/// transaction is applied in any group.
+// spec: R-API-5, R-API-6, R-TXN-4, R-PART-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_groups_sent_again_gets_its_first_answer() {
+    use zeta_proto::{self as wire, pb};
+    let server = Server::start(Config {
+        groups: 3,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_groups();
+    let (a, b) = (&names[1], &names[0]);
+    for ks in [a, b] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let add = |ks: &str, delta| WriteOp::Add {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        delta,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = |delta, least: Option<Vec<u8>>| {
+        let there = |value| TxnCondition {
+            keyspace: b.clone(),
+            target: Target::Pk(tuple![value]),
+            cond: Condition::Exists,
+        };
+        pb::request::Op::Txn(wire::txn_to_pb(&Txn {
+            conditions: least
+                .into_iter()
+                .flatten()
+                .map(u64::from)
+                .map(there)
+                .collect(),
+            ops: vec![add(a, delta), add(b, delta), add(a, 1)],
+        }))
+    };
+    let session = 0x5eed_u128;
+    let error = |r: pb::Response| match r.result {
+        Some(pb::response::Result::Error(e)) => wire::error_from_pb(e),
+        r => panic!("{r:?}"),
+    };
+    let r = raw_call(server.addr, in_session(session, 0), txn(1, None)).await;
+    assert_eq!(error(r), Error::SessionExpired);
+    for ks in [a, b] {
+        assert_eq!(c.get(ks, &tuple![1u64]).await.unwrap(), None);
+        let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+            session: wire::session_to_pb(session),
+            keyspace: ks.clone(),
+        });
+        let r = raw_call(server.addr, None, register).await;
+        assert!(
+            matches!(r.result, Some(pb::response::Result::Ok(_))),
+            "{r:?}"
+        );
+    }
+    let first = raw_call(server.addr, in_session(session, 7), txn(5, None)).await;
+    let Some(pb::response::Result::Txn(t)) = &first.result else {
+        panic!("{first:?}");
+    };
+    assert!(t.committed && t.results.len() == 3, "{t:?}");
+    for delta in [6, 7] {
+        let again = raw_call(server.addr, in_session(session, 7), txn(delta, None)).await;
+        assert_eq!(again.result, first.result);
+    }
+    // One that is not applied: what it requires of either comes later. Its first
+    // keyspace is the other one, which has a session of its own.
+    let needs = Some(vec![2, 3]);
+    let first = raw_call(server.addr, in_session(session, 7), txn(100, needs.clone())).await;
+    let Some(pb::response::Result::Txn(t)) = &first.result else {
+        panic!("{first:?}");
+    };
+    assert!(!t.committed && t.failed.len() == 2, "{t:?}");
+    for i in [2u64, 3] {
+        c.put(b, tuple![i], []).await.unwrap();
+    }
+    let again = raw_call(server.addr, in_session(session, 7), txn(100, needs.clone())).await;
+    assert_eq!(again.result, first.result);
+    let next = raw_call(server.addr, in_session(session, 8), txn(100, needs)).await;
+    assert!(matches!(&next.result, Some(pb::response::Result::Txn(t)) if t.committed));
+    for (ks, sum) in [(a, 107), (b, 105)] {
+        let v = c.get(ks, &tuple![1u64]).await.unwrap().unwrap().value;
+        assert_eq!(decode_number(&v), Some(sum), "{ks}");
+    }
+}
+
+/// Sessions are per keyspace: evicting a client's session of one leaves its
+/// others alone, and the client registers again only where it must; its writes
+/// everywhere go through.
 // spec: R-API-6, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_evicted_in_one_group_leaves_the_others() {
+async fn a_session_evicted_in_one_keyspace_leaves_the_others() {
     use zeta_proto::{self as wire, pb};
     let server = Server::start(Config {
         groups: 3,
@@ -2085,17 +2183,16 @@ async fn a_session_evicted_in_one_group_leaves_the_others() {
         c.create_keyspace(ks, &[]).await.unwrap();
         c.put(ks, tuple![0u64], [0]).await.unwrap();
     }
-    // Fill group a's session table with others, evicting the client's.
-    let group = placed(server.addr, a).await;
+    // Fill keyspace a's session table with others, evicting the client's.
     let mut tasks = Vec::new();
     let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
     for t in 0..64u128 {
-        let addr = server.addr;
+        let (addr, ks) = (server.addr, a.clone());
         tasks.push(tokio::spawn(async move {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             for i in 0..per {
                 let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-                    group,
+                    keyspace: ks.clone(),
                     session: wire::session_to_pb((1 << 100) + t * per + i),
                 });
                 let r = raw_call_on(&mut s, None, op).await;

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{SemaphorePermit, mpsc, oneshot};
 use zeta_core::{Error, Origin, TxnOutcome, coord};
 use zeta_replica::intake;
-use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names};
+use zeta_replica::order::{Answer, Body, Id, Limits, Message, Names, Sent};
 
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
@@ -374,8 +374,12 @@ async fn attempts(
     mut place: Option<SemaphorePermit<'_>>,
 ) -> Result<(TxnOutcome, u64), Error> {
     let deadline = turn.deadline();
-    let mut groups: Vec<u32> = parts.iter().map(|p| p.group).collect();
-    groups.sort_unstable();
+    // The first one keeps the reply.
+    let groups: Vec<u32> = parts.iter().map(|p| p.group).collect();
+    let sent = origin.map(|origin| Sent {
+        origin,
+        shares: parts.iter().map(|p| p.share.clone()).collect(),
+    });
     let bodies: BTreeMap<u32, _> = parts.iter().map(|p| (p.group, body(&p.txn))).collect();
     let single = groups.len() == 1;
     let mut first = true;
@@ -401,7 +405,7 @@ async fn attempts(
             id,
             groups: groups.clone(),
             part: bodies[&g].clone(),
-            origin,
+            origin: sent.clone().filter(|_| g == groups[0]),
         };
         for g in &groups {
             // One of several is sent again.
@@ -473,7 +477,12 @@ async fn attempts(
                 }
                 Some(Told::All(all)) => break all,
                 Some(Told::Other(Message::Replied { reply, ts, .. })) => {
-                    return reply.map(|o| (o, ts));
+                    return match reply {
+                        // An earlier copy may have run before the session
+                        // went. Who hears that it did not would send it again.
+                        Err(Error::SessionExpired) if unsure => Err(intake::unknown_outcome()),
+                        reply => reply.map(|o| (o, ts)),
+                    };
                 }
                 Some(Told::Other(Message::Overloaded { .. })) => {
                     return Err(ctx.gauges.refuse(Refused::Transactions, None));
@@ -520,8 +529,7 @@ async fn attempts(
             Some(Answer::No { failed, .. }) => Err(failed),
             _ => Err(Vec::new()),
         });
-        let said = said.collect();
-        let outcome = coord::merge(parts, said);
+        let outcome = coord::merge(parts.iter().map(|p| &p.share), said);
         return Ok((outcome, if failed { 0 } else { at.ts }));
     }
 }

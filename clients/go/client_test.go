@@ -233,10 +233,10 @@ func TestRefusedSessionLooksTheGroupUpAgain(t *testing.T) {
 		}
 		assert.EqualValues(t, 2, lookups.Load(), "lookups, batched: %v", batched)
 		assert.EqualValues(t, 2, writes.Load(), "writes, batched: %v", batched)
-		// The refused session is forgotten, the new one is in its group.
+		// The refused session is forgotten.
 		c.shared.mu.Lock()
 		assert.Len(t, c.shared.sessions, 1, "batched: %v", batched)
-		assert.NotNil(t, c.shared.sessions[1], "batched: %v", batched)
+		assert.NotNil(t, c.shared.sessions["far"], "batched: %v", batched)
 		c.shared.mu.Unlock()
 	}
 }
@@ -316,27 +316,35 @@ func TestSchemaChangesAndLookupsAreRetried(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// A transaction across groups is sent once: after a lost answer its outcome
-// is unknown, as sent again it could be applied twice. One within a group is
-// sent again in its session.
+// A transaction that may have run is sent again with the same number of its
+// first keyspace's session, also one across groups.
 // spec: R-API-5, R-API-6, R-PART-5
-func TestTransactionAcrossGroupsIsNotSentAgain(t *testing.T) {
-	var calls atomic.Int32
-	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
-		if calls.Add(1) <= 2 {
+func TestTransactionAcrossGroupsIsSentAgainInItsSession(t *testing.T) {
+	var mu sync.Mutex
+	var keyspaces []string
+	var origins []numbered
+	addr, _ := fakeNodeSeeing(t, func(req *pb.Request) *pb.Response {
+		mu.Lock()
+		defer mu.Unlock()
+		if r := req.GetRegisterSession(); r != nil {
+			keyspaces = append(keyspaces, r.Keyspace)
+			return registered()
+		}
+		origins = append(origins, originOf(req))
+		if len(origins) <= 2 {
 			return refused(pb.ErrorCode_UNAVAILABLE)
 		}
 		return &pb.Response{Result: &pb.Response_Txn{Txn: &pb.TxnResponse{Committed: true}}}
-	})
+	}, asIs)
 	c := connect(t, addr)
-	txn := func(other string) error {
-		_, err := c.Txn(t.Context(), DeleteOp("k", Key(1)), DeleteOp(other, Key(1)))
-		return err
-	}
-	require.ErrorIs(t, txn("far"), ErrUnknownOutcome)
-	require.EqualValues(t, 1, calls.Load())
-	require.NoError(t, txn("near"))
-	require.EqualValues(t, 3, calls.Load())
+	_, err := c.Txn(t.Context(), DeleteOp("far", Key(1)), DeleteOp("k", Key(1)))
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"far"}, keyspaces)
+	require.Len(t, origins, 3)
+	require.Equal(t, origins[0], origins[1])
+	require.Equal(t, origins[0], origins[2])
 }
 
 // A change to the nodes is not sent again after a lost answer; listing them
@@ -699,15 +707,15 @@ func TestRedirectIsFollowed(t *testing.T) {
 // A new number is never 1024 or more past one that may still be sent again.
 // spec: R-API-6
 func TestSessionWindow(t *testing.T) {
-	s := &shared{sessions: map[uint32]*session{0: {}}}
+	s := &shared{sessions: map[string]*session{"k": {keyspace: "k"}}}
 	var held []seqHeld
 	for range sessionWindow {
-		h, ok := s.tryTakeSeq(0)
+		h, ok := s.tryTakeSeq("k")
 		require.True(t, ok, "no number free")
 		held = append(held, h)
 	}
 	full := func(when string) {
-		_, ok := s.tryTakeSeq(0)
+		_, ok := s.tryTakeSeq("k")
 		require.False(t, ok, "a number past the window %s", when)
 	}
 	full("at first")
@@ -716,7 +724,7 @@ func TestSessionWindow(t *testing.T) {
 	}
 	full("while the oldest is out")
 	s.release(held[0])
-	h, ok := s.tryTakeSeq(0)
+	h, ok := s.tryTakeSeq("k")
 	require.True(t, ok)
 	require.EqualValues(t, sessionWindow, h.seq)
 }

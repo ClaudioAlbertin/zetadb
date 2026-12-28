@@ -175,7 +175,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"NodesResponse":          "nodes replication_factor",
 		"Node":                   "slot addr zone removed member live replicas",
 		"Origin":                 "session seq",
-		"RegisterSessionRequest": "session group",
+		"RegisterSessionRequest": "session keyspace",
 		"Record":                 "pk value version keys expires_at_ms",
 		"WriteResult":            "version deleted existed incremented value",
 		"TxnFailure":             "is_condition index error",

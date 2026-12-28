@@ -10,6 +10,7 @@
 //! one writer lock; callers batch many operations into one commit
 //! ([`Db::write_batch_at`]).
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -19,7 +20,7 @@ use crate::layout::PREFIX_LEN;
 use crate::limits::MAX_NAME_BYTES;
 use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
 use crate::session::Sessions;
-use crate::types::IndexDef;
+use crate::types::{IndexDef, Origin};
 use crate::vfs::Vfs;
 use crate::{layout, session};
 
@@ -93,8 +94,9 @@ pub struct Db {
 }
 
 struct WriterState {
-    /// Client sessions (R-API-6), indexed from their headers.
-    sessions: Sessions,
+    /// The client sessions of each shard (R-API-6), indexed from their
+    /// headers.
+    sessions: BTreeMap<u32, Sessions>,
     /// The last version assigned.
     last_version: u64,
     /// As in [`Counters`] (R-API-9).
@@ -113,6 +115,12 @@ struct WriterState {
 }
 
 impl WriterState {
+    /// Whether the session that a request was sent in is known.
+    fn knows(&self, o: &Origin) -> bool {
+        let sessions = self.sessions.get(&o.shard);
+        sessions.is_some_and(|s| s.contains(o.session))
+    }
+
     /// For [`Db::needed_from`].
     fn needs(&self) -> u64 {
         match self.ordered {
@@ -152,7 +160,6 @@ impl WriterState {
 }
 
 const LAST_VERSION: &str = "last_version";
-const SESSION_CLOCK: &str = "session_clock";
 const PURGE_BEHIND: &str = "purge_behind";
 const ORDERED: &str = "ordered";
 const APPLIED_INDEX: &str = "applied_index";
@@ -289,6 +296,27 @@ fn put_shard(w: &mut WriteView, sys: u32, def: &KeyspaceDef) -> Result<()> {
     w.insert(&layout::definition_key(def.id), &def.encode())
 }
 
+/// The sessions of a shard, from their headers.
+fn sessions_in(view: &ReadView, shard: u32) -> Result<Sessions> {
+    let mut sessions = Sessions::default();
+    // Session ids are random: a key may continue with any byte.
+    let (lo, hi) = layout::prefix_range(&layout::prefix(shard, layout::SESSION_INDEX));
+    view.scan(
+        lo.as_ref().map(Vec::as_slice),
+        hi.as_ref().map(Vec::as_slice),
+        false,
+        |k, v| {
+            let id = k[PREFIX_LEN..]
+                .try_into()
+                .map(u128::from_be_bytes)
+                .map_err(|_| Error::Corruption("bad session key".into()))?;
+            sessions.touch(id, session::decode_header(v)?);
+            Ok(true)
+        },
+    )?;
+    Ok(sessions)
+}
+
 fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
     {
         let view = store.read();
@@ -300,23 +328,10 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             catalog.by_name.insert(def.name.clone(), Arc::new(def));
         }
         let meta_u64 = |name: &str| meta_u64_in(&view, sys, name);
-        let mut sessions = Sessions::default();
-        sessions.clock = meta_u64(SESSION_CLOCK)?;
-        // Session ids are random: a key may continue with any byte.
-        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SESSION_INDEX));
-        view.scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |k, v| {
-                let id = k[PREFIX_LEN..]
-                    .try_into()
-                    .map(u128::from_be_bytes)
-                    .map_err(|_| Error::Corruption("bad session key".into()))?;
-                sessions.touch(id, session::decode_header(v)?);
-                Ok(true)
-            },
-        )?;
+        let mut sessions = BTreeMap::new();
+        for ks in catalog.by_name.values() {
+            sessions.insert(ks.id, sessions_in(&view, ks.id)?);
+        }
         let state = WriterState {
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
@@ -504,7 +519,7 @@ impl Db {
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        self.publish(cat, def);
+        self.publish(&mut w, cat, def);
         Ok(())
     }
 
@@ -531,11 +546,12 @@ impl Db {
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        self.publish(cat, def);
+        self.publish(&mut w, cat, def);
         Ok(())
     }
 
-    fn publish(&self, old: Arc<Catalog>, def: KeyspaceDef) {
+    fn publish(&self, w: &mut WriterState, old: Arc<Catalog>, def: KeyspaceDef) {
+        w.sessions.entry(def.id).or_default();
         let mut cat = (*old).clone();
         cat.by_name.insert(def.name.clone(), Arc::new(def));
         *self.catalog.write().expect("catalog lock poisoned") = Arc::new(cat);

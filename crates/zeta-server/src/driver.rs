@@ -938,9 +938,9 @@ impl Driver {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(group, Proposal::CreateIndex(t, ks, idx));
             }
-            Input::RegisterSession(group, id, reply) => {
+            Input::RegisterSession(group, shard, id, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
-                self.propose(group, Proposal::RegisterSession(t, id));
+                self.propose(group, Proposal::RegisterSession(t, shard, id));
             }
             Input::Nodes(group, req, reply) if req.action() == Action::Replicate => {
                 match self.new_factor(&req) {

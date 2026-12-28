@@ -184,8 +184,7 @@ message GetManyRequest {
 
 // Many single writes of one group, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
-// as many as a session has numbers for.
+// add_keys, remove_keys, delete, increment or set_ttl. At most 1024.
 message BatchRequest {
   repeated Request ops = 1;
 }
@@ -420,12 +419,13 @@ message Origin {
   uint64 seq = 2;
 }
 
-// Register a client session in one group; idempotent. Answered with `ok`.
-// Each group keeps its own sessions: a client registers one in every group
-// it writes to (R-API-6).
+// Register a client session for a keyspace; idempotent. Answered with `ok`.
+// Each keyspace has its own sessions: a client registers one in every keyspace
+// it writes to. A transaction is sent in one of the first keyspace it names,
+// that of its first condition or else of its first operation (R-API-6).
 message RegisterSessionRequest {
   bytes session = 1; // 16 bytes, big-endian
-  uint32 group = 2;
+  string keyspace = 2;
 }
 
 message Record {

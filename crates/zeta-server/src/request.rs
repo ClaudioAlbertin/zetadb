@@ -59,8 +59,9 @@ async fn run_waiting(
 ) -> Result<pb::Response, Error> {
     let group_of = |req: &pb::Request| {
         let op = req.op.as_ref();
-        op.and_then(|op| wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k)).ok())
-            .unwrap_or(0)
+        op.map_or(0, |op| {
+            wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k))
+        })
     };
     // About a keyspace this node does not know: to where it is (R-WIRE-2).
     if let Some(k) = req.op.as_ref().and_then(wire::request_keyspace)
@@ -259,7 +260,7 @@ pub(crate) async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let group = wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k))?;
+        let group = wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k));
         if let Some(addr) = ctx.leader_addr(group) {
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
@@ -268,7 +269,7 @@ pub(crate) async fn run(
     let lists =
         matches!(&req.op, Some(Op::Nodes(n)) if n.action() == pb::nodes_request::Action::List);
     let original = (mode.is_some() || feed || lists).then(|| req.clone());
-    let origin = wire::origin_from_pb(req.origin)?;
+    let origin = req.origin;
     let op = req
         .op
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
@@ -290,7 +291,7 @@ pub(crate) async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let group = wire::request_group(&op, ctx.cfg.all_groups(), |k| ctx.locate(k))?;
+    let group = wire::request_group(&op, ctx.cfg.all_groups(), |k| ctx.locate(k));
     // No keyspace is in the meta group: it is nowhere, or this node learned
     // only just now where.
     if group == layout::META_GROUP
@@ -298,6 +299,11 @@ pub(crate) async fn run(
     {
         return Err(Error::KeyspaceNotFound(k.to_string()));
     }
+    // The first keyspace it names keeps the session.
+    let shard = wire::request_keyspace(&op).and_then(|k| ctx.shard(k));
+    let origin = origin.zip(shard);
+    let origin = origin.map(|(o, shard)| wire::sent_from_pb(&o, shard));
+    let origin = origin.transpose()?;
     let call = Call {
         ctx,
         db: &ctx.dbs[group as usize],
@@ -331,7 +337,9 @@ pub(crate) async fn run(
         Op::CreateIndex(c) => call.create_index(c).await,
         Op::RegisterSession(r) => {
             let session = wire::session_from_pb(&r.session)?;
-            call.ask(|tx| Input::RegisterSession(group, session, tx))
+            let missing = || Error::KeyspaceNotFound(r.keyspace.clone());
+            let shard = shard.ok_or_else(missing)?;
+            call.ask(|tx| Input::RegisterSession(group, shard, session, tx))
                 .await
         }
         Op::Nodes(n) => call.nodes(n).await,
@@ -708,8 +716,6 @@ impl Call<'_> {
                 leader: ctx.leader_addr(self.group),
             });
         }
-        // One across groups is not yet deduplicated by its session (T-059).
-        let origin = origin.filter(|_| here);
         let (outcome, ts) = order::run(ctx, parts, origin, bytes, self.deadline).await?;
         // Created, but its group had not installed it, or it was nowhere when
         // the parts were made: again (R-PART-6).
@@ -810,7 +816,6 @@ async fn batch_inner(
     deadline: Instant,
 ) -> Result<Vec<pb::Response>, Error> {
     use pb::request::Op;
-    // More could not all be in one session.
     if ops.len() as u64 > zeta_core::limits::SESSION_WINDOW {
         return Err(Error::LimitExceeded("batch size"));
     }

@@ -83,7 +83,6 @@ struct Batch {
     jobs: Vec<Job>,
     store: Arc<Lsm>,
     cat: Arc<Catalog>,
-    sys: u32,
     /// The commit timestamp.
     settled: u64,
     n: Counters,
@@ -102,7 +101,7 @@ impl Db {
             assert!(j.ts > settled, "nothing changes in the settled past");
             if let Todo::Run(o) = &mut j.todo {
                 // A session that is not known has no replies.
-                o.take_if(|o| !g.sessions.contains(o.session));
+                o.take_if(|o| !g.knows(o));
             }
         }
         self.store.make_room()?;
@@ -112,7 +111,6 @@ impl Db {
             jobs,
             store: self.store.clone(),
             cat: self.catalog(),
-            sys: self.sys,
             settled,
             n: g.counters(),
         });
@@ -220,7 +218,7 @@ impl Batch {
             };
             if let Some(o) = origin {
                 w.write_ts(Some(settled));
-                remember_in(&mut w, self.sys, o, &outcome)?;
+                remember_in(&mut w, o, &outcome)?;
             }
             did.push((i, Did::Ran(outcome)));
         }
@@ -335,7 +333,7 @@ fn lanes(jobs: &[Job], workers: &dyn Workers) -> Vec<Vec<usize>> {
     let mut replies = HashMap::new();
     for (i, j) in jobs.iter().enumerate() {
         if let Todo::Run(Some(o)) = j.todo
-            && let Some(before) = replies.insert((o.session, slot(o.seq)), i)
+            && let Some(before) = replies.insert((o.shard, o.session, slot(o.seq)), i)
         {
             join(before, i);
         }
@@ -401,6 +399,7 @@ mod tests {
                     txn: txn.clone(),
                     keys: keys[..].into(),
                     todo: Todo::Run(rng.chance(1, 9).then(|| Origin {
+                        shard: 1,
                         session: 1,
                         seq: rng.range(0, 500),
                     })),

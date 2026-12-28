@@ -738,8 +738,7 @@ same account then never conflict.
 
 Cost: a transaction within one group costs about as much as a single
 write. One across groups takes an extra round of messages between the
-groups, and is given at most 8 seconds once it runs, whatever its
-deadline: past that, it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
+groups.
 Keyspaces are placed in groups by the cluster; you do not choose. With the
 default of 12 groups, two keyspaces are usually in different ones.
 
@@ -859,8 +858,8 @@ the write may have been applied or not, and blindly sending it again
 could apply it twice: two orders, or an increment counted twice.
 
 The client handles this for you within a call. Each `Client` opens a
-session with the cluster, and every write and transaction it sends
-carries the session's id and a sequence number. The server remembers
+session for every keyspace it writes to, and every write and transaction it
+sends carries a session's id and a sequence number. The server remembers
 the answer to each recent request in the session. When the client
 sends the same request again after losing the answer, the server
 recognises it and returns the remembered answer instead of applying it
@@ -879,12 +878,8 @@ sequenceDiagram
 ```
 
 So failovers, redirects and lost answers inside the deadline never reach
-your code, and each write takes effect exactly once. Transactions across
-groups (keyspaces that live in different groups) are the exception for
-now: the server does not remember their answers, so the client does not
-send one again once it may have run. The same goes for one that names a
-keyspace whose group the client cannot find out. If its answer is lost,
-in a failover for example, you get `UnknownOutcome` at once. What can
+your code, and each write takes effect exactly once. That goes for
+transactions on several keyspaces too, wherever those are. What can
 reach your code:
 
 - `UnknownOutcome` on a write: it was sent and no answer came, or a

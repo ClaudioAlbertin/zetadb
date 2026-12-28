@@ -65,12 +65,6 @@ pub fn parse(key: &[u8]) -> Option<(u32, u16, &[u8])> {
 /// knows them first.
 pub const SHARDS_INDEX: u16 = 0;
 pub const META_INDEX: u16 = 1;
-/// Client sessions (R-API-6): one header per session, `id` (16 bytes,
-/// big-endian) → when it was last used.
-pub const SESSION_INDEX: u16 = 2;
-/// Remembered replies: `id · slot` (u16, big-endian) → sequence number
-/// and reply.
-pub const REPLY_INDEX: u16 = 3;
 /// The meta group's directory (R-PART-6): in group [`META_GROUP`]'s
 /// system keyspace, each keyspace's name → its definition, which names
 /// the group that owns it.
@@ -113,6 +107,12 @@ pub const MARKER_SIZE_INDEX: u16 = FIRST_OTHER + 4;
 /// When records expire (R-API-9): one entry per record that does,
 /// `expires_at_ms · enc(pk)`, so the earliest come first.
 pub const EXPIRY_INDEX: u16 = FIRST_OTHER + 5;
+/// Client sessions (R-API-6): one header per session, `id` (16 bytes,
+/// big-endian) → when it was last used.
+pub const SESSION_INDEX: u16 = FIRST_OTHER + 6;
+/// Remembered replies: `id · slot` (u16, big-endian) → sequence number
+/// and reply.
+pub const REPLY_INDEX: u16 = FIRST_OTHER + 7;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
 
@@ -263,14 +263,14 @@ pub fn nonunique_entry_key(ks: u32, index: u16, key_enc: &[u8], pk_enc: &[u8]) -
     k
 }
 
-pub fn session_key(sys: u32, id: u128) -> Vec<u8> {
-    let mut k = prefix(sys, SESSION_INDEX);
+pub fn session_key(shard: u32, id: u128) -> Vec<u8> {
+    let mut k = prefix(shard, SESSION_INDEX);
     k.extend_from_slice(&id.to_be_bytes());
     k
 }
 
-pub fn reply_key(sys: u32, id: u128, slot: u16) -> Vec<u8> {
-    let mut k = prefix(sys, REPLY_INDEX);
+pub fn reply_key(shard: u32, id: u128, slot: u16) -> Vec<u8> {
+    let mut k = prefix(shard, REPLY_INDEX);
     k.extend_from_slice(&id.to_be_bytes());
     k.extend_from_slice(&slot.to_be_bytes());
     k

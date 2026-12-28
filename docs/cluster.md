@@ -361,7 +361,7 @@ allows.
 | `zeta_change_feed_deletion_bytes`, `zeta_change_feed_deletion_max_bytes`, `zeta_change_feed_oldest_deletion_seconds` | What the deletions kept for change feeds take, what they may take (with `--cdc-retention-size`), and how old the oldest is. |
 | `zeta_group_expiry_lag_seconds{group}` | How long the group's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the group has no leader. Records that a cross-group transaction holds locked do not count. |
 | `zeta_group_expired_records_total{group}` | Expired records this node deleted. Every replica deletes the same ones. |
-| `zeta_cross_retries_total` | Transactions across groups started again, as one of the groups could not agree on a place for them in time. Rare: a steady rise means that groups lose touch with each other. |
+| `zeta_cross_retries_total` | Transactions across groups started again: the groups could not agree on a place for them in time, or a client sent one again while the first copy was still under way. Rare: a steady rise means that groups lose touch with each other. |
 | `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
 | `zeta_trace_spans_exported_total` | Spans of [traces](#traces) sent to the collector. |
 | `zeta_trace_spans_dropped_total{reason}` | Spans dropped: `queue_full` as 16,384 waited already, `collector` as it could not be reached or refused them, which the log explains. |

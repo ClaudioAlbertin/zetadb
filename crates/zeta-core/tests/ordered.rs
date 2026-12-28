@@ -30,6 +30,17 @@ fn open() -> Db {
     db
 }
 
+/// The number of the only keyspace.
+const SHARD: u32 = layout::FIRST_SHARD;
+
+fn origin(session: u128, seq: u64) -> Origin {
+    Origin {
+        shard: SHARD,
+        session,
+        seq,
+    }
+}
+
 fn put(pk: u64, ttl_ms: Option<u64>) -> Txn {
     Txn {
         conditions: Vec::new(),
@@ -113,9 +124,9 @@ fn the_commit_timestamp_waits_for_expired_records() {
 #[test]
 fn a_late_reply_does_not_replace_a_later_one() {
     let db = open();
-    db.register_session_at(9, None).unwrap();
+    db.register_session_at(SHARD, 9, None).unwrap();
     db.begin_order(None).unwrap();
-    let origin = |seq| Origin { session: 9, seq };
+    let origin = |seq| origin(9, seq);
     let outcome = |version| TxnOutcome::Committed(vec![WriteOutcome::Written { version }]);
     let (old, new) = (origin(1), origin(1 + SESSION_WINDOW));
     db.remember(new, &outcome(2)).unwrap();
@@ -124,6 +135,30 @@ fn a_late_reply_does_not_replace_a_later_one() {
     assert_eq!(kept, Some(Ok(outcome(2))));
     // What the older one was is not known any more, but it does not run.
     assert!(matches!(db.replied(old).unwrap(), Some(Err(_))));
+}
+
+/// The keyspace was created, and the group had yet to hear of it. The request
+/// comes again until it has.
+// spec: R-API-6, R-PART-6
+#[test]
+fn a_reply_that_a_keyspace_is_missing_is_not_kept() {
+    let db = open();
+    db.register_session_at(SHARD, 9, None).unwrap();
+    db.begin_order(None).unwrap();
+    let missing = |k: &str| {
+        let e = Error::KeyspaceNotFound(k.into());
+        TxnOutcome::Aborted(vec![(TxnPart::Op(0), e)])
+    };
+    db.remember(origin(9, 1), &missing("later")).unwrap();
+    assert_eq!(db.replied(origin(9, 1)).unwrap(), None);
+    let mut txn = put(1, None);
+    let WriteOp::Put { keyspace, .. } = &mut txn.ops[0] else {
+        panic!("a put");
+    };
+    *keyspace = "later".into();
+    let ran = run_one(&db, at(100), &txn, Some(origin(9, 2)));
+    assert_eq!(ran, missing("later"));
+    assert_eq!(db.replied(origin(9, 2)).unwrap(), None);
 }
 
 // spec: R-REPL-1, R-STOR-3
@@ -268,7 +303,7 @@ fn ordering_begins_once_expired_records_are_gone() {
     assert!(matches!(o, Ok(TxnOutcome::Committed(_))));
     // Registering a session deletes nothing, whatever has expired.
     db.stamp_next(at(200));
-    db.register_session_at(9, Some(2)).unwrap();
+    db.register_session_at(SHARD, 9, Some(2)).unwrap();
     assert!(!db.begin_order(Some(3)).unwrap());
     assert!(!db.ordered());
     assert_eq!(db.applied_index(), 3);
@@ -427,22 +462,24 @@ fn the_session_used_least_recently_is_forgotten() {
     let db = open();
     let max = zeta_core::limits::MAX_SESSIONS as u128;
     for id in 0..max {
-        db.register_session_at(id, None).unwrap();
+        db.register_session_at(SHARD, id, None).unwrap();
     }
     // The second is used after the first was used again.
-    db.touch_sessions(&[0, 1, 0, max + 7]).unwrap();
-    db.touch_sessions(&(3..max).collect::<Vec<_>>()).unwrap();
+    let touch = |ids: Vec<u128>| {
+        let all: Vec<Origin> = ids.into_iter().map(|id| origin(id, 0)).collect();
+        db.touch_sessions(&all).unwrap();
+    };
+    touch(vec![0, 1, 0, max + 7]);
+    touch((3..max).collect());
     let gone = |id| {
-        let o = Origin {
-            session: id,
-            seq: 1,
-        };
+        let o = origin(id, 1);
         let put = put(1, None);
         let all = db.write_batch_from_at(&put.ops, &[Some(o)], None).unwrap();
         matches!(all[0], Err(Error::SessionExpired))
     };
     for (i, id) in [2, 1, 0].into_iter().enumerate() {
-        db.register_session_at(max + i as u128, None).unwrap();
+        db.register_session_at(SHARD, max + i as u128, None)
+            .unwrap();
         assert_eq!(db.sessions(), max as usize);
         assert!(gone(id), "{id}");
     }
@@ -584,7 +621,7 @@ fn running_together_is_running_one_by_one() {
             }
             let db = Db::open_group(store, 1).unwrap();
             db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
-            db.register_session_at(9, None).unwrap();
+            db.register_session_at(SHARD, 9, None).unwrap();
             db.begin_order(None).unwrap();
             db
         };
@@ -643,7 +680,7 @@ fn running_together_is_running_one_by_one() {
                     continue;
                 }
                 let seq = rng.range(0, 3 * SESSION_WINDOW);
-                let origin = rng.chance(3, 10).then_some(Origin { session: 9, seq });
+                let origin = rng.chance(3, 10).then_some(origin(9, seq));
                 all.push((at(now), txn, origin, keys));
             }
             let mut seen = BTreeMap::new();

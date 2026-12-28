@@ -6,12 +6,13 @@
 //! commit as the write's effects. A retry finds its reply there instead of
 //! executing again.
 //!
-//! The replicated state holds, per session, a header with the session
+//! Each shard has sessions of its own, which stay with it whichever group
+//! owns it. Its state holds, per session, a header with the session
 //! clock's value when it was last used, and its reply slots (see
 //! [`crate::layout`]). The clock counts every registration and every
-//! request in a session, so eviction of the least recently used session is
-//! the same on every replica. [`Sessions`] is an in-memory index of the
-//! headers, rebuilt from them when the database opens.
+//! request in a session of the shard, so eviction of the least recently used
+//! session is the same on every replica. [`Sessions`] is an in-memory index of
+//! the headers, rebuilt from them when the database opens.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,17 +68,22 @@ pub fn slot(seq: u64) -> u16 {
     (seq % crate::limits::SESSION_WINDOW) as u16
 }
 
-/// The sessions the database knows, by when each was last used.
+/// The sessions of a shard, by when each was last used.
 #[derive(Clone, Debug, Default)]
 pub struct Sessions {
     /// The session clock: bumped by every registration and every request in
-    /// a session.
-    pub clock: u64,
+    /// a session. The session used last is never evicted, so its header has
+    /// the clock.
+    clock: u64,
     last_used: BTreeMap<u128, u64>,
     by_use: BTreeSet<(u64, u128)>,
 }
 
 impl Sessions {
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
     pub fn contains(&self, id: u128) -> bool {
         self.last_used.contains_key(&id)
     }
@@ -96,6 +102,7 @@ impl Sessions {
             self.by_use.remove(&(old, id));
         }
         self.by_use.insert((at, id));
+        self.clock = self.clock.max(at);
     }
 
     pub fn remove(&mut self, id: u128) {
@@ -444,7 +451,11 @@ mod tests {
     // spec: R-API-6
     #[test]
     fn admission() {
-        let o = Origin { session: 7, seq: 5 };
+        let o = Origin {
+            shard: 1,
+            session: 7,
+            seq: 5,
+        };
         let r = Remembered::Write(Ok(WriteOutcome::Deleted { existed: true }));
         let slot = |seq| encode_reply(seq, &r);
         assert_eq!(

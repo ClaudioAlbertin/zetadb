@@ -601,11 +601,8 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         Op::Txn(t) => {
             return txn_keyspaces(t).next();
         }
-        Op::CreateKeyspace(_)
-        | Op::CreateIndex(_)
-        | Op::Topology(_)
-        | Op::Nodes(_)
-        | Op::RegisterSession(_) => return None,
+        Op::RegisterSession(r) => &r.keyspace,
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Topology(_) | Op::Nodes(_) => return None,
     })
 }
 
@@ -628,34 +625,24 @@ pub fn txn_keyspaces(t: &pb::TxnRequest) -> impl Iterator<Item = &str> {
 
 /// The group a request goes to in a cluster of `groups` groups, where
 /// `locate` says which group holds a keyspace, as the meta group's
-/// directory does (R-PART-6): its keyspace's group, or for a registration
-/// the one it names. A schema change goes to the meta group, and so does
+/// directory does (R-PART-6): its keyspace's group. A schema change goes to the meta group, and so does
 /// a request about a keyspace `locate` does not know, where the directory
 /// is. A topology request goes anywhere (group 0).
 pub fn request_group(
     op: &pb::request::Op,
     groups: u32,
     locate: impl Fn(&str) -> Option<u32>,
-) -> Result<u32, Error> {
+) -> u32 {
     use pb::request::Op;
-    let named = |group: u32| {
-        if group >= groups {
-            return Err(Error::InvalidArgument(format!(
-                "group {group} does not exist; the cluster has {groups}"
-            )));
-        }
-        Ok(group)
-    };
     match op {
-        Op::RegisterSession(r) => return named(r.group),
-        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return Ok(META_GROUP),
-        Op::Topology(_) => return Ok(0),
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return META_GROUP,
+        Op::Topology(_) => return 0,
         _ => {}
     }
-    Ok(request_keyspace(op)
+    request_keyspace(op)
         .and_then(locate)
         .filter(|r| *r < groups)
-        .unwrap_or(META_GROUP))
+        .unwrap_or(META_GROUP)
 }
 
 pub use zeta_core::layout::META_GROUP;
@@ -749,16 +736,27 @@ pub fn session_from_pb(b: &[u8]) -> Result<u128, Error> {
         .map_err(|_| Error::InvalidArgument("a session id is 16 bytes".into()))
 }
 
-pub fn origin_to_pb(o: Origin) -> pb::Origin {
-    pb::Origin {
+pub fn origin_to_pb(o: Origin) -> ipb::Origin {
+    ipb::Origin {
+        shard: o.shard,
         session: session_to_pb(o.session),
         seq: o.seq,
     }
 }
 
-pub fn origin_from_pb(o: Option<pb::Origin>) -> Result<Option<Origin>, Error> {
+/// Where a client sent a request, whose session shard `shard` keeps.
+pub fn sent_from_pb(o: &pb::Origin, shard: u32) -> Result<Origin, Error> {
+    Ok(Origin {
+        shard,
+        session: session_from_pb(&o.session)?,
+        seq: o.seq,
+    })
+}
+
+pub fn origin_from_pb(o: Option<ipb::Origin>) -> Result<Option<Origin>, Error> {
     o.map(|o| {
         Ok(Origin {
+            shard: o.shard,
             session: session_from_pb(&o.session)?,
             seq: o.seq,
         })

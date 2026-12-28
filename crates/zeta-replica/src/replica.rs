@@ -189,8 +189,9 @@ pub enum Proposal {
     /// and the cluster's group count to place it in (R-PART-6).
     CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
     CreateIndex(Token, String, IndexDef),
-    /// Register a client session (R-API-6); answered with `Reply::Ok`.
-    RegisterSession(Token, u128),
+    /// Register a client session of a shard (R-API-6); answered with
+    /// `Reply::Ok`.
+    RegisterSession(Token, u32, u128),
     /// In the meta group: change the table of nodes (R-REPL-4b); answered
     /// with `Reply::Ok`.
     Nodes(Token, zeta_core::NodeChange),
@@ -2066,10 +2067,9 @@ impl Replica {
                 Waiting::Admin(t),
                 0,
             ),
-            Proposal::RegisterSession(t, id) => (
-                ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
-                    // Each group's log holds only its own sessions.
-                    group: 0,
+            Proposal::RegisterSession(t, shard, id) => (
+                ipb::command::Cmd::RegisterSession(ipb::RegisterSession {
+                    shard,
                     session: wire::session_to_pb(id),
                 }),
                 Waiting::Admin(t),
@@ -2974,8 +2974,11 @@ impl Replica {
             Some(ipb::command::Cmd::RegisterSession(r)) => {
                 let id = wire::session_from_pb(&r.session)
                     .map_err(|e| bad(format!("bad session at {index}: {e}")))?;
-                self.db.register_session_at(id, at).map_err(io_err)?;
-                Applied::Admin(Ok(()))
+                let known = self.db.register_session_at(r.shard, id, at);
+                Applied::Admin(match known.map_err(io_err)? {
+                    true => Ok(()),
+                    false => Err(Error::Unavailable("the shard is not in place".into())),
+                })
             }
             Some(ipb::command::Cmd::CreateKeyspace(c)) => {
                 let idx: Vec<_> = c.indexes.into_iter().map(wire::index_def_from_pb).collect();

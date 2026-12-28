@@ -131,32 +131,6 @@ func (c *Client) groupOf(ctx context.Context, deadline time.Time, keyspace strin
 	return metaGroup, nil
 }
 
-// crossesGroups reports whether these keyspaces, one or more, lie in several
-// groups, or may.
-func (c *Client) crossesGroups(ctx context.Context, deadline time.Time, keyspaces []string) (bool, error) {
-	names := make(map[string]bool)
-	for _, k := range keyspaces {
-		names[k] = true
-	}
-	if len(names) < 2 {
-		return false, nil
-	}
-	groups := make(map[uint32]bool)
-	for name := range names {
-		group, err := c.groupOf(ctx, deadline, name)
-		if err != nil {
-			return false, err
-		}
-		c.shared.mu.Lock()
-		_, known := c.shared.placements[name]
-		c.shared.mu.Unlock()
-		if groups[group] = true; !known || len(groups) > 1 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // dial is a connection being opened, which any number of calls wait for.
 type dial struct {
 	done chan struct{}

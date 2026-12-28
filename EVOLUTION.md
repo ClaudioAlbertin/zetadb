@@ -9470,3 +9470,28 @@ names the group, and what a shard has lies in one stretch.
   behind cost a look on each entry. Replicas may know different bounds, but what they delete goes only by what is stored. A transaction that was tried before a
   look and carried out after it has to lower the bound once more.
 - **Indexes lose 16 of their 65,535 ids,** which stand for what else a shard has. A second number in each key would have cost every key two bytes.
+
+## E-0320 · 2026-12-28 · Decision · Sessions belong to the shard, and transactions across groups are deduplicated
+
+Affects: R-API-6, R-PART-5, R-API-8; closes T-059. The rest of step 2 of `proposals/shards-and-groups.md`. On the branch of the experiment only.
+
+A retry has to find the first answer wherever the data is by then. So sessions and their replies moved from the group to the shard. A client has one for
+each keyspace it writes to, and a transaction uses that of the first keyspace it names.
+
+A transaction across groups had no such protection: a client that lost the answer could only report an unknown outcome. Its reply can now be kept, as the group
+with the session hears everybody's answer. It cannot be written with the effects, as those are in several logs, so it is an entry of its own, which takes the place of the
+outcome that was logged anyway. Between the effects and that entry, the group knows from its waiting transactions that the request is on its way.
+
+- **The group that keeps the reply waits for all answers,** also when one is no already, since the reply names every condition that did not hold. The others
+  still go on with the first no. So if another group has no leader, a transaction that has failed holds up what is behind it on the same records, and the first
+  group's resolved timestamp, until that group has one again. One that succeeds always did. Letting go of the records first and of the reply later would avoid it.
+- **A keyspace that a group does not have yet is no reply either.** The request comes again until the group has it, and would find the old answer for ever.
+- **A second copy is refused in the log instead of waiting,** if it is one across groups. Its other parts hold places in other groups, and everything behind them would wait too.
+- **Coming to nothing is no reply.** If groups had different places, nothing happened and nothing was wrong with the transaction. Were that remembered, a
+  retry could never succeed.
+- **Rejected: to remember ids of transactions for some time,** without sessions. It needs a limit in time that a client can rely on, where a session has a limit in numbers.
+- **Rejected: to let the coordinating node write the reply** as one more transaction. That node may stop between the two, and then nobody has it.
+- **What it costs.** On one node with a RAM disk, medians of five runs of 2 s, before and after: W1 on one group 276.7 and 279.9 k/s, W8 on one group
+  42.5 and 42.7 k/s, W7 on three groups 75.5 and 63.7 k/s, W8 on three groups 31.2 and 29.0 k/s. Two thirds of W7's transfers cross there, and each now also writes a session's header and a reply, and
+  sends a reply through the log. A profile shows no single place where the time goes.
+- **The simulation** sends requests across groups in sessions again and again, and checks in the agreed logs that each ran once at most, and that every copy was told the same.

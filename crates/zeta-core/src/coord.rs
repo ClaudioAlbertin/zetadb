@@ -4,14 +4,19 @@
 use crate::error::Error;
 use crate::types::{Txn, TxnOutcome, TxnPart, WriteOutcome};
 
-/// One group's share of a transaction, and where its conditions and
-/// operations sit in the whole.
+/// One group's share of a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub group: u32,
     pub txn: Txn,
-    conds: Vec<usize>,
-    ops: Vec<usize>,
+    pub share: Share,
+}
+
+/// Where the conditions and operations of a part sit in the whole.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Share {
+    pub conds: Vec<u32>,
+    pub ops: Vec<u32>,
 }
 
 /// Split `txn` by group, `group_of` naming each keyspace's. First comes
@@ -25,8 +30,7 @@ pub fn split(txn: &Txn, group_of: impl Fn(&str) -> u32) -> Vec<Part> {
                 parts.push(Part {
                     group,
                     txn: Txn::default(),
-                    conds: Vec::new(),
-                    ops: Vec::new(),
+                    share: Share::default(),
                 });
                 parts.len() - 1
             }
@@ -43,30 +47,33 @@ pub fn split(txn: &Txn, group_of: impl Fn(&str) -> u32) -> Vec<Part> {
         let part = &mut parts[p];
         if let Some(i) = c {
             part.txn.conditions.push(txn.conditions[i].clone());
-            part.conds.push(i);
+            part.share.conds.push(i as u32);
         }
         if let Some(i) = o {
             part.txn.ops.push(txn.ops[i].clone());
-            part.ops.push(i);
+            part.share.ops.push(i as u32);
         }
     }
     parts
 }
 
 /// What one part came to: its outcomes, or why it did not work out.
-type Said = std::result::Result<Vec<WriteOutcome>, Vec<(TxnPart, Error)>>;
+pub type Said = std::result::Result<Vec<WriteOutcome>, Vec<(TxnPart, Error)>>;
 
 /// The outcome of a transaction from those of its parts, in their order.
-pub fn merge(parts: &[Part], said: Vec<Said>) -> TxnOutcome {
+pub fn merge<'a>(
+    parts: impl IntoIterator<Item = &'a Share>,
+    said: impl IntoIterator<Item = Said>,
+) -> TxnOutcome {
     let (mut done, mut conds, mut ops) = (Vec::new(), Vec::new(), Vec::new());
-    for (p, s) in parts.iter().zip(said) {
+    for (p, s) in parts.into_iter().zip(said) {
         match s {
             Ok(o) => done.extend(p.ops.iter().copied().zip(o)),
             Err(f) => {
                 for (part, e) in f {
                     match part {
-                        TxnPart::Condition(i) => conds.push((p.conds[i], e)),
-                        TxnPart::Op(i) => ops.push((p.ops[i], e)),
+                        TxnPart::Condition(i) => conds.push((p.conds[i] as usize, e)),
+                        TxnPart::Op(i) => ops.push((p.ops[i] as usize, e)),
                     }
                 }
             }

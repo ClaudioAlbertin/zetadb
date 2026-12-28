@@ -1834,8 +1834,7 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 
 // Many single writes of one group, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
-// as many as a session has numbers for.
+// add_keys, remove_keys, delete, increment or set_ttl. At most 1024.
 type BatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ops           []*Request             `protobuf:"bytes,1,rep,name=ops,proto3" json:"ops,omitempty"`
@@ -3452,13 +3451,14 @@ func (x *Origin) GetSeq() uint64 {
 	return 0
 }
 
-// Register a client session in one group; idempotent. Answered with `ok`.
-// Each group keeps its own sessions: a client registers one in every group
-// it writes to (R-API-6).
+// Register a client session for a keyspace; idempotent. Answered with `ok`.
+// Each keyspace has its own sessions: a client registers one in every keyspace
+// it writes to. A transaction is sent in one of the first keyspace it names,
+// that of its first condition or else of its first operation (R-API-6).
 type RegisterSessionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Session       []byte                 `protobuf:"bytes,1,opt,name=session,proto3" json:"session,omitempty"` // 16 bytes, big-endian
-	Group         uint32                 `protobuf:"varint,2,opt,name=group,proto3" json:"group,omitempty"`
+	Keyspace      string                 `protobuf:"bytes,2,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3500,11 +3500,11 @@ func (x *RegisterSessionRequest) GetSession() []byte {
 	return nil
 }
 
-func (x *RegisterSessionRequest) GetGroup() uint32 {
+func (x *RegisterSessionRequest) GetKeyspace() string {
 	if x != nil {
-		return x.Group
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 type Record struct {
@@ -5010,10 +5010,10 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\breplicas\x18\a \x01(\rR\breplicas\"4\n" +
 	"\x06Origin\x12\x18\n" +
 	"\asession\x18\x01 \x01(\fR\asession\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x04R\x03seq\"H\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\"N\n" +
 	"\x16RegisterSessionRequest\x12\x18\n" +
-	"\asession\x18\x01 \x01(\fR\asession\x12\x14\n" +
-	"\x05group\x18\x02 \x01(\rR\x05group\"\xc0\x01\n" +
+	"\asession\x18\x01 \x01(\fR\asession\x12\x1a\n" +
+	"\bkeyspace\x18\x02 \x01(\tR\bkeyspace\"\xc0\x01\n" +
 	"\x06Record\x12\x1e\n" +
 	"\x02pk\x18\x01 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x18\n" +

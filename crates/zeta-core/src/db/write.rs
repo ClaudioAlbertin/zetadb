@@ -10,10 +10,11 @@ use crate::lsm::WriteView;
 use crate::session::{Admission, Remembered, Sessions};
 use crate::types::{BatchOp, BatchResult, Origin, Txn, TxnOutcome, WriteOp, WriteOutcome};
 use crate::{layout, session};
+use std::collections::BTreeMap;
 
 use super::expiry::{EXPIRE_WHEN_IDLE, budget, expire};
 use super::ops::{Counters, apply, txn_in};
-use super::{Db, LAST_VERSION, SESSION_CLOCK, record_applied};
+use super::{Db, LAST_VERSION, record_applied};
 
 impl Db {
     /// Apply `ops` in order in one durable commit. Each op succeeds or fails
@@ -125,11 +126,9 @@ impl Db {
         let cat = self.catalog();
         let prev = guard.commit_ts;
         let mut batch = Batch {
-            sys: self.sys,
             cat: &cat,
             ts,
             n: guard.counters(),
-            clock: guard.sessions.clock,
             touched: Vec::new(),
         };
         self.store.make_room()?;
@@ -163,12 +162,6 @@ impl Db {
                     &batch.n.version.to_be_bytes(),
                 )?;
             }
-            if batch.clock != guard.sessions.clock {
-                w.insert(
-                    &layout::meta_key(self.sys, SESSION_CLOCK),
-                    &batch.clock.to_be_bytes(),
-                )?;
-            }
             // A batch of nothing must change nothing: only some replicas
             // commit it.
             if !ops.is_empty() {
@@ -180,9 +173,10 @@ impl Db {
         guard.count(&batch.n);
         self.count_expired(batch.n.expired);
         guard.purge_behind = left;
-        guard.sessions.clock = batch.clock;
-        for (id, at) in batch.touched {
-            guard.sessions.touch(id, at);
+        for (o, at) in batch.touched {
+            // Invariant: it was found there.
+            let sessions = guard.sessions.get_mut(&o.shard).expect("its shard");
+            sessions.touch(o.session, at);
         }
         self.committed(&mut guard, at, ts);
         Ok(results)
@@ -213,25 +207,29 @@ impl Db {
         Ok(())
     }
 
-    /// Register a client session (R-API-6), as the command at log index
-    /// `at`. Registering a known session only marks it used. When the table
-    /// is full, the session used least recently is evicted with its replies.
-    pub fn register_session_at(&self, id: u128, at: Option<u64>) -> Result<()> {
+    /// Register a client session of shard `shard` (R-API-6), as the command at
+    /// log index `at`. Registering a known session only marks it used. When the
+    /// shard's table is full, its session used least recently is evicted with
+    /// its replies. Returns whether this group owns the shard: if not, it only
+    /// records `at`.
+    pub fn register_session_at(&self, shard: u32, id: u128, at: Option<u64>) -> Result<bool> {
         let mut guard = self.lock_writer();
-        let ts = guard.next_ts();
-        let clock = guard.sessions.clock + 1;
-        let evict = if !guard.sessions.contains(id) && guard.sessions.len() >= MAX_SESSIONS {
-            guard.sessions.oldest()
-        } else {
-            None
+        let Some(sessions) = guard.sessions.get(&shard) else {
+            drop(guard);
+            self.apply_batch_from_at(&[], &[], at)?;
+            return Ok(false);
         };
+        let clock = sessions.clock() + 1;
+        let full = !sessions.contains(id) && sessions.len() >= MAX_SESSIONS;
+        let evict = full.then(|| sessions.oldest()).flatten();
+        let ts = guard.next_ts();
         self.store.make_room()?;
         self.commit(ts, |w| {
             if let Some(old) = evict {
-                w.remove(&layout::session_key(self.sys, old))?;
+                w.remove(&layout::session_key(shard, old))?;
                 let (lo, hi) = (
-                    layout::reply_key(self.sys, old, 0),
-                    layout::reply_key(self.sys, old, u16::MAX),
+                    layout::reply_key(shard, old, 0),
+                    layout::reply_key(shard, old, u16::MAX),
                 );
                 let mut slots = Vec::new();
                 w.base()
@@ -244,33 +242,32 @@ impl Db {
                 }
             }
             w.insert(
-                &layout::session_key(self.sys, id),
+                &layout::session_key(shard, id),
                 &session::encode_header(clock),
-            )?;
-            w.insert(
-                &layout::meta_key(self.sys, SESSION_CLOCK),
-                &clock.to_be_bytes(),
             )?;
             record_applied(self.sys, w, at, ts)
         })?;
+        // Invariant: it was found above.
+        let sessions = guard.sessions.get_mut(&shard).expect("its shard");
         if let Some(old) = evict {
-            guard.sessions.remove(old);
+            sessions.remove(old);
         }
-        guard.sessions.clock = clock;
-        guard.sessions.touch(id, clock);
+        sessions.touch(id, clock);
         self.committed(&mut guard, at, ts);
-        Ok(())
+        Ok(true)
     }
 
-    /// How many client sessions are registered.
+    /// How many client sessions are registered, in all of the shards.
     pub fn sessions(&self) -> usize {
-        self.lock_writer().sessions.len()
+        let g = self.lock_writer();
+        g.sessions.values().map(Sessions::len).sum()
     }
 
-    /// How often a session was registered or used: the more recently one was,
-    /// the later it is forgotten.
+    /// How often a session of any shard was registered or used: the more
+    /// recently one of a shard was, the later it is forgotten.
     pub fn session_clock(&self) -> u64 {
-        self.lock_writer().sessions.clock
+        let g = self.lock_writer();
+        g.sessions.values().map(Sessions::clock).sum()
     }
 
     /// Convenience: one op in its own commit.
@@ -288,16 +285,13 @@ pub(super) fn fatal(e: &Error) -> bool {
 /// A batch being applied in one commit. What it counts becomes the
 /// group's once the commit is through.
 struct Batch<'a> {
-    sys: u32,
     cat: &'a Catalog,
     /// The commit's timestamp.
     ts: u64,
     /// Versions assigned, and when the next record expires.
     n: Counters,
-    /// The session clock.
-    clock: u64,
-    /// The sessions used, and the clock at each use.
-    touched: Vec<(u128, u64)>,
+    /// The sessions used, and their shard's clock at each use.
+    touched: Vec<(Origin, u64)>,
 }
 
 impl Batch<'_> {
@@ -306,22 +300,25 @@ impl Batch<'_> {
     fn admit(
         &mut self,
         w: &mut WriteView,
-        sessions: &Sessions,
+        sessions: &BTreeMap<u32, Sessions>,
         origin: Option<Origin>,
     ) -> Result<Admission> {
         let Some(o) = origin else {
             return Ok(Admission::Execute);
         };
-        if !sessions.contains(o.session) {
+        let sessions = sessions.get(&o.shard);
+        let Some(sessions) = sessions.filter(|s| s.contains(o.session)) else {
             return Ok(Admission::Refuse(Error::SessionExpired));
-        }
-        self.clock += 1;
-        self.touched.push((o.session, self.clock));
+        };
+        let mut before = self.touched.iter().rev();
+        let last = before.find(|(b, _)| b.shard == o.shard);
+        let clock = last.map_or(sessions.clock(), |(_, at)| *at) + 1;
+        self.touched.push((o, clock));
         w.insert(
-            &layout::session_key(self.sys, o.session),
-            &session::encode_header(self.clock),
+            &layout::session_key(o.shard, o.session),
+            &session::encode_header(clock),
         )?;
-        let key = layout::reply_key(self.sys, o.session, session::slot(o.seq));
+        let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
         w.get_with(&key, |slot| session::admit(true, o, slot))?
     }
 
@@ -329,7 +326,7 @@ impl Batch<'_> {
     fn remember(&self, w: &mut WriteView, origin: Option<Origin>, r: Remembered) -> Result<()> {
         match origin {
             Some(o) => w.insert(
-                &layout::reply_key(self.sys, o.session, session::slot(o.seq)),
+                &layout::reply_key(o.shard, o.session, session::slot(o.seq)),
                 &session::encode_reply(o.seq, &r),
             ),
             None => Ok(()),
