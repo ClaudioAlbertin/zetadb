@@ -72,7 +72,7 @@
 | Term | Meaning |
 |---|---|
 | keyspace | A named table of records, each with a primary key and optional index keys. |
-| range | A contiguous slice of the keyspace that one Raft group replicates. Today a range holds whole keyspaces. |
+| range | A contiguous part of the stored keys that one Raft group replicates. Today a range holds whole keyspaces. |
 | replica | One node's copy of one range. A range has as many as the replication factor says, each on a node of its own; the meta range has one on every node. |
 | leader | The replica that Raft elected for a range. It proposes all of the range's writes. |
 | lease | A time window in which a leader knows no other replica can be elected, so it can serve strong reads on its own. |
