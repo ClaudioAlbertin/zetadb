@@ -1458,6 +1458,13 @@ On real Raft and engine, 20,000 seeds with crashes, power loss, cut-off nodes an
 - A new leader that runs a request the others have finished and forgotten must not treat it as still on its way, or retries are never answered.
 - Expired records have to be gone before a group begins ordering. Index changes were refused in an ordered group; E-0312 found new indexes need no place in the order.
 
+## E-0311 · 2026-12-27 · Discovery · Ranges share one memtable, each with a part of its own
+
+Only one range of a node could write into the memtable at a time, and with orders across six ranges the busiest range's thread waited for that lock up to a quarter of its time. Now each has a part of its own (R-PERF-4). Keys start with their range's number, so the parts in order hold all keys in order, and the memtable is still frozen, flushed and recovered as one.
+
+- W8, ordered, one node with six ranges, 2,048 at once: 24,900 to 28,700/s natively on a RAM disk (three rounds), but only 13,900 to 14,400/s in Docker (five rounds of 4 s), where other things limit it first.
+- Not built: a memtable for each range with flushes of its own. It would bring more and smaller flushes, and a separate account for each range of what is durable.
+
 ## E-0312 · 2026-12-27 · Experiment · Ordered groups do what ranges with locks do
 
 All server and Go client end-to-end tests passed with every range ordered, except two tests of locks (R-TXN-8, R-API-9, R-CONS-3).
