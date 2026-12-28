@@ -9,7 +9,7 @@
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
 #     zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3
-#   On request only: zeta1r zeta3r zeta3p zeta3mem galera3. `all` runs every target.
+#   On request only: zeta3x zeta1r zeta3r zeta3p zeta3mem galera3. `all` runs every target.
 #
 # Settings, as environment variables:
 #   SETUPS       the load and value size, run one after another, by name
@@ -47,7 +47,7 @@
 #                Several, separated by commas, are compared: each round runs
 #                every one, all driven by the last one's zeta-bench.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
-#   PG_DEFAULTS=1, GROUPS, MARIA_VERSION, FDB_VERSION: see the target files.
+#   PG_DEFAULTS=1, GROUP_COUNTS, MARIA_VERSION, FDB_VERSION: see the target files.
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is
 # printed at the end (zeta-bench report FILE does the same for any file).
@@ -72,7 +72,7 @@ for f in "$HERE"/targets/*.sh; do
 done
 
 DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3"
-ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3p zeta3mem galera3"
+ALL_TARGETS="$DEFAULT_TARGETS zeta3x zeta1r zeta3r zeta3p zeta3mem galera3"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
 elif [ "$*" = all ]; then
