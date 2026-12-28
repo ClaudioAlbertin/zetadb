@@ -9690,3 +9690,13 @@ Affects: R-TXN-3, R-TXN-6, R-CONS-1, R-PERF-1. On the branch of the experiment o
 - **Rejected: a way of their own for transactions of a single group.** It was built first and gained the same. But it had to repeat the rules of order beside the ones there are, and every later change would have had to keep the two in step.
 - **Two records whose numbers are the same** make one wait for the other needlessly. None is overlooked.
 - **What is left** is in inserts, where the holder of a unique key is looked up once for the order and once more for the insert, and in reads, about half of whose loss came before ordering. W2 and W3 also have a higher p99 than with locks.
+
+**Across groups,** which is what ordering is for, it gains a lot. The same way, on three nodes, with the data of both versions spread over 3 ranges or groups, and over 12:
+
+| Load | Locks, 3 ranges | Ordering, 3 groups | Locks, 12 ranges | Ordering, 12 groups |
+|---|---|---|---|---|
+| W7 | 19.0, 38.2, 199 ms | 38.2, 21.9, 64 ms | 19.1, 39.5, 195 ms | 38.2, 22.6, 64 ms |
+| W7z | 2.3, 3.4, 2,994 ms | 37.2, 23.7, 60 ms | 2.5, 2.9, 2,740 ms | 37.4, 24.0, 62 ms |
+| W8 | 1.5, 6.0, 3,324 ms | 19.8, 51.2, 87 ms | 1.2, 8.1, 3,564 ms | 19.9, 50.2, 89 ms |
+
+So ordering is worth nothing within one group, where it now costs little, and 2 to 16 times across groups. It is what makes more than one group usable for data that is used together, though one group is still faster for it where one node is enough.
