@@ -3,16 +3,23 @@
 //! ```text
 //! block*  index  bloom  footer
 //!
-//! block  := entry* crc32c(entries):u32 zeros
+//! block  := entries:u16 prefix_len:u16 width:u8 wide:u8 0:u16 base:u64
+//!           head:u32*      of each key, the 4 bytes after the prefix
+//!           end:u16*       where each entry's body ends, from the first on
+//!           rest_len:u16*  of each key, with the entry's kind in the top 2
+//!                          bits
+//!           ts*            width bytes each: the version's commit timestamp
+//!                          (MVCC, R-STOR-4) from base on
+//!           prefix         what all keys of the block begin with
+//!           body*          the rest of the key, then the value
+//!           crc32c(all before):u32 zeros
+//!           A search uses the arrays as they lie in the file. `end` and
+//!           `rest_len` are u32 if `wide`: if keys and values are too large for u16.
 //!           zeros: up to the next multiple of 4096 bytes in the file
 //!           (E-0176), so each block starts on a page
-//! entry  := kind:u8 klen:u32 vlen:u32 ts:u64 key value
-//!           kind: 0 put, 1 delete (no value), 2 range delete (value: the
-//!           exclusive end key; reserved for range-scoped snapshot installs,
-//!           E-0045, and rejected until implemented)
-//!           3 blob: the value is in a blob file; value: a pointer,
-//!           blob file number:u64 offset:u64 length:u32 crc32c:u32
-//!           ts: the version's commit timestamp (MVCC, R-STOR-4).
+//! kind   := 0 put, 1 delete (no value), 3 blob: the value is in a blob
+//!           file; value: a pointer, blob file number:u64 offset:u64
+//!           length:u32 crc32c:u32
 //!           Entries are ordered by key, then by ts descending: a key's
 //!           versions are next to each other, newest first, and may span
 //!           blocks.
@@ -41,9 +48,9 @@ use crate::map::Map;
 use crate::vfs::VfsFile;
 
 const MAGIC: u64 = 0x7a65_7461_5255_4e31; // "zetaRUN1"
-/// Format 2 added blob pointers (entry kind 3), format 3 the lines of the
-/// bloom filter. Older ones are refused.
-const FORMAT: u32 = 3;
+/// Format 3 has the lines of the bloom filter, format 4 blocks that are used as
+/// they lie in the file. Older ones are refused.
+const FORMAT: u32 = 4;
 const FOOTER: usize = 56;
 const PUT: u8 = 0;
 const DELETE: u8 = 1;
@@ -53,8 +60,8 @@ pub const BLOB_POINTER: usize = 24;
 /// Values at least this long are written to a blob file at flush, and
 /// compaction moves only their pointers.
 pub const MIN_BLOB: usize = 512;
-/// Bytes before an entry's key.
-const ENTRY_HEADER: usize = 17;
+/// Bytes of a block before its arrays.
+const BLOCK_HEADER: usize = 16;
 /// Target block size. Small blocks keep point reads cheap.
 const BLOCK: usize = 4096;
 /// Blocks start at multiples of this, the page size of Linux and of most
@@ -62,8 +69,7 @@ const BLOCK: usize = 4096;
 const ALIGN: u64 = 4096;
 
 /// Whether a run's blocks lie before its index, in order, within the file,
-/// each after its predecessor or its padding. Runs written before E-0176
-/// have no padding, and stay readable. The padding is in no CRC, and no
+/// each after its predecessor or its padding. The padding is in no CRC, and no
 /// read parses it.
 fn blocks_in_order(index: &[(Vec<u8>, u64, u32)], index_off: u64) -> bool {
     let padded = |end: u64, at: u64| at >= end && at - end < ALIGN;
@@ -110,9 +116,7 @@ pub struct RunWriter {
     written: u64,
     /// Bytes written since the last sync.
     unsynced: u64,
-    /// Where the open block starts in `out`; blocks are built in place.
-    block_start: usize,
-    block_first: Option<Vec<u8>>,
+    block: OpenBlock,
     index: Vec<(Vec<u8>, u64, u32)>,
     hashes: Vec<u64>,
     /// The last key added, if any (reused, to check the order), and its
@@ -135,8 +139,7 @@ impl RunWriter {
             out: Vec::with_capacity(WRITE_CHUNK + BLOCK * 2),
             written: 0,
             unsynced: 0,
-            block_start: 0,
-            block_first: None,
+            block: OpenBlock::default(),
             index: Vec::new(),
             hashes: Vec::new(),
             last: Vec::new(),
@@ -147,7 +150,7 @@ impl RunWriter {
 
     /// Bytes of the run so far, without its index and filter.
     pub fn bytes(&self) -> u64 {
-        self.off + (self.out.len() - self.block_start) as u64
+        self.off + self.block.size() as u64
     }
 
     /// The last key added (empty if none).
@@ -180,44 +183,36 @@ impl RunWriter {
         // An entry that would take the block past [`BLOCK`] starts the next
         // one, so blocks fit their 4 KiB pages; a larger entry gets a
         // block of its own.
-        let need = ENTRY_HEADER + key.len() + value.map_or(0, <[u8]>::len) + 4;
-        if self.block_first.is_some() && self.out.len() - self.block_start + need > BLOCK {
+        let value = value.unwrap_or_default();
+        if !self.block.takes(key, ts, value) {
             self.finish_block()?;
         }
         self.last.clear();
         self.last.extend_from_slice(key);
         self.last_ts = ts;
-        if self.block_first.is_none() {
-            self.block_first = Some(key.to_vec());
-        }
-        let out = &mut self.out;
-        out.push(kind);
-        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        let vlen = value.map_or(0, |v| v.len() as u32);
-        out.extend_from_slice(&vlen.to_le_bytes());
-        out.extend_from_slice(&ts.to_le_bytes());
-        out.extend_from_slice(key);
-        if let Some(v) = value {
-            out.extend_from_slice(v);
-        }
+        self.block.add(kind, key, ts, value);
         self.hashes.push(hash(key));
         Ok(())
     }
 
     fn finish_block(&mut self) -> Result<()> {
-        let Some(first) = self.block_first.take() else {
+        if self.block.entries.is_empty() {
             return Ok(());
-        };
-        let crc = crc32c(&self.out[self.block_start..]);
+        }
+        let start = self.out.len();
+        self.block.write(&mut self.out);
+        let crc = crc32c(&self.out[start..]);
         self.out.extend_from_slice(&crc.to_le_bytes());
-        let len = self.out.len() - self.block_start;
-        self.index.push((first, self.off, len as u32));
+        let len = self.out.len() - start;
+        self.index
+            .push((self.block.first.clone(), self.off, len as u32));
+        assert_eq!(len, self.block.size(), "blocks have the size foreseen");
+        self.block.clear();
         // Zeros to the next page, so every block starts on one and a
         // block read is one page read, never two (E-0176).
         let pad = (ALIGN - (self.off + len as u64) % ALIGN) % ALIGN;
         self.out.resize(self.out.len() + pad as usize, 0);
         self.off += len as u64 + pad;
-        self.block_start = self.out.len();
         if self.out.len() >= WRITE_CHUNK {
             self.write_out()?;
         }
@@ -236,7 +231,6 @@ impl RunWriter {
         self.written += self.out.len() as u64;
         self.unsynced += self.out.len() as u64;
         self.out.clear();
-        self.block_start = 0;
         if self.unsynced >= SYNC_EVERY {
             self.file.sync_data().map_err(se)?;
             self.unsynced = 0;
@@ -390,22 +384,12 @@ impl Run {
                 r.truncate((to - from) as usize);
                 file.read(from, &mut r).map_err(se)?;
             }
-            let block = Arc::new(Block {
-                data: r,
-                offsets: Vec::new(),
-                skip: 0,
-                heads: Vec::new(),
-            });
+            let block = Arc::new(Block::of_values(r));
             return checked(at(block, from));
         }
         let mut v = Vec::new();
         read_blob(file, ptr, &mut v)?;
-        let block = Arc::new(Block {
-            data: v,
-            offsets: Vec::new(),
-            skip: 0,
-            heads: Vec::new(),
-        });
+        let block = Arc::new(Block::of_values(v));
         if room || self.cache.second_miss(num, off) {
             self.cache.insert_value(num, off, block.clone());
         }
@@ -499,7 +483,7 @@ impl Run {
                 .len()
                 .checked_sub(1)
                 .ok_or_else(|| corrupt("empty block", num))?;
-            run.last = b.key(n).to_vec();
+            b.key_to(n, &mut run.last);
         }
         Ok(run)
     }
@@ -612,7 +596,7 @@ impl Run {
                 i = 0;
                 continue;
             }
-            if block.key(i) != key {
+            if !block.key_is(i, key) {
                 return Ok(None);
             }
             if block.ts(i) <= ts {
@@ -629,18 +613,163 @@ impl Run {
     }
 }
 
-/// One block's entries, checksum-verified and indexed: entries are read in
-/// place, without decoding the whole block.
+/// The entries of the block being written.
+#[derive(Default)]
+struct OpenBlock {
+    first: Vec<u8>,
+    /// Kind, key length, value length and timestamp of each.
+    entries: Vec<(u8, usize, usize, u64)>,
+    /// Their keys and values, one after another.
+    bytes: Vec<u8>,
+    shape: Shape,
+}
+
+/// What the size of a block follows from.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    n: usize,
+    /// The length of what all keys begin with.
+    prefix: usize,
+    /// Bytes of all keys and values.
+    bytes: usize,
+    longest_key: usize,
+    ts: (u64, u64),
+}
+
+impl Shape {
+    /// Whether two bytes are too few for an entry's place and key length.
+    fn wide(&self) -> bool {
+        self.bytes > usize::from(u16::MAX) || self.longest_key >= 1 << 14
+    }
+
+    /// Bytes of each timestamp.
+    fn width(&self) -> usize {
+        let most = self.ts.1 - self.ts.0;
+        (u64::BITS - most.leading_zeros()).div_ceil(8) as usize
+    }
+
+    fn size(&self) -> usize {
+        let place = if self.wide() { 8 } else { 4 };
+        let shared = self.prefix * (self.n - 1);
+        BLOCK_HEADER + self.n * (4 + place + self.width()) + self.bytes - shared + 4
+    }
+}
+
+impl OpenBlock {
+    fn with(&self, key: &[u8], ts: u64, value: &[u8]) -> Shape {
+        let s = self.shape;
+        let bytes = s.bytes + key.len() + value.len();
+        if s.n == 0 {
+            return Shape {
+                n: 1,
+                prefix: key.len().min(usize::from(u16::MAX)),
+                bytes,
+                longest_key: key.len(),
+                ts: (ts, ts),
+            };
+        }
+        Shape {
+            n: s.n + 1,
+            prefix: common(&self.first[..s.prefix], key),
+            bytes,
+            longest_key: s.longest_key.max(key.len()),
+            ts: (s.ts.0.min(ts), s.ts.1.max(ts)),
+        }
+    }
+
+    /// Whether this one still fits, or there is none yet.
+    fn takes(&self, key: &[u8], ts: u64, value: &[u8]) -> bool {
+        self.entries.is_empty() || self.with(key, ts, value).size() <= BLOCK
+    }
+
+    fn add(&mut self, kind: u8, key: &[u8], ts: u64, value: &[u8]) {
+        self.shape = self.with(key, ts, value);
+        if self.entries.is_empty() {
+            self.first.clear();
+            self.first.extend_from_slice(key);
+        }
+        self.entries.push((kind, key.len(), value.len(), ts));
+        self.bytes.extend_from_slice(key);
+        self.bytes.extend_from_slice(value);
+    }
+
+    /// Bytes it takes in the file.
+    fn size(&self) -> usize {
+        match self.entries.is_empty() {
+            true => 0,
+            false => self.shape.size(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes.clear();
+        self.shape = Shape::default();
+    }
+
+    /// All but the checksum.
+    fn write(&self, out: &mut Vec<u8>) {
+        let s = self.shape;
+        let (wide, width, base) = (s.wide(), s.width(), s.ts.0);
+        // Invariant: a block of several entries fits [`BLOCK`], and so does
+        // their number. `with` bounds the prefix.
+        let short = |n: usize| u16::try_from(n).expect("a small block").to_le_bytes();
+        out.extend_from_slice(&short(s.n));
+        out.extend_from_slice(&short(s.prefix));
+        out.extend_from_slice(&[width as u8, u8::from(wide), 0, 0]);
+        out.extend_from_slice(&base.to_le_bytes());
+        let mut at = 0;
+        for (_, kl, vl, _) in &self.entries {
+            let head = block_head(&self.bytes[at..at + kl], s.prefix);
+            out.extend_from_slice(&head.to_le_bytes());
+            at += kl + vl;
+        }
+        let mut place = |n: usize, kind: u8| match wide {
+            true => out.extend_from_slice(&(n as u32 | u32::from(kind) << 30).to_le_bytes()),
+            false => out.extend_from_slice(&(n as u16 | u16::from(kind) << 14).to_le_bytes()),
+        };
+        let mut end = 0;
+        for (_, kl, vl, _) in &self.entries {
+            end += kl - s.prefix + vl;
+            place(end, 0);
+        }
+        for (kind, kl, _, _) in &self.entries {
+            place(kl - s.prefix, *kind);
+        }
+        for (.., ts) in &self.entries {
+            out.extend_from_slice(&(ts - base).to_le_bytes()[..width]);
+        }
+        out.extend_from_slice(&self.first[..s.prefix]);
+        let mut at = 0;
+        for (_, kl, vl, _) in &self.entries {
+            out.extend_from_slice(&self.bytes[at + s.prefix..at + kl + vl]);
+            at += kl + vl;
+        }
+    }
+}
+
+/// How many bytes both begin with.
+fn common(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// One block's entries, checksum-verified, used as they lie in the file.
+///
+/// A search compares the heads, integers side by side, and reads the keys'
+/// bytes only on a tie, as in the index (E-0171).
 pub struct Block {
     data: Vec<u8>,
-    /// Offset of each entry in `data`.
-    offsets: Vec<u32>,
-    /// The length of the prefix every key in the block shares, and the
-    /// 4 bytes after it of each key, big-endian and zero-padded: a search
-    /// compares these integers and reads the keys' bytes only on a tie,
-    /// as the index does (E-0171). Empty for blob values.
-    skip: usize,
-    heads: Vec<u32>,
+    /// Entries; 0 for blob values.
+    n: usize,
+    /// Where the arrays after the heads, the prefix and the bodies start.
+    ends: usize,
+    lens: usize,
+    times: usize,
+    prefix: usize,
+    bodies: usize,
+    wide: bool,
+    width: usize,
+    base: u64,
 }
 
 /// The 4 bytes of `b` from `skip` on, big-endian, zero-padded: ordered as
@@ -654,73 +783,138 @@ fn block_head(b: &[u8], skip: usize) -> u32 {
 }
 
 impl Block {
+    /// One that holds values of a blob file and no entries.
+    fn of_values(data: Vec<u8>) -> Block {
+        Block {
+            data,
+            n: 0,
+            ends: 0,
+            lens: 0,
+            times: 0,
+            prefix: 0,
+            bodies: 0,
+            wide: false,
+            width: 0,
+            base: 0,
+        }
+    }
+
     fn parse(mut buf: Vec<u8>, num: u64) -> Result<Block> {
         let bad = || corrupt("bad block", num);
-        if buf.len() < 4 {
-            return Err(bad());
-        }
-        let body_len = buf.len() - 4;
+        let body_len = buf.len().checked_sub(4).ok_or_else(bad)?;
         let crc = u32::from_le_bytes(buf[body_len..].try_into().expect("4 bytes"));
         buf.truncate(body_len);
-        if crc32c(&buf) != crc {
+        if crc32c(&buf) != crc || body_len < BLOCK_HEADER {
             return Err(bad());
         }
-        // Validate the layout once, so the accessors can index freely.
-        let mut offsets = Vec::new();
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            let h = buf.get(pos..pos + ENTRY_HEADER).ok_or_else(bad)?;
-            let kind = h[0];
-            let kl = u32::from_le_bytes(h[1..5].try_into().expect("4 bytes")) as usize;
-            let vl = u32::from_le_bytes(h[5..9].try_into().expect("4 bytes")) as usize;
-            match kind {
-                PUT => {}
-                DELETE if vl == 0 => {}
-                DELETE => return Err(bad()),
-                BLOB if vl == BLOB_POINTER => {}
-                BLOB => return Err(bad()),
-                _ => return Err(corrupt(&format!("entry kind {kind} is not supported"), num)),
-            }
-            let end = pos + ENTRY_HEADER + kl + vl;
-            if end > buf.len() {
-                return Err(bad());
-            }
-            offsets.push(pos as u32);
-            pos = end;
+        let short = |at: usize| usize::from(u16::from_le_bytes([buf[at], buf[at + 1]]));
+        let (n, prefix_len) = (short(0), short(2));
+        let (width, wide) = (usize::from(buf[4]), buf[5] != 0);
+        let base = u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes"));
+        let place = if wide { 4 } else { 2 };
+        let ends = BLOCK_HEADER + 4 * n;
+        let lens = ends + place * n;
+        let times = lens + place * n;
+        let prefix = times + width * n;
+        let bodies = prefix + prefix_len;
+        if n == 0 || width > 8 || bodies > buf.len() {
+            return Err(bad());
         }
-        let mut block = Block {
+        let block = Block {
             data: buf,
-            offsets,
-            skip: 0,
-            heads: Vec::new(),
+            n,
+            ends,
+            lens,
+            times,
+            prefix,
+            bodies,
+            wide,
+            width,
+            base,
         };
-        if block.len() > 1 {
-            // Sorted, so the first and last keys share the least.
-            let (a, b) = (block.key(0), block.key(block.len() - 1));
-            block.skip = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-            block.heads = (0..block.len())
-                .map(|i| block_head(block.key(i), block.skip))
-                .collect();
+        // Validate the layout once, so the accessors can index freely.
+        let mut start = 0;
+        for i in 0..n {
+            let end = block.end(i);
+            let (rest, kind) = block.rest_len(i);
+            let len = end.checked_sub(start).and_then(|l| l.checked_sub(rest));
+            match (kind, len) {
+                (PUT, Some(_)) | (DELETE, Some(0)) | (BLOB, Some(BLOB_POINTER)) => {}
+                _ => return Err(bad()),
+            }
+            start = end;
+        }
+        if start != block.data.len() - bodies {
+            return Err(bad());
         }
         Ok(block)
     }
 
-    /// The first entry whose key is not below `key` (or, with `or_equal`,
-    /// above it), by heads where `key` shares the block's prefix.
-    fn seek(&self, key: &[u8], or_equal: bool) -> usize {
-        let below = |o: Order| o == Order::Less || (or_equal && o == Order::Equal);
-        if self.heads.is_empty() || self.key(0).get(..self.skip) != key.get(..self.skip) {
-            return self.partition_point(|k| below(k.cmp(key)));
+    fn head(&self, i: usize) -> u32 {
+        let at = BLOCK_HEADER + 4 * i;
+        u32::from_le_bytes(self.data[at..at + 4].try_into().expect("4 bytes"))
+    }
+
+    /// Entry `i` of the array of places at `at`.
+    fn place(&self, at: usize, i: usize) -> u32 {
+        if self.wide {
+            let at = at + 4 * i;
+            u32::from_le_bytes(self.data[at..at + 4].try_into().expect("4 bytes"))
+        } else {
+            let at = at + 2 * i;
+            u16::from_le_bytes(self.data[at..at + 2].try_into().expect("2 bytes")).into()
         }
-        let h = block_head(key, self.skip);
-        let rest = &key[self.skip..];
-        let (mut lo, mut hi) = (0, self.len());
+    }
+
+    fn end(&self, i: usize) -> usize {
+        self.place(self.ends, i) as usize
+    }
+
+    /// The length of the key after the prefix, and the entry's kind.
+    fn rest_len(&self, i: usize) -> (usize, u8) {
+        let bits = if self.wide { 30 } else { 14 };
+        let x = self.place(self.lens, i);
+        ((x & ((1 << bits) - 1)) as usize, (x >> bits) as u8)
+    }
+
+    /// The key after the prefix, the value and the kind. `parse` validated
+    /// every entry, so the slicing cannot fail.
+    fn body(&self, i: usize) -> (&[u8], &[u8], u8) {
+        let start = i.checked_sub(1).map_or(0, |b| self.end(b));
+        let (rest, kind) = self.rest_len(i);
+        let body = &self.data[self.bodies + start..self.bodies + self.end(i)];
+        let (k, v) = body.split_at(rest);
+        (k, v, kind)
+    }
+
+    /// The key after the prefix.
+    fn rest(&self, i: usize) -> &[u8] {
+        let start = i.checked_sub(1).map_or(0, |b| self.end(b));
+        let at = self.bodies + start;
+        &self.data[at..at + self.rest_len(i).0]
+    }
+
+    fn prefix(&self) -> &[u8] {
+        &self.data[self.prefix..self.bodies]
+    }
+
+    /// The first entry whose key is not below `key` (or, with `or_equal`,
+    /// above it).
+    fn seek(&self, key: &[u8], or_equal: bool) -> usize {
+        let prefix = self.prefix();
+        match prefix.cmp(key.get(..prefix.len()).unwrap_or(key)) {
+            Order::Less => return self.n,
+            Order::Greater => return 0,
+            Order::Equal => {}
+        }
+        let below = |o: Order| o == Order::Less || (or_equal && o == Order::Equal);
+        let rest = &key[prefix.len()..];
+        let h = block_head(rest, 0);
+        let (mut lo, mut hi) = (0, self.n);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let o = self.heads[mid]
-                .cmp(&h)
-                .then_with(|| self.key(mid)[self.skip..].cmp(rest));
-            if below(o) {
+            let o = self.head(mid).cmp(&h);
+            if below(o.then_with(|| self.rest(mid).cmp(rest))) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -730,53 +924,36 @@ impl Block {
     }
 
     pub fn len(&self) -> usize {
-        self.offsets.len()
+        self.n
     }
 
-    /// (where the key starts, key length, value length, kind). `parse`
-    /// validated every entry, so the slicing cannot fail.
-    fn header(&self, i: usize) -> (usize, usize, usize, u8) {
-        let p = self.offsets[i] as usize;
-        let h = &self.data[p..p + ENTRY_HEADER];
-        let kl = u32::from_le_bytes(h[1..5].try_into().expect("4 bytes"));
-        let vl = u32::from_le_bytes(h[5..9].try_into().expect("4 bytes"));
-        (p + ENTRY_HEADER, kl as usize, vl as usize, h[0])
+    /// Put the key of an entry into `to`, in place of what is there.
+    pub fn key_to(&self, i: usize, to: &mut Vec<u8>) {
+        to.clear();
+        to.extend_from_slice(self.prefix());
+        to.extend_from_slice(self.rest(i));
     }
 
-    pub fn key(&self, i: usize) -> &[u8] {
-        let (k, kl, _, _) = self.header(i);
-        &self.data[k..k + kl]
+    /// Whether this is the key of an entry.
+    pub fn key_is(&self, i: usize, key: &[u8]) -> bool {
+        key.strip_prefix(self.prefix()) == Some(self.rest(i))
     }
 
     /// The entry's commit timestamp.
     pub fn ts(&self, i: usize) -> u64 {
-        let p = self.offsets[i] as usize;
-        u64::from_le_bytes(self.data[p + 9..p + 17].try_into().expect("8 bytes"))
+        let at = self.times + self.width * i;
+        let mut b = [0; 8];
+        b[..self.width].copy_from_slice(&self.data[at..at + self.width]);
+        self.base.wrapping_add(u64::from_le_bytes(b))
     }
 
     /// The entry as stored.
     pub fn raw(&self, i: usize) -> Raw<'_> {
-        let (k, kl, vl, kind) = self.header(i);
-        let v = &self.data[k + kl..k + kl + vl];
-        match kind {
-            PUT => Raw::Put(v),
-            DELETE => Raw::Delete,
-            _ => Raw::Blob(v),
+        match self.body(i) {
+            (_, v, PUT) => Raw::Put(v),
+            (_, _, DELETE) => Raw::Delete,
+            (_, v, _) => Raw::Blob(v),
         }
-    }
-
-    /// The first entry whose key fails `pred` (keys are sorted).
-    fn partition_point(&self, pred: impl Fn(&[u8]) -> bool) -> usize {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if pred(self.key(mid)) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
     }
 
     /// The entries within the bounds, as a range of entry numbers.
@@ -795,8 +972,8 @@ impl Block {
     }
 
     fn bytes(&self) -> usize {
-        // The struct and its Arc's counts.
-        self.data.len() + 4 * self.offsets.capacity() + 4 * self.heads.capacity() + 96
+        // With its Arc's counts.
+        self.data.len() + size_of::<Block>() + 16
     }
 }
 
@@ -1001,10 +1178,11 @@ pub struct RunCursor<'a> {
     /// A reader's timestamp; `None` for a merge, which visits every
     /// version.
     at: Option<u64>,
-    /// Forward, a reader's last key visited (`seen`: there is one), whose
-    /// older versions it skips. In reverse, an entry scanned past.
+    /// The key of the entry the cursor is on or was on last (`seen`: there is
+    /// one). A reader skips its older versions.
     last: Vec<u8>,
     seen: bool,
+    /// In reverse, an entry scanned past.
     peeked: Option<usize>,
     /// Whether `value` reads blobs (readers) or the caller takes pointers
     /// as they are with `raw` (compaction), and the current blob's value.
@@ -1122,8 +1300,7 @@ impl<'a> RunCursor<'a> {
 
     /// The current entry's key; `None` once past the end.
     pub fn key(&self) -> Option<&[u8]> {
-        let (b, i) = self.cur.as_ref()?;
-        Some(b.key(*i))
+        self.cur.as_ref().map(|_| self.last.as_slice())
     }
 
     /// The current entry's commit timestamp.
@@ -1187,6 +1364,9 @@ impl<'a> RunCursor<'a> {
         }
         let Some(at) = self.at else {
             self.cur = self.step()?.map(|i| (self.scanned(), i));
+            if let Some((b, i)) = &self.cur {
+                b.key_to(*i, &mut self.last);
+            }
             return Ok(());
         };
         if !self.reverse {
@@ -1194,11 +1374,10 @@ impl<'a> RunCursor<'a> {
             // below `at` is the one, and the rest of the key is skipped.
             while let Some(i) = self.step()? {
                 let b = self.block.as_ref().expect("a block is scanned");
-                if b.ts(i) > at || (self.seen && b.key(i) == self.last.as_slice()) {
+                if b.ts(i) > at || (self.seen && b.key_is(i, &self.last)) {
                     continue;
                 }
-                self.last.clear();
-                self.last.extend_from_slice(b.key(i));
+                b.key_to(i, &mut self.last);
                 self.seen = true;
                 self.cur = Some((b.clone(), i));
                 return Ok(());
@@ -1218,13 +1397,14 @@ impl<'a> RunCursor<'a> {
                 break;
             };
             let b = self.block.as_ref().expect("a block is scanned");
-            if let Some((fb, fi)) = &found
-                && fb.key(*fi) != b.key(i)
-            {
+            if found.is_some() && !b.key_is(i, &self.last) {
                 self.peeked = Some(i);
                 break;
             }
             if b.ts(i) <= at {
+                if found.is_none() {
+                    b.key_to(i, &mut self.last);
+                }
                 found = Some((b.clone(), i));
             }
         }
@@ -1724,7 +1904,7 @@ mod tests {
     }
 
     // spec: R-STOR-1, R-STOR-2; E-0176: the index check accepts blocks
-    // laid end to end (runs written before E-0176) and padded to pages,
+    // laid end to end and padded to pages,
     // and rejects overlaps, gaps of a page or more, and short blocks.
     #[test]
     fn block_index_checks_order_and_padding() {
@@ -1825,34 +2005,104 @@ mod tests {
     }
 
     fn block(entries: &[(u8, &[u8], &[u8])]) -> Vec<u8> {
-        let mut b = Vec::new();
-        for (kind, k, v) in entries {
-            b.push(*kind);
-            b.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            b.extend_from_slice(&0u64.to_le_bytes());
-            b.extend_from_slice(k);
-            b.extend_from_slice(v);
+        let all: Vec<_> = entries.iter().map(|(k, a, v)| (*k, *a, 0, *v)).collect();
+        block_at(&all)
+    }
+
+    fn block_at(entries: &[(u8, &[u8], u64, &[u8])]) -> Vec<u8> {
+        let mut open = OpenBlock::default();
+        for (kind, k, ts, v) in entries {
+            open.add(*kind, k, *ts, v);
         }
+        let mut b = Vec::new();
+        open.write(&mut b);
         let crc = crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(b.len(), open.size());
         b
+    }
+
+    /// Whatever the sizes and timestamps are.
+    // spec: R-STOR-1, R-STOR-4
+    #[test]
+    fn a_block_holds_what_was_added() {
+        let sizes = [0, 1, 200, (1 << 14) - 1, 1 << 14, 70_000];
+        for (key, value) in sizes.iter().flat_map(|k| sizes.map(|v| (*k, v))) {
+            for spread in [0, 1, 255, 256, 1 << 40, u64::MAX] {
+                let keys = [vec![7; key], [vec![7; key], vec![8; 3]].concat()];
+                let v = vec![5; value];
+                let all = [
+                    (PUT, &keys[0][..], spread, &v[..]),
+                    (DELETE, &keys[0][..], 0, &[][..]),
+                    (BLOB, &keys[1][..], spread / 2, &[1; BLOB_POINTER][..]),
+                ];
+                for all in [&all[..], &all[..1], &all[2..]] {
+                    let b = Block::parse(block_at(all), 1).unwrap();
+                    assert_eq!(b.len(), all.len());
+                    let mut found = Vec::new();
+                    for (i, (kind, k, ts, v)) in all.iter().enumerate() {
+                        b.key_to(i, &mut found);
+                        assert!(found == *k && b.key_is(i, k) && b.ts(i) == *ts);
+                        let raw = match *kind {
+                            PUT => Raw::Put(v),
+                            DELETE => Raw::Delete,
+                            _ => Raw::Blob(v),
+                        };
+                        assert!(b.raw(i) == raw);
+                    }
+                }
+            }
+        }
     }
 
     // spec: R-STOR-1, R-STOR-2
     #[test]
     fn entry_kinds() {
         let b = Block::parse(block(&[(PUT, b"a", b"1"), (DELETE, b"b", b"")]), 1).unwrap();
-        assert_eq!((b.key(0), b.raw(0)), (&b"a"[..], Raw::Put(b"1")));
-        assert_eq!((b.key(1), b.raw(1)), (&b"b"[..], Raw::Delete));
-        // Reserved range deletes, unknown kinds and deletes with a value are
-        // refused, even under a valid checksum.
+        assert!(b.key_is(0, b"a") && b.raw(0) == Raw::Put(b"1"));
+        assert!(b.key_is(1, b"b") && b.raw(1) == Raw::Delete);
+        // Unknown kinds, deletes with a value and pointers of another length
+        // are refused, even under a valid checksum.
         for bad in [
             block(&[(2, b"a", b"z")]),
-            block(&[(9, b"a", b"")]),
+            block(&[(BLOB, b"a", b"z")]),
             block(&[(DELETE, b"a", b"x")]),
         ] {
             assert!(matches!(Block::parse(bad, 1), Err(Error::Corruption(_))));
         }
+    }
+
+    /// Nothing is read outside a block, whatever it says under a valid checksum.
+    // spec: R-STOR-2, R-IMPL-3
+    #[test]
+    fn a_block_with_wrong_places_is_refused_or_read_within() {
+        let keys: Vec<Vec<u8>> = (0..9).map(|i| vec![b'k', b'0' + i, i]).collect();
+        let all: Vec<_> = keys
+            .iter()
+            .map(|k| (PUT, &k[..], b"value".as_slice()))
+            .collect();
+        let good = block(&all);
+        let mut refused = 0;
+        for at in 0..good.len() - 4 {
+            for to in [0, 1, 9, 0x7f, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = to;
+                let end = bad.len() - 4;
+                let crc = crc32c::crc32c(&bad[..end]);
+                bad[end..].copy_from_slice(&crc.to_le_bytes());
+                let Ok(b) = Block::parse(bad, 1) else {
+                    refused += 1;
+                    continue;
+                };
+                let mut key = Vec::new();
+                for i in 0..b.len() {
+                    b.key_to(i, &mut key);
+                    b.raw(i);
+                    b.ts(i);
+                }
+                b.seek(b"k5", false);
+            }
+        }
+        assert!(refused > 100, "{refused}");
     }
 }

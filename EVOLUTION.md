@@ -9919,3 +9919,22 @@ Inserts, updates and mixed work with single writes are still 12 to 14 % behind, 
 - When the log took longer than the clock was reserved for, a write could get a time from before it arrived. A record that had expired meanwhile was then still there for it.
 
 **What is left.** Work across groups gains nothing from this: W7 on three groups is less than half as fast as on one (E-0320).
+
+## E-0330 · 2026-12-28 · Decision · Use a block in memory as it lies in the file
+
+**Context.** A block of a run held each entry with its whole key and a header of 17 bytes. When it was read, what the search needs was built from that in memory. In an insert of a small record about 180 of the 445 bytes written to runs were such headers and repeated keys. E-0174 had tried to store keys in short form and dropped it, because blocks were then expanded when read.
+
+**Change.** Format 4 of runs, and older ones are refused. A block has the search heads, the places of the entries, the lengths of their keys and their timestamps in arrays of their own, then the prefix that all keys share, once, then the rest of each key with its value. Timestamps are differences from the lowest one, in as few bytes as those need. A search works on the arrays as they are, so nothing is built when a block is read, and it takes no more memory than in the file.
+
+**Results.** In Docker on the SSD, one node with one group, 2 CPUs and 2 GiB, 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, runs of 20 s in turn, medians of three with 1,000,000 records and means of two with 20,000, no errors. Each cell is k/s, p50, p99:
+
+| Load | Records | Before (E-0329) | After |
+|---|---|---|---|
+| W2 | 1,000,000 | 106.9, 8.6, 28 ms | 110.8, 8.2, 33 ms (+4 %) |
+| W3 | 1,000,000 | 96.6, 8.8, 41 ms | 117.3, 8.0, 30 ms (+21 %) |
+| W5 | 20,000 | 108.1, 8.6, 27 ms | 109.9, 8.4, 27 ms (+2 %, within the noise) |
+| W7 | 20,000 | 95.1, 9.7, 37 ms | 93.8, 9.6, 41 ms (-1 %, within the noise) |
+
+Point reads were feared to become slower, as a key is no longer in one piece. In runs of 3 s they did not: W1 at 384 against 352 k/s with 20,000 records and 333 against 328 with 1,000,000, both within the noise.
+
+**Runs of 3 s mislead.** Level 0 is merged every 6 to 15 s under this load. While that goes on, the server uses all of its 2 CPUs and Docker stops it for up to 280 ms in half a second. Whether a run of 3 s contains a merge depends on how much was written before it, which any change to what is written shifts. A change that wrote less looked worse in every such run, at 25 ms p99 against 15, and three explanations for that in the code were wrong. The p99 of writes in E-0328 and E-0329 comes from runs of 3 s and says little for the same reason. A comparison of writes needs runs that cover several merges.

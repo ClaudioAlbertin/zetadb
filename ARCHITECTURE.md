@@ -1297,9 +1297,16 @@ flowchart LR
   readahead; the simulator ignores the hint.
 - A run's block index is searched by 16-byte heads of the blocks' first
   keys after the prefix they all share, kept side by side in memory;
-  whole keys are compared only when heads are equal (E-0171). A block,
-  once read, is searched the same way, by 4-byte heads of its keys after
-  the prefix they share, built when the block is parsed (E-0173).
+  whole keys are compared only when heads are equal (E-0171). A block
+  is searched the same way, by 4-byte heads of its keys after the prefix they
+  share (E-0173).
+- A block is used as it lies in the file (E-0330): first the heads, then where each
+  entry ends, how long its key is and its timestamp, each in an array of its
+  own, then the prefix that all keys share, once, and then the rest of each key
+  with its value. Timestamps are differences from the block's lowest, in as few
+  bytes as those need. Reading a block takes one check of its checksum and of
+  each entry's place, and builds nothing. As a key is not in one piece, a cursor
+  puts together the one it is on.
 - The block cache is first in, first out, split by hash into up to 128
   shards of at least 4 MiB, each behind its own mutex (E-0168): 64 for
   the default 256 MiB. A block larger than a shard is not cached.
