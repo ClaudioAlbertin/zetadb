@@ -231,8 +231,43 @@ run_target() {
   "run_$1"
 }
 
+# What this run measured and under which conditions, to go with its numbers
+# wherever they are quoted.
+conditions() { # targets...
+  local b s names="" host="rented servers" commit
+  for b in "${BUILDS[@]}"; do
+    use_build "$b"
+    names+="${names:+, }$BUILD_NAME"
+  done
+  # Prebuilt binaries may be of any commit; their checksums name them.
+  if [ -z "${ZETA_BIN:-}" ] && commit=$(git describe --always --dirty 2>/dev/null); then
+    names+=" ($commit)"
+  fi
+  if [ -z "${BENCH_REMOTE:-}" ]; then
+    host="$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true) on $(uname -sm)"
+    [ "$(uname)" != Darwin ] || host+=" ($(sysctl -n machdep.cpu.brand_string 2>/dev/null || true))"
+  fi
+  echo "conditions:"
+  echo "  date     $(date +%Y-%m-%d)"
+  echo "  targets  $*"
+  echo "  build    $names"
+  echo "  machine  Docker, $host; all data in Docker volumes"
+  echo "  limits   $CPUS CPUs and $MEM for each database node, $CLIENT_CPUS CPUs for the load generator"
+  if [ -n "$RATE" ]; then
+    echo "  load     $RATE requests a second"
+  else
+    echo "  load     closed loop"
+  fi
+  for s in ${SETUPS//,/ }; do
+    use_setup "$s"
+    echo "  setup    $s: $CONNECTIONS connections, $INFLIGHT requests in flight on each ($((CONNECTIONS * INFLIGHT)) at once), values of $VALUE_SIZE bytes, $RECORDS records, ${WORKLOADS:-no workload}"
+  done
+  echo "  length   $ROUNDS rounds of $DURATION s for each workload, after $WARMUP s of warm-up"
+}
+
 # The results of this run as tables.
-summary() {
+summary() { # targets...
+  conditions "$@" | tee "${OUT%.jsonl}.conditions.txt"
   docker run --rm -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
     -e LD_LIBRARY_PATH=/bin/zeta $IMG /bin/zeta/zeta-bench report "/out/$(basename "$OUT")" ||
     echo "no results"

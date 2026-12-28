@@ -2466,6 +2466,8 @@ request cannot affect is skipped.
   measures every server's fsync latency, and across it the CPU steal
   (time the host gave to others), and writes both, once it finishes, to
   `bench-results/<time>.servers.ndjson`.
+  Every run prints its conditions (build, machine, limits, load, length)
+  above its tables and keeps them in `bench-results/<time>.conditions.txt`.
 - Storage engine against other engines, in process: `bench/engines`
   (its own crate, outside the workspace; engines `zeta`, `fjall`,
   `rocksdb`, `rocksdb-blob`, `rocksdb-universal`, `bftree`, and

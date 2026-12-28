@@ -58,6 +58,10 @@ measured.
 
    A bug fix, rename, refactor, test or CI change usually needs none: its
    commit message says why.
+   **Keep it short:** 60 to 150 words, with only the numbers that decided
+   something (see "How to write entries" there). The same goes for every
+   document: replace what is outdated instead of adding beside it, and commit
+   no output of tools, logs or raw measurements.
    **Keep the roadmap, architecture and user docs current in the same
    commit.** A commit that builds a ROADMAP.md item marks it (done, or
    what is left) and updates the stage table if the stage's status
@@ -233,6 +237,18 @@ full *test* tiers.
 - **Long enough.** Never less than 20 s per run for writes, the default: the
   storage engine merges only every 6 to 15 s, and a run without a merge looks
   better than it is. Confirm a difference below 10 % with `DURATION=60`.
+- **Say how it was measured,** wherever a number is written down: commit
+  message, document, issue, pull request or report. That is the build, Docker or
+  native, SSD or RAM disk, nodes with their CPUs and memory, requests at once,
+  value size and records, seconds per run, and runs. `scripts/bench/run.sh`
+  prints it as "conditions" and keeps it beside the results. For numbers
+  measured in different ways, say so, and never put them in one table or
+  compute a difference between them. A number whose conditions nobody knows
+  is left out.
+- **Raw rows stay out of git,** which ignores `bench-results/`. Give the numbers
+  that matter in the commit message. BENCHMARKS.md holds only the comparison
+  with other systems, each table replaced by the next, and only the raw rows of
+  its tables are committed.
 - **A closed loop** in the four setups: 32 connections with 1 or 64 requests in
   flight. `RATE` is for Zeta's steadiness and overload, not for comparisons.
 - **One at a time.** Check that no other benchmark or heavy build runs on the

@@ -43,6 +43,13 @@ for b in zeta-server zeta-bench; do
 done
 if grep -q "cargo build" "$tmp/log"; then fail "built this checkout"; fi
 
+# The run says under which conditions it measured.
+for want in "build    $tmp/build zeta-server:e3b0c44298fc" "limits   2 CPUs and 2g " \
+  "setup    busy: 32 connections, 64 requests in flight on each (2048 at once), values of 1024 bytes, 200000 records" \
+  "length   3 rounds of 60 s"; do
+  grep -qF -- "$want" "$tmp/out" || fail "does not say \"$want\": $(cat "$tmp/out")"
+done
+
 # The results name the directory, without the home directory's path, and
 # the server's checksum, here that of an empty file.
 grep -q -- "--build $tmp/build zeta-server:e3b0c44298fc " "$tmp/log" || fail "the results do not name the build"
