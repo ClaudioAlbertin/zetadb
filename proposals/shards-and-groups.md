@@ -27,7 +27,7 @@ flowchart LR
 
 What it is for:
 
-1. **Fewer crossings.** A transaction within one group is one log entry; one across two groups costs about twice the work and several messages. Shards that are used together can come together, by what the cluster sees and with no hint from the application.
+1. **Fewer crossings.** A transaction within one group is one log entry; one across two groups costs about twice the work and several messages. Shards that are used together can be brought together, when an operator decides so (§5).
 2. **Three groups on three nodes** instead of 12 logs, each with its own heartbeats, elections and batches.
 3. **Growth.** New nodes get groups, and groups get shards. Splitting a shard later (M4) adds nothing new: its halves are shards that can move.
 
@@ -100,12 +100,14 @@ So one operation, giving shards to a group on the same nodes, does everything: a
 
 ## 5. Who decides what moves
 
-The meta group's leader, which places replicas already, one move at a time, and only if it is clearly worth it:
+**A person does. Zeta never moves a shard because of how it is used.** Whether two shards share a group decides what a transaction on both costs. If that could change by itself, the same transaction could be faster or slower tomorrow with nobody having done anything, as when a database picks another query plan. The owner rules that out.
 
-1. **Together what is used together.** Each group counts, per pair of shards, how many transactions crossed. The pair with the most comes together, if the group can carry the load.
-2. **Even load,** when a group has clearly more to do than another, with the shards whose move causes the fewest new crossings.
+- **A new keyspace goes to the group with the fewest,** as today: a fixed rule, and it stays there.
+- **An operator moves a shard** with a command, and sees where each one is.
+- **Zeta reports, and does not act:** how many transactions cross between which shards, how much each group has to do, and which move would help. The report says what a move would change before anybody makes it.
+- **Replicas and leaders** still move by themselves when a node fails, comes or goes, by fixed rules. That keeps data safe and changes nothing about which transactions cross.
 
-A shard that was just moved stays for a while, so that nothing goes back and forth. An operator can also move a shard by hand; that comes first, as the tests need it.
+Splitting a shard (M4) raises the same question, as transactions within it would begin to cross. R-PART-2 says that splits are automatic. The owner has to decide that before splits are built.
 
 ## 6. What was set aside
 
@@ -113,6 +115,7 @@ A shard that was just moved stays for a while, so that nothing goes back and for
 - **Carrying waiting transactions along.** They hold places from A, and other groups know them as A's. The move simply comes after them.
 - **A protocol of its own for the hand-over,** the first version of this proposal: A closes the shard, finishes, gives it away, and B takes it. It needed its own answers to lost messages, new leaders and calling off, and got several of them wrong. As a transaction, a move has them already.
 - **Two owners for a while,** as with a write that goes to both. Every rule of the order would need a second version.
+- **Moving shards by what is used together,** in the first version of this proposal. It would make performance change without anybody's doing (§5).
 - **Leaving out the split of the two notions,** with one log per keyspace. Keyspaces used together could then never share a log, and hundreds of keyspaces would be hundreds of logs.
 
 ## 7. What could go wrong
@@ -130,7 +133,7 @@ A shard that was just moved stays for a while, so that nothing goes back and for
 | 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour | Tests pass unchanged |
 | 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners | Simulations pass with several shards in a group; no loss in W1, W7 and W8 |
 | 3 | A shard moves between groups on the same nodes, by hand | The simulation moves shards all the time, with every fault it has, and finds nothing |
-| 4 | Three groups on three nodes by default; shards come together by themselves | W7 with its keyspaces apart gets close to W7 with them together |
+| 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
 | 5 | Groups begin and end while the cluster runs: new nodes get some, and shards reach groups on other nodes | Capacity grows when nodes are added |
 | later | Splitting a shard (M4) | |
 
