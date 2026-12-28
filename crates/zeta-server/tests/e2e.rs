@@ -2632,7 +2632,7 @@ async fn a_lone_node_becomes_a_cluster() {
     write_range(&c, 0, 100).await;
     alone.stop().await;
 
-    let first = Server::start(cfg(1, &two)).await.unwrap();
+    let first = start_again(|| cfg(1, &two)).await;
     let second = Server::start(cfg(2, &two)).await.unwrap();
     wait_ready(&second, "the added node").await;
     assert_eq!((first.groups(), second.groups()), (1, 1));
