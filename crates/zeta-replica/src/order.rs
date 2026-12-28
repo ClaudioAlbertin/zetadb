@@ -34,8 +34,6 @@ use line::{Line, Same, keys};
 use reads::Busy;
 pub use reads::Reads;
 pub use store::Engine;
-#[cfg(debug_assertions)]
-pub(crate) use store::entries_from_pb;
 pub(crate) use store::{Ordered, now_ms};
 pub use store::{message_from_pb, message_to_pb};
 

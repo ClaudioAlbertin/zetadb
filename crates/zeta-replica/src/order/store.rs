@@ -482,7 +482,7 @@ impl Ordered {
     }
 }
 
-pub(crate) fn entries_from_pb(o: ipb::Order) -> io::Result<Vec<Entry>> {
+fn entries_from_pb(o: ipb::Order) -> io::Result<Vec<Entry>> {
     let entries = o.entries.into_iter().map(entry_from_pb);
     entries.collect::<Result<_, _>>().map_err(io_err)
 }

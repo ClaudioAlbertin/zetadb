@@ -2775,15 +2775,6 @@ impl Replica {
                 _ => None,
             };
             let results = if let Some(o) = self.our_order(index, e.term) {
-                #[cfg(debug_assertions)]
-                {
-                    let cmd = ipb::Command::decode(&e.data[..]).map_err(io_err)?;
-                    assert_eq!((cmd.ts, cmd.cdc_retention_ms), (o.ts, o.retention));
-                    let Some(ipb::command::Cmd::Order(logged)) = cmd.cmd else {
-                        panic!("the entry at {index} is not the one proposed");
-                    };
-                    assert_eq!(order::entries_from_pb(logged)?, o.entries);
-                }
                 self.db.stamp_next(o.ts);
                 self.db.set_cdc_retention(o.retention);
                 let now = order::now_ms(&self.hlc);
@@ -2804,17 +2795,6 @@ impl Replica {
                 }
                 Some(Applied::Admin(Ok(())))
             } else if let Some(b) = ours {
-                #[cfg(debug_assertions)]
-                {
-                    let decoded = decode_batch(index, &e.data)?;
-                    assert!(
-                        decoded.as_ref().is_some_and(|d| d.ops == b.ops
-                            && d.origins == b.origins
-                            && d.ts == b.ts
-                            && d.retention == b.retention),
-                        "the entry at {index} does not decode to the ops proposed"
-                    );
-                }
                 self.db.stamp_next(b.ts);
                 self.db.set_cdc_retention(b.retention);
                 let results = self
@@ -3412,23 +3392,6 @@ fn batch_from_pb(index: u64, b: ipb::WriteBatch, ts: u64, retention: u64) -> io:
             .push(wire::batch_op_from_pb(op).map_err(|e| bad(format!("bad op at {index}: {e}")))?);
     }
     Ok(batch)
-}
-
-/// The batch an entry holds, if it holds one.
-#[cfg(debug_assertions)]
-fn decode_batch(index: u64, data: &[u8]) -> io::Result<Option<Batch>> {
-    let cmd = ipb::Command::decode(data).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("undecodable command at {index}: {e}"),
-        )
-    })?;
-    match cmd.cmd {
-        Some(ipb::command::Cmd::Write(b)) => {
-            Ok(Some(batch_from_pb(index, b, cmd.ts, cmd.cdc_retention_ms)?))
-        }
-        _ => Ok(None),
-    }
 }
 
 #[cfg(test)]

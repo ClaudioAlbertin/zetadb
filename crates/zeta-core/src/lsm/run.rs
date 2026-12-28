@@ -1400,7 +1400,7 @@ impl BlobWriter {
         let mut buf = Vec::with_capacity(WRITE_CHUNK + BLOCK);
         buf.extend_from_slice(&BLOB_MAGIC.to_le_bytes());
         buf.extend_from_slice(&BLOB_FORMAT.to_le_bytes());
-        debug_assert_eq!(buf.len(), BLOB_HEADER);
+        assert_eq!(buf.len(), BLOB_HEADER);
         Ok(BlobWriter {
             file,
             num,
