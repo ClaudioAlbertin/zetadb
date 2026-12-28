@@ -9638,3 +9638,28 @@ Natively on one laptop with a RAM disk, 1,024 requests at once (32 connections w
 - **Transactions gain 2 to 9 times,** most where records are popular. With all data in one group, three nodes do 76.7 k/s in W7, 76.0 in W7z and 36.5 in W8, about twice what they do across three groups.
 - **Inserts lose 11 to 16 %,** and the mix, W5, 4 to 12 %. The steps hid it, as none was compared with the beginning. The number of groups is not the cause: W2 on three nodes does 83.5 k/s with
   one group and 84.9 with twelve, against 105.0 before with one range. Which change brought it is not known (issue #219).
+
+**On the SSD, with a limit on CPUs,** single operations lose more. In Docker, 2 CPUs and 2 GiB for each node and 4 CPUs for the load, everything else as above, medians of three runs of 3 s, no errors. Each cell is k/s, p50, p99.
+
+| Load | 1 node, before | 1 node, now | 3 nodes, before | 3 nodes, now, 3 groups | 3 nodes, now, 1 group |
+|---|---|---|---|---|---|
+| W1 | 268.6, 2.3, 16 ms | 218.1, 2.6, 19 ms | 258.6, 2.3, 17 ms | 245.1, 2.4, 17 ms | |
+| W2 | 108.7, 8.8, 22 ms | 82.8, 11.0, 42 ms | 86.5, 10.9, 28 ms | 73.8, 12.8, 33 ms | |
+| W3 | 111.9, 8.6, 23 ms | 93.4, 9.8, 33 ms | 89.5, 10.9, 25 ms | 82.0, 11.9, 27 ms | |
+| W4 | 19.7, 52.2, 97 ms | 18.5, 54.1, 100 ms | 19.6, 52.1, 97 ms | 18.2, 55.0, 102 ms | |
+| W5 | 96.3, 5.5, 41 ms | 88.6, 10.4, 29 ms | 95.8, 5.3, 41 ms | 87.6, 10.1, 32 ms | |
+| W7 | 20.5, 34.3, 177 ms | 70.0, 14.2, 38 ms | 19.0, 39.4, 196 ms | 37.1, 23.0, 61 ms | 61.2, 16.0, 33 ms |
+| W7z | 4.9, 1.2, 1,230 ms | 74.5, 13.0, 41 ms | 2.3, 3.6, 3,058 ms | 37.1, 22.8, 61 ms | 65.6, 14.9, 33 ms |
+| W8 | 2.6, 1.9, 1,656 ms | 33.9, 28.2, 65 ms | 1.4, 7.6, 3,447 ms | 18.9, 53.7, 91 ms | 31.2, 30.8, 66 ms |
+
+**What more nodes and groups give data that is independent,** with 12 keyspaces, in the same way but for the CPUs:
+
+| Load | 1 CPU: 1 node, 1 group | 3 nodes, 1 group | 3 nodes, 3 groups | 6 nodes, 6 groups | 2 CPUs: 3 nodes, 1 group | 3 nodes, 3 groups |
+|---|---|---|---|---|---|---|
+| W1 | 133.3, 3.3, 35 ms | 137.1, 2.9, 36 ms | 331.8, 2.5, 12 ms | 292.3, 3.0, 11 ms | 239.8, 2.4, 18 ms | 278.1, 3.2, 11 ms |
+| W2 | 45.1, 13.3, 73 ms | 40.5, 15.8, 73 ms | 63.7, 12.6, 56 ms | 87.1, 11.1, 25 ms | 72.8, 13.1, 30 ms | 84.5, 11.3, 26 ms |
+| W3 | 50.0, 12.1, 71 ms | 45.1, 14.5, 72 ms | 67.7, 12.1, 53 ms | 90.1, 10.7, 24 ms | 78.1, 12.4, 27 ms | 89.1, 10.8, 26 ms |
+
+- **Capacity grows with nodes** where data is independent: six nodes write 1.8 to 1.9 times what one does, though each write is then stored three times. With one group, more nodes only keep the data safe.
+- **On three nodes, a group for each node** gives independent data 14 to 16 % more with 2 CPUs, and half as much again for writes with 1. Data that is used together loses about 40 %.
+- **The laptop is the limit in some of these.** Three nodes with 2 CPUs or six with 1 leave none of its ten cores idle beside the load, so the gains of more groups at 2 CPUs and of six nodes in W1 are likely understated.
