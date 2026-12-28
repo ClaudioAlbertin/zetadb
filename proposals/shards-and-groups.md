@@ -100,10 +100,11 @@ So one operation, giving shards to a group on the same nodes, does everything: a
 
 ## 5. Who decides what moves
 
-**A person does. Zeta never moves a shard because of how it is used.** Whether two shards share a group decides what a transaction on both costs. If that could change by itself, the same transaction could be faster or slower tomorrow with nobody having done anything, as when a database picks another query plan. The owner rules that out.
+**Data follows the number of nodes, and nothing else by itself. Zeta never moves a shard because of how it is used.** Whether two shards share a group decides what a transaction on both costs. If that could change by itself, the same transaction could be faster or slower tomorrow with nobody having done anything, as when a database picks another query plan. The owner rules that out.
 
 - **A new keyspace goes to the group with the fewest,** as today: a fixed rule, and it stays there.
-- **An operator moves a shard** with a command, and sees where each one is.
+- **There is one group for each node.** When nodes are added, groups begin on them, and shards are handed over until all groups have their share. When a node is to go, its group hands its shards to the others first, and ends. The rule is fixed, and the plan can be seen before it runs.
+- **An operator can also move a single shard** with a command, and sees where each one is.
 - **Zeta reports, and does not act:** how many transactions cross between which shards, how much each group has to do, and which move would help. The report says what a move would change before anybody makes it.
 - **Replicas and leaders** still move by themselves when a node fails, comes or goes, by fixed rules. That keeps data safe and changes nothing about which transactions cross.
 
@@ -116,6 +117,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 - **A protocol of its own for the hand-over,** the first version of this proposal: A closes the shard, finishes, gives it away, and B takes it. It needed its own answers to lost messages, new leaders and calling off, and got several of them wrong. As a transaction, a move has them already.
 - **Two owners for a while,** as with a write that goes to both. Every rule of the order would need a second version.
 - **Moving shards by what is used together,** in the first version of this proposal. It would make performance change without anybody's doing (§5).
+- **A fixed number of groups,** as today. It needs nothing new, but then the number is wrong as soon as nodes are added: with one for each node at first, new nodes lead nothing; with twelve from the start, more transactions cross.
 - **Leaving out the split of the two notions,** with one log per keyspace. Keyspaces used together could then never share a log, and hundreds of keyspaces would be hundreds of logs.
 
 ## 7. What could go wrong
@@ -134,7 +136,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 | 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners | Simulations pass with several shards in a group; no loss in W1, W7 and W8 |
 | 3 | A shard moves between groups on the same nodes, by hand | The simulation moves shards all the time, with every fault it has, and finds nothing |
 | 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
-| 5 | Groups begin and end while the cluster runs: new nodes get some, and shards reach groups on other nodes | Capacity grows when nodes are added |
+| 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |
 | later | Splitting a shard (M4) | |
 
 Steps 2 and 3 are the large ones. Step 4 is where users gain.
