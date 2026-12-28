@@ -1,8 +1,10 @@
 //! Simulation of ordered groups (`zeta_replica::order`, step 3 of
 //! proposals/ordered-groups.md) on real Raft logs and the real engine.
 //!
-//! Three nodes hold three groups and the meta range on one engine and one log
-//! each, as in a server. An index is created on the way. Transactions, sessions' requests that are
+//! Nodes hold three groups and the meta range on one engine and one log
+//! each, as in a server: three nodes all of them, or five nodes three replicas
+//! of each group, or six nodes whose replicas move and which lose their disks
+//! (R-PART-7). An index is created on the way. Transactions, sessions' requests that are
 //! sent again, strong reads, reads at any replica's timestamp and change
 //! feeds run while messages are lost, repeated and late, clocks are off,
 //! disks are slow, nodes crash or are cut off, and leaders hand over. In the
@@ -25,20 +27,20 @@ use zeta_core::workers::{Piece, Workers};
 use zeta_core::*;
 use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
-use zeta_replica::membership::Members;
+use zeta_replica::membership::{Members, founding_members, slot_of};
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, To};
 use zeta_replica::store::{Guard, Store};
 use zeta_replica::{Ack, Prepared, Proposal, ReplicaConfig, Tuning, raft};
 
+mod moving;
 mod orders;
+use moving::{Carried, FACTOR, Mover, TICK_MS};
 use orders::{dump, env, indexes, keyspace, part, seeds};
 
 const GROUPS: u32 = 3;
 /// The meta range, by the numbers used here: group `g` is range `g + 1`.
 const META: u32 = GROUPS;
 const RANGES: u32 = GROUPS + 1;
-const NODES: usize = 3;
-const TICK_MS: u64 = 10;
 const START_MS: u64 = 1_000_000;
 /// How long requests and faults go on, and how long all has to settle after.
 const LOAD_MS: u64 = 3_000;
@@ -120,6 +122,8 @@ impl LogWriter for Writer {
 }
 
 struct Node {
+    /// Its slot, and an incarnation once it lost its disk.
+    id: u64,
     wall: Arc<AtomicU64>,
     /// How far its clock is ahead.
     skew: u64,
@@ -178,6 +182,7 @@ enum Event {
     /// With the sender's clock, as every message between nodes.
     Raft(usize, u32, raft::prelude::Message, u64),
     Peer(usize, u32, ipb::PeerMessage),
+    Carried(Carried),
     Order(u32, Message),
     Client(Message),
     Reads(Vec<Read>),
@@ -192,6 +197,8 @@ struct Sim {
     events: BTreeMap<(u64, u64), Event>,
     count: u64,
     nodes: Vec<Node>,
+    /// If replicas move.
+    mover: Option<Mover>,
     limits: Limits,
     /// The node that nobody hears, until when.
     cut: Option<(usize, u64)>,
@@ -214,11 +221,11 @@ struct Sim {
     early: Arc<Mutex<Vec<Message>>>,
 }
 
-fn config(node: usize, seed: u64, wall: &Arc<AtomicU64>) -> ReplicaConfig {
+fn config(id: u64, seed: u64, wall: &Arc<AtomicU64>) -> ReplicaConfig {
     let wall = wall.clone();
     ReplicaConfig {
-        id: node as u64 + 1,
-        members: Members::voters((1..=NODES as u64).collect()),
+        id,
+        members: Members::default(),
         // Small, so that flushes, merges and snapshots happen all the time.
         db: DbOptions {
             memtable_bytes: 8 << 10,
@@ -250,7 +257,7 @@ fn config(node: usize, seed: u64, wall: &Arc<AtomicU64>) -> ReplicaConfig {
 }
 
 impl Sim {
-    fn new(seed: u64) -> Sim {
+    fn new(seed: u64, nodes: usize, moves: bool) -> Sim {
         let mut rng = SimRng::new(seed);
         let skew = if rng.chance(1, 2) { 20 } else { 180 };
         let limits = Limits {
@@ -267,7 +274,9 @@ impl Sim {
             reserve_ms: [60, 200, 800][rng.below(3)],
             remember_ms: if rng.chance(1, 2) { 600 } else { 1_500 },
         };
-        let nodes = (0..NODES).map(|_| Node {
+        let mover = moves.then(|| Mover::new(seed, nodes, (1..RANGES).collect()));
+        let nodes = (1..=nodes as u64).map(|id| Node {
+            id,
             wall: Arc::new(AtomicU64::new(START_MS)),
             skew: rng.range(0, skew),
             vfs: SimVfs::new(),
@@ -300,6 +309,7 @@ impl Sim {
             events: BTreeMap::new(),
             count: 0,
             nodes,
+            mover,
             limits,
             cut: None,
             calm: true,
@@ -336,18 +346,36 @@ impl Sim {
             let r = self.replica(i, g)?;
             r.is_leader().then(|| r.term())
         };
-        let leads = (0..NODES).filter_map(|i| Some((term(i)?, i)));
+        let leads = (0..self.nodes.len()).filter_map(|i| Some((term(i)?, i)));
         leads.max().map(|(_, i)| i)
     }
 
+    /// Whether the node has the group, all of it, and not just the beginning of
+    /// a new replica or the rest of an old one.
+    fn holds(&self, node: usize, g: u32) -> bool {
+        let r = self.replica(node, g);
+        r.is_some_and(|r| r.active() && r.applied() > 0)
+    }
+
+    fn held(&self) -> Vec<(u64, Option<&Store>)> {
+        let all = self.nodes.iter().map(|n| (n.id, n.store.as_ref()));
+        all.collect()
+    }
+
     fn open(&mut self, node: usize) {
+        let slots = (1..=self.nodes.len() as u64).collect();
         let (seed, limits) = (self.rng.next_u64(), self.limits);
         let n = &mut self.nodes[node];
         n.wall.store(self.now + n.skew, Ordering::Relaxed);
         let vfs = Arc::new(n.vfs.clone());
-        let cfg = config(node, seed / 5 * 5 + self.seed % 5, &n.wall);
+        let cfg = config(n.id, seed / 5 * 5 + self.seed % 5, &n.wall);
         n.writer = Arc::default();
-        let ranges: Vec<_> = (0..RANGES).map(|r| (r, cfg.members.clone())).collect();
+        let founds = |r| (r, founding_members(r, &slots, FACTOR));
+        let mut ranges: Vec<_> = (0..RANGES).map(founds).collect();
+        if n.id != node as u64 + 1 {
+            // It is to join the meta range, and has no other yet.
+            ranges[0].1 = Members::default();
+        }
         let store = Store::open(&cfg, &ranges, vfs.clone(), vfs, n.writer.clone());
         let store = store.unwrap_or_else(|e| panic!("node {node}: {e}"));
         store.engine().set_workers(Arc::new(Cores {
@@ -374,13 +402,27 @@ impl Sim {
     fn crash(&mut self, node: usize) {
         self.stat("crashes");
         let power = self.rng.chance(1, 2);
+        let slot = node as u64 + 1;
+        let (mut lost, mut away) = (None, 0);
+        if let Some(mut m) = self.mover.take() {
+            lost = m.loses_disk(slot, &self.held());
+            if m.crashed(slot) {
+                away = 2_500;
+                self.stat("away for long");
+            }
+            self.mover = Some(m);
+        }
         let n = &mut self.nodes[node];
         n.store = None;
         n.writer.crash(&mut self.rng);
         if power {
             n.vfs = n.vfs.crash(&mut self.rng);
         }
-        n.restart_at = Some(self.now + self.rng.range(10, 900));
+        if let Some(id) = lost {
+            n.vfs = SimVfs::new();
+            n.id = id;
+        }
+        n.restart_at = Some(self.now + away + self.rng.range(10, 900));
     }
 
     /// How late a message is, if it arrives.
@@ -427,6 +469,7 @@ impl Sim {
         let clock = r.clock();
         let installs = r.snapshots_installed();
         let ordered = r.is_ordered();
+        let undecided = r.ordered().is_some_and(|o| o.queue.sizes() != (0, 0));
         let out = r.take_output();
         drop(r);
         if begins {
@@ -436,6 +479,9 @@ impl Sim {
         let new = installs - std::mem::replace(&mut n.installs[g as usize], installs);
         let new = if ordered { new } else { 0 };
         *self.stats.entry("installs").or_default() += new as usize;
+        if new > 0 && undecided {
+            self.stat("installs with undecided transactions");
+        }
         // They are gone even if the node stops here.
         let early = std::mem::take(&mut *self.early.lock().unwrap());
         for m in early {
@@ -474,7 +520,7 @@ impl Sim {
     /// Run one millisecond.
     fn step(&mut self) {
         self.now += 1;
-        for i in 0..NODES {
+        for i in 0..self.nodes.len() {
             if self.nodes[i].restart_at.is_some_and(|at| at <= self.now) {
                 self.open(i);
             }
@@ -495,7 +541,7 @@ impl Sim {
             self.event(e);
         }
         let tick = self.now.is_multiple_of(TICK_MS);
-        for i in 0..NODES {
+        for i in 0..self.nodes.len() {
             let slow = self.rng.chance(1, 10);
             let n = &mut self.nodes[i];
             let Some(store) = &mut n.store else { continue };
@@ -521,6 +567,24 @@ impl Sim {
             store.unwrap().maintain().unwrap();
         }
         self.try_reads();
+        if tick {
+            self.move_replicas();
+        }
+    }
+
+    fn move_replicas(&mut self) {
+        let Some(mut m) = self.mover.take() else {
+            return;
+        };
+        for c in m.step(self.now, !self.calm, &self.held()) {
+            if let Some(ms) = self.delay() {
+                self.after(ms, Event::Carried(c));
+            }
+        }
+        for what in std::mem::take(&mut m.stats) {
+            self.stat(what);
+        }
+        self.mover = Some(m);
     }
 
     /// As a server's leaders do with what the meta range has.
@@ -542,7 +606,7 @@ impl Sim {
         let down = self.nodes.iter().filter(|n| n.restart_at.is_some());
         let one_in = [500, 2_000][down.count().min(1)];
         if self.rng.chance(1, one_in) {
-            let i = self.rng.below(NODES);
+            let i = self.rng.below(self.nodes.len());
             if self.nodes[i].restart_at.is_none() {
                 self.crash(i);
             }
@@ -574,12 +638,12 @@ impl Sim {
             }
         }
         if self.cut.is_none() && self.rng.chance(1, 700) {
-            let i = self.rng.below(NODES);
+            let i = self.rng.below(self.nodes.len());
             self.cut = Some((i, self.now + self.rng.range(20, 700)));
             self.stat("cuts");
         }
         if self.rng.chance(1, 100) {
-            let i = self.rng.below(NODES);
+            let i = self.rng.below(self.nodes.len());
             let slow = self.rng.chance(1, 3);
             self.nodes[i].writer.slow.store(slow, Ordering::Relaxed);
         }
@@ -600,7 +664,7 @@ impl Sim {
         match e {
             Event::Start => self.start(),
             Event::Raft(from, g, m, clock) => {
-                let to = m.to as usize - 1;
+                let to = slot_of(m.to) as usize - 1;
                 // Else the server would drop it (R-TXN-7), and with it all
                 // that a leader sends.
                 let wall = self.now + self.nodes[to].skew;
@@ -617,7 +681,7 @@ impl Sim {
                 self.ready(to, g);
             }
             Event::Peer(from, g, m) => {
-                let to = m.to as usize - 1;
+                let to = slot_of(m.to) as usize - 1;
                 if self.cut(to) || self.cut(from) {
                     return;
                 }
@@ -628,9 +692,18 @@ impl Sim {
                 drop(r);
                 self.ready(to, g);
             }
+            Event::Carried(c) => {
+                let node = |slot: u64| slot as usize - 1;
+                if !self.cut(node(c.from)) && !self.cut(node(c.to)) {
+                    self.mover.as_mut().unwrap().hear(c);
+                }
+            }
             Event::Order(g, m) => {
                 // Mostly to the leader. The others may take it for theirs.
-                let any = self.rng.chance(1, 10).then(|| self.rng.below(NODES));
+                let any = self
+                    .rng
+                    .chance(1, 10)
+                    .then(|| self.rng.below(self.nodes.len()));
                 let Some(to) = any.or_else(|| self.leader(g)) else {
                     return;
                 };
@@ -993,13 +1066,14 @@ impl Sim {
     /// All of a group's records at a timestamp that any replica has resolved.
     fn read_state(&mut self) {
         let (i, g) = (
-            self.rng.below(NODES),
+            self.rng.below(self.nodes.len()),
             self.rng.range(0, GROUPS.into()) as u32,
         );
         let back = hlc::from_millis(self.rng.range(0, 300));
-        let Some(r) = self.replica(i, g) else { return };
-        let db = r.db().clone();
-        drop(r);
+        if !self.holds(i, g) {
+            return;
+        }
+        let db = self.replica(i, g).unwrap().db().clone();
         if !db.ordered() {
             return;
         }
@@ -1015,16 +1089,17 @@ impl Sim {
     /// A page of a group's change feed from any replica.
     fn consume(&mut self) {
         let (i, g) = (
-            self.rng.below(NODES),
+            self.rng.below(self.nodes.len()),
             self.rng.range(0, GROUPS.into()) as u32,
         );
         let limit = self.rng.range(1, 6) as u32;
         let c = &self.consumers[g as usize];
         let from = c.cursor.clone();
         let from = from.map_or(ChangesFrom::Beginning, ChangesFrom::Cursor);
-        let Some(r) = self.replica(i, g) else { return };
-        let db = r.db().clone();
-        drop(r);
+        if !self.holds(i, g) {
+            return;
+        }
+        let db = self.replica(i, g).unwrap().db().clone();
         if !db.ordered() {
             return;
         }
@@ -1073,8 +1148,11 @@ impl Sim {
                         db.ordered(),
                     )
                 };
-                let created = (0..NODES).all(|i| ready(i).0);
-                let ordered = (0..NODES).all(|i| ready(i).1);
+                let on: Vec<usize> = (0..self.nodes.len())
+                    .filter(|i| self.holds(*i, g))
+                    .collect();
+                let created = on.len() >= FACTOR && on.iter().all(|i| ready(*i).0);
+                let ordered = created && on.iter().all(|i| ready(*i).1);
                 all &= created && ordered;
                 let write = created && self.rng.chance(1, 20);
                 let txn = part(&mut self.rng, g);
@@ -1123,9 +1201,15 @@ impl Sim {
             }
         }
         let idle = self.sessions.iter().all(|s| s.part.is_none());
-        idle && self.waiting_reads.is_empty()
-            && (0..NODES).all(|i| {
+        let there = (self.mover.as_ref()).is_none_or(|m| m.settled(&self.held()));
+        there
+            && idle
+            && self.waiting_reads.is_empty()
+            && (0..self.nodes.len()).all(|i| {
                 (0..GROUPS).all(|g| {
+                    if self.replica(i, g).is_some_and(|r| !r.active()) {
+                        return true;
+                    }
                     let Some(mut r) = self.replica(i, g) else {
                         return false;
                     };
@@ -1187,13 +1271,24 @@ impl Sim {
                 r.ts, r.group
             );
         }
-        for i in 0..NODES {
+        if let Some(m) = &self.mover {
+            let all: Vec<u32> = (0..RANGES).collect();
+            s += &m.standing(&self.held(), &all);
+        }
+        for i in 0..self.nodes.len() {
             for g in 0..GROUPS {
                 let Some(mut r) = self.replica(i, g) else {
                     continue;
                 };
                 let (leads, applied, ts) = (r.is_leader(), r.applied(), r.db().commit_ts());
-                let (last, held) = (r.last_index(), [1, 2, 3].map(|id| r.matched(id)));
+                let (last, held) = (
+                    r.last_index(),
+                    r.conf()
+                        .0
+                        .into_iter()
+                        .map(|id| r.matched(id))
+                        .collect::<Vec<_>>(),
+                );
                 let transfer = r.transferring();
                 let o = r.ordered().map(|o| (o.leads(), o.queue.sizes()));
                 s += &format!(
@@ -1205,6 +1300,15 @@ impl Sim {
     }
 
     fn check(&mut self) {
+        for g in 0..GROUPS {
+            let all = 0..self.nodes.len();
+            let on = all.filter(|i| self.holds(*i, g)).count();
+            match &self.mover {
+                None => assert_eq!(on, FACTOR, "group {g}"),
+                // An operator may have changed the factor.
+                Some(_) => assert!((2..=4).contains(&on), "group {g} on {on} nodes"),
+            }
+        }
         // Each part's place as the logs have it: the first of a part and a
         // refusal counts.
         let mut logged: BTreeMap<Id, BTreeMap<u32, Option<u64>>> = BTreeMap::new();
@@ -1369,8 +1473,11 @@ impl Sim {
             let is = is.map(|r| placed_record(r, &places));
             assert_eq!(*saw, is, "read at {} of {:?}", r.ts, r.name);
         }
-        for i in 0..NODES {
-            for g in 0..GROUPS {
+        for i in 0..self.nodes.len() {
+            for g in (0..GROUPS)
+                .filter(|g| self.holds(i, *g))
+                .collect::<Vec<_>>()
+            {
                 let db = self.replica(i, g).unwrap().db().clone();
                 db.check_changes().unwrap();
                 db.check_expiries().unwrap();
@@ -1549,25 +1656,10 @@ impl<T: PartialEq> NoneOrSame<T> for Option<T> {
 // spec: R-TXN-1, R-TXN-6, R-CONS-1, R-CONS-7, R-API-6, R-CDC-1, R-CDC-3, R-VER-2, R-VER-3
 #[test]
 fn ordered_groups_run_on_raft_and_the_engine() {
-    let mut stats = Stats::new();
-    for seed in seeds(80) {
-        let run = std::panic::catch_unwind(|| Sim::new(seed).run());
-        match run {
-            Ok(s) => {
-                for (k, n) in s {
-                    *stats.entry(k).or_default() += n;
-                }
-            }
-            Err(e) => {
-                eprintln!("failed with ZETA_SEED={seed}");
-                std::panic::resume_unwind(e);
-            }
-        }
-    }
-    println!("{stats:?}");
-    // The runs met what they are for.
-    if env("ZETA_SEED").is_none() {
-        for (what, least) in [
+    let stats = run(80, 3, false);
+    met(
+        &stats,
+        &[
             ("happened", 1_000),
             ("happened in several groups", 80),
             ("refused by conditions", 100),
@@ -1587,9 +1679,79 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("retries", 100),
             ("deduplicated", 20),
             ("unknown sessions", 20),
-        ] {
-            let n = stats.get(what).copied().unwrap_or(0);
-            assert!(n >= least, "only {n}: {what}");
+        ],
+    );
+}
+
+/// The same with more nodes than each group has replicas.
+// spec: R-TXN-6, R-CONS-1, R-HA-1, R-VER-2, R-VER-3
+#[test]
+fn ordered_groups_on_some_of_the_nodes() {
+    let stats = run(40, 5, false);
+    met(
+        &stats,
+        &[
+            ("happened", 500),
+            ("happened in several groups", 40),
+            ("crashes", 25),
+            ("strong reads", 100),
+        ],
+    );
+}
+
+/// The same while replicas move, with what their groups have not decided yet,
+/// and nodes lose their disks.
+// spec: R-TXN-6, R-CONS-1, R-PART-7, R-REPL-4, R-VER-2, R-VER-3
+#[test]
+fn ordered_groups_that_move() {
+    let stats = run(40, 6, true);
+    met(
+        &stats,
+        &[
+            ("happened", 500),
+            ("happened in several groups", 40),
+            ("crashes", 25),
+            ("strong reads", 100),
+            ("installs", 10),
+            ("replicas taken up", 40),
+            ("replicas deleted", 40),
+            ("swaps proposed", 20),
+            ("factor changed", 20),
+            ("disks lost", 3),
+            ("disks lost during a move", 1),
+            ("away for long", 5),
+            ("installs with undecided transactions", 5),
+        ],
+    );
+}
+
+fn run(count: u64, nodes: usize, moves: bool) -> Stats {
+    let mut stats = Stats::new();
+    for seed in seeds(count) {
+        let run = std::panic::catch_unwind(|| Sim::new(seed, nodes, moves).run());
+        match run {
+            Ok(s) => {
+                for (k, n) in s {
+                    *stats.entry(k).or_default() += n;
+                }
+            }
+            Err(e) => {
+                eprintln!("failed with ZETA_SEED={seed}");
+                std::panic::resume_unwind(e);
+            }
         }
+    }
+    println!("{stats:?}");
+    stats
+}
+
+/// The runs met what they are for.
+fn met(stats: &Stats, all: &[(&str, usize)]) {
+    if env("ZETA_SEED").is_some() {
+        return;
+    }
+    for (what, least) in all {
+        let n = stats.get(what).copied().unwrap_or(0);
+        assert!(n >= *least, "only {n}: {what}");
     }
 }

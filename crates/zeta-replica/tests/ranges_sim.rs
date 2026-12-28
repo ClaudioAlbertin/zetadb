@@ -55,14 +55,14 @@ use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::ipb;
 use zeta_replica::log::{LogJob, LogWriter};
-use zeta_replica::membership::{Members, SLOT_BITS, founding_members, plan_member_change, slot_of};
-use zeta_replica::placement::{self, Step, first_placement, plan_placement};
+use zeta_replica::membership::{Members, founding_members, slot_of};
 use zeta_replica::raft::prelude::Message;
 use zeta_replica::store::Store;
 use zeta_replica::*;
 
-/// Nodes that hold a replica of each range, except range 0: all vote there.
-const FACTOR: usize = 3;
+mod moving;
+use moving::{Carried, FACTOR, Mover, TICK_MS};
+
 /// Range 0 holds keyspaces here like the others, unlike a cluster's meta
 /// range (R-PART-6): to this crate it is a range like any.
 const RANGES: [u32; 3] = [0, 1, 5];
@@ -72,7 +72,6 @@ const QUIET: u32 = 9;
 const ALL_RANGES: [u32; 4] = [0, 1, 5, QUIET];
 const KEYS: u64 = 3;
 const CLIENTS_PER_RANGE: usize = 2;
-const TICK_MS: u64 = 10;
 /// Where the simulated wall clock starts.
 const WALL_START_MS: u64 = 1_000_000;
 const KS: &str = "k";
@@ -243,6 +242,10 @@ fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
     }
 }
 
+fn id_of(i: usize) -> u64 {
+    i as u64 + 1
+}
+
 /// Each range and the members it is founded with, in a cluster of `nodes`.
 fn founded(nodes: u64) -> Vec<(u32, Members)> {
     let slots = (1..=nodes).collect();
@@ -250,11 +253,6 @@ fn founded(nodes: u64) -> Vec<(u32, Members)> {
         .iter()
         .map(|&r| (r, founding_members(r, &slots, FACTOR)))
         .collect()
-}
-
-/// The node's copy of the table of placements, in its replica of range 0.
-fn table_of(store: &Store) -> Arc<Placement> {
-    store.replica(0).unwrap().db().placement()
 }
 
 /// Log writes completed at moments the simulation picks (E-0048); lost or
@@ -327,9 +325,8 @@ impl LogWriter for QueueWriter {
 enum NetMsg {
     Raft(Message),
     Peer(ipb::PeerMessage),
-    /// To this node from another: its range has carried out this version of
-    /// its placement.
-    Carried(u64, u64, u64),
+    /// What one node tells another about a range's placement.
+    Carried(Carried),
     /// Any of these with its sender's clock (R-TXN-7).
     Stamped(u64, Box<NetMsg>),
 }
@@ -339,7 +336,7 @@ impl NetMsg {
         match self {
             NetMsg::Raft(m) => (m.from, m.to),
             NetMsg::Peer(m) => (m.from, m.to),
-            NetMsg::Carried(from, to, _) => (*from, *to),
+            NetMsg::Carried(c) => (c.from, c.to),
             NetMsg::Stamped(_, m) => m.ends(),
         }
     }
@@ -350,12 +347,6 @@ struct Node {
     hlc: Arc<zeta_core::hlc::Hlc>,
     /// Its own id: its slot, and an incarnation once it lost its disk.
     id: u64,
-    /// To be emptied of its replicas.
-    drained: bool,
-    /// What it heard ranges have carried out, and when it, leading the meta
-    /// range, last heard from each node. Both are lost in a crash.
-    carried: BTreeMap<u32, u64>,
-    heard: BTreeMap<u64, u64>,
     vfs: SimVfs,
     /// The log's disk: `vfs` itself, or on even seeds a disk of its own
     /// (the server's `log_dir`).
@@ -640,7 +631,7 @@ struct Sim {
     clients_on: bool,
     /// Replicas move, by draws of its own, so that other seeds replay
     /// unchanged.
-    moving: Option<SimRng>,
+    moving: Option<Mover>,
     crashes: u64,
     /// Leadership transfers started to spread leaders (R-PART-3).
     transfers: u64,
@@ -692,9 +683,6 @@ impl Sim {
                 Node {
                     hlc: cfg.hlc,
                     id,
-                    drained: false,
-                    carried: BTreeMap::new(),
-                    heard: BTreeMap::new(),
                     vfs,
                     log_vfs,
                     writer,
@@ -742,7 +730,7 @@ impl Sim {
             dropped: Vec::new(),
             faults: true,
             clients_on: false,
-            moving: moving.then(|| SimRng::new(seed ^ 0x6d6f_7665)),
+            moving: moving.then(|| Mover::new(seed, count as usize, vec![1, 5, QUIET])),
             crashes: 0,
             transfers: 0,
             moves: Vec::new(),
@@ -827,7 +815,7 @@ impl Sim {
             let last = writer.submitted.load(Ordering::Acquire);
             writer.frozen.lock().unwrap().push_back(last);
         }
-        let table = table_of(store);
+        let table = moving::table_of(store);
         let transfers = store.balance(&nodes, &table) as u64;
         // The freeze rule must not let the shared memtable grow without
         // bound (one pass's writes past its size, at most).
@@ -1510,7 +1498,17 @@ impl Sim {
             let up = self.nodes.iter().filter(|n| n.store.is_some()).count();
             if up == self.nodes.len() {
                 self.crashes += 1;
-                let lose_disk = self.can_lose_a_disk(i);
+                let lost = match (self.moving.take(), self.clients_on) {
+                    (Some(mut m), true) => {
+                        let lost = m.loses_disk(id_of(i), &self.held());
+                        self.moving = Some(m);
+                        lost
+                    }
+                    (m, _) => {
+                        self.moving = m;
+                        None
+                    }
+                };
                 let rng = &mut self.rng;
                 let n = &mut self.nodes[i];
                 n.store = None;
@@ -1535,13 +1533,14 @@ impl Sim {
                 }
                 n.restart_at = self.now + rng.range(50, 1500);
                 // Some are away for longer than it takes to be lost.
-                if self.moving.as_mut().is_some_and(|r| r.chance(1, 8)) {
+                if self.moving.as_mut().is_some_and(|m| m.crashed(id_of(i))) {
                     n.restart_at += 2500;
                 }
-                n.carried.clear();
-                n.heard.clear();
-                if lose_disk {
-                    self.lose_disk(i);
+                if let Some(id) = lost {
+                    let shared = n.log_vfs.same(&n.vfs);
+                    n.vfs = SimVfs::new();
+                    n.log_vfs = if shared { n.vfs.clone() } else { SimVfs::new() };
+                    n.id = id;
                 }
             }
         }
@@ -1623,10 +1622,8 @@ impl Sim {
                 }
                 m => m,
             };
-            if let NetMsg::Carried(_, _, version) = m {
-                let node = &mut self.nodes[(to - 1) as usize];
-                let known = node.carried.entry(range).or_default();
-                *known = version.max(*known);
+            if let NetMsg::Carried(c) = m {
+                self.moving.as_mut().unwrap().hear(c);
                 continue;
             }
             let Some(mut x) = self.store(to).and_then(|s| s.replica_mut(range)) else {
@@ -1667,41 +1664,20 @@ impl Sim {
         self.feed_step();
     }
 
+    /// The nodes, and what each holds that is up.
+    fn held(&self) -> Vec<(u64, Option<&Store>)> {
+        let all = self.nodes.iter().map(|n| (n.id, n.store.as_ref()));
+        all.collect()
+    }
+
     /// The newest table of placements of any node: empty unless replicas
     /// move.
     fn table(&self) -> Arc<Placement> {
-        let of = self.nodes.iter().filter_map(|n| n.store.as_ref());
-        of.map(table_of)
-            .max_by_key(|t| t.version)
-            .unwrap_or_default()
+        moving::table(&self.held())
     }
 
-    /// Whether everything is where it is to be: every range has its replicas,
-    /// nobody has others, and the meta range has every node.
     fn settled(&self) -> bool {
-        let table = self.table();
-        let ids: Vec<u64> = self.nodes.iter().map(|n| n.id).collect();
-        let placed = |n: &Node, s: &Store| {
-            table.ranges.iter().all(|(r, p)| {
-                let x = s.replica(*r).unwrap();
-                let mine = p.replicas.iter().find(|r| r.node == n.id);
-                let mut want: Vec<u64> = p.replicas.iter().map(|r| r.id).collect();
-                want.sort_unstable();
-                x.id() == mine.map_or(0, |r| r.id)
-                    && (mine.is_none() && x.wiped() || x.conf() == (want, vec![]))
-                    && p.leaving.is_empty()
-                    && p.replicas.iter().all(|r| ids.contains(&r.node))
-            })
-        };
-        table.version > 0
-            && self.nodes.iter().all(|n| {
-                n.store.as_ref().is_some_and(|s| {
-                    let (voters, learners) = s.replica(0).unwrap().conf();
-                    let mut all: Vec<u64> = voters.into_iter().chain(learners).collect();
-                    all.sort_unstable_by_key(|&id| slot_of(id));
-                    all == ids && placed(n, s)
-                })
-            })
+        (self.moving.as_ref()).is_some_and(|m| m.settled(&self.held()))
     }
 
     /// Replicas that applied the same entries are at the same timestamp, at
@@ -1726,201 +1702,19 @@ impl Sim {
         }
     }
 
-    /// Who holds what, for a run that never settles.
-    fn places_now(&self) -> String {
-        let mut out = String::new();
-        for n in &self.nodes {
-            out += &format!("node {} drained {}\n", n.id, n.drained);
-            let Some(s) = &n.store else { continue };
-            let version = table_of(s).version;
-            for r in ALL_RANGES {
-                let x = s.replica(r).unwrap();
-                out += &format!(
-                    "  range {r}: id {} last id {} wiped {} leads {} {:?} follows {} term {} last {:?} applied {} table {}\n",
-                    x.id(),
-                    x.last_id(),
-                    x.wiped(),
-                    x.is_leader(),
-                    x.conf(),
-                    x.conf_placed(),
-                    x.term(),
-                    x.last_entry(),
-                    x.db().applied_index(),
-                    version,
-                );
-            }
-        }
-        out
-    }
-
-    /// Node `i`, about to crash, may lose its disk only where no range loses its
-    /// majority by it: as far as any node knows, each range has three voters or
-    /// more, and all but this node's have what they acknowledged. Replicas may
-    /// be on the move.
-    fn can_lose_a_disk(&mut self, i: usize) -> bool {
-        if !self.clients_on || self.moving.as_mut().is_none_or(|r| !r.chance(1, 2)) {
-            return false;
-        }
-        let table = self.table();
-        let slot = i as u64 + 1;
-        if table.version == 0 || self.nodes.iter().any(|n| n.store.is_none()) {
-            return false;
-        }
-        let holds = |range: u32, id: u64| {
-            let n = &self.nodes[slot_of(id) as usize - 1];
-            let x = n.store.as_ref().map(|s| s.replica(range).unwrap());
-            x.is_some_and(|x| x.id() == id)
-        };
-        let whole = |range: u32| {
-            self.nodes.iter().all(|n| {
-                let (id, voters) = {
-                    let x = n.store.as_ref().unwrap().replica(range).unwrap();
-                    (x.id(), x.conf().0)
-                };
-                let there = |&id: &u64| slot_of(id) == slot || holds(range, id);
-                id == 0 || voters.len() >= 3 && voters.iter().all(there)
-            })
-        };
-        // The factor may be about to be lower.
-        table.ranges.values().all(|p| p.replicas.len() >= 3) && ALL_RANGES.into_iter().all(whole)
-    }
-
-    fn lose_disk(&mut self, i: usize) {
-        if self.table().ranges.values().any(|p| p.done != p.version) {
-            self.stat("disks lost during a move");
-        }
-        let rng = self.moving.as_mut().unwrap();
-        let n = &mut self.nodes[i];
-        let shared = n.log_vfs.same(&n.vfs);
-        n.vfs = SimVfs::new();
-        n.log_vfs = if shared { n.vfs.clone() } else { SimVfs::new() };
-        n.id = (i as u64 + 1) | rng.range(1, 1 << 40) << SLOT_BITS;
-        self.stat("disks lost");
-    }
-
-    /// Move replicas (R-PART-7): each node follows its copy of the table, and
-    /// the meta range's leader changes it, as the server does.
+    /// Move replicas (R-PART-7).
     fn place(&mut self) {
-        if self.moving.is_none() || !self.now.is_multiple_of(TICK_MS) {
+        let Some(mut m) = self.moving.take_if(|_| self.now.is_multiple_of(TICK_MS)) else {
             return;
+        };
+        let told = m.step(self.now, self.faults && self.clients_on, &self.held());
+        for c in told {
+            self.send(c.range, NetMsg::Carried(c));
         }
-        if self.faults && self.clients_on && self.moving.as_mut().unwrap().chance(1, 40) {
-            let i = self.moving.as_mut().unwrap().below(self.nodes.len());
-            let stay = self.nodes.iter().filter(|n| !n.drained).count();
-            // Down to fewer than the factor.
-            if self.nodes[i].drained || stay >= FACTOR {
-                self.nodes[i].drained ^= true;
-            }
-        }
-        let now = self.now;
-        let slots = self.count();
-        let zones = (self.seed / 2).is_multiple_of(2).then_some(["a", "b", "c"]);
-        let ids: BTreeMap<u64, u64> = (self.nodes.iter()).map(|n| (slot_of(n.id), n.id)).collect();
-        let drained: Vec<bool> = self.nodes.iter().map(|n| n.drained).collect();
-        let mut told = Vec::new();
-        let mut stats: Vec<&'static str> = Vec::new();
-        for n in &mut self.nodes {
-            let Some(store) = n.store.as_mut() else {
-                continue;
-            };
-            let table = table_of(store);
-            for (range, mut x) in store.replicas_mut() {
-                let step =
-                    placement::follow(&mut x, range, &table, n.id, |_| true, |x, id| x.matched(id));
-                match step.unwrap() {
-                    Some(Step::Assigned(_)) => stats.push("replicas taken up"),
-                    Some(Step::Retired(_)) => stats.push("replicas deleted"),
-                    Some(Step::Proposed(MemberChange::Swap(..))) => stats.push("swaps proposed"),
-                    Some(Step::Proposed(_)) => stats.push("changes proposed"),
-                    Some(Step::HandingOver(_)) => stats.push("handed over"),
-                    None => {}
-                }
-                let Some(p) = table.ranges.get(&range).filter(|_| x.is_leader()) else {
-                    continue;
-                };
-                let (voters, learners) = x.conf();
-                let follows = x.conf_placed();
-                let v = placement::carried(p, follows, &voters, &learners, x.conf_settled());
-                if v > 0 && now.is_multiple_of(5 * TICK_MS) {
-                    let to = 1..=slots;
-                    told.extend(to.map(|s| (range, NetMsg::Carried(n.id, s, v))));
-                }
-            }
-            let mut meta = store.replica_mut(0).unwrap();
-            if !meta.is_leader() {
-                n.heard.clear();
-                continue;
-            }
-            if table.version == 0 {
-                // Only a founder leads before there is a table.
-                assert_eq!(n.id, slot_of(n.id), "a node joined before the table");
-                let ranges = ALL_RANGES.iter().copied().filter(|r| *r != 0);
-                let all = (1..=slots).collect();
-                meta.propose_placement(&first_placement(ranges, &all, FACTOR));
-                continue;
-            }
-            let (voters, learners) = meta.conf();
-            let me = meta.id();
-            let mut nodes = BTreeMap::new();
-            for &id in voters.iter().chain(&learners) {
-                let live = id == me || meta.matched(id).is_some();
-                let slot = slot_of(id);
-                let heard = n.heard.entry(slot).or_insert(now);
-                if live {
-                    *heard = now;
-                }
-                let info = placement::Node {
-                    id,
-                    zone: zones
-                        .map(|z| z[slot as usize % 3].to_string())
-                        .unwrap_or_default(),
-                    removed: drained[(slot - 1) as usize],
-                    live,
-                    lost: now - *heard > 700,
-                };
-                if nodes.insert(slot, info).is_some() {
-                    nodes.remove(&slot);
-                }
-            }
-            let carried = |r: u32| n.carried.get(&r).copied().unwrap_or(0);
-            // An operator changes the replication factor.
-            let rng = self.moving.as_mut().unwrap();
-            if self.faults && self.clients_on && rng.chance(1, 200) {
-                stats.push("factor changed");
-                meta.propose_placement(&PlacementChange {
-                    after: 0,
-                    factor: Some(2 + rng.below(3) as u32),
-                    ranges: Vec::new(),
-                });
-            } else if let Some(c) = plan_placement(&table, &nodes, carried) {
-                meta.propose_placement(&c);
-            }
-            // Nodes that lost their disks join the meta range again.
-            let joined: BTreeMap<u64, u64> = (ids.iter())
-                .filter(|(slot, id)| slot != id)
-                .map(|(s, i)| (*s, *i))
-                .collect();
-            let change = plan_member_change(
-                table.factor as usize,
-                &voters,
-                &learners,
-                &joined,
-                &Default::default(),
-                me,
-                |_| true,
-                |id| meta.matched(id),
-                meta.last_index(),
-            );
-            if let Some(c) = change {
-                meta.propose_conf_change(c, 0);
-            }
-        }
-        for (r, m) in told {
-            self.send(r, m);
-        }
-        for k in stats {
+        for k in std::mem::take(&mut m.stats) {
             self.stat(k);
         }
+        self.moving = Some(m);
     }
 
     /// A client reads a key in `session` mode from a replica picked at
@@ -2421,8 +2215,10 @@ fn run(
         if !moving || sim.settled() {
             break;
         }
-        if i == 19_999 {
-            eprintln!("{}", sim.places_now());
+        if i == 19_999
+            && let Some(m) = &sim.moving
+        {
+            eprintln!("{}", m.standing(&sim.held(), &ALL_RANGES));
         }
         assert!(
             i < 20_000,

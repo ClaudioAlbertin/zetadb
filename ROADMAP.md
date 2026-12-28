@@ -212,8 +212,7 @@ Still to do:
   - One order that all ranges agree on before a transaction runs, instead of
     locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else,
     on the branch of the experiment (E-0317). Still to do: a lower median within one
-    range (E-0316), more faults in the simulation of ordered groups (below),
-    and deduplicating retries across ranges by session (T-059).
+    range (E-0316), and deduplicating retries across ranges by session (T-059).
   - The `txn` API (R-TXN-1..4): done within one range (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a
@@ -223,10 +222,10 @@ Still to do:
 - **Verification.** Done for the order of transactions: a simulation on Raft and
   the engine runs the agreed order on the reference model and compares all
   that anybody was told or read (E-0309), and a three-node e2e test crashes
-  the busiest node during transfers. Still to do in the simulation: more nodes
-  than replicas, replicas that move and nodes that lose their disks, which only
-  plain ranges have there today. And a check of what clients saw across
-  ranges that needs no logs, for real clusters (R-VER-3).
+  the busiest node during transfers. The simulation has clusters with more
+  nodes than replicas, too, whose replicas move and whose nodes lose their
+  disks. Still to do: a check of what clients saw across ranges that needs no
+  logs, for real clusters (R-VER-3).
 - **Simpler alternative.** Compare against one Raft group for the whole
   keyspace, to show the ranges pay for themselves (T-058).
 - **Benchmarks.** W6, and how throughput scales with node count.
