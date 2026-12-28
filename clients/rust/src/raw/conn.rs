@@ -176,12 +176,12 @@ impl Conn {
     /// the connection on a larger one (R-WIRE-1), failing whatever else
     /// waits there. Every node takes [`wire::DEFAULT_REQUEST_BYTES`]; for
     /// more, it is asked. Its settings may differ from the other nodes', so
-    /// only the leader of the request's range refuses for good: another
+    /// only the leader of the request's group refuses for good: another
     /// node redirects to it, as it would have with a smaller request.
     pub(super) async fn takes(
         &self,
         size: usize,
-        range: u32,
+        group: u32,
         timeout: Duration,
     ) -> Result<(), CallError> {
         let size = size as u64;
@@ -210,11 +210,11 @@ impl Conn {
         if size <= t.max_request_bytes {
             return Ok(());
         }
-        let range = range as usize;
-        Err(refused(if t.leads.get(range) == Some(&true) {
+        let group = group as usize;
+        Err(refused(if t.leads.get(group) == Some(&true) {
             Error::LimitExceeded("request size")
         } else {
-            let leader = t.leaders.get(range).filter(|l| !l.is_empty());
+            let leader = t.leaders.get(group).filter(|l| !l.is_empty());
             Error::NotLeader {
                 leader: leader.cloned(),
             }

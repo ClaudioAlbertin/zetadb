@@ -1,7 +1,7 @@
-//! Several ranges sharing one storage engine (R-STOR-5, step M2 of
+//! Several groups sharing one storage engine (R-STOR-5, step M2 of
 //! proposals/multi-raft.md): each keeps its own catalog, versions,
 //! sessions and applied index in its own span of keys, recovers apart, and
-//! a snapshot of one replaces that range's keys and nothing else.
+//! a snapshot of one replaces that group's keys and nothing else.
 
 mod common;
 
@@ -48,8 +48,8 @@ fn flush(store: &Lsm) {
     }
 }
 
-/// Create the schema in a range, in an order of its own, so that the same
-/// keyspace names get different ids in different ranges.
+/// Create the schema in a group, in an order of its own, so that the same
+/// keyspace names get different ids in different groups.
 fn setup_shuffled(rng: &mut SimRng, db: &Db, model: &mut Model) {
     let mut schema = schema();
     for i in (1..schema.len()).rev() {
@@ -63,7 +63,7 @@ fn setup_shuffled(rng: &mut SimRng, db: &Db, model: &mut Model) {
 
 // spec: R-STOR-5, R-PART-1
 #[test]
-fn ranges_share_an_engine_and_recover_apart() {
+fn groups_share_an_engine_and_recover_apart() {
     for seed in seeds(20) {
         let mut rng = SimRng::new(seed);
         let ctx = format!("seed {seed}");
@@ -72,7 +72,7 @@ fn ranges_share_an_engine_and_recover_apart() {
         let ids = [1u32, 2, 7];
         let dbs: Vec<Db> = ids
             .iter()
-            .map(|r| Db::open_range(store.clone(), *r).unwrap())
+            .map(|r| Db::open_group(store.clone(), *r).unwrap())
             .collect();
         let mut models: Vec<Model> = ids.iter().map(|_| Model::new()).collect();
         let mut at = vec![0u64; ids.len()];
@@ -87,10 +87,10 @@ fn ranges_share_an_engine_and_recover_apart() {
             }
         }
         for (i, db) in dbs.iter().enumerate() {
-            assert_same_state(db, &models[i], &format!("{ctx}, range {}", ids[i]));
+            assert_same_state(db, &models[i], &format!("{ctx}, group {}", ids[i]));
             assert_eq!(db.applied_index(), at[i], "{ctx}");
             for def in db.catalog().by_name.values() {
-                assert_eq!(layout::range_of(def.id), ids[i], "{ctx}: keyspace ids");
+                assert_eq!(layout::group_of(def.id), ids[i], "{ctx}: keyspace ids");
             }
         }
         flush(&store);
@@ -98,20 +98,20 @@ fn ranges_share_an_engine_and_recover_apart() {
         drop(store);
         let store = engine(&vfs);
         for (i, r) in ids.iter().enumerate() {
-            let db = Db::open_range(store.clone(), *r).unwrap();
-            assert_same_state(&db, &models[i], &format!("{ctx}, range {r} reopened"));
+            let db = Db::open_group(store.clone(), *r).unwrap();
+            assert_same_state(&db, &models[i], &format!("{ctx}, group {r} reopened"));
             assert_eq!(db.applied_index(), at[i], "{ctx}");
         }
     }
 }
 
-/// A shared engine's memtable is frozen by its owner, never by a range.
+/// A shared engine's memtable is frozen by its owner, never by a group.
 // spec: R-STOR-5
 #[test]
-fn a_range_never_freezes_the_shared_engine() {
+fn a_group_never_freezes_the_shared_engine() {
     let vfs = SimVfs::new();
     let store = engine(&vfs);
-    let db = Db::open_range(store.clone(), 1).unwrap();
+    let db = Db::open_group(store.clone(), 1).unwrap();
     let mut model = Model::new();
     let mut rng = SimRng::new(1);
     setup(&db, &mut model);
@@ -124,15 +124,15 @@ fn a_range_never_freezes_the_shared_engine() {
 
 // spec: R-HA-1, R-STOR-5
 #[test]
-fn a_range_snapshot_replaces_that_range_alone() {
+fn a_group_snapshot_replaces_that_group_alone() {
     for seed in seeds(20) {
         let mut rng = SimRng::new(seed);
         let ctx = format!("seed {seed}");
-        // The sender holds range 1 beside range 3.
+        // The sender holds group 1 beside group 3.
         let src_vfs = SimVfs::new();
         let src_store = engine(&src_vfs);
-        let src = Db::open_range(src_store.clone(), 1).unwrap();
-        let src3 = Db::open_range(src_store.clone(), 3).unwrap();
+        let src = Db::open_group(src_store.clone(), 1).unwrap();
+        let src3 = Db::open_group(src_store.clone(), 3).unwrap();
         let (mut m1, mut m3) = (Model::new(), Model::new());
         // What the receiver holds may be older than the sender's. Or some of it
         // is newer: a replica of an ordered group may run more than the one it
@@ -144,13 +144,13 @@ fn a_range_snapshot_replaces_that_range_alone() {
         let (mut at1, mut at3) = (0, 0);
         churn(&mut rng, &src, &mut m1, 120, &mut at1);
         churn(&mut rng, &src3, &mut m3, 40, &mut at3);
-        // The receiver holds a stale range 1 beside ranges 0 and 2.
+        // The receiver holds a stale group 1 beside groups 0 and 2.
         let vfs = SimVfs::new();
         let store = engine(&vfs);
-        let dst = Db::open_range(store.clone(), 1).unwrap();
+        let dst = Db::open_group(store.clone(), 1).unwrap();
         let others = [
-            Db::open_range(store.clone(), 0).unwrap(),
-            Db::open_range(store.clone(), 2).unwrap(),
+            Db::open_group(store.clone(), 0).unwrap(),
+            Db::open_group(store.clone(), 2).unwrap(),
         ];
         let mut stale = Model::new();
         let mut om = [Model::new(), Model::new()];
@@ -166,7 +166,7 @@ fn a_range_snapshot_replaces_that_range_alone() {
             setup_shuffled(&mut rng, db, &mut om[i]);
             churn(&mut rng, db, &mut om[i], 60, &mut oat[i]);
         }
-        // Fetch range 1 in chunks of random sizes, while the sender writes
+        // Fetch group 1 in chunks of random sizes, while the sender writes
         // on.
         let index = src.pin_snapshot(0).unwrap();
         assert_eq!(index, at1);
@@ -202,13 +202,13 @@ fn a_range_snapshot_replaces_that_range_alone() {
         flush(&store);
         assert!(dst.install_snapshot_stage(stage).unwrap().is_none());
         src.unpin_snapshot();
-        assert_same_state(&dst, &pinned, &format!("{ctx}: installed range"));
+        assert_same_state(&dst, &pinned, &format!("{ctx}: installed group"));
         assert_eq!(dst.applied_index(), index, "{ctx}");
         assert_eq!(dst.last_snapshot().unwrap(), Some((index, 4)), "{ctx}");
         for (i, db) in others.iter().enumerate() {
             assert_same_state(db, &om[i], &format!("{ctx}: neighbour {i}"));
         }
-        // Every range goes on from its own state, and recovers it. The
+        // Every group goes on from its own state, and recovers it. The
         // install's deletions tie with the versions they hide (E-0125): they
         // must still win once compactions merge them.
         let mut m = pinned;
@@ -226,25 +226,25 @@ fn a_range_snapshot_replaces_that_range_alone() {
         drop((dst, others));
         drop(store);
         let store = engine(&vfs);
-        let dst = Db::open_range(store.clone(), 1).unwrap();
+        let dst = Db::open_group(store.clone(), 1).unwrap();
         assert_same_state(&dst, &m, &format!("{ctx}: reopened"));
         assert_eq!(dst.applied_index(), at, "{ctx}");
         for (i, r) in [0u32, 2].iter().enumerate() {
-            let db = Db::open_range(store.clone(), *r).unwrap();
+            let db = Db::open_group(store.clone(), *r).unwrap();
             assert_same_state(&db, &om[i], &format!("{ctx}: neighbour {r} reopened"));
         }
     }
 }
 
-/// The deletions of a range's old keys are worked out when its snapshot
-/// begins to arrive, so a range that writes meanwhile must not install it:
+/// The deletions of a group's old keys are worked out when its snapshot
+/// begins to arrive, so a group that writes meanwhile must not install it:
 /// what it wrote would survive under the new state.
 // spec: R-HA-1, R-STOR-5
 #[test]
-fn a_range_that_writes_during_its_snapshot_does_not_install_it() {
+fn a_group_that_writes_during_its_snapshot_does_not_install_it() {
     let mut rng = SimRng::new(7);
     let src_store = engine(&SimVfs::new());
-    let src = Db::open_range(src_store, 1).unwrap();
+    let src = Db::open_group(src_store, 1).unwrap();
     let mut m = Model::new();
     setup(&src, &mut m);
     let mut at = 0;
@@ -256,7 +256,7 @@ fn a_range_that_writes_during_its_snapshot_does_not_install_it() {
         .unwrap();
     assert!(c.done);
     let store = engine(&SimVfs::new());
-    let dst = Db::open_range(store.clone(), 1).unwrap();
+    let dst = Db::open_group(store.clone(), 1).unwrap();
     let mut stale = Model::new();
     setup(&dst, &mut stale);
     let mut sat = 0;
@@ -278,28 +278,28 @@ fn a_range_that_writes_during_its_snapshot_does_not_install_it() {
 
 // spec: R-DATA-8
 #[test]
-fn range_ids_are_bounded() {
+fn group_ids_are_bounded() {
     let store = engine(&SimVfs::new());
-    assert!(Db::open_range(store.clone(), layout::MAX_RANGES - 1).is_ok());
+    assert!(Db::open_group(store.clone(), layout::MAX_GROUPS - 1).is_ok());
     assert!(matches!(
-        Db::open_range(store, layout::MAX_RANGES),
+        Db::open_group(store, layout::MAX_GROUPS),
         Err(Error::LimitExceeded(_))
     ));
 }
 
-/// A range that stays idle while another on the same engine moves its
+/// A group that stays idle while another on the same engine moves its
 /// clock on past the history window still reads at its own latest state,
 /// a paged scan included: none of its versions were dropped. Earlier
 /// timestamps of it are refused, since its newer versions sit below the
 /// horizon and older ones may be gone.
 // spec: R-STOR-4, R-CONS-2 (regression: the shared horizon expired an idle
-// range's cursors)
+// group's cursors)
 #[test]
-fn an_idle_range_reads_its_latest_state_past_the_horizon() {
+fn an_idle_group_reads_its_latest_state_past_the_horizon() {
     let mut rng = SimRng::new(11);
     let store = engine(&SimVfs::new());
-    let busy = Db::open_range(store.clone(), 0).unwrap();
-    let idle = Db::open_range(store.clone(), 1).unwrap();
+    let busy = Db::open_group(store.clone(), 0).unwrap();
+    let idle = Db::open_group(store.clone(), 1).unwrap();
     let (mut mb, mut mi) = (Model::new(), Model::new());
     setup(&busy, &mut mb);
     setup(&idle, &mut mi);
@@ -313,32 +313,32 @@ fn an_idle_range_reads_its_latest_state_past_the_horizon() {
         flush(&store);
         while store.background_work().unwrap() {}
     }
-    assert!(store.horizon() > c, "the horizon passed the idle range");
+    assert!(store.horizon() > c, "the horizon passed the idle group");
     assert_eq!(idle.history_floor().unwrap(), c);
     assert!(matches!(idle.at(c - 1), Err(Error::SnapshotExpired)));
     let view = idle.at(c).unwrap();
     assert!(records_diff(|r| view.scan(r), &mi).is_none());
-    assert_same_state(&idle, &mi, "paged scans of the idle range");
+    assert_same_state(&idle, &mi, "paged scans of the idle group");
 }
 
 // spec: R-PART-6
 #[test]
-fn the_meta_range_places_keyspaces_and_ranges_install_them() {
+fn the_meta_group_places_keyspaces_and_groups_install_them() {
     let vfs = SimVfs::new();
     let store = engine(&vfs);
-    let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
-    let other = Db::open_range(store.clone(), 2).unwrap();
+    let meta = Db::open_group(store.clone(), layout::META_GROUP).unwrap();
+    let other = Db::open_group(store.clone(), 2).unwrap();
     let idx = [IndexDef {
         name: "by_x".into(),
         unique: false,
     }];
-    // Only the meta range takes schema changes.
+    // Only the meta group takes schema changes.
     assert!(
         other
             .define_keyspace_at("a", &[], true, 3, Some(1))
             .is_err()
     );
-    // Fewest keyspaces first, lowest range on a tie, never the meta range.
+    // Fewest keyspaces first, lowest group on a tie, never the meta group.
     let a = meta
         .define_keyspace_at("a", &idx, true, 3, Some(1))
         .unwrap();
@@ -346,9 +346,9 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
         .define_keyspace_at("b", &[], false, 3, Some(2))
         .unwrap();
     let c = meta.define_keyspace_at("c", &[], true, 3, Some(3)).unwrap();
-    assert_eq!(layout::range_of(a.id), 1);
-    assert_eq!(layout::range_of(b.id), 2);
-    assert_eq!(layout::range_of(c.id), 1);
+    assert_eq!(layout::group_of(a.id), 1);
+    assert_eq!(layout::group_of(b.id), 2);
+    assert_eq!(layout::group_of(c.id), 1);
     assert_ne!(a.id, c.id);
     // Idempotent for the same definition, refused for another.
     assert_eq!(
@@ -363,18 +363,18 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
     let dir = meta.directory();
     assert_eq!(dir.version, 3);
     assert_eq!(dir.locate("b").unwrap(), 2);
-    // The meta range holds none of them itself, and never lags.
+    // The meta group holds none of them itself, and never lags.
     assert!(meta.catalog().by_name.is_empty());
     assert_eq!(meta.catalog_version(), 3);
     assert!(meta.catalog_behind(&dir).unwrap().is_none());
 
-    // Range 2 is behind until it installs what is its own.
+    // Group 2 is behind until it installs what is its own.
     let i = other.catalog_behind(&dir).unwrap().unwrap();
     assert_eq!(
         (i.after, i.version, i.defs.clone()),
         (0, 3, vec![b.clone()])
     );
-    // A definition of another range is refused.
+    // A definition of another group is refused.
     let wrong = CatalogInstall {
         defs: vec![a.clone()],
         ..i.clone()
@@ -400,7 +400,7 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
         &model.apply(&put)
     ));
 
-    // An index added later reaches range 2 as a new version.
+    // An index added later reaches group 2 as a new version.
     let b2 = meta.define_index_at("b", &idx[0], Some(6)).unwrap();
     assert_eq!(b2.indexes.len(), 1);
     let dir = meta.directory();
@@ -429,8 +429,8 @@ fn the_meta_range_places_keyspaces_and_ranges_install_them() {
     flush(&store);
     drop((meta, other));
     let store = engine(&vfs);
-    let meta = Db::open_range(store.clone(), layout::META_RANGE).unwrap();
-    let other = Db::open_range(store.clone(), 2).unwrap();
+    let meta = Db::open_group(store.clone(), layout::META_GROUP).unwrap();
+    let other = Db::open_group(store.clone(), 2).unwrap();
     assert_eq!(meta.directory().version, 4);
     assert_eq!(meta.directory().locate("a").unwrap(), 1);
     assert_eq!(other.catalog_version(), 4);

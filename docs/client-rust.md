@@ -214,7 +214,7 @@ This order is what makes tuples useful. Everything that shares a prefix
 sits together, so `key![tenant, order_id]` keeps each tenant's orders
 in one contiguous run, in order, and one scan can fetch them. When you
 design a key, put first what you will look up by, and then what you
-will range over: `(tenant, created_at)` lets you ask for "tenant 42's
+will group over: `(tenant, created_at)` lets you ask for "tenant 42's
 orders from last week", while `(created_at, tenant)` does not.
 
 ### Secondary indexes
@@ -278,7 +278,7 @@ On Kubernetes, the chart's client Service is enough:
 `<release>-zeta.<namespace>.svc:7400`, or `<release>.<namespace>.svc:7400`
 if the release's name contains "zeta". For now the client must run in
 the same Kubernetes namespace as the cluster: nodes tell it where each
-range's leader is by the pods' short names, which resolve only there.
+group's leader is by the pods' short names, which resolve only there.
 
 Behind the handle, the client:
 
@@ -286,7 +286,7 @@ Behind the handle, the client:
   the `Client`, so clone it freely across tasks instead of connecting
   again;
 - sends each request to the node that leads the part of the cluster
-  (the range) holding its keyspace, and follows the cluster through
+  (the group) holding its keyspace, and follows the cluster through
   failovers by itself;
 - retries reads, and retries writes safely, so that a retry after a lost
   answer is never applied twice; what cannot be sent again safely is not
@@ -524,7 +524,7 @@ unnoticed.
   so may the later pages of a scan that began before.
 - **Cost.** Expiries cost reads nothing that we could measure, with one
   exception: a strong read that comes upon a record which expired since
-  the last write to its range, at most about a second ago, takes as long
+  the last write to its group, at most about a second ago, takes as long
   as a write. So may the first page of a scan.
 - **The deletion follows.** The space is freed, and change feeds report a
   delete, some time later: normally within a second or so, longer if a
@@ -598,12 +598,12 @@ What to scan is one of these; with none of them, it is the whole keyspace:
 | | Scans |
 |---|---|
 | `key_prefix(key![42])` | primary keys that begin with these components |
-| `key_range(start..end)` | primary keys within a range |
+| `key_range(start..end)` | primary keys within a group |
 | `index_prefix("status", key!["open"])` | keys of that index that begin with these components |
 | `index_range("status", start..end)` | keys of that index within a range |
 
 A prefix is made of whole components: `key!["open"]` is a prefix of
-`key!["open", 7]`, but not of `key!["opened"]`. A range is any of Rust's, such
+`key!["open", 7]`, but not of `key!["opened"]`. A group is any of Rust's, such
 as `a..b`, `a..=b`, `a..`, or a pair of `Bound`s. `reverse()` goes from the
 last key to the first, and `limit(n)` ends the scan after `n` records:
 
@@ -648,7 +648,7 @@ A few details:
   is the last.
 - Scanning a non-unique index returns one item per index entry, in
   order of index key, then primary key. A record with several keys in
-  the range appears once for each.
+  the group appears once for each.
 - All pages of one scan read the same snapshot of the database, so the
   scan is consistent even when writes happen between pages: it never
   shows a mix of before and after. `page.ts` is that snapshot's
@@ -670,7 +670,7 @@ moved between two accounts, a record and a lookup record kept in step.
 A transaction is a list of requirements and a list of writes, sent as one
 request. If every requirement holds, the writes are applied in order, all
 together or not at all. It may span any keyspaces, including ones in
-different ranges.
+different groups.
 
 ```rust
 let order = db
@@ -736,18 +736,18 @@ A transfer between two accounts needs no read at all: two increments, the
 debit with `min(0)`. Concurrent transfers on the
 same account then never conflict.
 
-Cost: a transaction within one range costs about as much as a single
-write. One across ranges takes an extra round of messages between the
-ranges, and is given at most 8 seconds once it runs, whatever its
+Cost: a transaction within one group costs about as much as a single
+write. One across groups takes an extra round of messages between the
+groups, and is given at most 8 seconds once it runs, whatever its
 deadline: past that, it ends with [`UnknownOutcome`](#retries-sessions-and-unknown-outcomes).
-Keyspaces are placed in ranges by the cluster; you do not choose. With the
-default of 12 ranges, two keyspaces are usually in different ones.
+Keyspaces are placed in groups by the cluster; you do not choose. With the
+default of 12 groups, two keyspaces are usually in different ones.
 
 ## Read modes
 
 By default every read is strong: it sees every write acknowledged
 before it began, whoever wrote it, and is served by the leader of the
-record's range. That is the safe choice, and the right one unless you
+record's group. That is the safe choice, and the right one unless you
 have a reason to change it.
 
 Other modes let any replica answer. That spreads the load over all
@@ -758,7 +758,7 @@ moments.
 
 | Mode | Guarantee | Good for |
 |---|---|---|
-| `ReadMode::Strong` (default) | Sees every write acknowledged before the read began. Serializable; within one range, linearizable. | Anything where a stale answer would be wrong: balances before a payment, uniqueness checks, "did my order go through". |
+| `ReadMode::Strong` (default) | Sees every write acknowledged before the read began. Serializable; within one group, linearizable. | Anything where a stale answer would be wrong: balances before a payment, uniqueness checks, "did my order go through". |
 | `ReadMode::Session` | Sees this client's own writes, and never goes back in time from what this client already read. | A user's own pages after they edit something, where other users' latest writes can lag a moment. |
 | `ReadMode::Bounded(d)` | A consistent snapshot no older than `d`. | Dashboards, listings, recommendations: data that may be a few seconds old. |
 | `ReadMode::AsOf(ts)` | A consistent snapshot at exactly timestamp `ts`. | Reading several things at one past moment, or repeating a read exactly. |
@@ -779,7 +779,7 @@ unaffected.
 ```mermaid
 flowchart LR
     App["Your application"]
-    Leader["Range leader"]
+    Leader["Group leader"]
     Replica["A replica<br/>(in your zone, with with_zone)"]
     App -- "Strong" --> Leader
     App -- "Session, Bounded, AsOf" --> Replica
@@ -813,7 +813,7 @@ let price = then.get("prices", key!["widget"]).await?;
 
 What was read is at most as old as `ts.time()` says, give or take the
 difference between the clocks, and can be current: a strong read has the time
-of the last commit in its range, usually up to about a second ago if nothing is
+of the last commit in its group, usually up to about a second ago if nothing is
 written there, or the time it began if it had to wait for a transaction. So can a `Bounded` one, if the leader had to serve it: then `ts`
 can be further back than the bound, though the data is not. The reads of a
 [batch](#bulk-operations) do not report theirs.
@@ -839,11 +839,11 @@ again every 10 seconds, so a node that joins, leaves or fails is noticed
 within about that time. With an empty zone, or while no live node in it holds
 the data, reads go to any live node that does. Strong reads always go to the leader.
 
-### The one anomaly across ranges
+### The one anomaly across groups
 
-Within one range, Zeta behaves as if every operation happened one at a
-time, in real-time order. Across ranges there is one permitted
-exception. If two transactions touch different ranges, and neither
+Within one group, Zeta behaves as if every operation happened one at a
+time, in real-time order. Across groups there is one permitted
+exception. If two transactions touch different groups, and neither
 reads or checks anything the other writes, then a read running at the
 same time as both may see the later one without the earlier one. A read
 that starts after both were acknowledged sees both.
@@ -869,7 +869,7 @@ a second time.
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant L as Range leader
+    participant L as Group leader
     C->>L: write, session S, sequence 7
     Note over L: applies it, remembers the reply for (S, 7)
     L--xC: reply lost
@@ -880,10 +880,10 @@ sequenceDiagram
 
 So failovers, redirects and lost answers inside the deadline never reach
 your code, and each write takes effect exactly once. Transactions across
-ranges (keyspaces that live in different ranges) are the exception for
+groups (keyspaces that live in different groups) are the exception for
 now: the server does not remember their answers, so the client does not
 send one again once it may have run. The same goes for one that names a
-keyspace whose range the client cannot find out. If its answer is lost,
+keyspace whose group the client cannot find out. If its answer is lost,
 in a failover for example, you get `UnknownOutcome` at once. What can
 reach your code:
 
@@ -1087,7 +1087,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
   1000 records, so other writes are not held up, and returns how many
   it deleted (too few if a step had to be tried again), also in the
   `DeleteError` it fails with. It is not
-  atomic: a record written into the range while it runs may survive, and
+  atomic: a record written into the group while it runs may survive, and
   a reader may see part of the deletion.
 
 ## Managing nodes
@@ -1097,11 +1097,11 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | Call | What it does |
 |---|---|
 | `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
-| `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster, or of the nodes that vote in the meta range. |
+| `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster, or of the nodes that vote in the meta group. |
 | `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
 | `evacuate_zone(zone)` | Removes every node of a zone. |
-| `replication_factor()` | On how many nodes each range is kept, or on all of them if there are fewer. |
-| `set_replication_factor(n)` | Changes that. Returns once it is decided; the ranges then get replicas, or give them up, one after the other. |
+| `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
+| `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 
 Those that change nodes return the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with
@@ -1124,7 +1124,7 @@ groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
-| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across ranges under way, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
+| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across groups under way, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |

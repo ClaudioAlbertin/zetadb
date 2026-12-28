@@ -28,7 +28,7 @@ import (
 
 // fakeServer is a server that answers topology and session requests, and
 // every other one with what answer returns; nil: no answer. Of its two
-// ranges, 1 holds the keyspace "far", and 0 the others. It is busy the first
+// groups, 1 holds the keyspace "far", and 0 the others. It is busy the first
 // three times it is asked for "late". It returns its address, and a count of the connections it accepted.
 func fakeServer(t *testing.T, answer func(*pb.Request) *pb.Response) (addr string, conns func() int) {
 	t.Helper()
@@ -82,12 +82,12 @@ func fakeNodeSeeing(t *testing.T, answer func(*pb.Request) *pb.Response, edit fu
 					var resp *pb.Response
 					switch op := req.Op.(type) {
 					case *pb.Request_Topology:
-						top := &pb.TopologyResponse{Ranges: 2, Leaders: []string{addr, addr}, Leads: []bool{true, true}}
+						top := &pb.TopologyResponse{Groups: 2, Leaders: []string{addr, addr}, Leads: []bool{true, true}}
 						resp = &pb.Response{Result: &pb.Response_Topology{Topology: top}}
 						for _, k := range op.Topology.Keyspaces {
-							p := &pb.Placement{Keyspace: k, Range: new(uint32(0))}
+							p := &pb.Placement{Keyspace: k, Group: new(uint32(0))}
 							if k == "far" {
-								p.Range = new(uint32(1))
+								p.Group = new(uint32(1))
 							}
 							top.Placements = append(top.Placements, p)
 							mu.Lock()
@@ -197,10 +197,10 @@ func TestBatchedWriteEndsAsASingleOneWould(t *testing.T) {
 }
 
 // A keyspace no node knew yet is looked up again once a session is refused:
-// its writes went to the meta range, which holds the session, and ran where
+// its writes went to the meta group, which holds the session, and ran where
 // the keyspace is, which does not.
 // spec: R-API-6, R-API-8, R-PART-6
-func TestRefusedSessionLooksTheRangeUpAgain(t *testing.T) {
+func TestRefusedSessionLooksTheGroupUpAgain(t *testing.T) {
 	for _, batched := range []bool{false, true} {
 		var lookups, writes atomic.Int32
 		addr, _ := fakeNode(t, func(req *pb.Request) *pb.Response {
@@ -217,7 +217,7 @@ func TestRefusedSessionLooksTheRangeUpAgain(t *testing.T) {
 			// Only the second lookup finds the keyspace.
 			for _, p := range top.Placements {
 				if lookups.Add(1) == 1 {
-					p.Range = nil
+					p.Group = nil
 				}
 			}
 			return true
@@ -233,7 +233,7 @@ func TestRefusedSessionLooksTheRangeUpAgain(t *testing.T) {
 		}
 		assert.EqualValues(t, 2, lookups.Load(), "lookups, batched: %v", batched)
 		assert.EqualValues(t, 2, writes.Load(), "writes, batched: %v", batched)
-		// The refused session is forgotten, the new one is in its range.
+		// The refused session is forgotten, the new one is in its group.
 		c.shared.mu.Lock()
 		assert.Len(t, c.shared.sessions, 1, "batched: %v", batched)
 		assert.NotNil(t, c.shared.sessions[1], "batched: %v", batched)
@@ -255,7 +255,7 @@ func TestRefusedSessionsAreNotReplacedInAHurry(t *testing.T) {
 			return refused(pb.ErrorCode_SESSION_EXPIRED)
 		}, func(top *pb.TopologyResponse) bool {
 			for _, p := range top.Placements {
-				p.Range = nil
+				p.Group = nil
 			}
 			return true
 		})
@@ -316,11 +316,11 @@ func TestSchemaChangesAndLookupsAreRetried(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// A transaction across ranges is sent once: after a lost answer its outcome
-// is unknown, as sent again it could be applied twice. One within a range is
+// A transaction across groups is sent once: after a lost answer its outcome
+// is unknown, as sent again it could be applied twice. One within a group is
 // sent again in its session.
 // spec: R-API-5, R-API-6, R-PART-5
-func TestTransactionAcrossRangesIsNotSentAgain(t *testing.T) {
+func TestTransactionAcrossGroupsIsNotSentAgain(t *testing.T) {
 	var calls atomic.Int32
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response {
 		if calls.Add(1) <= 2 {
@@ -582,7 +582,7 @@ func TestOversizedRequests(t *testing.T) {
 	require.ErrorIs(t, err, ErrLimitExceeded)
 }
 
-// A node that does not lead the range may take less than its leader: a large
+// A node that does not lead the group may take less than its leader: a large
 // request goes on to the leader, once there is one, and only the leader
 // refuses it.
 // spec: R-DATA-8, R-WIRE-1
@@ -993,7 +993,7 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 }
 
 // Reads that need not be strong go to every live node, not only to the seeds,
-// and with a zone to those in it; but to one holding the range before any
+// and with a zone to those in it; but to one holding the group before any
 // other. All follow the cluster.
 // spec: R-CONS-3, R-WIRE-2
 func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
@@ -1075,7 +1075,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	})
 	reached(c, [3]int{15, 0, 15})
 	reached(near, [3]int{0, 0, 30})
-	reachedFor(c, "far", [3]int{0, 30, 0}) // Another range.
+	reachedFor(c, "far", [3]int{0, 30, 0}) // Another group.
 	// Scans and change feeds too. What they answer does not matter.
 	for range 5 {
 		c.scan(t.Context(), &pb.ScanRequest{Keyspace: "far", Limit: 10})
@@ -1335,9 +1335,9 @@ func TestBatchOfReadsAndWrites(t *testing.T) {
 	assert.Empty(t, c.Batch(t.Context()))
 }
 
-// A range that does not answer holds up only its own operations.
+// A group that does not answer holds up only its own operations.
 // spec: R-API-8
-func TestBatchGoesToAllRangesAtOnce(t *testing.T) {
+func TestBatchGoesToAllGroupsAtOnce(t *testing.T) {
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
 		if req.GetBatch().GetOps()[0].GetDelete().Keyspace == "k" {
 			return nil

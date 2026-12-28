@@ -1,7 +1,7 @@
 //! Simulation of ordered groups (`zeta_replica::order`, step 3 of
 //! proposals/ordered-groups.md) on real Raft logs and the real engine.
 //!
-//! Nodes hold three groups and the meta range on one engine and one log
+//! Nodes hold three ordered groups and the meta group on one engine and one log
 //! each, as in a server: three nodes all of them, or five nodes three replicas
 //! of each group, or six nodes whose replicas move and which lose their disks
 //! (R-PART-7). An index is created on the way. Transactions, sessions' requests that are
@@ -38,9 +38,10 @@ use moving::{Carried, FACTOR, Mover, TICK_MS};
 use orders::{dump, env, indexes, keyspace, part, seeds};
 
 const GROUPS: u32 = 3;
-/// The meta range, by the numbers used here: group `g` is range `g + 1`.
+/// The meta group. The numbers used here are one lower than the store's, whose
+/// 0 is the meta group.
 const META: u32 = GROUPS;
-const RANGES: u32 = GROUPS + 1;
+const ALL: u32 = GROUPS + 1;
 const START_MS: u64 = 1_000_000;
 /// How long requests and faults go on, and how long all has to settle after.
 const LOAD_MS: u64 = 3_000;
@@ -274,7 +275,7 @@ impl Sim {
             reserve_ms: [60, 200, 800][rng.below(3)],
             remember_ms: if rng.chance(1, 2) { 600 } else { 1_500 },
         };
-        let mover = moves.then(|| Mover::new(seed, nodes, (1..RANGES).collect()));
+        let mover = moves.then(|| Mover::new(seed, nodes, (1..ALL).collect()));
         let nodes = (1..=nodes as u64).map(|id| Node {
             id,
             wall: Arc::new(AtomicU64::new(START_MS)),
@@ -282,7 +283,7 @@ impl Sim {
             vfs: SimVfs::new(),
             writer: Arc::default(),
             store: None,
-            installs: vec![0; RANGES as usize],
+            installs: vec![0; ALL as usize],
             restart_at: Some(0),
         });
         let nodes = nodes.collect();
@@ -314,7 +315,7 @@ impl Sim {
             cut: None,
             calm: true,
             late_at,
-            logs: vec![BTreeMap::new(); RANGES as usize],
+            logs: vec![BTreeMap::new(); ALL as usize],
             txns: BTreeMap::new(),
             sessions,
             waiting_reads: Vec::new(),
@@ -337,7 +338,7 @@ impl Sim {
     }
 
     fn replica(&self, node: usize, g: u32) -> Option<Guard<'_>> {
-        self.nodes[node].store.as_ref()?.replica((g + 1) % RANGES)
+        self.nodes[node].store.as_ref()?.replica((g + 1) % ALL)
     }
 
     /// The node that leads group `g`, as far as anybody can tell.
@@ -371,12 +372,12 @@ impl Sim {
         let cfg = config(n.id, seed / 5 * 5 + self.seed % 5, &n.wall);
         n.writer = Arc::default();
         let founds = |r| (r, founding_members(r, &slots, FACTOR));
-        let mut ranges: Vec<_> = (0..RANGES).map(founds).collect();
+        let mut groups: Vec<_> = (0..ALL).map(founds).collect();
         if n.id != node as u64 + 1 {
-            // It is to join the meta range, and has no other yet.
-            ranges[0].1 = Members::default();
+            // It is to join the meta group, and has no other yet.
+            groups[0].1 = Members::default();
         }
-        let store = Store::open(&cfg, &ranges, vfs.clone(), vfs, n.writer.clone());
+        let store = Store::open(&cfg, &groups, vfs.clone(), vfs, n.writer.clone());
         let store = store.unwrap_or_else(|e| panic!("node {node}: {e}"));
         store.engine().set_workers(Arc::new(Cores {
             rng: Mutex::new(SimRng::new(seed)),
@@ -554,7 +555,7 @@ impl Sim {
             if !tick && !wrote {
                 continue;
             }
-            for g in 0..RANGES {
+            for g in 0..ALL {
                 if tick {
                     self.replica(i, g).unwrap().tick();
                 }
@@ -587,7 +588,7 @@ impl Sim {
         self.mover = Some(m);
     }
 
-    /// As a server's leaders do with what the meta range has.
+    /// As a server's leaders do with what the meta group has.
     fn install_catalogs(&mut self, node: usize) {
         let dir = self.replica(node, META).unwrap().db().directory();
         for g in 0..GROUPS {
@@ -1160,9 +1161,9 @@ impl Sim {
                     && !created
                     && let Some(l) = self.leader(META)
                 {
-                    // In this order, so that each group's is in its range.
+                    // In this order, so that each group's is in its group.
                     let mut r = self.replica(l, META).unwrap();
-                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, RANGES);
+                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, ALL);
                     r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
                     drop(r);
                     self.ready(l, META);
@@ -1272,7 +1273,7 @@ impl Sim {
             );
         }
         if let Some(m) = &self.mover {
-            let all: Vec<u32> = (0..RANGES).collect();
+            let all: Vec<u32> = (0..ALL).collect();
             s += &m.standing(&self.held(), &all);
         }
         for i in 0..self.nodes.len() {

@@ -13,7 +13,7 @@ import (
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
-// What the client keeps for each range: its session, its leader, and which
+// What the client keeps for each group: its session, its leader, and which
 // keyspaces it holds. The Rust client's tests of the same are in
 // raw/session.rs and raw/route.rs.
 
@@ -41,19 +41,19 @@ func originOf(req *pb.Request) numbered {
 	return numbered{string(req.GetOrigin().GetSession()), req.GetOrigin().GetSeq()}
 }
 
-// Each range has a session of its own, with its own numbers, and one that
+// Each group has a session of its own, with its own numbers, and one that
 // expires is replaced without touching the others.
 // spec: R-API-6, R-PART-5
-func TestEachRangeHasItsOwnSession(t *testing.T) {
+func TestEachGroupHasItsOwnSession(t *testing.T) {
 	var mu sync.Mutex
-	var ranges []uint32
+	var groups []uint32
 	var sessions []string
 	var origins []numbered
 	addr, _ := fakeNodeSeeing(t, func(req *pb.Request) *pb.Response {
 		mu.Lock()
 		defer mu.Unlock()
 		if r := req.GetRegisterSession(); r != nil {
-			ranges = append(ranges, r.Range)
+			groups = append(groups, r.Group)
 			sessions = append(sessions, string(r.Session))
 			return registered()
 		}
@@ -69,7 +69,7 @@ func TestEachRangeHasItsOwnSession(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	require.Equal(t, []uint32{0, 1, 0}, ranges, "registered in ranges")
+	require.Equal(t, []uint32{0, 1, 0}, groups, "registered in groups")
 	near, far, renewed := sessions[0], sessions[1], sessions[2]
 	require.NotEqual(t, near, far)
 	require.NotEqual(t, near, renewed)
@@ -78,9 +78,9 @@ func TestEachRangeHasItsOwnSession(t *testing.T) {
 	require.Equal(t, want, origins)
 }
 
-// A full window holds up the writes of its own range only.
+// A full window holds up the writes of its own group only.
 // spec: R-API-6
-func TestSessionWindowIsItsRangesOwn(t *testing.T) {
+func TestSessionWindowIsItsGroupsOwn(t *testing.T) {
 	addr, _ := fakeServer(t, func(*pb.Request) *pb.Response { return wrote(1) })
 	c := connect(t, addr)
 	putIn(t, c, "k")
@@ -133,10 +133,10 @@ func TestASessionExpiresOnce(t *testing.T) {
 	require.Equal(t, renewed.seq+1, h.seq)
 }
 
-// First writes to a range at once register one session between them, and one
-// that cannot register yet holds up no other range.
+// First writes to a group at once register one session between them, and one
+// that cannot register yet holds up no other group.
 // spec: R-API-6
-func TestARangeRegistersOnceAndHoldsUpNoOther(t *testing.T) {
+func TestAGroupRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	var mu sync.Mutex
 	electing := true
 	sessions := make(map[string]bool)
@@ -146,7 +146,7 @@ func TestARangeRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r := req.GetRegisterSession(); r != nil {
-			if r.Range == 0 {
+			if r.Group == 0 {
 				if len(sessions) == 0 {
 					close(first)
 				}
@@ -172,7 +172,7 @@ func TestARangeRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	<-first
 	putIn(t, c, "far")
 	mu.Lock()
-	assert.Len(t, origins, 1, "not only the other range's write")
+	assert.Len(t, origins, 1, "not only the other group's write")
 	electing = false
 	mu.Unlock()
 	wg.Wait()
@@ -180,10 +180,10 @@ func TestARangeRegistersOnceAndHoldsUpNoOther(t *testing.T) {
 	assert.Len(t, origins, 11)
 }
 
-// A redirect is followed and remembered for its range alone, and so is a
+// A redirect is followed and remembered for its group alone, and so is a
 // leader that steps down without naming another.
 // spec: R-API-5, R-WIRE-2
-func TestARedirectIsItsRangesOwn(t *testing.T) {
+func TestARedirectIsItsGroupsOwn(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string
 	var stepsDown atomic.Bool
@@ -234,21 +234,21 @@ func TestARedirectIsItsRangesOwn(t *testing.T) {
 	// No one is named, so the seed is asked, which names it again.
 	reaches("far", "other", "seed", "other")
 	led(seed, other)
-	// A range that does not exist has no leader to note.
+	// A group that does not exist has no leader to note.
 	c.shared.setLeader(2, other)
 	led(seed, other)
 	c.shared.setLeader(1, "")
 	led(seed, "")
 }
 
-// A node that cannot be reached leads none of its ranges any more; the others
+// A node that cannot be reached leads none of its groups any more; the others
 // keep their leaders.
 // spec: R-HA-3, R-WIRE-2
-func TestALostNodeLeadsNoRange(t *testing.T) {
+func TestALostNodeLeadsNoGroup(t *testing.T) {
 	const gone = "127.0.0.1:1" // Nothing listens there.
 	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return wrote(1) }, func(t *pb.TopologyResponse) bool {
-		t.Ranges = 4
-		// Of the last range, it does not say.
+		t.Groups = 4
+		// Of the last group, it does not say.
 		t.Leaders = []string{t.Leaders[0], gone, gone}
 		return true
 	})
@@ -258,7 +258,7 @@ func TestALostNodeLeadsNoRange(t *testing.T) {
 	require.Equal(t, []string{addr, "", "", ""}, c.shared.leadersNow())
 }
 
-// A keyspace that no node knows goes to the meta range, and is looked up again
+// A keyspace that no node knows goes to the meta group, and is looked up again
 // the next time; once found, it is not.
 // spec: R-PART-5, R-PART-6
 func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
@@ -267,47 +267,47 @@ func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
 		for _, p := range t.Placements {
 			switch lookups.Add(1) {
 			case 1:
-				p.Range = nil
+				p.Group = nil
 			case 2:
-				p.Range = new(uint32(2)) // No such range.
+				p.Group = new(uint32(2)) // No such group.
 			default:
-				p.Range = new(uint32(1))
+				p.Group = new(uint32(1))
 			}
 		}
 		return true
 	})
 	c := connect(t, addr)
 	for i, want := range []struct {
-		rng     uint32
+		group   uint32
 		known   bool
 		lookups int32
 	}{{0, false, 1}, {0, false, 2}, {1, true, 3}, {1, true, 3}} {
-		rng, err := c.rangeOf(t.Context(), c.deadline(t.Context()), "new")
+		group, err := c.groupOf(t.Context(), c.deadline(t.Context()), "new")
 		_, known := c.shared.placement("new")
 		require.NoError(t, err, "%d", i)
-		require.Equal(t, want.rng, rng, "%d", i)
+		require.Equal(t, want.group, group, "%d", i)
 		require.Equal(t, want.known, known, "%d", i)
 		require.Equal(t, want.lookups, lookups.Load(), "%d", i)
 	}
 }
 
-// A number of ranges that no cluster can have is not taken in: the client
+// A number of groups that no cluster can have is not taken in: the client
 // keeps state for each.
 // spec: R-PART-5
-func TestAnImpossibleNumberOfRangesIsRefused(t *testing.T) {
-	for ranges, ok := range map[uint32]bool{0: false, maxRanges: true, maxRanges + 1: false} {
+func TestAnImpossibleNumberOfGroupsIsRefused(t *testing.T) {
+	for groups, ok := range map[uint32]bool{0: false, maxGroups: true, maxGroups + 1: false} {
 		addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return nil }, func(t *pb.TopologyResponse) bool {
-			t.Ranges = ranges
+			t.Groups = groups
 			return true
 		})
 		c, err := Connect(t.Context(), addr)
 		if ok {
-			assert.NoError(t, err, "%d ranges", ranges)
+			assert.NoError(t, err, "%d groups", groups)
 		} else {
-			assert.ErrorIs(t, err, ErrUnavailable, "%d ranges", ranges)
+			assert.ErrorIs(t, err, ErrUnavailable, "%d groups", groups)
 		}
 		if err == nil {
-			assert.Equal(t, int(ranges), len(c.shared.leadersNow()))
+			assert.Equal(t, int(groups), len(c.shared.leadersNow()))
 			c.Close()
 		}
 	}

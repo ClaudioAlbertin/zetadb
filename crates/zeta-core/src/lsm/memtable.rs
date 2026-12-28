@@ -2,10 +2,10 @@
 //! last freeze, tagged with the commit sequence number that wrote it, so a
 //! reader sees exactly the commits up to its snapshot.
 //!
-//! Ranges that share an engine write at once, each into its own part of the
-//! memtable. A storage key starts with its range's number, so the parts in
+//! Groups that share an engine write at once, each into its own part of the
+//! memtable. A storage key starts with its group's number, so the parts in
 //! order hold the keys in order. A part is several trees, and a key's hash says
-//! which it is in, so that several cores can write one range's changes at once
+//! which it is in, so that several cores can write one group's changes at once
 //! (E-0307). The memtable is one to everybody else: it is read in the order of
 //! the keys, and it freezes and is flushed as a whole.
 
@@ -229,8 +229,8 @@ pub(super) const TREES: usize = 4;
 
 type Tree = BTreeMap<Key, Versions>;
 
-/// The keys that start with the same two bytes, those of a range
-/// ([`crate::layout::range_of`]), in trees by their hash.
+/// The keys that start with the same two bytes, those of a group
+/// ([`crate::layout::group_of`]), in trees by their hash.
 #[derive(Default)]
 struct Part {
     trees: [RwLock<Tree>; TREES],

@@ -34,7 +34,7 @@ use crate::net::decode_node_frame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Held back, or tried again, until storage or a queue keeps up
-    /// (R-LAT-4), or enough transactions across ranges are done (R-TXN-6).
+    /// (R-LAT-4), or enough transactions across groups are done (R-TXN-6).
     Pacing,
     /// Until a replica thread takes it.
     Queue,
@@ -53,7 +53,7 @@ pub(crate) enum Stage {
     /// Until the timestamp asked for is resolved (R-CONS-5): the reader
     /// asked for that.
     Resolve,
-    /// Until a new keyspace is known to its range (R-PART-6).
+    /// Until a new keyspace is known to its group (R-PART-6).
     Install,
     /// The way to another node and back, without what that node spent.
     Network,
@@ -214,7 +214,7 @@ pub(crate) struct Span {
     pub(crate) name: Cow<'static, str>,
     pub(crate) start: Instant,
     pub(crate) took: Duration,
-    pub(crate) range: Option<u32>,
+    pub(crate) group: Option<u32>,
     /// Where the request was sent, if it was.
     pub(crate) sent_to: Option<String>,
     /// The node that ran it, if that is another one.
@@ -228,7 +228,7 @@ impl Span {
             name: name.into(),
             start,
             took,
-            range: None,
+            group: None,
             sent_to: None,
             node: None,
             within: Vec::new(),
@@ -245,7 +245,7 @@ impl Span {
             name: self.name.to_string(),
             start_us: self.start.saturating_duration_since(began).as_micros() as u64,
             took_us: self.took.as_micros() as u64,
-            range: self.range,
+            group: self.group,
             sent_to: self.sent_to.clone().unwrap_or_default(),
             node: self.node.unwrap_or(0),
             within: self.within.iter().map(|s| s.to_wire(began)).collect(),
@@ -259,7 +259,7 @@ impl Span {
             name: s.name.clone().into(),
             start: began + Duration::from_micros(s.start_us),
             took: Duration::from_micros(s.took_us),
-            range: s.range,
+            group: s.group,
             sent_to: (!s.sent_to.is_empty()).then(|| s.sent_to.clone()),
             node: (s.node != 0).then_some(s.node),
             within: s.within.iter().map(|s| Span::from_wire(s, began)).collect(),
@@ -316,7 +316,7 @@ pub(crate) struct Finished {
     /// Those and its slowest part's.
     path: Spent,
     there: Option<There>,
-    /// The range that gave no answer in time, if one did not.
+    /// The group that gave no answer in time, if one did not.
     pub(crate) unanswered: Option<u32>,
     pub(crate) began: Instant,
     ended: Instant,
@@ -450,13 +450,13 @@ pub(crate) async fn follow<T>(
 
 /// A part of the request at hand has ended: keep it if the request waited
 /// for it, as the slowest so far or as one that came after the slowest. It
-/// did `what`, in `range` if that is known.
-pub(crate) fn part_done(what: &'static str, range: Option<u32>, mut part: Finished) {
+/// did `what`, in `group` if that is known.
+pub(crate) fn part_done(what: &'static str, group: Option<u32>, mut part: Finished) {
     let _ = TIMELINE.try_with(|t| {
         let spans = std::mem::take(&mut part.spans);
         t.spans.borrow_mut().left_out += spans.left_out;
         t.keep(|| Span {
-            range,
+            group,
             within: spans.list,
             ..Span::new(what, part.began, part.took)
         });
@@ -533,9 +533,9 @@ pub(crate) fn answered_by(addr: &str, start: Instant, timing: Option<&pb::Timing
     });
 }
 
-/// The deadline of the request at hand passed while it waited for `range`.
-pub(crate) fn unanswered(range: u32) {
-    let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(range)));
+/// The deadline of the request at hand passed while it waited for `group`.
+pub(crate) fn unanswered(group: u32) {
+    let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(group)));
 }
 
 /// What the request at hand is part of; it is given an id if it has none.
@@ -566,22 +566,22 @@ fn new_id() -> u128 {
 /// write takes across zones, and about when people notice.
 const SLOW: Duration = Duration::from_millis(100);
 
-/// The keyspace and the range of the request that came in the frame `raw`,
+/// The keyspace and the group of the request that came in the frame `raw`,
 /// as far as it has them. A name that is too long to be one is cut short, as
 /// a client may send any.
 pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
     let keyspace = RefCell::new(None);
-    let range = match decode_node_frame(raw.clone()) {
+    let group = match decode_node_frame(raw.clone()) {
         Some(Body::Request(req)) => req.op.as_ref().and_then(|op| {
             let locate = |k: &str| {
                 keyspace.replace(Some(k.chars().take(256).collect()));
                 ctx.locate(k)
             };
-            wire::request_range(op, ctx.cfg.all_ranges(), locate).ok()
+            wire::request_group(op, ctx.cfg.all_groups(), locate).ok()
         }),
         _ => None,
     };
-    (keyspace.take(), range)
+    (keyspace.take(), group)
 }
 
 /// Log, at DEBUG, a request that was slow, though not one that only waited for the
@@ -602,7 +602,7 @@ pub(crate) fn log_if_slow(
     let Some(skipped) = ctx.slow_log.allow() else {
         return;
     };
-    let (keyspace, range) = target(ctx, raw);
+    let (keyspace, group) = target(ctx, raw);
     let trace = (r.trace.id != 0).then(|| format!("{:032x}", r.trace.id));
     let there = r.there.as_ref();
     // What the other node took is explained by its own stages.
@@ -613,13 +613,13 @@ pub(crate) fn log_if_slow(
     tracing::debug!(
         op = metrics::OPS[op.min(metrics::INVALID)],
         keyspace,
-        range,
+        group,
         ms = ms(r.took),
         stages = r.path.describe(here),
         sent_to = there.map(|t| t.addr.as_str()),
         there_ms = there.map(|t| ms(t.took)),
         there = there.map(|t| t.spent.describe(t.took)),
-        no_answer_from_range = r.unanswered,
+        no_answer_from_group = r.unanswered,
         error = code.map(metrics::code_name),
         trace,
         from = %from,
@@ -832,7 +832,7 @@ mod tests {
         })
         .await;
         assert_eq!(r.spans.list.len(), Spans::MOST / 2);
-        assert_eq!(r.spans.list.last().unwrap().range, Some(1_000));
+        assert_eq!(r.spans.list.last().unwrap().group, Some(1_000));
         assert_eq!(r.spans.left_out, 2 * (1_000 - Spans::MOST / 2));
     }
 }

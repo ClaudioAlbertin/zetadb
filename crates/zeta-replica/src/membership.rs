@@ -1,6 +1,6 @@
-//! Which change the meta range's leader makes next to its members, the
+//! Which change the meta group's leader makes next to its members, the
 //! cluster's nodes (R-REPL-4, R-REPL-4a, E-0114). A pure function, so the
-//! server and the simulator run the same rules. The other ranges follow the
+//! server and the simulator run the same rules. The other groups follow the
 //! table of placements instead ([`crate::placement`]).
 //!
 //! A replica id holds its node's slot in the low [`SLOT_BITS`] bits: the
@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zeta_core::layout::META_RANGE;
+use zeta_core::layout::META_GROUP;
 
 use crate::MemberChange;
 
@@ -34,11 +34,11 @@ pub fn caught_up(matched: u64, last: u64) -> bool {
     matched > 0 && matched + CATCH_UP_ENTRIES >= last
 }
 
-/// How many nodes vote in the meta range at most, unless the replication
+/// How many nodes vote in the meta group at most, unless the replication
 /// factor is higher: each acknowledges every schema change.
 pub const META_VOTERS: usize = 5;
 
-/// A range's members.
+/// A group's members.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Members {
     pub voters: Vec<u64>,
@@ -58,12 +58,12 @@ impl Members {
         self.voters.iter().chain(&self.learners)
     }
 
-    /// Which replica of the new range `range` with these members node `id`
+    /// Which replica of the new group `group` with these members node `id`
     /// holds: its own, 0 if it is not among them. Without any, it joined the
-    /// cluster: then it is to be one of the meta range's, and holds no other
-    /// range until the table of placements gives it one (R-PART-7).
-    pub fn held_by(&self, range: u32, id: u64) -> u64 {
-        let joins = range == META_RANGE && self.all().next().is_none();
+    /// cluster: then it is to be one of the meta group's, and holds no other
+    /// group until the table of placements gives it one (R-PART-7).
+    pub fn held_by(&self, group: u32, id: u64) -> u64 {
+        let joins = group == META_GROUP && self.all().next().is_none();
         if joins || self.all().any(|m| *m == id) {
             id
         } else {
@@ -72,18 +72,18 @@ impl Members {
     }
 }
 
-/// How many nodes a range is on at most, and how many of them vote (R-HA-1).
+/// How many nodes a group is on at most, and how many of them vote (R-HA-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Size {
     members: usize,
     voters: usize,
 }
 
-/// The size of `range` with replication factor `factor`. The meta range is on
+/// The size of `group` with replication factor `factor`. The meta group is on
 /// all of the cluster's `nodes` nodes, and an odd number of them vote: one
 /// more would only make each majority larger (R-PART-6).
-fn size(range: u32, nodes: usize, factor: usize) -> Size {
-    if range != META_RANGE {
+fn size(group: u32, nodes: usize, factor: usize) -> Size {
+    if group != META_GROUP {
         return Size {
             members: factor,
             voters: factor,
@@ -96,13 +96,13 @@ fn size(range: u32, nodes: usize, factor: usize) -> Size {
     }
 }
 
-/// The members that `range` is founded with, in a cluster of the nodes
-/// `slots`: consecutive ones, starting one further for each range, so that
+/// The members that `group` is founded with, in a cluster of the nodes
+/// `slots`: consecutive ones, starting one further for each group, so that
 /// every node gets about as many. Every founder must come to the same
 /// result, so it depends on nothing else.
-pub fn founding_members(range: u32, slots: &BTreeSet<u64>, factor: usize) -> Members {
-    let size = size(range, slots.len(), factor);
-    let from = range as usize % slots.len().max(1);
+pub fn founding_members(group: u32, slots: &BTreeSet<u64>, factor: usize) -> Members {
+    let size = size(group, slots.len(), factor);
+    let from = group as usize % slots.len().max(1);
     let all = slots.iter().cycle().skip(from).take(slots.len());
     let mut all = all.copied();
     let mut voters: Vec<u64> = all.by_ref().take(size.voters).collect();
@@ -112,7 +112,7 @@ pub fn founding_members(range: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
     Members { voters, learners }
 }
 
-/// The next change to the meta range's members, if any:
+/// The next change to the meta group's members, if any:
 /// - a replica announced for a reachable slot, and not a member, is added
 ///   as a learner (never one of incarnation 0, which only founding
 ///   creates);
@@ -166,7 +166,7 @@ pub fn plan_member_change(
         ids.map(|&id| slot_of(id)).collect()
     };
     let on = slots(&mut voters.iter().chain(learners));
-    let size = size(META_RANGE, on.len(), factor);
+    let size = size(META_GROUP, on.len(), factor);
     if let Some((_, &id)) = announced.iter().find(|&(&slot, id)| {
         slot_of(*id) == slot
             && *id != slot
@@ -206,21 +206,21 @@ pub fn plan_member_change(
     None
 }
 
-/// The voter that is to lead `range` in a cluster of the nodes `nodes`, in
+/// The voter that is to lead `group` in a cluster of the nodes `nodes`, in
 /// the order of their slots (R-PART-3): the first at or after the node at
-/// place `range`, counted round. A range is founded on the nodes from there on
+/// place `group`, counted round. A group is founded on the nodes from there on
 /// ([`founding_members`]), so each leads about as many as the others.
-pub fn preferred_leader(range: u32, voters: &[u64], nodes: &[u64]) -> Option<u64> {
+pub fn preferred_leader(group: u32, voters: &[u64], nodes: &[u64]) -> Option<u64> {
     let first = match nodes {
         [] => 0,
-        n => n[range as usize % n.len()],
+        n => n[group as usize % n.len()],
     };
     let after = |v: u64| (slot_of(v) < first, slot_of(v), v);
     voters.iter().copied().min_by_key(|&v| after(v))
 }
 
 /// Whether a leader must hand its leadership to another voter before its
-/// range can finish removing the nodes in `removed`: its own node is one.
+/// group can finish removing the nodes in `removed`: its own node is one.
 pub fn must_hand_off(leader: u64, removed: &BTreeSet<u64>) -> bool {
     removed.contains(&slot_of(leader))
 }
@@ -339,9 +339,9 @@ mod tests {
     /// many replicas as the others, give or take one.
     // spec: R-HA-1, R-PART-6
     #[test]
-    fn ranges_are_founded_spread_over_the_nodes() {
+    fn groups_are_founded_spread_over_the_nodes() {
         let slots = |n: u64| (1..=n).collect::<BTreeSet<u64>>();
-        let m = |range, n, factor| founding_members(range, &slots(n), factor);
+        let m = |group, n, factor| founding_members(group, &slots(n), factor);
         assert_eq!(m(1, 5, 3), Members::voters(vec![2, 3, 4]));
         assert_eq!(m(4, 5, 3), Members::voters(vec![1, 2, 5]));
         assert_eq!(m(1, 2, 3), Members::voters(vec![1, 2]), "too few nodes");
@@ -351,7 +351,7 @@ mod tests {
             founding_members(2, &some, 3),
             Members::voters(vec![2, 9, 40])
         );
-        // The meta range is on every node, but few vote.
+        // The meta group is on every node, but few vote.
         for (nodes, factor, voters) in [
             (1, 3, 1),
             (2, 3, 2),
@@ -363,13 +363,13 @@ mod tests {
             (100, 6, 5),
             (100, 7, 7),
         ] {
-            let meta = m(META_RANGE, nodes, factor);
+            let meta = m(META_GROUP, nodes, factor);
             assert_eq!(meta.voters, (1..=voters).collect::<Vec<_>>());
             assert_eq!(meta.learners, (voters + 1..=nodes).collect::<Vec<_>>());
         }
-        for (nodes, factor, ranges) in [(3, 3, 12), (5, 3, 12), (7, 3, 12), (100, 3, 200)] {
+        for (nodes, factor, groups) in [(3, 3, 12), (5, 3, 12), (7, 3, 12), (100, 3, 200)] {
             let mut held = BTreeMap::<u64, usize>::new();
-            for r in 1..=ranges {
+            for r in 1..=groups {
                 for s in m(r, nodes, factor).voters {
                     *held.entry(s).or_default() += 1;
                 }
@@ -379,7 +379,7 @@ mod tests {
         }
     }
 
-    /// Every node is to lead as many ranges as the others, give or take one,
+    /// Every node is to lead as many groups as the others, give or take one,
     /// when there are as many nodes as replicas and when there are more.
     // spec: R-PART-3, R-PART-5
     #[test]
@@ -409,10 +409,10 @@ mod tests {
         assert_eq!(preferred_leader(5, &[4, 6], &[]), Some(4));
     }
 
-    /// Every node joins the meta range, and up to five vote.
+    /// Every node joins the meta group, and up to five vote.
     // spec: R-HA-1, R-REPL-4, R-PART-6
     #[test]
-    fn every_node_is_in_the_meta_range() {
+    fn every_node_is_in_the_meta_group() {
         let id = |slot: u64| slot | 7 << SLOT_BITS;
         let meta = |v: &[u64], l: &[u64], joined: &[u64], dead: &[u64]| {
             let announced = joined.iter().map(|&i| (slot_of(i), i)).collect();

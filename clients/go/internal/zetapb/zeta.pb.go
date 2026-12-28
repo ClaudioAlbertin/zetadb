@@ -147,7 +147,7 @@ const (
 	NodesRequest_LIST NodesRequest_Action = 0
 	// Remove the nodes `slots` names: their replicas go to other nodes, and
 	// then they are out, for good. Refused if the nodes left would not hold a
-	// live majority of the cluster or of those that vote in the meta range.
+	// live majority of the cluster or of those that vote in the meta group.
 	NodesRequest_REMOVE NodesRequest_Action = 1
 	// Admit the removed nodes `slots` names again.
 	NodesRequest_ADMIT NodesRequest_Action = 2
@@ -155,7 +155,7 @@ const (
 	NodesRequest_EVACUATE NodesRequest_Action = 3
 	// Between nodes only: node `slots[0]` runs in zone `zone`.
 	NodesRequest_ZONE NodesRequest_Action = 4
-	// Keep `replication_factor` replicas of each range from now on, or one on
+	// Keep `replication_factor` replicas of each group from now on, or one on
 	// every node if there are fewer nodes. Replicas are added or taken out one
 	// after the other.
 	NodesRequest_REPLICATE NodesRequest_Action = 5
@@ -1832,7 +1832,7 @@ func (x *GetManyRequest) GetPks() []*Tuple {
 	return nil
 }
 
-// Many single writes of one range, each with its own result (R-API-8):
+// Many single writes of one group, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
 // add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
 // as many as a session has numbers for.
@@ -2926,11 +2926,11 @@ func (*Request_DeleteRange) isRequest_Op() {}
 
 func (*Request_SetTtl) isRequest_Op() {}
 
-// How the cluster's keyspaces are split into ranges, and which node leads
+// How the cluster's keyspaces are split into groups, and which node leads
 // each, as far as the answering node knows. Answered with `topology`.
 type TopologyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Keyspaces whose ranges to report, at most 64.
+	// Keyspaces whose groups to report, at most 64.
 	Keyspaces     []string `protobuf:"bytes,1,rep,name=keyspaces,proto3" json:"keyspaces,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2975,27 +2975,27 @@ func (x *TopologyRequest) GetKeyspaces() []string {
 
 type TopologyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cluster's ranges, the meta range (range 0) included, fixed when
+	// The cluster's groups, the meta group (group 0) included, fixed when
 	// it was created. A keyspace lives wholly in one of the others, which
-	// the meta range chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
-	// its range's leader; a transaction to its anchor's (R-TXN-6). A
-	// schema change goes to the meta range.
-	Ranges uint32 `protobuf:"varint,1,opt,name=ranges,proto3" json:"ranges,omitempty"`
-	// Each range's leader's client address; empty if unknown.
+	// the meta group chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
+	// its group's leader; a transaction to its anchor's (R-TXN-6). A
+	// schema change goes to the meta group.
+	Groups uint32 `protobuf:"varint,1,opt,name=groups,proto3" json:"groups,omitempty"`
+	// Each group's leader's client address; empty if unknown.
 	Leaders []string `protobuf:"bytes,2,rep,name=leaders,proto3" json:"leaders,omitempty"`
-	// The requested keyspaces' ranges, in the order asked, as far as the
+	// The requested keyspaces' groups, in the order asked, as far as the
 	// node knows them.
 	Placements []*Placement `protobuf:"bytes,3,rep,name=placements,proto3" json:"placements,omitempty"`
 	// The largest request this node takes from a client, in bytes of the
 	// frame's body. It closes the connection on a larger one, so a client
 	// checks before it sends.
 	MaxRequestBytes uint64 `protobuf:"varint,4,opt,name=max_request_bytes,json=maxRequestBytes,proto3" json:"max_request_bytes,omitempty"`
-	// Whether this node leads each range. A range's requests are its
+	// Whether this node leads each group. A group's requests are its
 	// leader's to refuse: too large for another node, one may still go to
 	// the leader. With a keyspace it does not know, the node first makes
-	// sure that it still leads the meta range, and says no if it cannot.
+	// sure that it still leads the meta group, and says no if it cannot.
 	Leads []bool `protobuf:"varint,5,rep,packed,name=leads,proto3" json:"leads,omitempty"`
-	// The nodes that hold each range, to which reads that need not be strong,
+	// The nodes that hold each group, to which reads that need not be strong,
 	// scans and change feeds best go. Any other node passes them on.
 	Holders       []*Holders `protobuf:"bytes,6,rep,name=holders,proto3" json:"holders,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -3032,9 +3032,9 @@ func (*TopologyResponse) Descriptor() ([]byte, []int) {
 	return file_zeta_v1_zeta_proto_rawDescGZIP(), []int{31}
 }
 
-func (x *TopologyResponse) GetRanges() uint32 {
+func (x *TopologyResponse) GetGroups() uint32 {
 	if x != nil {
-		return x.Ranges
+		return x.Groups
 	}
 	return 0
 }
@@ -3123,8 +3123,8 @@ type Placement struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Unset: the node knows no such keyspace (yet). From the node that
-	// leads the meta range (`leads`), it means that there is none.
-	Range         *uint32 `protobuf:"varint,2,opt,name=range,proto3,oneof" json:"range,omitempty"`
+	// leads the meta group (`leads`), it means that there is none.
+	Group         *uint32 `protobuf:"varint,2,opt,name=group,proto3,oneof" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3166,16 +3166,16 @@ func (x *Placement) GetKeyspace() string {
 	return ""
 }
 
-func (x *Placement) GetRange() uint32 {
-	if x != nil && x.Range != nil {
-		return *x.Range
+func (x *Placement) GetGroup() uint32 {
+	if x != nil && x.Group != nil {
+		return *x.Group
 	}
 	return 0
 }
 
 // The cluster's nodes (R-REPL-4b), answered with `nodes`: list them,
 // remove nodes from the cluster for good, admit removed ones again, or
-// remove every node of a zone (R-HA-5). Goes to the meta range's leader.
+// remove every node of a zone (R-HA-5). Goes to the meta group's leader.
 type NodesRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Action            NodesRequest_Action    `protobuf:"varint,1,opt,name=action,proto3,enum=zeta.v1.NodesRequest_Action" json:"action,omitempty"`
@@ -3246,9 +3246,9 @@ func (x *NodesRequest) GetReplicationFactor() uint32 {
 
 type NodesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Every node the meta range's leader knows, by slot.
+	// Every node the meta group's leader knows, by slot.
 	Nodes []*Node `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"`
-	// On how many nodes each range is to be; 0 while the cluster is forming.
+	// On how many nodes each group is to be; 0 while the cluster is forming.
 	ReplicationFactor uint32 `protobuf:"varint,2,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -3308,12 +3308,12 @@ type Node struct {
 	// Removed from the cluster: it is leaving while `replicas` is not 0 or
 	// `member` is set, and out after.
 	Removed bool `protobuf:"varint,4,opt,name=removed,proto3" json:"removed,omitempty"`
-	// It has a replica of the meta range, as every node of the cluster does
+	// It has a replica of the meta group, as every node of the cluster does
 	// once it has joined.
 	Member bool `protobuf:"varint,5,opt,name=member,proto3" json:"member,omitempty"`
-	// The meta range's leader heard from it recently.
+	// The meta group's leader heard from it recently.
 	Live bool `protobuf:"varint,6,opt,name=live,proto3" json:"live,omitempty"`
-	// How many replicas of the other ranges it has, those on their way in or
+	// How many replicas of the other groups it has, those on their way in or
 	// out included (R-PART-7).
 	Replicas      uint32 `protobuf:"varint,7,opt,name=replicas,proto3" json:"replicas,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -3452,13 +3452,13 @@ func (x *Origin) GetSeq() uint64 {
 	return 0
 }
 
-// Register a client session in one range; idempotent. Answered with `ok`.
-// Each range keeps its own sessions: a client registers one in every range
+// Register a client session in one group; idempotent. Answered with `ok`.
+// Each group keeps its own sessions: a client registers one in every group
 // it writes to (R-API-6).
 type RegisterSessionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Session       []byte                 `protobuf:"bytes,1,opt,name=session,proto3" json:"session,omitempty"` // 16 bytes, big-endian
-	Range         uint32                 `protobuf:"varint,2,opt,name=range,proto3" json:"range,omitempty"`
+	Group         uint32                 `protobuf:"varint,2,opt,name=group,proto3" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3500,9 +3500,9 @@ func (x *RegisterSessionRequest) GetSession() []byte {
 	return nil
 }
 
-func (x *RegisterSessionRequest) GetRange() uint32 {
+func (x *RegisterSessionRequest) GetGroup() uint32 {
 	if x != nil {
-		return x.Range
+		return x.Group
 	}
 	return 0
 }
@@ -4322,7 +4322,7 @@ type Span struct {
 	// Since the node took the request.
 	StartUs uint64  `protobuf:"varint,2,opt,name=start_us,json=startUs,proto3" json:"start_us,omitempty"`
 	TookUs  uint64  `protobuf:"varint,3,opt,name=took_us,json=tookUs,proto3" json:"took_us,omitempty"`
-	Range   *uint32 `protobuf:"varint,4,opt,name=range,proto3,oneof" json:"range,omitempty"`
+	Group   *uint32 `protobuf:"varint,4,opt,name=group,proto3,oneof" json:"group,omitempty"`
 	// Where it sent the request, if it did.
 	SentTo string `protobuf:"bytes,5,opt,name=sent_to,json=sentTo,proto3" json:"sent_to,omitempty"`
 	// The node that ran it, if that is another one; 0 if not.
@@ -4383,9 +4383,9 @@ func (x *Span) GetTookUs() uint64 {
 	return 0
 }
 
-func (x *Span) GetRange() uint32 {
-	if x != nil && x.Range != nil {
-		return *x.Range
+func (x *Span) GetGroup() uint32 {
+	if x != nil && x.Group != nil {
+		return *x.Group
 	}
 	return 0
 }
@@ -4414,7 +4414,7 @@ func (x *Span) GetWithin() []*Span {
 type Response struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// A read's snapshot timestamp; a write's or transaction's commit
-	// timestamp, or a later one of its range; 0 if none (R-CONS-4).
+	// timestamp, or a later one of its group; 0 if none (R-CONS-4).
 	Ts uint64 `protobuf:"fixed64,9,opt,name=ts,proto3" json:"ts,omitempty"`
 	// The id of the request answered. Set only on the response a frame
 	// carries, not on those inside it.
@@ -4970,7 +4970,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x0fTopologyRequest\x12\x1c\n" +
 	"\tkeyspaces\x18\x01 \x03(\tR\tkeyspaces\"\xe6\x01\n" +
 	"\x10TopologyResponse\x12\x16\n" +
-	"\x06ranges\x18\x01 \x01(\rR\x06ranges\x12\x18\n" +
+	"\x06groups\x18\x01 \x01(\rR\x06groups\x12\x18\n" +
 	"\aleaders\x18\x02 \x03(\tR\aleaders\x122\n" +
 	"\n" +
 	"placements\x18\x03 \x03(\v2\x12.zeta.v1.PlacementR\n" +
@@ -4982,8 +4982,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x05slots\x18\x01 \x03(\x04R\x05slots\"L\n" +
 	"\tPlacement\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
-	"\x05range\x18\x02 \x01(\rH\x00R\x05range\x88\x01\x01B\b\n" +
-	"\x06_range\"\xef\x01\n" +
+	"\x05group\x18\x02 \x01(\rH\x00R\x05group\x88\x01\x01B\b\n" +
+	"\x06_group\"\xef\x01\n" +
 	"\fNodesRequest\x124\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1c.zeta.v1.NodesRequest.ActionR\x06action\x12\x14\n" +
 	"\x05slots\x18\x02 \x03(\x04R\x05slots\x12\x12\n" +
@@ -5013,7 +5013,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\"H\n" +
 	"\x16RegisterSessionRequest\x12\x18\n" +
 	"\asession\x18\x01 \x01(\fR\asession\x12\x14\n" +
-	"\x05range\x18\x02 \x01(\rR\x05range\"\xc0\x01\n" +
+	"\x05group\x18\x02 \x01(\rR\x05group\"\xc0\x01\n" +
 	"\x06Record\x12\x1e\n" +
 	"\x02pk\x18\x01 \x01(\v2\x0e.zeta.v1.TupleR\x02pk\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x18\n" +
@@ -5083,11 +5083,11 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
 	"\bstart_us\x18\x02 \x01(\x04R\astartUs\x12\x17\n" +
 	"\atook_us\x18\x03 \x01(\x04R\x06tookUs\x12\x19\n" +
-	"\x05range\x18\x04 \x01(\rH\x00R\x05range\x88\x01\x01\x12\x17\n" +
+	"\x05group\x18\x04 \x01(\rH\x00R\x05group\x88\x01\x01\x12\x17\n" +
 	"\asent_to\x18\x05 \x01(\tR\x06sentTo\x12\x12\n" +
 	"\x04node\x18\x06 \x01(\x04R\x04node\x12%\n" +
 	"\x06within\x18\a \x03(\v2\r.zeta.v1.SpanR\x06withinB\b\n" +
-	"\x06_range\"\x9f\x05\n" +
+	"\x06_group\"\x9f\x05\n" +
 	"\bResponse\x12\x0e\n" +
 	"\x02ts\x18\t \x01(\x06R\x02ts\x12\x0e\n" +
 	"\x02id\x18\x0f \x01(\x06R\x02id\x12'\n" +

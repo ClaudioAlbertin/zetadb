@@ -48,17 +48,17 @@ pub struct Config {
     /// Internal sizes, of which only `max_log_bytes` is a setting: tests
     /// shrink them to exercise checkpoints and snapshots.
     pub tuning: Tuning,
-    /// The ranges keyspaces are spread over, besides the meta range: the
+    /// The groups keyspaces are spread over, besides the meta group: the
     /// same on every node and fixed when the cluster is created. A node
     /// refuses to start on data written with another count. Provisional:
     /// splits (M4) replace it.
-    pub ranges: u32,
-    /// How many nodes hold a replica of each range (R-HA-1), or all nodes
+    pub groups: u32,
+    /// How many nodes hold a replica of each group (R-HA-1), or all nodes
     /// if there are fewer. The cluster is founded with it: give every node
     /// the same. Later the table of placements holds it (R-PART-7).
     pub replication_factor: usize,
     /// Replica threads: 0 (the default) for one per core, up to one per
-    /// range (R-PERF-4). Not a setting operators see; tests fix it.
+    /// group (R-PERF-4). Not a setting operators see; tests fix it.
     pub replica_threads: u32,
     /// Where the admin endpoint listens (R-WIRE-3): health, readiness,
     /// metrics and status. `None`: no endpoint.
@@ -115,7 +115,7 @@ impl Config {
     }
 
     /// Collect up to `bytes` of writes in memory before writing them out as
-    /// sorted files. A range's checkpoints would write them out earlier, so
+    /// sorted files. A group's checkpoints would write them out earlier, so
     /// they wait as long.
     pub fn set_write_buffer(&mut self, bytes: usize) {
         self.db.memtable_bytes = bytes;
@@ -131,10 +131,10 @@ impl Config {
         }
     }
 
-    /// Every range of the cluster: the meta range (range 0, R-PART-6) and
+    /// Every group of the cluster: the meta group (group 0, R-PART-6) and
     /// those that keyspaces are spread over.
-    pub(crate) fn all_ranges(&self) -> u32 {
-        self.ranges + 1
+    pub(crate) fn all_groups(&self) -> u32 {
+        self.groups + 1
     }
 
     /// Refuse settings a node cannot run with.
@@ -180,9 +180,9 @@ impl Config {
                 MAX_VALUE_BYTES >> 20
             )));
         }
-        if self.ranges == 0 || self.ranges >= MAX_GROUPS {
+        if self.groups == 0 || self.groups >= MAX_GROUPS {
             return Err(Error::InvalidArgument(format!(
-                "a cluster has 1 to {} ranges",
+                "a cluster has 1 to {} groups",
                 MAX_GROUPS - 1
             )));
         }
@@ -226,7 +226,7 @@ impl Default for Config {
             max_feed_reads: 4,
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
-            ranges: 12,
+            groups: 12,
             replication_factor: 3,
             replica_threads: 0,
             admin: None,
@@ -378,12 +378,12 @@ mod tests {
             c.check()
         };
         assert_eq!(with(&|_| ()), Ok(()));
-        // The meta range comes on top (R-PART-5, R-PART-6).
-        assert_eq!(Config::default().ranges, 12);
-        assert_eq!(with(&|c| c.ranges = MAX_GROUPS - 1), Ok(()));
+        // The meta group comes on top (R-PART-5, R-PART-6).
+        assert_eq!(Config::default().groups, 12);
+        assert_eq!(with(&|c| c.groups = MAX_GROUPS - 1), Ok(()));
         let refused: [&dyn Fn(&mut Config); 9] = [
-            &|c| c.ranges = 0,
-            &|c| c.ranges = MAX_GROUPS,
+            &|c| c.groups = 0,
+            &|c| c.groups = MAX_GROUPS,
             &|c| c.max_client_conns = 0,
             &|c| c.input_queue = 0,
             &|c| c.max_inflight_per_conn = 0,

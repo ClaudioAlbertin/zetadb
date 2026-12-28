@@ -23,12 +23,12 @@ type Node struct {
 	// Removed from the cluster: it is leaving while it has Replicas or is a
 	// Member, and out after.
 	Removed bool
-	// Member: it has a replica of the meta range, as every node of the
+	// Member: it has a replica of the meta group, as every node of the
 	// cluster does once it has joined.
 	Member bool
-	// Live: the meta range's leader heard from it recently.
+	// Live: the meta group's leader heard from it recently.
 	Live bool
-	// Replicas is how many replicas of the other ranges it has, those on
+	// Replicas is how many replicas of the other groups it has, those on
 	// their way in or out included.
 	Replicas uint32
 }
@@ -43,7 +43,7 @@ func (a Admin) Nodes(ctx context.Context) ([]Node, error) {
 // the other: a node is out, and may be stopped, once it is no Member any more.
 // Until then [Admin.AdmitNodes] takes the removal back. It is refused if the
 // nodes left would not hold a live majority of the cluster, or of the nodes
-// that vote in the meta range.
+// that vote in the meta group.
 func (a Admin) RemoveNodes(ctx context.Context, slots ...uint64) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_REMOVE, Slots: slots})
 }
@@ -59,7 +59,7 @@ func (a Admin) EvacuateZone(ctx context.Context, zone string) ([]Node, error) {
 	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_EVACUATE, Zone: zone})
 }
 
-// ReplicationFactor returns on how many nodes each range is kept, or on all of
+// ReplicationFactor returns on how many nodes each group is kept, or on all of
 // them if there are fewer.
 func (a Admin) ReplicationFactor(ctx context.Context) (uint32, error) {
 	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
@@ -73,7 +73,7 @@ func (a Admin) ReplicationFactor(ctx context.Context) (uint32, error) {
 }
 
 // SetReplicationFactor changes the replication factor. It returns once that is
-// decided: the ranges then get replicas, or give them up, one after the other,
+// decided: the groups then get replicas, or give them up, one after the other,
 // which [Admin.Nodes] shows.
 func (a Admin) SetReplicationFactor(ctx context.Context, replicas uint32) error {
 	_, err := a.request(ctx, &pb.NodesRequest{

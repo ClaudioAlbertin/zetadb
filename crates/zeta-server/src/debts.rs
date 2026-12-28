@@ -1,5 +1,5 @@
 //! How far behind the storage of other nodes is, so that a leader paces
-//! writes by what a quorum absorbs (R-LAT-4). A node's ranges share its
+//! writes by what a quorum absorbs (R-LAT-4). A node's groups share its
 //! storage, so it reports once for all of them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,7 +70,7 @@ fn report(node: u64, d: Debt) -> ipb::NodeDebt {
     }
 }
 
-/// Tell each node that leads a range held here how far behind this node's
+/// Tell each node that leads a group held here how far behind this node's
 /// storage is, once per heartbeat interval. Not once this node is removed:
 /// then it acknowledges nothing, and no write waits for it.
 pub(crate) async fn report_debt(ctx: Arc<Ctx>) {
@@ -179,7 +179,7 @@ mod tests {
                 peers: peers.clone(),
                 data: dir.join(format!("n{id}")),
                 tick: Duration::from_millis(10),
-                ranges: 6,
+                groups: 6,
                 ..Config::default()
             };
             starting.push((id, tokio::spawn(Server::start(cfg))));

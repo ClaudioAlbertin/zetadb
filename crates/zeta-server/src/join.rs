@@ -25,14 +25,14 @@ use crate::unavailable;
 /// second until it is settled.
 pub(crate) const ANNOUNCE_TTL: Duration = Duration::from_secs(5);
 
-/// What a cluster is founded with: from it follows who votes in each range
+/// What a cluster is founded with: from it follows who votes in each group
 /// (`founding_members`), so all founders must found it with the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Founding {
     pub(crate) slots: BTreeSet<u64>,
     pub(crate) factor: usize,
-    /// Every range, the meta range included.
-    pub(crate) ranges: u32,
+    /// Every group, the meta group included.
+    pub(crate) groups: u32,
 }
 
 impl Founding {
@@ -40,7 +40,7 @@ impl Founding {
         Founding {
             slots: cfg.slots().into_iter().collect(),
             factor: cfg.replication_factor,
-            ranges: cfg.all_ranges(),
+            groups: cfg.all_groups(),
         }
     }
 
@@ -49,7 +49,7 @@ impl Founding {
         Founding {
             slots: r.founders.iter().copied().collect(),
             factor: r.replication_factor as usize,
-            ranges: r.ranges,
+            groups: r.groups,
         }
     }
 
@@ -62,14 +62,14 @@ impl Founding {
             founders: self.slots.iter().copied().collect(),
             removed,
             replication_factor: self.factor as u32,
-            ranges: self.ranges,
+            groups: self.groups,
         }
     }
 
     fn is_that_of(&self, r: &ipb::PeerProbeReply) -> bool {
         self.slots.iter().eq(&r.founders)
             && self.factor as u32 == r.replication_factor
-            && self.ranges == r.ranges
+            && self.groups == r.groups
     }
 }
 
@@ -110,7 +110,7 @@ fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
         Some(r) => (Founding::of_reply(r), State::Founding),
         None => (mine.clone(), State::Empty),
     };
-    let agree = (of.factor, of.ranges) == (mine.factor, mine.ranges)
+    let agree = (of.factor, of.groups) == (mine.factor, mine.groups)
         && in_state(state).all(|r| of.is_that_of(r));
     // Every founder: one that does not answer may know of a vote this node
     // gave and forgot.
@@ -153,7 +153,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
 /// A founder goes on only once every founder has recorded that it is one,
 /// with the same settings (E-0259). Until then none of them votes, so the
 /// cluster has not formed, and one that starts late founds it too. Were it to
-/// join instead, a range placed on it and another late node would lack a
+/// join instead, a group placed on it and another late node would lack a
 /// majority for good.
 pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
     let path = cfg.data.join(NODE_FILE);
@@ -217,12 +217,12 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
     match while_answering(listener, reply, probe_until_decided(cfg, &mine)).await {
         Start::Found(founding) => {
             tracing::info!(node = cfg.id, "founding the cluster");
-            let room = cfg.ranges as usize * founding.factor;
+            let room = cfg.groups as usize * founding.factor;
             if founding.slots.len() > room {
                 tracing::warn!(
                     nodes = founding.slots.len(),
                     holding_data = room,
-                    "more nodes than replicas: some hold no data; --ranges was too low, \
+                    "more nodes than replicas: some hold no data; --groups was too low, \
                      and cannot change later"
                 );
             }
@@ -257,7 +257,7 @@ fn question(cfg: &Config) -> ipb::PeerProbe {
         slot: cfg.id,
         id: 0,
         joining: false,
-        ranges: cfg.all_ranges(),
+        groups: cfg.all_groups(),
         addr: String::new(),
     }
 }
@@ -301,7 +301,7 @@ async fn probe_until_decided(cfg: &Config, mine: &Founding) -> Start {
                         peers = replies.len(),
                         other_settings = differ.count(),
                         "waiting for every peer, started with the same peers, \
-                         --ranges and --replication-factor, before founding the cluster"
+                         --groups and --replication-factor, before founding the cluster"
                     );
                     said = Some(n);
                 }
@@ -367,7 +367,7 @@ async fn every_founder(cfg: &Config, mine: &Founding) -> Result<(), Error> {
                 node = cfg.id,
                 waiting_for = ?late,
                 "waiting for the other nodes that found the cluster, started with the \
-                 same --ranges and --replication-factor"
+                 same --groups and --replication-factor"
             );
             said = late;
         }
@@ -466,14 +466,14 @@ pub(crate) async fn send_probe_reply(
 pub(crate) const MAX_PROBE_FRAME: usize = 1024;
 
 /// A node that joined tells its peers it is there, and where: once a second
-/// until it is settled in every range it is to hold ([`Ctx::unsettled`]),
+/// until it is settled in every group it is to hold ([`Ctx::unsettled`]),
 /// then every ten seconds (E-0114).
 pub(crate) async fn announce(ctx: Arc<Ctx>) {
     let ask = ipb::PeerProbe {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: true,
-        ranges: ctx.cfg.all_ranges(),
+        groups: ctx.cfg.all_groups(),
         addr: ctx.cfg.peers.get(&ctx.cfg.id).cloned().unwrap_or_default(),
     };
     let addrs: Vec<String> = ctx
@@ -502,7 +502,7 @@ mod tests {
         Founding {
             slots: slots.iter().copied().collect(),
             factor: 3,
-            ranges: 13,
+            groups: 13,
         }
     }
 
@@ -534,14 +534,14 @@ mod tests {
             d(&[r(State::Empty, &[1, 2, 3, 4]), r(State::Empty, &mine)]),
             Start::Wait
         );
-        // The same for the replication factor and the number of ranges.
+        // The same for the replication factor and the number of groups.
         for other in [
             Founding {
                 factor: 2,
                 ..founding(&mine)
             },
             Founding {
-                ranges: 7,
+                groups: 7,
                 ..founding(&mine)
             },
         ] {

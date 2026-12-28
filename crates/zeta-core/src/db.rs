@@ -51,13 +51,13 @@ pub type DbOptions = LsmOptions;
 
 pub struct Db {
     store: Arc<Lsm>,
-    /// Whether other ranges share the engine ([`Db::open_range`]). Then the
+    /// Whether other groups share the engine ([`Db::open_group`]). Then the
     /// engine's owner decides when memtables freeze, and a snapshot
-    /// replaces only this range's keys.
+    /// replaces only this group's keys.
     shared: bool,
-    /// Whether the node holds a replica of the range ([`Db::set_held`]).
+    /// Whether the node holds a replica of the group ([`Db::set_held`]).
     held: std::sync::atomic::AtomicBool,
-    /// The system keyspace of the range this database holds
+    /// The system keyspace of the group this database holds
     /// (`layout::system_ks`); its keyspaces take the ids after it.
     sys: u32,
     /// The state pinned for a snapshot being sent, and its applied index.
@@ -66,25 +66,25 @@ pub struct Db {
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
     catalog: RwLock<Arc<Catalog>>,
-    /// The meta range's directory: empty in every other range.
+    /// The meta group's directory: empty in every other group.
     directory: RwLock<Arc<Directory>>,
-    /// The meta range's table of nodes: empty in every other range.
+    /// The meta group's table of nodes: empty in every other group.
     nodes: RwLock<Arc<Nodes>>,
-    /// The meta range's table of placements: empty in every other range.
+    /// The meta group's table of placements: empty in every other group.
     placement: RwLock<Arc<Placement>>,
     /// The change feed retention of the entry being applied (R-CDC-5).
     cdc_retention: std::sync::atomic::AtomicU64,
-    /// The directory version this range's catalog matches (R-PART-6).
+    /// The directory version this group's catalog matches (R-PART-6).
     catalog_version: std::sync::atomic::AtomicU64,
-    /// How many installs this range's catalog has applied.
+    /// How many installs this group's catalog has applied.
     catalog_installs: std::sync::atomic::AtomicU64,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
-    /// From when on the engine keeps this range's history in any case
+    /// From when on the engine keeps this group's history in any case
     /// ([`Lsm::hold`]). An ordered group has versions above its commit
     /// timestamp already, and may need those before them until it gets there,
     /// for reads and for transactions with an earlier place, even if other
-    /// ranges are long past it.
+    /// groups are long past it.
     needed_from: Arc<std::sync::atomic::AtomicU64>,
     /// Expired records deleted since the database was opened (R-OBS-1).
     expired: std::sync::atomic::AtomicU64,
@@ -123,7 +123,7 @@ impl WriterState {
 
     /// The commit timestamp of the next applied entry: its leader's stamp,
     /// but always above the last one, so that commit timestamps match on
-    /// every replica and increase within the range (R-TXN-10). Only the
+    /// every replica and increase within the group (R-TXN-10). Only the
     /// order moves that of an ordered group.
     fn next_ts(&self) -> u64 {
         if self.ordered {
@@ -157,11 +157,11 @@ const PURGE_BEHIND: &str = "purge_behind";
 const ORDERED: &str = "ordered";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
-/// The commit timestamp of the last snapshot installed: the range holds no
+/// The commit timestamp of the last snapshot installed: the group holds no
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
-/// While the range is empty after [`Db::begin_wipe`]: the log index it was at.
+/// While the group is empty after [`Db::begin_wipe`]: the log index it was at.
 const WIPED_AT: &str = "wiped_at";
 /// A snapshot is pinned only while it is at least this far above the
 /// horizon (see [`crate::lsm::Lsm::pin`]).
@@ -178,7 +178,7 @@ impl Db {
     /// the log from there.
     pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: DbOptions) -> Result<Db> {
         let store = Arc::new(Lsm::open(vfs, prefix, opts)?);
-        let db = Db::load(store, layout::META_RANGE, false)?;
+        let db = Db::load(store, layout::META_GROUP, false)?;
         // Each flushed memtable ends with the write that recorded its tag.
         let (tag, applied) = (db.store.durable_tag(), db.applied_index());
         if tag != applied {
@@ -189,28 +189,28 @@ impl Db {
         Ok(db)
     }
 
-    /// Open range `range` of an engine that other ranges share (R-STOR-5).
+    /// Open group `group` of an engine that other groups share (R-STOR-5).
     /// Its state is what the engine holds durably for it: the caller
-    /// replays the range's log from [`Db::applied_index`]. Freezing the
-    /// shared memtable is the caller's: it must never make a range's state
-    /// durable ahead of that range's log ([`Db::limit_freezes_to`]
+    /// replays the group's log from [`Db::applied_index`]. Freezing the
+    /// shared memtable is the caller's: it must never make a group's state
+    /// durable ahead of that group's log ([`Db::limit_freezes_to`]
     /// explains why), so this database never freezes it.
-    pub fn open_range(store: Arc<Lsm>, range: u32) -> Result<Db> {
-        if range >= layout::MAX_RANGES {
-            return Err(Error::LimitExceeded("ranges"));
+    pub fn open_group(store: Arc<Lsm>, group: u32) -> Result<Db> {
+        if group >= layout::MAX_GROUPS {
+            return Err(Error::LimitExceeded("groups"));
         }
-        Db::load(store, range, true)
+        Db::load(store, group, true)
     }
 
-    /// The database of range `range`, as `store` holds it.
-    fn load(store: Arc<Lsm>, range: u32, shared: bool) -> Result<Db> {
-        let sys = layout::system_ks(range);
+    /// The database of group `group`, as `store` holds it.
+    fn load(store: Arc<Lsm>, group: u32, shared: bool) -> Result<Db> {
+        let sys = layout::system_ks(group);
         let (catalog, state) = load_state(sys, &store)?;
         let directory = load_directory(sys, &store)?;
         let nodes = load_nodes(sys, &store)?;
         let placement = load_placement(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
-        let needed_from = store.hold(layout::range_prefix(range));
+        let needed_from = store.hold(layout::group_prefix(group));
         needed_from.store(state.needs(), std::sync::atomic::Ordering::Release);
         Ok(Db {
             needed_from,
@@ -233,8 +233,8 @@ impl Db {
         })
     }
 
-    /// Run `f` as one atomic engine commit. A range sharing the engine
-    /// builds its writes outside the engine's write lock, so ranges
+    /// Run `f` as one atomic engine commit. A group sharing the engine
+    /// builds its writes outside the engine's write lock, so groups
     /// applied on different threads build theirs at once (R-PERF-4): its
     /// keys are its own, and its writes are serialized by `writer` or by
     /// the one thread applying it.
@@ -252,9 +252,9 @@ impl Db {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// This range's keys in the engine: `[lo, hi)`, or to the end.
+    /// This group's keys in the engine: `[lo, hi)`, or to the end.
     fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        layout::range_span(layout::range_of(self.sys))
+        layout::group_span(layout::group_of(self.sys))
     }
 }
 
@@ -318,7 +318,7 @@ impl Db {
         self.expired.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Changes whenever this range writes. Two equal ones under the writer
+    /// Changes whenever this group writes. Two equal ones under the writer
     /// lock say that it did not in between.
     fn write_mark(&self) -> u64 {
         self.commits.load(std::sync::atomic::Ordering::Relaxed)
@@ -443,7 +443,7 @@ impl Db {
 
     /// [`Db::create_keyspace`] as the command at replicated log index `at`.
     /// For a database on its own: in a cluster, keyspaces are defined in
-    /// the meta range's directory ([`Db::define_keyspace_at`]) and
+    /// the meta group's directory ([`Db::define_keyspace_at`]) and
     /// installed from there, and this would bypass the directory;
     /// `changes` says whether the keyspace keeps a change feed (R-CDC-5).
     pub fn create_keyspace_at(
@@ -509,7 +509,7 @@ impl Db {
     }
 }
 
-/// A `u64` meta value of range `sys` in `view`, 0 if unset.
+/// A `u64` meta value of group `sys` in `view`, 0 if unset.
 fn meta_u64_in(view: &ReadView, sys: u32, name: &str) -> Result<u64> {
     view.get_with(&layout::meta_key(sys, name), |b| match b {
         Some(b) => Ok(u64::from_be_bytes(

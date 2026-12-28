@@ -4,8 +4,8 @@
 //! StatefulSet, `--peer-service SVC --cluster-size N` derive the id and the
 //! peers from the pod's name instead (R-K8S-2); the Helm chart sets them.
 //! The admin endpoint (R-WIRE-3) listens on the client port plus 1000
-//! unless `--admin ADDR` or `--admin off` says otherwise. With `--ranges` the
-//! cluster is created with that many ranges (default 12); every node must
+//! unless `--admin ADDR` or `--admin off` says otherwise. With `--groups` the
+//! cluster is created with that many groups (default 12); every node must
 //! be given the same count, and it cannot change afterwards (R-PART-5).
 //! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
 //! first (R-HA-4).
@@ -52,7 +52,7 @@ fn main() {
                     .unwrap_or_else(|_| usage("bad --cache-mb"))
                     << 20
             }
-            "--ranges" => cfg.ranges = val().parse().unwrap_or_else(|_| usage("bad --ranges")),
+            "--groups" => cfg.groups = val().parse().unwrap_or_else(|_| usage("bad --groups")),
             "--replication-factor" => cfg.replication_factor = count(&a, &val()),
             "--cdc-retention" => {
                 let d = zeta_server::parse_duration(&val())
@@ -178,7 +178,7 @@ fn main() {
             data = %cfg.data.display(),
             node = cfg.id,
             zone = cfg.zone,
-            ranges = cfg.ranges,
+            groups = cfg.groups,
             replication_factor = cfg.replication_factor,
             version = env!("CARGO_PKG_VERSION"),
             "listening"
@@ -250,7 +250,7 @@ fn init_logs(level: LevelFilter) -> tracing_appender::non_blocking::WorkerGuard 
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--ranges N] [--replication-factor N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--log-level error|warn|info|debug] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
+        "{msg}\nusage: zeta-server --listen ADDR --data DIR [--log-dir DIR] [--id N --peers 1=HOST:PORT,...] [--groups N] [--replication-factor N] [--changes on|off] [--cdc-retention DURATION] [--cdc-retention-size SIZE] [--max-key-size SIZE] [--max-value-size SIZE] [--max-connections N] [--max-requests N] [--max-requests-per-connection N] [--max-waiting-size SIZE] [--max-feed-reads N] [--write-buffer-size SIZE] [--follower-log-size SIZE] [--history DURATION] [--scan-idle-timeout DURATION] [--scan-max-age DURATION] [--cache-mb N] [--admin ADDR|off] [--ack disk|memory] [--trace-collector URL] [--log-level error|warn|info|debug] [--peer-service SVC --cluster-size N [--pod-name NAME]]"
     );
     std::process::exit(2)
 }

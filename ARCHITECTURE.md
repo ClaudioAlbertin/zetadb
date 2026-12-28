@@ -8,23 +8,23 @@
 **Current state (2026-12-24): stages 3, 4 and 5 in progress.**
 
 - A cluster has one node or several, normally 3 or more, and a fixed number
-  of ranges. Each range is its own Raft group, on `--replication-factor`
-  nodes (3 by default); all ranges on a node share one log and one engine.
+  of groups. Each is a Raft group, on `--replication-factor`
+  nodes (3 by default); all groups on a node share one log and one engine.
   They move as nodes are added and removed (R-PART-7).
-  Range splits do not exist yet (see ROADMAP).
-- Transactions work within a range and across ranges. Every commit has
+  Splitting data further does not exist yet (see ROADMAP).
+- Transactions work within a group and across groups. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
-  read as of a timestamp. The ranges agree on one order of all
+  read as of a timestamp. The groups agree on one order of all
   transactions before they run, instead of locking (§3.7).
 - A node admits at most 16,384 requests at once, and refuses the rest as
-  `Overloaded` before running them. Of transactions across ranges it
+  `Overloaded` before running them. Of transactions across groups it
   coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and clients can
   prefer replicas in their own zone. Scans hold their snapshot across
   pages. Bulk reads, writes and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
-  them, and the range's log deletes them in the background (R-API-9).
+  them, and the group's log deletes them in the background (R-API-9).
   `set_ttl` changes it without the value (R-API-10).
 - Keys are up to 1 KiB each, or what `--max-key-size` says, and values up
   to 1 MiB, or what `--max-value-size` says; the sizes of requests and of
@@ -35,9 +35,9 @@
 - Writes are durable on a majority's disks by default. A node-wide
   `--ack memory` setting acknowledges them from a majority's
   process memory instead (E-0185, E-0189, provisional).
-- Range 0 is the meta range: it holds every keyspace's definition, but no
-  keyspace, and places a new one in the range with the fewest. A cluster
-  has 12 ranges beside it unless told otherwise.
+- Group 0 is the meta group: it holds every keyspace's definition, but no
+  keyspace, and places a new one in the group with the fewest. A cluster
+  has 12 groups beside it unless told otherwise.
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again,
@@ -54,12 +54,12 @@
 |---|---|
 | what the moving parts are and how a request travels | [§1 Overview](#1-overview) |
 | which crate does what, and why they are split that way | [§2 Crates](#2-crates) |
-| how keys and records become bytes in the engine, and what a range owns | [§3.1](#31-keys), [§3.2](#32-storage-layout-and-ranges) |
+| how keys and records become bytes in the engine, and what a group owns | [§3.1](#31-keys), [§3.2](#32-storage-layout-and-groups) |
 | what happens between a client's write and the disk | [§3.3 Write path](#33-write-path) |
 | how reads stay correct without a consensus round | [§3.4 Read path](#34-read-path) |
 | how the LSM engine stores, versions and compacts data | [§3.5 Storage engine](#35-storage-engine) |
 | how nodes form a cluster, join, leave and agree on time | [§3.6 Replication and membership](#36-replication-and-membership) |
-| how a transaction spans several ranges | [§3.7 Transactions](#37-transactions) |
+| how a transaction spans several groups | [§3.7 Transactions](#37-transactions) |
 | how a retried write avoids running twice | [§3.8 Sessions](#38-sessions-and-remembered-replies-r-api-6) |
 | how change feeds and watermarks work | [§3.10 Change feeds](#310-change-feeds) |
 | frame format, request ops, error codes | [§4 Wire protocol](#4-wire-protocol) |
@@ -72,20 +72,21 @@
 | Term | Meaning |
 |---|---|
 | keyspace | A named table of records, each with a primary key and optional index keys. |
-| range | A contiguous part of the stored keys that one Raft group replicates. Today a range holds whole keyspaces. |
-| replica | One node's copy of one range. A range has as many as the replication factor says, each on a node of its own; the meta range has one on every node. |
-| leader | The replica that Raft elected for a range. It proposes all of the range's writes. |
+| group | A replicated log with its leader: a Raft group. It holds the keyspaces that were placed in it. |
+| shard | Data that can move from one group to another: a keyspace with its indexes, for now. Planned ([shards-and-groups.md](proposals/shards-and-groups.md)); today a keyspace stays where it was created. |
+| replica | One node's copy of one group. A group has as many as the replication factor says, each on a node of its own; the meta group has one on every node. |
+| leader | The replica that Raft elected for a group. It proposes all of the group's writes. |
 | lease | A time window in which a leader knows no other replica can be elected, so it can serve strong reads on its own. |
-| read gate | A per-range flag the replica thread publishes so a strong read can check the lease without waiting for that thread. |
+| read gate | A per-group flag the replica thread publishes so a strong read can check the lease without waiting for that thread. |
 | read permit | What a strong read waits for when the gate is closed: the replica thread grants it once the read is safe. |
 | commit timestamp | The HLC time at which a log entry's writes take effect. A key's timestamps never go down, except when a snapshot replaces what an ordered group's replica ran too early (E-0312). |
-| resolved timestamp | The time up to which a range's commits are final: nothing can still commit at or below it. |
-| history floor | The oldest timestamp a range can still be read at. |
-| place | Where a transaction stands in the order that all ranges keep: a time, which is also its commit timestamp and the version of what it writes. |
+| resolved timestamp | The time up to which a group's commits are final: nothing can still commit at or below it. |
+| history floor | The oldest timestamp a group can still be read at. |
+| place | Where a transaction stands in the order that all groups keep: a time, which is also its commit timestamp and the version of what it writes. |
 | origin | The `(session, seq)` pair a write carries, so a retry gets the remembered reply instead of running again. |
 | watermark | A timestamp at the end of a change feed round: a consumer that applied every change so far holds the keyspace exactly as it was then. |
 | delete marker | A record of a deletion, kept for the change feed until the retention passes. |
-| meta range | Range 0. It holds the directory of keyspaces, the table of nodes and the table of placements. |
+| meta group | Group 0. It holds the directory of keyspaces, the table of nodes and the table of placements. |
 | slot, incarnation | A node's place in the cluster (1, 2, 3...) and which copy of that place it is. A replica id holds both. |
 | run | A sorted, immutable file the LSM engine writes when it flushes or compacts. |
 | durable tag | The applied log index that the engine's newest flushed state includes. |
@@ -106,11 +107,11 @@ flowchart LR
     direction LR
     NET["network tasks<br/>one per connection,<br/>one per request"]
     IQ[["input queue<br/>per replica thread"]]
-    RT["replica threads<br/>drive the ranges"]
+    RT["replica threads<br/>drive the groups"]
     LW["log-writer thread<br/>writes and fsyncs"]
     STG["3 storage threads<br/>flush and compact"]
     AW["apply threads<br/>help with large batches<br/>of ordered groups"]
-    subgraph SHARED["shared by every range on the node"]
+    subgraph SHARED["shared by every group on the node"]
       LOG[("Raft log<br/>LogStore")]
       ENG[("LSM engine<br/>Lsm")]
     end
@@ -140,29 +141,29 @@ the snapshot is fresh enough (§3.4).
 |---|---|
 | network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. Another writes the answers, all that are ready at once. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
-| replica threads | One per core, and no more than there are ranges. Each batches its ranges' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
+| replica threads | One per core, and no more than there are groups. Each batches its groups' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
-| apply threads | Half as many `zeta-apply` threads as cores, and none below four cores (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one range at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. Idle without `ZETA_ORDER`. |
+| apply threads | Half as many `zeta-apply` threads as cores, and none below four cores (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. Idle without `ZETA_ORDER`. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
-| `Store` | Holds one `Replica` per range (§3.2). |
-| `Replica` | The raft-rs `RawNode` for one range, plus Zeta's read lease, proposal bookkeeping and apply. |
-| `RaftLog` | One range's handle on the node's segmented, CRC-checked log (`raft-*.log` on a `Vfs`). The log is the node's only fsynced write-ahead log. |
-| `Db` | A range's view of the shared LSM engine. It has no WAL of its own, because the Raft log is one. |
+| `Store` | Holds one `Replica` per group (§3.2). |
+| `Replica` | The raft-rs `RawNode` for one group, plus Zeta's read lease, proposal bookkeeping and apply. |
+| `RaftLog` | One group's handle on the node's segmented, CRC-checked log (`raft-*.log` on a `Vfs`). The log is the node's only fsynced write-ahead log. |
+| `Db` | A group's view of the shared LSM engine. It has no WAL of its own, because the Raft log is one. |
 
-### 1.2 How a request finds its range
+### 1.2 How a request finds its group
 
-A client first needs to know which range a keyspace lives in. It asks any
+A client first needs to know which group a keyspace lives in. It asks any
 node with a topology request and caches the answer. Then it picks a node
 by the kind of request.
 
 ```mermaid
 flowchart TD
-  REQ["client request"] --> MAP["map the keyspace to its range<br/>(cached, topology request on a miss)"]
+  REQ["client request"] --> MAP["map the keyspace to its group<br/>(cached, topology request on a miss)"]
   MAP --> KIND{"kind of request?"}
-  KIND -->|"write, transaction, strong read,<br/>schema change"| LDR["send to the range's leader<br/>(the client's leader hint)"]
-  KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next live node holding<br/>the range, in the client's zone if<br/>one there does"]
-  LDR --> SRV{"does this node<br/>lead the range?"}
+  KIND -->|"write, transaction, strong read,<br/>schema change"| LDR["send to the group's leader<br/>(the client's leader hint)"]
+  KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone if<br/>one there does"]
+  LDR --> SRV{"does this node<br/>lead the group?"}
   SRV -->|"yes"| RUN["serve it"]
   SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
   SRV -->|"no, flag not set"| FWD["forward once to the leader last announced"]
@@ -170,10 +171,10 @@ flowchart TD
 ```
 
 A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
-a leader hint and a session per range, and its session timestamp
+a leader hint and a session per group, and its session timestamp
 (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Which
-nodes hold a range it learns from the topology answer, on connecting and
+nodes hold a group it learns from the topology answer, on connecting and
 with its list of live nodes (E-0258). Reads
 from the client's zone are E-0155. A scan sent to any node sends all its
 pages, the first included, to one node, picked by a hash of the scan
@@ -182,19 +183,19 @@ request, because that node holds the scan's snapshot (E-0152).
 On the server side, three rules say where a request goes (`leads.rs`,
 `find` in `request.rs`, R-WIRE-2, E-0256):
 
-1. The node leading its range runs it.
+1. The node leading its group runs it.
 2. Any other node forwards it, once, to the leader that last announced
    itself.
-3. A node that does not know the keyspace first asks the meta range's
+3. A node that does not know the keyspace first asks the meta group's
    leader where it is, with a topology request.
 
-- Leaders announce themselves: each tells every node which ranges it
+- Leaders announce themselves: each tells every node which groups it
   leads, their terms, which nodes hold them (their voters, except one that
-  lost its data and is copying it), and which directory version each range
+  lost its data and is copying it), and which directory version each group
   has installed.
-  It does so when it starts to lead a range, when one of them installs
+  It does so when it starts to lead a group, when one of them installs
   keyspaces, when a link to a node comes up, and once a second. Of two
-  announcements for a range, the one of the later term counts, for 3
+  announcements for a group, the one of the later term counts, for 3
   seconds. A node that
   holds a replica does not use what Raft tells it for this, only to know
   whether it leads.
@@ -205,14 +206,14 @@ On the server side, three rules say where a request goes (`leads.rs`,
   instead. The clients set it because they follow leaders
   themselves. A forwarding node sets it too, so a request is forwarded at
   most once.
-- `zeta_proto::request_range` maps each request to its range, for both
-  server and client, given a lookup of keyspace ranges. Schema changes
-  and unknown keyspaces go to the meta range.
-- A topology request returns the range count, the known leaders, which
-  nodes hold each range (as its leader announced), which
-  ranges the node leads itself, and the largest request it takes. It may
-  also name up to 64 keyspaces; the answer gives each one's range as the
-  node's directory knows it. The meta range's leader first makes sure
+- `zeta_proto::request_group` maps each request to its group, for both
+  server and client, given a lookup of keyspace groups. Schema changes
+  and unknown keyspaces go to the meta group.
+- A topology request returns the group count, the known leaders, which
+  nodes hold each group (as its leader announced), which
+  groups the node leads itself, and the largest request it takes. It may
+  also name up to 64 keyspaces; the answer gives each one's group as the
+  node's directory knows it. The meta group's leader first makes sure
   that its directory has every change committed, so what it does not know
   does not exist.
 
@@ -256,9 +257,9 @@ Arrows point from a crate to what it depends on.
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over ranges (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
+| `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, reads in `db/read.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over groups (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the multi-range `Store` (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across ranges (E-0308, E-0309, E-0312, E-0317), which every range but the meta range has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), through any node. Shipped in the server image. | zeta-client, tokio |
@@ -270,11 +271,11 @@ Inside `zeta-server`, a request passes through these files in order:
 |---|---|
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
-| `leads.rs` | which node leads each range, and telling the others |
+| `leads.rs` | which node leads each group, and telling the others |
 | `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
-| `forward.rs` | requests sent on to the range's leader |
+| `forward.rs` | requests sent on to the group's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
-| `order.rs` | transactions, writes and strong reads: sends each range its part, gathers the answers, and hands out turns |
+| `order.rs` | transactions, writes and strong reads: sends each group its part, gathers the answers, and hands out turns |
 | `queue.rs` | the replica threads' input queues, and the clock, timers and queue that admission and write pacing (`zeta-replica/src/intake.rs`) run with |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
 | `logwriter.rs` | the log-writer thread |
@@ -377,30 +378,30 @@ separators in the storage layout, and `0xFF` is an upper bound for
 "everything that extends this prefix". The structural `Ord` on `Tuple` is
 written independently of the encoding, and tests check that the two agree.
 
-### 3.2 Storage layout and ranges
+### 3.2 Storage layout and groups
 
 #### Keys in the engine (`layout.rs`)
 
 Everything lives in one ordered byte keyspace (R-PART-1). Records,
 indexes and system data are all keys in it. `ks_id` is the keyspace's id;
-`sys` is the id of the range's system keyspace (next subsection).
+`sys` is the id of the group's system keyspace (next subsection).
 
 | Entry | Key | Value |
 |---|---|---|
 | Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value. A record that expires has format byte 2 and its expiry after the version |
 | Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta range, written only by `InstallCatalog` |
-| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta range also `directory_version` |
+| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta group, written only by `InstallCatalog` |
+| Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
 | Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
 | Size of delete markers | `sys · 14u16 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
 | Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
 | Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
-| Directory (R-PART-6) | `sys0 · 11u16 · name`, range 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's range |
-| Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, range 0 only | removed flag (one byte), then the zone it reported (§3.6) |
-| Table of placements (R-PART-7) | `sys0 · 15u16 · range(u32 BE)`, range 0 only | the version of the entry, the latest one the range carried out, how many replicas the range is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under range 0: the table's version and the replication factor |
+| Directory (R-PART-6) | `sys0 · 11u16 · name`, group 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's group |
+| Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, group 0 only | removed flag (one byte), then the zone it reported (§3.6) |
+| Table of placements (R-PART-7) | `sys0 · 15u16 · group(u32 BE)`, group 0 only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version and the replication factor |
 | Ordered group (E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
 | Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
@@ -414,45 +415,45 @@ Three details make this work:
   (R-DATA-3).
 - Change feed entries are a secondary index on commit time (§3.10).
 
-#### Ranges own blocks of keyspace ids
+#### Groups own blocks of keyspace ids
 
-A range owns a block of 65,536 keyspace ids (E-0081). The first id of the
-block is the range's system keyspace; its user keyspaces take the ids
-after it. So all of a range's keys form one contiguous span
-(`layout::range_span`), which a snapshot copies and replaces whole.
+A group owns a block of 65,536 keyspace ids (E-0081). The first id of the
+block is the group's system keyspace; its user keyspaces take the ids
+after it. So all of a group's keys form one contiguous span
+(`layout::group_span`), which a snapshot copies and replaces whole.
 
 ```text
-keyspace id (u32):   [ range r (16 bits) | keyspace within range (16 bits) ]
+keyspace id (u32):   [ group r (16 bits) | keyspace within group (16 bits) ]
 
-range 0   ids 0x0000_0000 .. 0x0000_FFFF   sys = 0         the meta range: no keyspaces
-range 1   ids 0x0001_0000 .. 0x0001_FFFF   sys = 1 << 16,  keyspaces after it
-range r   ids  r << 16    .. (r+1) << 16   sys = r << 16
+group 0   ids 0x0000_0000 .. 0x0000_FFFF   sys = 0         the meta group: no keyspaces
+group 1   ids 0x0001_0000 .. 0x0001_FFFF   sys = 1 << 16,  keyspaces after it
+group r   ids  r << 16    .. (r+1) << 16   sys = r << 16
 ```
 
-A `Db` on its own, as the core and single-group tests open it, is range 0
+A `Db` on its own, as the core and single-group tests open it, is group 0
 with keyspaces from 1.
 
-A cluster's range count is fixed when it is created (`--ranges`, default
-12, kept as `Config::ranges` in the data directory's `RANGES` file. It
-leaves out the meta range, which `Config::all_ranges` counts. The file is
+A cluster's group count is fixed when it is created (`--groups`, default
+12, kept as `Config::groups` in the data directory's `GROUPS` file. It
+leaves out the meta group, which `Config::all_groups` counts. The file is
 next to `NODE` and, with `--ack memory` after a graceful stop, `CLEAN`;
-R-PART-5, E-0084). Each range is a `Db` opened with `Db::open_range` on
+R-PART-5, E-0084). Each group is a `Db` opened with `Db::open_group` on
 the shared engine.
 
-#### Ranges on a node: one log, one engine (`store.rs`, E-0082, E-0084)
+#### Groups on a node: one log, one engine (`store.rs`, E-0082, E-0084)
 
-A `Store` drives one `Replica` per range. All of them write into one
+A `Store` drives one `Replica` per group. All of them write into one
 shared engine, each in its own span of keys, and into one shared log,
-range `r` being log group `r + 1`.
+group `r` being number `r + 1` there.
 
 ```mermaid
 flowchart TD
   subgraph STORE["Store (one per node)"]
-    R0["Replica: range 0"]
-    R1["Replica: range 1"]
-    RN["Replica: range n"]
+    R0["Replica: group 0"]
+    R1["Replica: group 1"]
+    RN["Replica: group n"]
   end
-  R0 -->|"Db::open_range:<br/>its own key span"| EN[("engine: one Lsm")]
+  R0 -->|"Db::open_group:<br/>its own key span"| EN[("engine: one Lsm")]
   R1 --> EN
   RN --> EN
   R0 -->|"RaftLog::group(r + 1)"| LG[("log: one LogStore")]
@@ -460,30 +461,30 @@ flowchart TD
   RN --> LG
 ```
 
-In a cluster of three nodes, the same ranges appear on every node; in a
-larger one, each range is on as many of them as the replication factor says
+In a cluster of three nodes, the same groups appear on every node; in a
+larger one, each group is on as many of them as the replication factor says
 (3 by default; `membership::founding_members`, E-0259), and a node keeps an empty
-replica object, with id 0, for each range it does not hold. A
-range's three replicas form one Raft group. Leaders are spread so that
-range `r` is founded preferring the node at place `r mod n` of the cluster's `n`
+replica object, with id 0, for each group it does not hold. A
+group has three replicas. Leaders are spread so that
+group `r` is founded preferring the node at place `r mod n` of the cluster's `n`
 nodes, and later the table of placements says which (§3.6):
 
 ```mermaid
 flowchart LR
   subgraph N1["node 1"]
-    A0["range 0<br/>leader"]
-    A1["range 1"]
-    A2["range 2"]
+    A0["group 0<br/>leader"]
+    A1["group 1"]
+    A2["group 2"]
   end
   subgraph N2["node 2"]
-    B0["range 0"]
-    B1["range 1<br/>leader"]
-    B2["range 2"]
+    B0["group 0"]
+    B1["group 1<br/>leader"]
+    B2["group 2"]
   end
   subgraph N3["node 3"]
-    C0["range 0"]
-    C1["range 1"]
-    C2["range 2<br/>leader"]
+    C0["group 0"]
+    C1["group 1"]
+    C2["group 2<br/>leader"]
   end
   A0 <-.->|"Raft group 0"| B0
   B0 <-.-> C0
@@ -493,7 +494,7 @@ flowchart LR
   B2 <-.-> C2
 ```
 
-A node need not hold a replica of a range (E-0251). Its `Replica` is then an
+A node need not hold a replica of a group (E-0251). Its `Replica` is then an
 empty place: it has an id of 0, ignores messages and refuses requests, while
 the `Db` and `ReadGate` that other threads keep stay the same.
 
@@ -513,28 +514,28 @@ stateDiagram-v2
 answers nothing, not even while its records are still going.
 
 The deletions stay in the engine until merges drop them, and so do older
-versions of the records. A snapshot of the range must therefore be no older
+versions of the records. A snapshot of the group must therefore be no older
 than what was deleted, or they would hide some of its records (E-0260). The
-empty state keeps the index that the range was at (`Db::wiped_at`), and a new
+empty state keeps the index that the group was at (`Db::wiped_at`), and a new
 replica asks its leader for a snapshot from there on, by raft-rs's own means
 (`pending_request_snapshot`).
 
 Which one a node holds is in the log (`KIND_REPLICA`). Once the log names
 one, the arguments the node starts with no longer matter; a place that never
 held one takes the id it is next opened with. A node that joins holds only the
-meta range at first.
+meta group at first.
 
 Sharing one engine and one log has consequences the `Store` handles:
 
 - **Freezing the memtable.** The memtable is shared, so the store, not a
-  range, decides when to freeze it: when the memtable is full, a range's
-  log or applied bytes call for a checkpoint, or a range waits to install
-  a snapshot. The freeze records each range's applied index and the last
-  log write handed over. Ranges may have applied entries that their own
+  group, decides when to freeze it: when the memtable is full, a group's
+  log or applied bytes call for a checkpoint, or a group waits to install
+  a snapshot. The freeze records each group's applied index and the last
+  log write handed over. Groups may have applied entries that their own
   log does not hold durably yet, so the flush waits for that log write
   before it installs (the freeze rule, E-0295). Once that freeze is
-  flushed, each range may compact its log up to its recorded index. To see
-  whether a range needs a freeze, the store looks at each in turn and passes
+  flushed, each group may compact its log up to its recorded index. To see
+  whether a group needs a freeze, the store looks at each in turn and passes
   over one that is at work, at most 20 times in a row.
 - **What an ordered group knows of its transactions** (E-0315) stays in the replica's memory. Most of them are over before
   it is worth storing, and until the memtable freezes the log could give it
@@ -544,52 +545,52 @@ Sharing one engine and one log has consequences the `Store` handles:
   many left to store.
 - **One flush for every group.** One log flush job covers every group's
   appends.
-- **Snapshots.** A range receiving a snapshot stops applying until it is
-  installed; the install is refused if the range wrote meanwhile
+- **Snapshots.** A group receiving a snapshot stops applying until it is
+  installed; the install is refused if the group wrote meanwhile
   (E-0081). Once fetched, the snapshot waits until the store has flushed
-  the range's keys, then goes to Raft. Entries committed during the pause
+  the group's keys, then goes to Raft. Entries committed during the pause
   are applied afterwards from the log, unless the snapshot covers them.
 
-In the server, the replica threads' inputs carry their range. Each range
+In the server, the replica threads' inputs carry their group. Each group
 has its own write batch, leader, read permits and quorum debt (the
-storage backlog of the followers its commits wait for, §3.5). All ranges
+storage backlog of the followers its commits wait for, §3.5). All groups
 share one pacer, as they share the engine.
 
-#### The meta range (R-PART-6, E-0144)
+#### The meta group (R-PART-6, E-0144)
 
-Range 0 holds the directory and no keyspaces (E-0250): every keyspace's
-definition, whose id names its range, and a version raised by each change (`zeta-core/src/db/meta.rs`).
-Other ranges keep a catalog: a copy of the definitions of their own
+Group 0 holds the directory and no keyspaces (E-0250): every keyspace's
+definition, whose id names its group, and a version raised by each change (`zeta-core/src/db/meta.rs`).
+Other groups keep a catalog: a copy of the definitions of their own
 keyspaces.
 
 ```mermaid
 sequenceDiagram
   participant C as client
-  participant M as meta range (range 0) leader
-  participant R as leader of range r
+  participant M as meta group (group 0) leader
+  participant R as leader of group r
   C->>M: create_keyspace
-  Note over M: one log entry: Db::define_keyspace_at<br/>picks the range with the fewest keyspaces<br/>raises the directory version
+  Note over M: one log entry: Db::define_keyspace_at<br/>picks the group with the fewest keyspaces<br/>raises the directory version
   Note over R: each pass of its replica thread:<br/>is my catalog behind this node's<br/>replica of the directory?
   R->>R: propose InstallCatalog with what differs
   Note over R: catalog now matches the directory version
-  M-->>C: answered once the keyspace's range has installed it,<br/>here or as its leader announced
+  M-->>C: answered once the keyspace's group has installed it,<br/>here or as its leader announced
 ```
 
 - Creating an index works the same way (`define_index_at`).
-- A range leader finds what differs with `Db::catalog_behind` and applies
-  it with `install_catalog_at`, one install in flight per range. Every
-  range records the directory version its catalog matches and how many
+- A group leader finds what differs with `Db::catalog_behind` and applies
+  it with `install_catalog_at`, one install in flight per group. Every
+  group records the directory version its catalog matches and how many
   installs it applied.
-- The meta range's own catalog stays empty.
+- The meta group's own catalog stays empty.
 - The server routes by its replica of the directory (`Ctx::locate`). It
   holds a request for a keyspace that is in the directory but not yet in
-  its range.
-- A client caches each keyspace's range and asks a node with a topology
+  its group.
+- A client caches each keyspace's group and asks a node with a topology
   request on a miss.
 
 ### 3.3 Write path
 
-A write is first agreed on by a majority of a range's replicas through
+A write is first agreed on by a majority of a group's replicas through
 the Raft log, and only then applied to the engine. This is one write's
 life on the leader:
 
@@ -604,7 +605,7 @@ sequenceDiagram
   C->>N: put
   Note over N: pace the write (Pacer)<br/>encode the op for the log (Prepared)
   N->>T: input queue
-  Note over T: drain the queue, batch the range's writes<br/>into one Command, propose it
+  Note over T: drain the queue, batch the group's writes<br/>into one Command, propose it
   par own disk
     T->>W: append records
     W-->>T: durable, wake the thread
@@ -626,7 +627,7 @@ The numbered points below give the details.
 
 1. **Group commit.** Writes and transactions wait in the bounded input
    queue. The replica thread drains all of them and proposes them, in
-   arrival order, as one log entry per range (at most 1024 ops or 4 MiB).
+   arrival order, as one log entry per group (at most 1024 ops or 4 MiB).
    Each succeeds or fails on its own. A transaction is all or nothing,
    undone to a savepoint in the one storage commit that applies the entry
    (E-0092). Expired requests are dropped before proposing (R-API-3).
@@ -647,7 +648,7 @@ The numbered points below give the details.
    API tracks what is durable. Messages that acknowledge a write (a
    follower's append responses, votes) wait until it is (with
    `--ack memory`, until it is queued; a vote always waits for the
-   fsync). So does all that a range's only voter sends in a term it has
+   fsync). So does all that a group's only voter sends in a term it has
    just begun (R-REPL-5). Committed
    entries are applied as soon as raft-rs's commit index covers them, even
    before this node's own copy is durable (Raft thesis §10.2.1), so a
@@ -675,49 +676,49 @@ The numbered points below give the details.
    client gets `NOT_LEADER`, which means "not executed": safe to retry.
    Each tick also fails the proposals of an earlier term whose index the
    log no longer reaches, or holds another term's entry at (`drop_lost`,
-   E-0146). Otherwise an idle range would keep them, and a pending
+   E-0146). Otherwise an idle group would keep them, and a pending
    proposal stops its leader from advancing the commit timestamp (§3.6).
 
 #### Replica threads (R-PERF-4, E-0103)
 
-A replica thread is the loop that drives the ranges assigned to it. A
+A replica thread is the loop that drives the groups assigned to it. A
 node runs one per core (`available_parallelism`, which follows a
-container's CPU quota), and no more than it has ranges. Range `r` is
+container's CPU quota), and no more than it has groups. Group `r` is
 driven by thread `r mod n`, with that thread's input queue. For example,
-with 2 threads and 4 ranges:
+with 2 threads and 4 groups:
 
 ```mermaid
 flowchart LR
   subgraph T0["replica thread 0 (also maintains the store)"]
-    R0["range 0"]
-    R2["range 2"]
+    R0["group 0"]
+    R2["group 2"]
   end
   subgraph T1["replica thread 1"]
-    R1["range 1"]
-    R3["range 3"]
+    R1["group 1"]
+    R3["group 3"]
   end
-  T0 -->|"build and commit writes,<br/>each range on its own"| EN[("shared engine")]
+  T0 -->|"build and commit writes,<br/>each group on its own"| EN[("shared engine")]
   T1 --> EN
 ```
 
-One pass of a thread: drain its inputs, batch each range's writes into one
-proposal, tick and step Raft, run `handle_ready` per range, apply the
+One pass of a thread: drain its inputs, batch each group's writes into one
+proposal, tick and step Raft, run `handle_ready` per group, apply the
 store's freeze rule, then route the output (messages to peer queues,
 results and read permits to waiting requests).
 
-- Each range sits behind a lock in the `Store`. A range's writes are built
+- Each group sits behind a lock in the `Store`. A group's writes are built
   outside the engine's write lock, which is held only to commit them
-  (`Lsm::write_disjoint`): ranges own disjoint keys, and each is applied
+  (`Lsm::write_disjoint`): groups own disjoint keys, and each is applied
   by one thread.
 - Thread 0 alone maintains the store (freezes and checkpoints), every
   5 ms or when the memtable is full. Whether there is anything to do, and
-  what a flush made durable, it handles by locking one range at a time; to
-  see whether there is, it passes over ranges at work, 20 times at most.
-  Only the freeze itself locks every range: none applies meanwhile, so the
+  what a flush made durable, it handles by locking one group at a time; to
+  see whether there is, it passes over groups at work, 20 times at most.
+  Only the freeze itself locks every group: none applies meanwhile, so the
   applied indexes it records are exact. Locking them all takes until each
   has ended its pass, but once they are locked it waits for no disk: the
   flush waits for the log instead (E-0295).
-- Each thread publishes the quorum debt of the ranges it leads in its own
+- Each thread publishes the quorum debt of the groups it leads in its own
   slot; the pacer takes the worst.
 - With one thread (one core) this is the single replica
   thread Zeta started with.
@@ -774,7 +775,7 @@ redb: E-0037.)
 
 A leader sends a snapshot when a follower needs entries that were
 compacted away. The Raft message carries no data; the follower fetches
-the range's keys in chunks.
+the group's keys in chunks.
 
 ```mermaid
 sequenceDiagram
@@ -876,7 +877,7 @@ flowchart TD
 ```
 
 - **The gate** (E-0104, `strong_read` in the server). After each ready
-  pass, the replica thread publishes, for a range it leads under a lease
+  pass, the replica thread publishes, for a group it leads under a lease
   (R-HA-2a, E-0036): when the lease ends on a real-time clock (one tick
   short), the commit index of the lease's term, and its applied index. A
   read that finds the lease open and that index applied runs at once, and
@@ -892,7 +893,7 @@ flowchart TD
   not decided and may have a place at or before that. Usually there are
   none, and it finds that out without the replica thread, from a table that
   it shares with it. It then reads as of the timestamp (`Db::as_of`).
-  Only the meta range reads its latest state.
+  Only the meta group reads its latest state.
 
 #### Reads in other modes (R-CONS-3, E-0139)
 
@@ -914,15 +915,15 @@ flowchart TD
 - The request's `read` field carries the mode. Every response carries the
   timestamp it was served at (`ts`): a read's is the one it read at, a
   transaction's its place.
-- The client keeps the highest timestamp it has seen, over all ranges, as
+- The client keeps the highest timestamp it has seen, over all groups, as
   its session timestamp. It sends non-strong reads to the nodes holding
-  the range in turn
+  the group in turn
   and follows redirects as for any request.
 - `MAX_CLOCK_JUMP_MS` is 500 (`hlc.rs`).
 
 #### Reading at a timestamp (R-CONS-3, E-0127)
 
-`Db::at(ts)` gives the range as of `ts`, with `get`, `get_by` and `scan`.
+`Db::at(ts)` gives the group as of `ts`, with `get`, `get_by` and `scan`.
 It takes one view and checks `ts` against two bounds read in it:
 
 ```text
@@ -935,13 +936,13 @@ It takes one view and checks `ts` against two bounds read in it:
   will be logged, or just below the first undecided transaction. Above it
   the read fails with `NotResolved`, an error that stays between nodes;
   the server pauses and retries within the deadline.
-- **History floor**: the engine's history horizon (§3.5), or the range's
+- **History floor**: the engine's history horizon (§3.5), or the group's
   resolved timestamp if earlier (the engine's horizon follows its
-  busiest range), and never below the commit timestamp of the last
+  busiest group), and never below the commit timestamp of the last
   installed snapshot (meta key `history_floor`, written by the install).
   Below it the read fails with `SnapshotExpired`. A flush or merge keeps of
-  each ordered range what is needed from its resolved timestamp on, however far
-  the horizon is past it (`Lsm::hold`): the range has run transactions above that
+  each ordered group what is needed from its resolved timestamp on, however far
+  the horizon is past it (`Lsm::hold`): the group has run transactions above that
   already, and those that are still undecided need what was there before.
 - Every commit stores its commit timestamp, with or without a log index.
 
@@ -992,17 +993,17 @@ flowchart TD
 - A commit tags its writes with a sequence number. A reader takes the
   current version (memtables and runs, behind an `Arc`) and the sequence
   number, and sees exactly the commits up to it.
-- Each range has its own part of the memtable, so ranges commit at once. A
+- Each group has its own part of the memtable, so groups commit at once. A
   part is four B-trees, each with its own lock, and a hash of the key says
   in which one it is, so several cores can write one large commit (below).
-  A scan merges the four. A key starts with its range's number, so the
+  A scan merges the four. A key starts with its group's number, so the
   parts in order hold all keys in order, and the memtable freezes and is
   flushed as one. A commit takes its sequence number while it holds its
   part's locks, once the filter has its keys, so a reader that sees the
   number finds all of the commit (E-0311). A batch of an ordered group is
   different (below). Freezing the memtable, and
-  installing a range's snapshot until its manifest is on disk, keep every
-  range from committing meanwhile.
+  installing a group's snapshot until its manifest is on disk, keep every
+  group from committing meanwhile.
 - A B-tree holds each key's first 16 bytes inline, as a
   big-endian integer, beside the key: most comparisons end there without
   reading the key's bytes (E-0100).
@@ -1062,7 +1063,7 @@ flowchart LR
   succeeded and at which place. Each sends its full results to the node the
   client asked, where they are gathered (`zeta-server/src/order.rs`), and the
   request wakes once all are there. One task wakes requests that have to ask
-  again or whose deadline has passed, and all of them when a range gets another
+  again or whose deadline has passed, and all of them when a group gets another
   leader, so none needs a timer of its own.
 - A batch takes no more transactions once their values come to 4 MiB, and a
   core keeps at most 4 MiB of what undecided ones would write; the rest is
@@ -1072,7 +1073,7 @@ flowchart LR
 
 #### Versions and the history horizon (MVCC, R-STOR-4, E-0124)
 
-- A commit carries its commit timestamp (`Db` passes its range's,
+- A commit carries its commit timestamp (`Db` passes its group's,
   R-TXN-10), stored with each version in the memtable and in the run
   entry's `ts` field. A key's timestamps never go down, except where a
   snapshot replaces what an ordered group's replica ran ahead of its sender
@@ -1094,12 +1095,12 @@ flowchart LR
 - `Db` raises the horizon to 30 s (`--history`) behind each commit it applies, but never
   past a snapshot a scan holds (`Lsm::pin`, E-0152). The horizon only
   grows, and the manifest (format 4) records it.
-- Range snapshots (format 3) carry each key's commit timestamp, and an
+- Group snapshots (format 3) carry each key's commit timestamp, and an
   install writes keys at them; a key it deletes takes the timestamp of the
   version it hides (E-0125), or the snapshot's if that is lower: a replica of
   an ordered group may have run transactions that the snapshot does not have,
   and runs them again. In ordered groups they carry every version above
-  the range's own timestamp too (E-0309), and a deletion at that one if the key
+  the group's own timestamp too (E-0309), and a deletion at that one if the key
   had none by then.
 - A batch with no operations, which only records a new leader's empty
   entries as applied, keeps the commit timestamp.
@@ -1204,7 +1205,7 @@ Compaction is leveled, as in RocksDB.
   threads, or in the simulator at random moments. A replica thread does
   them only when it has to make room (below).
 - They stop when the last replica thread has ended, so they still work
-  while any thread hands its ranges off.
+  while any thread hands its groups off.
 - Each worker flushes first. Background work runs one compaction at a
   time, so a worker is always free to flush (E-0057).
 - Two flushes may run at once, since half of a flush is waiting for the
@@ -1233,8 +1234,8 @@ limit.
   the log's lag behind its fsyncs), and the write waits on its own
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
-  nothing. A transaction across ranges is paced once, as one that the first of
-  its ranges led by the node that coordinates it takes, before any range
+  nothing. A transaction across groups is paced once, as one that the first of
+  its groups led by the node that coordinates it takes, before any group
   hears of it.
 - Past the soft limit (24 level-0 runs, the frozen-memtable limit, or a
   log 512 batches ahead of its fsyncs, half the writer's queue,
@@ -1257,9 +1258,9 @@ limit.
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
-- **Quorum debt** (`debts.rs`). A node's ranges share its storage, so each
+- **Quorum debt** (`debts.rs`). A node's groups share its storage, so each
   node reports its debt once for all of them, every heartbeat interval (200 ms),
-  to the nodes that lead a range it holds (`NodeDebt`, E-0294). A commit
+  to the nodes that lead a group it holds (`NodeDebt`, E-0294). A commit
   waits for a quorum, so the leader paces by the worst debt among the healthiest
   followers that make one with it, when that presses harder than its own. The
   replica threads work it out on every tick. Reports older than an election
@@ -1296,7 +1297,7 @@ limit.
   (E-0289; `third_party/README.md` lists what we changed), with check-quorum and pre-vote on and `Safe` read-only
   mode.
 - A leader's messages leave before its log write, except while its own term
-  and vote are not durable: then they wait for it. Only a range's sole voter
+  and vote are not durable: then they wait for it. Only a group's sole voter
   is ever in that state (R-REPL-5, E-0290).
 - Elections take 10–20 ticks. The server ticks every 100 ms; the tests
   use 10 ms.
@@ -1329,14 +1330,14 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
   has caught up once its own commit index reaches the answer
   (`Replica::check_recovered`, E-0257). The start removes `CLEAN`,
   durably, before acknowledging anything; a graceful stop writes it
-  again once the log is durable, if every range has recovered. Until
+  again once the log is durable, if every group has recovered. Until
   then `/readyz` reports the node not ready, so a rolling restart waits.
 - The ten-timeout fallback lets a group most of whose nodes stopped
   uncleanly elect a leader. It cannot tell such a group from one whose
   node holding the forgotten entries is merely down, so a forgetful node
   plus a node down, stalled or cut off at once (a majority of three) can
   lose writes. A
-  safe wait instead could stall a range for good, when that node never
+  safe wait instead could stall a group for good, when that node never
   returns or the forgotten entries changed the members (E-0189).
 
 #### Node identity
@@ -1346,12 +1347,12 @@ StatefulSet). A replica id is the slot in its low 16 bits plus an
 incarnation above them, recorded in the data directory's `NODE` file
 (R-REPL-4a), with what a founder founded the cluster with: its slots and
 the replication factor. It is the first id of the node's replicas; from then on each
-range's log says which one it holds (E-0251). Connections, addresses and leader hints are keyed by slot,
+group's log says which one it holds (E-0251). Connections, addresses and leader hints are keyed by slot,
 so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 
 Each peer connection opens with a hello frame carrying the
-sender's range count, and a node refuses a peer whose count differs.
+sender's group count, and a node refuses a peer whose count differs.
 
 #### Starting with empty data
 
@@ -1363,12 +1364,12 @@ flowchart TD
   S["node starts with empty data"] --> B["bind the listener"]
   B --> P["probe every peer<br/>(a probe, one exchange<br/>on a connection of its own)"]
   P --> Q{"answers?"}
-  Q -->|"all answer empty or founding, with<br/>the same slots, factor and ranges"| F["record that it is a founder, and of what"]
+  Q -->|"all answer empty or founding, with<br/>the same slots, factor and groups"| F["record that it is a founder, and of what"]
   F --> E["wait until every founder has recorded it"]
-  E --> C["create its ranges, each with its first<br/>members, of incarnation 0"]
+  E --> C["create its groups, each with its first<br/>members, of incarnation 0"]
   Q -->|"one answers formed"| J["join: random incarnation, no voters"]
   Q -->|"not yet"| P
-  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in the meta range, and no range counts<br/>on a replica it lost"]
+  J --> A["probe its peers once a second with its id and address,<br/>until it is its slot's only member<br/>in the meta group, and no group counts<br/>on a replica it lost"]
 ```
 
 While deciding, a node answers probes itself, so nodes starting together
@@ -1381,8 +1382,8 @@ decide together.
   address it did not start with (a grown cluster).
 - Once a tick, each replica thread runs
   `zeta_replica::membership::plan_member_change` (shared with the
-  simulator) for the meta range, if it leads that, and proposes at most one
-  change. The other ranges follow the table of placements instead:
+  simulator) for the meta group, if it leads that, and proposes at most one
+  change. The other groups follow the table of placements instead:
   1. add an announced replica (an announcement counts for 5 s) as a learner;
   2. once a learner holds some of the log and is within 64 entries of the
      leader's last index, swap it for the voter of its slot that the leader no
@@ -1394,19 +1395,19 @@ decide together.
   said so is written after the entries, and a power loss may have torn it off
   (E-0269). While a replica that is paused has yet to apply a committed change
   (`Replica::members_outdated`), it does not campaign or change members, but votes.
-- The status page lists each range's voters and learners.
+- The status page lists each group's voters and learners.
 
 #### The table of placements (R-PART-7, E-0262)
 
-The meta range holds which replicas each other range is to have
+The meta group holds which replicas each other group is to have
 (`zeta_core::db::placement`, `Db::placement`). It changes only through a
 `PlacementChange` log command, which its leader proposes
 (`Replica::propose_placement`) and which does nothing if the table changed since
 it was planned. Its log index is the table's new version, and part of the ids it
 gives new replicas: `slot | index << 16`.
 
-Each change of a range's members carries the version of the placement it follows
-(`propose_conf_change`), in the context of the Raft entry. (The meta range's
+Each change of a group's members carries the version of the placement it follows
+(`propose_conf_change`), in the context of the Raft entry. (The meta group's
 follow none.) A swap enters a joint configuration, which the leader leaves on its
 next tick (`Replica::end_swap`, E-0267); no other change starts meanwhile. The log keeps it with
 the configuration, and snapshots carry it (`Replica::conf_placed`). A leader
@@ -1421,10 +1422,10 @@ to take over.
 
 ```mermaid
 flowchart LR
-  T["table of placements<br/>(meta range)"]
-  L["range's leader<br/>plan_move"]
+  T["table of placements<br/>(meta group)"]
+  L["group's leader<br/>plan_move"]
   N["each node<br/>plan_replica"]
-  M["meta range's leader<br/>plan_placement"]
+  M["meta group's leader<br/>plan_placement"]
   T -->|"replicas to have"| L
   T -->|"replicas named"| N
   L -->|"the version carried out"| M
@@ -1433,26 +1434,26 @@ flowchart LR
 
 - **A node** takes up the replica that the table gives it, empty, and deletes the
   one it has once the table no longer names it.
-- **A range's leader** adds the replicas its members lack, one at a time, as
+- **A group's leader** adds the replicas its members lack, one at a time, as
   learners, passing over nodes that are down. Once one is caught up, it swaps it
   for a voter that is to go (`MemberChange::Swap`), or promotes it if none is; once
   all wanted ones vote, it removes the others. If it is itself to go, it hands over
   first. Then it records the
   version, if no change did, and reports the version as carried out
   (`carried`) when that cannot be undone any more.
-- **The meta range's leader** proposes at most one change of the table at a time:
-  the first that applies of the rules in `plan_placement`. It records that a range
+- **The meta group's leader** proposes at most one change of the table at a time:
+  the first that applies of the rules in `plan_placement`. It records that a group
   carried out its entry, which drops the replicas that were leaving; replaces those
   whose node was removed or lost its data, and new ones whose node was lost, within
-  a move by one that was leaving if possible (E-0265); brings ranges to the replication factor, and
+  a move by one that was leaving if possible (E-0265); brings groups to the replication factor, and
   then evens out zones, replicas per node, and preferred leaders.
 
-`follow` runs the first two, one step per range and tick. When a replica of range
+`follow` runs the first two, one step per group and tick. When a replica of group
 `r` moves from node 1 to node 4:
 
 ```mermaid
 sequenceDiagram
-  participant M as meta range's leader
+  participant M as meta group's leader
   participant L as r's leader (node 2)
   participant D as node 4
   participant A as node 1
@@ -1467,7 +1468,7 @@ sequenceDiagram
 
 In the server, each replica thread does this once a tick (`reconcile`). The
 version carried out travels with the leaders' announcements (`Led.placed`). The
-meta range's leader waits for two election timeouts after its election, so that
+meta group's leader waits for two election timeouts after its election, so that
 it has heard from every node that is up. It founds the table with what the
 founders created (`first_placement`) before it lets any other node join. The replication factor is in the table
 too: a `nodes` request with `REPLICATE` changes it, and the planner does the rest. A node
@@ -1477,7 +1478,7 @@ counts as lost, so that a replica only just placed there goes elsewhere, after
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
 - Leaders spread over nodes by a fixed preference (`Store::balance`,
-  called on every pass of a replica thread): range `r` prefers the
+  called on every pass of a replica thread): group `r` prefers the
   node at place `r mod n` by slot, or the next with a voter
   (`membership::preferred_leader`). With an entry in the table of placements,
   it is the first replica there that votes instead. Its leader hands over once it has led for three
@@ -1488,7 +1489,7 @@ counts as lost, so that a replica only just placed there goes elsewhere, after
 
 #### Removing and admitting nodes (R-REPL-4b, E-0150)
 
-The meta range holds a table of nodes (`NODES_INDEX`,
+The meta group holds a table of nodes (`NODES_INDEX`,
 `zeta_core::db::nodes`): by slot, whether the node was removed and its
 zone. Each `Db` caches it. It changes only through a `NodeChange` log
 command, proposed for a client's `nodes` request or for a node's zone
@@ -1502,7 +1503,7 @@ stateDiagram-v2
   [*] --> Member: founded or joined
   Member --> Leaving: zeta nodes remove, or zeta zone evacuate
   Leaving --> Member: zeta nodes admit
-  Leaving --> Out: no range has a replica on it, the meta range included
+  Leaving --> Out: no group has a replica on it, the meta group included
   Out --> Member: zeta nodes admit, then rejoins with empty data
   note right of Leaving
     Its replicas move to other nodes.
@@ -1533,29 +1534,29 @@ stateDiagram-v2
   election timeouts (`heard`, kept per replica thread because raft-rs
   clears its own flag each election timeout). The planner, the hand-off
   and the removal check all use this.
-- **Checking a removal.** When the meta range's leader takes a removal, it
+- **Checking a removal.** When the meta group's leader takes a removal, it
   checks it against its members: most of the nodes left must be live, and
   most of those that vote there. The leader takes one removal at a
-  time. The other ranges need no check: each moves its replicas elsewhere
+  time. The other groups need no check: each moves its replicas elsewhere
   first, and one that cannot keeps the node.
 - **Taking a node out.** The table only says that the node is removed. Once the
   table of placements has no replica on it either (`Db::nodes_out`), the meta
-  range's leader removes it from the meta range, while a live majority of the
+  group's leader removes it from the meta group, while a live majority of the
   voters stays; then it is out. A new replica placed on a removed node is refused
   when the change applies, as the two may cross. A leader on such a node transfers its leadership
   first.
 - **Listing.** Only a leader knows which members are live, so a node that
-  does not lead the meta range forwards a `nodes` listing to its leader.
+  does not lead the meta group forwards a `nodes` listing to its leader.
   Every node reports itself live.
-- **Learning of it.** A node cannot know by itself that the meta range is rid of
+- **Learning of it.** A node cannot know by itself that the meta group is rid of
   it, since it gets no more of its log. So every node asks its peers on start and
-  every 10 s, and every second once its own table says that no range is on it
-  (`check_removed`), those it learned of later included. Only the meta range's
+  every 10 s, and every second once its own table says that no group is on it
+  (`check_removed`), those it learned of later included. Only the meta group's
   leader answers `removed`, after a strong read (`Ctx::is_gone`, E-0268).
   Only the mark keeps a node from starting, never its own table. The node
   first falls silent, then writes `REMOVED`. So no data that counts is ever on
   a node that will not start on it. Until then admitting it changes only the
-  table. A node that joined and is admitted just after it left the meta range
+  table. A node that joined and is admitted just after it left the meta group
   announces itself and is added again under its id; a founder does not
   announce itself, so it is out.
 
@@ -1564,17 +1565,17 @@ stateDiagram-v2
 Each node has one hybrid logical clock (HLC), driven by the wall clock in
 the server and by simulated time in the simulator.
 
-- **A transaction's** is its place in the order (§3.7). A range's resolved
+- **A transaction's** is its place in the order (§3.7). A group's resolved
   timestamp follows what its log says about how far the order is closed; an
-  idle range logs that every second, or every 200 ms on demand (below).
+  idle group logs that every second, or every 200 ms on demand (below).
   Expired records and old delete markers are deleted as it moves up.
-- **The meta range** has no order. Its leader stamps each entry it proposes
+- **The meta group** has no order. Its leader stamps each entry it proposes
   (`Command.ts`). Every replica commits it at the stamp, or one above the last
   commit if that is higher, and moves its own clock up to it.
-- **An idle meta range.** A leader whose last commit is more than a second behind
+- **An idle meta group.** A leader whose last commit is more than a second behind
   its clock, with nothing in flight, proposes an `Advance` entry, which
   commits nothing but its timestamp, at most once a second. An idle
-  range's resolved timestamp then trails the clock by a second or so on
+  group's resolved timestamp then trails the clock by a second or so on
   every replica.
 - **Expired records** (R-API-9). Applying an `Advance` deletes expired
   records (§3.11). While the last entry left some behind, more than one
@@ -1583,12 +1584,12 @@ the server and by simulated time in the simulator.
   retention are left to purge (§3.10).
 - **On demand** (E-0154). For 10 s after the leader's server last served a
   session or bounded read as a strong one for lack of freshness
-  (`RangeStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
+  (`GroupStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
   and the leader advances every 200 ms instead.
 
 ### 3.7 Transactions
 
-The leaders of all ranges but the meta range agree on one order of all
+The leaders of all groups but the meta group agree on one order of all
 transactions, and each runs its part of them in that order (R-TXN-6). Nothing
 is locked, and nothing is undone. A single write is a transaction of one
 operation. The rules are in `zeta-replica/src/order.rs`, which does no I/O and
@@ -1600,10 +1601,10 @@ the engine. `zeta-server/src/order.rs` is the side of whoever asks.
 sequenceDiagram
   participant CL as client
   participant C as coordinator node
-  participant A as leader of range A
-  participant B as leader of range B
+  participant A as leader of group A
+  participant B as leader of group B
   CL->>C: txn
-  Note over C: coord::split cuts it by range
+  Note over C: coord::split cuts it by group
   C->>A: Part
   C->>B: Part
   Note over A,B: each reserves a time
@@ -1620,15 +1621,15 @@ sequenceDiagram
   Note over A,B: each does it; outcomes are logged later, many at once
 ```
 
-- **Within one range** the leader gives the place by itself, and the part runs
+- **Within one group** the leader gives the place by itself, and the part runs
   as soon as its log entry is committed. One consensus round (R-TXN-3).
-- **When a range begins.** The first leader of a range logs `Order(begin)`
-  before anything else, and the range takes keyspaces only after that
-  (`install_catalogs` in `driver.rs`). The meta range never does.
-- **Times.** The low bits of each time that a range gives out are its number
+- **When a group begins.** The first leader of a group logs `Order(begin)`
+  before anything else, and the group takes keyspaces only after that
+  (`install_catalogs` in `driver.rs`). The meta group never does.
+- **Times.** The low bits of each time that a group gives out are its number
   (`GROUP_BITS`), so no two are the same. A leader gives out times only up to
   one that its log has reserved, at most 500 ms ahead (`reserve_ms`) and no
-  further than an election takes. One that hands over its range first logs
+  further than an election takes. One that hands over its group first logs
   how far it got (`Group::hand_over`), so that the next begins there. Otherwise
   the clock of the next one would run ahead, and what a replica has resolved
   would look fresher than it is.
@@ -1638,19 +1639,19 @@ sequenceDiagram
 - **Running.** `Db::run_batch` tries and does many at once (§3.5). What a part
   would do is kept until it is decided.
 - **Sending again.** The coordinator sends a part again every 500 ms, and as
-  soon as a range has another leader. Each copy says how long the client still
-  waits, and a replica thread that gets to it later drops it (R-API-3). The other ranges ask for an answer that
+  soon as a group has another leader. Each copy says how long the client still
+  waits, and a replica thread that gets to it later drops it (R-API-3). The other groups ask for an answer that
   has not come after 100 ms, and refuse a part that has no place after a
   second, by a log entry. The transaction then did nothing, and is tried again
   under a new id while its deadline allows, after a pause that doubles from 1 ms
   to 50 ms (`zeta_cross_retries_total`).
 - **A deadline that passes** once parts were sent leaves the outcome unknown to
-  the client. The ranges finish the transaction by themselves.
-- **Taking turns.** A node coordinates 1024 transactions across ranges at once
-  (`take_turn`). The others wait before any range hears of them, for half of
-  their time at most. One that waits for a range without a leader has no turn, and
+  the client. The groups finish the transaction by themselves.
+- **Taking turns.** A node coordinates 1024 transactions across groups at once
+  (`take_turn`). The others wait before any group hears of them, for half of
+  their time at most. One that waits for a group without a leader has no turn, and
   one that has no answer after 500 ms gives its turn back.
-- **Forgetting.** A range remembers a transaction across ranges until all of them have logged
+- **Forgetting.** A group remembers a transaction across groups until all of them have logged
   the outcome, and for 10 s, after which no late copy of a part is accepted.
 
 ### 3.8 Sessions and remembered replies (R-API-6)
@@ -1661,7 +1662,7 @@ same answer.
 
 A write or transaction may carry an origin, `(session, seq)`. The server
 refuses an origin on anything else, and does not use that of a
-transaction across ranges, which clients therefore do not retry (T-059).
+transaction across groups, which clients therefore do not retry (T-059).
 Applying the request
 (`Db::write_batch_from_at`, `Db::write_txn_from_at`) first admits it
 (`session::admit`):
@@ -1690,27 +1691,27 @@ per request, and its in-memory stamps change only after the batch commits.
 
 **The client side.**
 
-- The client registers a random session on its first write to each range,
-  and gives each write a new sequence number in its range's session.
+- The client registers a random session on its first write to each group,
+  and gives each write a new sequence number in its group's session.
 - It retries a write with an unknown outcome (a dropped connection, a
   failover) with the same origin until its deadline. That includes
   `Overloaded` once an earlier attempt may have run.
 - A number is released when its request ends, even if the caller drops
   it. The client never takes one 1,024 or more past the oldest it may
   still retry.
-- A transaction whose keyspaces lie in several ranges, or may, goes
+- A transaction whose keyspaces lie in several groups, or may, goes
   without an origin and is not sent again once it may have run (T-059).
-- Looking up a keyspace's range and creating a keyspace or an index are
+- Looking up a keyspace's group and creating a keyspace or an index are
   tried again until the deadline as well.
 - On `SessionExpired` it resends the write in a new session, but only if
   no earlier attempt may have run. Otherwise, as at the deadline, the
   outcome is reported unknown, as `Error::UnknownOutcome`, which only the
   client makes.
 - Before that resend it pauses, 5 ms and then twice as long each time up
-  to 200 ms, and looks the keyspace's range up again if the node asked did
-  not know it. Such a write went to the meta range, with a session there; a
+  to 200 ms, and looks the keyspace's group up again if the node asked did
+  not know it. Such a write went to the meta group, with a session there; a
   node that has learned of the keyspace meanwhile passes it to the
-  keyspace's own range, which lacks that session and refuses it.
+  keyspace's own group, which lacks that session and refuses it.
 
 ### 3.9 Atomic increment (R-API-7)
 
@@ -1773,7 +1774,7 @@ sequenceDiagram
   Note over R: next round: entries after W<br/>up to the new resolved timestamp
 ```
 
-- **What a round reads.** A round starts at the range's resolved
+- **What a round reads.** A round starts at the group's resolved
   timestamp `W`, or at a `W` the request names. It reads, as of `W`, the
   entries after the round's start and at or before `W`, each live record
   at `W`, and ends with the watermark `W`.
@@ -1796,7 +1797,7 @@ sequenceDiagram
   replica's resolved timestamp.
 - A consumer much slower than the write rate can take long to reach a
   watermark, as each continuation adds what changed meanwhile.
-- One keyspace per call: merging keyspaces and ranges is the client's job.
+- One keyspace per call: merging keyspaces and groups is the client's job.
 
 #### Serving pages (E-0140, R-CDC-6)
 
@@ -1809,7 +1810,7 @@ read. A node reads at most four pages at once and answers others
 #### Subscriptions over several keyspaces (client `subscribe`)
 
 The client's `subscribe` reads several keyspaces a page at a time (256
-entries per page), each page from the next node in turn that holds the range. It polls with a
+entries per page), each page from the next node in turn that holds the group. It polls with a
 pause doubling up to 200 ms while nothing comes. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
 is here leaves it to the next call (E-0249).
@@ -1849,12 +1850,12 @@ the retention, then purged.
 - **By size.** Each commit counts the markers it adds and removes, by the
   minute of their timestamps (`feed::count_markers`), so what they take is
   known without reading them. With `--cdc-retention-size`, a server task
-  (`limit_deletions`) adds these up over the node's ranges every 5 s, newest
+  (`limit_deletions`) adds these up over the node's groups every 5 s, newest
   first, and proposes the retention that leaves those that fit.
-- **When the purge runs.** The first batch of writes or `Advance` a range
+- **When the purge runs.** The first batch of writes or `Advance` a group
   applies in each second of commit time purges older markers. If that leaves
   some, each batch or `Advance` after it goes on, visiting at least two feed entries for
-  every one it added, until none are left (`purge_behind`). An idle range's
+  every one it added, until none are left (`purge_behind`). An idle group's
   leader proposes `Advance` entries for it, as for expired records. A purge
   visits at most 16 MiB of keys. A schema
   change or session registration that comes first in its second skips
@@ -1903,19 +1904,19 @@ things:
 
 - **The resolved timestamp moving up** (`Db::settle`). It first deletes up to
   1000 of the records that expired by then, or 4 MiB of them, and stops just before the first
-  that is left. An idle range closes its order at once if one is waiting.
+  that is left. An idle group closes its order at once if one is waiting.
 - **A transaction** that depends on an expired record deletes it first
   (`delete_expired` in `db/batch.rs`).
 
 Replicas may do either earlier or later than others, with the same result, as
 each deletion has a time of its own.
 
-- **The bound.** Each range keeps in memory a time before which none of its
+- **The bound.** Each group keeps in memory a time before which none of its
   stored records expires (`next_expiry_ms`). It is read from the index when
-  the range opens or installs a snapshot, and lowered by each write that sets
+  the group opens or installs a snapshot, and lowered by each write that sets
   an earlier expiry. Scans start from it and so skip the tombstones of what
   was deleted before.
-- **Falling behind.** `zeta_range_expiry_lag_seconds` reports how long the
+- **Falling behind.** `zeta_group_expiry_lag_seconds` reports how long the
   earliest expired record has waited. No answer depends on it.
 - `Db::check_expiries` checks the index against the records; the
   simulators and the randomized tests call it.
@@ -1948,8 +1949,8 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `NodeFrame` field | Between | Carries |
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
-| `replica` (3) | nodes | `ReplicaMessage`: the range (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no range, `Leads`: which ranges the sender leads, or `NodeDebt`: how far its storage is behind |
-| `hello` (4) | nodes | the first frame on a peer connection, with the sender's range count |
+| `replica` (3) | nodes | `ReplicaMessage`: the group (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no group, `Leads`: which groups the sender leads, or `NodeDebt`: how far its storage is behind |
+| `hello` (4) | nodes | the first frame on a peer connection, with the sender's group count |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
 `Request.no_forward` asks for a redirect rather than forwarding (§1.2).
@@ -1958,13 +1959,13 @@ a varint takes 8 or 9 bytes.
 
 | Request op | Number | Notes |
 |---|---|---|
-| `create_keyspace`, `create_index` | 10, 11 | go to the meta range |
+| `create_keyspace`, `create_index` | 10, 11 | go to the meta group |
 | `put`, `add_keys`, `remove_keys`, `delete` | 12–15 | writes; may carry an `Origin` (R-API-6) |
 | `get`, `get_by`, `scan` | 16–18 | may carry a `ReadMode`: `session` timestamp, `bounded_ms` or `as_of`; none is strong (R-CONS-3) |
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
-| `topology` | 22 | range count, leaders, nodes holding each range, keyspace ranges |
+| `topology` | 22 | group count, leaders, nodes holding each group, keyspace groups |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
 | `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
@@ -1993,7 +1994,7 @@ refuses or delays work instead of running out of memory.
 |---|---|---|
 | Key size, primary or index, for keys to store | 1 KiB encoded (`--max-key-size`, up to 65,535 bytes), checked like the value size | `LimitExceeded` |
 | Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_sizes`), never as the log is applied | `LimitExceeded` |
-| Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the range goes on to the leader (`Conn::takes`) | connection closed |
+| Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the group goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record (in an ordered group, plus all of its versions that have not settled, E-0309) | connection closed |
 | Requests in flight per connection | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
@@ -2008,20 +2009,20 @@ refuses or delays work instead of running out of memory.
 | Log size | 1 GiB (`--follower-log-size`) | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
-| One transaction's work in a range | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
+| One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 16 records per entry plus one per operation in it, 1000 for an entry with none; 4 MiB of records read, keys included | the rest wait for the next entries |
-| Delete marker purge | per range, about once a second, 1024 feed entries visited or twice what the commit added; while some are left, in each batch of writes twice what it added (at least 32) and in each `Advance` 2000; 16 MiB of keys | the rest wait for the next entry |
+| Delete marker purge | per group, about once a second, 1024 feed entries visited or twice what the commit added; while some are left, in each batch of writes twice what it added (at least 32) and in each `Advance` 2000; 16 MiB of keys | the rest wait for the next entry |
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at its session's window or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
-| Cross-range transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
+| Cross-group transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |
-| Transactions waiting in an ordered group (`Limits::waiting`) | 4096 per group | `Overloaded`; of a transaction across ranges, a refusal in the log |
-| Transactions remembered by an ordered group (`Limits::remembered`) | 1,048,576 per group, 10 s after they began and until all ranges have the outcome | `Overloaded` |
+| Transactions waiting in an ordered group (`Limits::waiting`) | 4096 per group | `Overloaded`; of a transaction across groups, a refusal in the log |
+| Transactions remembered by an ordered group (`Limits::remembered`) | 1,048,576 per group, 10 s after they began and until all groups have the outcome | `Overloaded` |
 | What undecided transactions of an ordered group would write (`Limits::kept`) | 16 MiB per group on each node, and up to 4 MiB more for each core while a batch runs | worked out again once decided |
 | A batch of an ordered group (`MAX_BATCH`, `MAX_BATCH_BYTES`) | 1024 transactions, or 4 MiB of values and one transaction more | the rest in the next batch |
 
@@ -2053,19 +2054,19 @@ flowchart LR
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
-| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the range simulation); keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
+| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
-| Range simulation | `zeta-replica/tests/ranges_sim.rs` | see below |
+| Group simulation | `zeta-replica/tests/groups_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
 | raft-rs | `third_party/raft-rs` | the library's own tests, with ours for what we changed: a lone voter's term, and the bytes, unknown values and nesting that its codec meets (E-0290, E-0291) |
 | Linearizability checker | `zeta-core/src/linearize.rs` | Wing–Gong search with Lowe's memoization, as in Porcupine, over call and return times and results only: some order respects real time and gives every client its result under the reference model (R-VER-3) |
-| Core integration | `zeta-core/tests/{ranges,commit_ts,read_at,snapshot,changes,expiry}.rs` | ranges in one engine; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, and how many at a time |
-| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each range (its session, window and leader), and that one range's trouble leaves the others alone |
+| Core integration | `zeta-core/tests/{groups,commit_ts,read_at,snapshot,changes,expiry}.rs` | groups in one engine; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, and how many at a time |
+| Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each group (its session, window and leader), and that one group's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three ranges holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle range fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three groups holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle group fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W8 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, SQLite, TiKV, FoundationDB and ScyllaDB in identical containers |
 
-**Replication simulation** (`sim.rs`). Three replicas of one range.
+**Replication simulation** (`sim.rs`). Three replicas of one group.
 
 - Faults: loss, duplication, delay, partitions, crashes and slow disks
   (log writes completed at random moments in two thirds of seeds; queued
@@ -2102,35 +2103,35 @@ flowchart LR
 - `REGRESSIONS` lists seeds that once found a bug; they run at every
   scale.
 
-**Range simulation** (`ranges_sim.rs`, E-0082). Three nodes, each a
-`Store` of three ranges.
+**Group simulation** (`groups_sim.rs`, E-0082). Three nodes, each a
+`Store` of three groups.
 
-- Setup: three nodes with every range, five nodes with three replicas of
+- Setup: three nodes with every group, five nodes with three replicas of
   each, and six nodes whose replicas move: nodes are drained and brought back,
   and lose their disks, and the replication factor changes, while the functions of the server place and move the
   replicas (E-0263). At every step, replicas that applied the same entries have
-  the same commit timestamp. The same keyspace name in each range, installed by a hand-made
-  `InstallCatalog` (the ranges are not numbered 0..n, so the directory's
-  placement does not apply). Small logs, so lagging ranges install
+  the same commit timestamp. The same keyspace name in each group, installed by a hand-made
+  `InstallCatalog` (the groups are not numbered 0..n, so the directory's
+  placement does not apply). Small logs, so lagging groups install
   snapshots of their own span. Node clocks up to 250 ms apart. Each node
-  proposes a different change feed retention. Odd seeds keep idle ranges
+  proposes a different change feed retention. Odd seeds keep idle groups
   advanced every 200 ms (E-0153, E-0154, E-0156).
 - Maintaining the store must never complete a log write, and a flush must
   install only once every one submitted before its freeze is durable (E-0295).
 - Faults: loss, duplication, delay, partitions, and crashes with lost and
   torn log writes.
-- Checks: every key's history is linearizable, and every range's replicas
+- Checks: every key's history is linearizable, and every group's replicas
   converge. Reads go to random replicas in every mode (session, bounded,
   as of): session reads see the client's writes and never go back, and
   every replica agrees on each snapshot served. Replicas must hold the
   same delete markers. A change feed consumer of six keyspaces in three
-  ranges, reading from random replicas and resuming from saved places,
+  groups, reading from random replicas and resuming from saved places,
   matches an as-of read at every common watermark, with the funds of
-  transfers between a range's accounts adding up (R-VER-7, E-0142). Messages carry
+  transfers between a group's accounts adding up (R-VER-7, E-0142). Messages carry
   the sender's clock, as the server's do (R-TXN-7). The order of transactions across
-  ranges has a simulation of its own (`order_raft_sim.rs`).
+  groups has a simulation of its own (`order_raft_sim.rs`).
 - Bulk operations (R-API-8, E-0282), in runs of their own, with three nodes
-  or with replicas that move: one more client per range sends batches and range
+  or with replicas that move: one more client per group sends batches and range
   deletes, each again until it is answered. Some answers are lost after the
   fact, and some requests arrive twice at once. Nobody else writes to its
   keyspace, so it knows what every answer must be, and in the end every replica
@@ -2143,9 +2144,9 @@ flowchart LR
   expiry is one more possible operation in the key's history, not before
   its time, and once clients stop none may remain. Clients also change
   times to live, after which only the new expiry can happen, and must be
-  told rightly whether there was a record. A separate test holds an idle range to deleting an
+  told rightly whether there was a record. A separate test holds an idle group to deleting an
   expired record with its leader's next entry, and a backlog soon after.
-  Its ranges are plain ones, as the meta range is, so it holds reads only to
+  Its groups are plain ones, as the meta group is, so it holds reads only to
   the log's time: a record is gone from some point on and never back. The
   simulation of ordered groups holds them to the reader's.
 
@@ -2172,7 +2173,7 @@ failing stays in its test's fixed set, through `seeds_with` (R-VER-2).
 (E-0272); `scripts/test-full.sh` (the quick tier's checks on a `release`
 build, plus the scaled tests); and, on
 request only, `scripts/test-extended.sh`, which reruns the randomized
-tests on fresh seed ranges for `HOURS`. The accelerated soak (R-PERF-3)
+tests on fresh seed groups for `HOURS`. The accelerated soak (R-PERF-3)
 has no script yet.
 
 **CI** (E-0286): `.github/workflows/checks.yml` splits the two tiers into

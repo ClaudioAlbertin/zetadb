@@ -189,8 +189,8 @@ impl Db {
     }
 
     /// Apply an entry that carries nothing but a commit timestamp, as the
-    /// command at log index `at`: an idle range's leader proposes one so
-    /// that the range's resolved timestamp keeps up (R-TXN-10), or to delete
+    /// command at log index `at`: an idle group's leader proposes one so
+    /// that the group's resolved timestamp keeps up (R-TXN-10), or to delete
     /// expired records that are left (R-API-9).
     pub fn advance_at(&self, at: Option<u64>) -> Result<()> {
         let mut guard = self.lock_writer();
@@ -286,7 +286,7 @@ pub(super) fn fatal(e: &Error) -> bool {
 }
 
 /// A batch being applied in one commit. What it counts becomes the
-/// range's once the commit is through.
+/// group's once the commit is through.
 struct Batch<'a> {
     sys: u32,
     cat: &'a Catalog,

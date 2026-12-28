@@ -46,7 +46,7 @@
 #                give every copy the same zeta-bench, so that only the server
 #                differs. That zeta-bench must know --build.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
-#   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION, TB_VERSION,
+#   PG_DEFAULTS=1, GROUPS, MARIA_VERSION, FDB_VERSION, TB_VERSION,
 #   TB_TRANSFERS: see the target files.
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is

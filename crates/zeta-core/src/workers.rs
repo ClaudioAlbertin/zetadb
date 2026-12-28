@@ -1,4 +1,4 @@
-//! Several cores for the work of one range (R-PERF-4). This crate starts no
+//! Several cores for the work of one group (R-PERF-4). This crate starts no
 //! threads (R-EXEC-3): whoever opens the engine says what runs the pieces,
 //! and a simulation runs them in any order.
 

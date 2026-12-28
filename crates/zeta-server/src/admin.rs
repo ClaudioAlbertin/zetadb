@@ -9,9 +9,9 @@
 //! - `/healthz`: 200 while the process serves HTTP. It never looks at
 //!   replication, so a slow or partitioned node is not restarted.
 //! - `/readyz`: 200 once the node has caught up since it started and knows
-//!   every range's leader; 503 with the reason otherwise.
+//!   every group's leader; 503 with the reason otherwise.
 //! - `/metrics`: Prometheus's text format.
-//! - `/status`: the node, its ranges and its storage, as plain text.
+//! - `/status`: the node, its groups and its storage, as plain text.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -145,9 +145,9 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
     stream.shutdown().await
 }
 
-/// Ready means caught up and able to serve (R-K8S-5): every range has a
+/// Ready means caught up and able to serve (R-K8S-5): every group has a
 /// leader this node knows of, and the node has, at least once since it
-/// started, applied every range it holds up to its leader's commit index.
+/// started, applied every group it holds up to its leader's commit index.
 ///
 /// A follower learns that index from the leader's appends, or a lower
 /// bound from a snapshot's index; heartbeats carry only the part of it
@@ -159,7 +159,7 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// Once caught up, a node stays caught up: falling behind under load must
 /// not take it out of service, which would move its load to the others.
 ///
-/// A node that joined with empty data is ready only once no range counts on
+/// A node that joined with empty data is ready only once no group counts on
 /// a replica that its slot lost ([`Ctx::unsettled`], E-0114): until then a
 /// rolling restart that moved on would stop the cluster.
 ///
@@ -175,15 +175,15 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
             "recovering from an unclean stop: it may lack writes it acknowledged (E-0189)".into(),
         );
     }
-    if let Some(r) = (0..ctx.cfg.all_ranges()).find(|&r| ctx.leader(r) == 0) {
-        return Err(format!("range {r} has no leader that this node knows of"));
+    if let Some(r) = (0..ctx.cfg.all_groups()).find(|&r| ctx.leader(r) == 0) {
+        return Err(format!("group {r} has no leader that this node knows of"));
     }
     if ctx.caught_up.load(Ordering::Relaxed) {
         return Ok(());
     }
     if let Some(r) = ctx.unsettled() {
         return Err(format!(
-            "range {r} still counts on a replica from before this node lost its data, or has \
+            "group {r} still counts on a replica from before this node lost its data, or has \
              yet to take the node in"
         ));
     }
@@ -199,11 +199,11 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
         } else {
             let since = s.contact_since.load(Ordering::Relaxed);
             if since == 0 {
-                return Err(format!("range {r} has not heard from its leader yet"));
+                return Err(format!("group {r} has not heard from its leader yet"));
             }
             if now.saturating_sub(since - 1) < settle {
                 return Err(format!(
-                    "range {r} has heard from its leader for less than an election timeout"
+                    "group {r} has heard from its leader for less than an election timeout"
                 ));
             }
             s.leader_commit
@@ -212,7 +212,7 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
         };
         if applied < target {
             return Err(format!(
-                "catching up: range {r} has applied {applied} of {target} committed entries"
+                "catching up: group {r} has applied {applied} of {target} committed entries"
             ));
         }
     }
@@ -262,7 +262,7 @@ fn status(ctx: &Ctx) -> String {
     let _ = writeln!(
         out,
         "\n{:>5}  {:>6}  {:>9}  {:>6}  {:>10}  {:>10}  {:>10}  {:>5}",
-        "range", "leader", "role", "term", "commit", "applied", "last", "lease"
+        "group", "leader", "role", "term", "commit", "applied", "last", "lease"
     );
     for (r, s) in ctx.status.iter().enumerate() {
         let leader = ctx.leader(r as u32);
@@ -290,7 +290,7 @@ fn status(ctx: &Ctx) -> String {
             },
         );
     }
-    let _ = writeln!(out, "\nrange  voters  (learners)");
+    let _ = writeln!(out, "\ngroup  voters  (learners)");
     for (r, s) in ctx.status.iter().enumerate() {
         // Invariant: no code panics while holding this lock.
         let (voters, learners) = s.members.lock().expect("members lock poisoned").clone();

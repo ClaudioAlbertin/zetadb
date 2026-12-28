@@ -11,8 +11,8 @@ Commands:
   nodes                         list the cluster's nodes
   nodes remove SLOT...          remove nodes from the cluster for good
   nodes admit SLOT...           let removed nodes back in, with empty data
-  replication                   on how many nodes each range is kept
-  replication N                 keep each range on N nodes from now on
+  replication                   on how many nodes each group is kept
+  replication N                 keep each group on N nodes from now on
   zone evacuate ZONE --surviving
   zone evacuate ZONE --to NEW-ZONE
                                 remove every node of a lost zone; the

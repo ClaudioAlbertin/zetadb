@@ -33,7 +33,7 @@ use zeta_replica::order::{Message, message_from_pb, message_to_pb};
 /// large to count with.
 const MAX_LEFT_MS: u64 = 86_400_000;
 
-/// A message to another node, for one range.
+/// A message to another node, for one group.
 pub(crate) enum PeerMsg {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
@@ -159,11 +159,11 @@ impl Peer {
 const PEER_BUFFER: usize = 16 << 20;
 
 /// An outgoing connection to one peer, `node`, reconnecting as needed. Each
-/// connection starts with a hello naming this node's range count.
+/// connection starts with a hello naming this node's group count.
 pub(crate) fn spawn_peer(
     node: u64,
     addr: String,
-    ranges: u32,
+    groups: u32,
     hlc: Arc<Hlc>,
     gauges: Arc<Gauges>,
     announced: Arc<Announced>,
@@ -198,7 +198,7 @@ pub(crate) fn spawn_peer(
             };
             wire::encode_frame(
                 &mut buf,
-                &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+                &node_frame(Body::Hello(ipb::PeerHello { groups })),
             );
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
@@ -268,7 +268,7 @@ fn clock_jump(ahead: u64) {
 /// A frame between nodes, stamped with the sender's HLC (R-TXN-7).
 fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
     use ipb::replica_message::Kind;
-    let (range, kind) = match m {
+    let (group, kind) = match m {
         PeerMsg::Raft(r, m) => (r, Kind::Raft(Bytes::from(m.encode_to_vec()))),
         PeerMsg::Peer(r, m) => (r, Kind::Peer(m)),
         PeerMsg::Leads(l) => (0, Kind::Leads(l)),
@@ -292,7 +292,7 @@ fn encode_peer(buf: &mut BytesMut, m: PeerMsg, hlc: u64) {
         }
     };
     let m = ipb::ReplicaMessage {
-        range,
+        group,
         hlc,
         kind: Some(kind),
     };
@@ -407,7 +407,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         }
     });
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
-    // Whether the peer on this connection said hello with our range count.
+    // Whether the peer on this connection said hello with our group count.
     let mut hello_ok = false;
     loop {
         let (frame, raw) = match first.take() {
@@ -428,7 +428,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         let req = match frame {
             Body::Request(req) => req,
             Body::Hello(hello) => {
-                if hello.ranges != ctx.cfg.all_ranges() {
+                if hello.groups != ctx.cfg.all_groups() {
                     // A configuration error, which no retry repairs: refuse
                     // the peer rather than let the two place keyspaces
                     // differently.
@@ -436,12 +436,12 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                     static LOG: Limiter = Limiter::every(10);
                     if let Some(skipped) = LOG.allow() {
                         tracing::error!(
-                            // As `--ranges` counts them: without the
-                            // meta range.
-                            peer_ranges = hello.ranges.saturating_sub(1),
-                            ranges = ctx.cfg.ranges,
+                            // As `--groups` counts them: without the
+                            // meta group.
+                            peer_groups = hello.groups.saturating_sub(1),
+                            groups = ctx.cfg.groups,
                             skipped,
-                            "a peer has another range count: every node of a cluster needs the same --ranges"
+                            "a peer has another group count: every node of a cluster needs the same --groups"
                         );
                     }
                     break;
@@ -450,9 +450,9 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                 continue;
             }
             Body::Replica(m) => {
-                let range = m.range;
-                // Only after a matching hello, so every range number is ours.
-                if !hello_ok || range >= ctx.cfg.all_ranges() {
+                let group = m.group;
+                // Only after a matching hello, so every group number is ours.
+                if !hello_ok || group >= ctx.cfg.all_groups() {
                     break;
                 }
                 // One whose clock is too far ahead is dropped, as a lost
@@ -465,9 +465,9 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                 use ipb::replica_message::Kind;
                 let input = match m.kind {
                     Some(Kind::Raft(b)) => RaftMessage::decode(&b[..])
-                        .map(|m| Input::Raft(range, m))
+                        .map(|m| Input::Raft(group, m))
                         .ok(),
-                    Some(Kind::Peer(p)) => Some(Input::Peer(range, p)),
+                    Some(Kind::Peer(p)) => Some(Input::Peer(group, p)),
                     Some(Kind::Leads(l)) => {
                         ctx.announced.hear(l);
                         continue;
@@ -482,12 +482,12 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                             continue;
                         }
                         match o.left_ms {
-                            None => Some(Input::Order(range, all)),
+                            None => Some(Input::Order(group, all)),
                             Some(ms) => {
                                 let left = Duration::from_millis(ms.min(MAX_LEFT_MS));
                                 let turn = Turn::new(std::time::Instant::now() + left);
                                 // It has just one.
-                                all.into_iter().next().map(|m| Input::Part(range, m, turn))
+                                all.into_iter().next().map(|m| Input::Part(group, m, turn))
                             }
                         }
                     }

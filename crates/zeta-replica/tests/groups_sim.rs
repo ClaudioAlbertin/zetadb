@@ -1,24 +1,24 @@
-//! Deterministic simulation of several ranges, each its own Raft group,
+//! Deterministic simulation of several groups,
 //! sharing each node's engine and log ([`zeta_replica::store::Store`],
 //! R-STOR-5, step M2 of proposals/multi-raft.md).
 //!
-//! Three nodes hold every range each, or five nodes hold three of each
-//! range's replicas (R-HA-1). In a third kind of run, on six nodes, the
-//! replicas move (R-PART-7): range 0 has the table of placements, nodes are
+//! Three nodes hold every group each, or five nodes hold three of each
+//! group's replicas (R-HA-1). In a third kind of run, on six nodes, the
+//! replicas move (R-PART-7): group 0 has the table of placements, nodes are
 //! drained and come back, some lose their disks and return empty, and the
-//! replication factor changes. Every range has a keyspace of the
+//! replication factor changes. Every group has a keyspace of the
 //! same name, so the same name has a different id in each. Clients read
-//! and overwrite a few keys per range while the network delays, drops,
+//! and overwrite a few keys per group while the network delays, drops,
 //! duplicates and partitions messages, and nodes crash with torn and lost
 //! writes, then restart. Logs are compacted often, so lagging replicas
-//! catch up from snapshots of their range alone.
+//! catch up from snapshots of their group alone.
 //!
-//! Transactions also move amounts between the accounts of a range, each of
-//! which records itself. What the ranges have in common is the node: the order
+//! Transactions also move amounts between the accounts of a group, each of
+//! which records itself. What the groups have in common is the node: the order
 //! of transactions across them has a simulation of its own
 //! (`order_raft_sim.rs`).
 //!
-//! In a fourth kind of run, each range also has a client that sends batches
+//! In a fourth kind of run, each group also has a client that sends batches
 //! and range deletes (R-API-8), and sends each again until it is answered.
 //!
 //! What the checker proves, for every run:
@@ -28,8 +28,8 @@
 //!   Some records expire (R-API-9), each at one point in that order and
 //!   not before its time.
 //! - **Convergence and isolation**: after faults stop, every replica of a
-//!   range holds the same values and applied index, whatever the other
-//!   ranges on its node did.
+//!   group holds the same values and applied index, whatever the other
+//!   groups on its node did.
 //! - **Atomic transfers**: in the end each account's balance is its funds
 //!   plus exactly the transfers recorded as committed, none negative; every
 //!   transfer reported committed is recorded, and
@@ -63,19 +63,19 @@ use zeta_replica::*;
 mod moving;
 use moving::{Carried, FACTOR, Mover, TICK_MS};
 
-/// Range 0 holds keyspaces here like the others, unlike a cluster's meta
-/// range (R-PART-6): to this crate it is a range like any.
-const RANGES: [u32; 3] = [0, 1, 5];
-/// A range with no clients: its few entries (each new leader's) must not
+/// Group 0 holds keyspaces here like the others, unlike a cluster's meta
+/// group (R-PART-6): to this crate it is a group like any.
+const GROUPS: [u32; 3] = [0, 1, 5];
+/// A group with no clients: its few entries (each new leader's) must not
 /// keep the shared log's segments on disk (T-028).
 const QUIET: u32 = 9;
-const ALL_RANGES: [u32; 4] = [0, 1, 5, QUIET];
+const ALL_GROUPS: [u32; 4] = [0, 1, 5, QUIET];
 const KEYS: u64 = 3;
-const CLIENTS_PER_RANGE: usize = 2;
+const CLIENTS_PER_GROUP: usize = 2;
 /// Where the simulated wall clock starts.
 const WALL_START_MS: u64 = 1_000_000;
 const KS: &str = "k";
-/// Accounts per range, in keyspace `a<range>` of their range.
+/// Accounts per group, in keyspace `a<group>` of their group.
 const ACCOUNTS: u64 = 2;
 const FUNDS: i64 = 100;
 /// A transfer's record, in the accounts' keyspace: this plus its id.
@@ -91,8 +91,8 @@ const DELETE_STEP: u32 = 3;
 /// How long a bulk client waits for an answer before it sends again.
 const BULK_WAIT_MS: u64 = 400;
 
-fn bulk_ks(range: u32) -> String {
-    format!("b{range}")
+fn bulk_ks(group: u32) -> String {
+    format!("b{group}")
 }
 
 /// The keys a bulk client writes: some extend others, which a range
@@ -103,8 +103,8 @@ fn bulk_keys() -> Vec<Tuple> {
         .collect()
 }
 
-fn acct_ks(range: u32) -> String {
-    format!("a{range}")
+fn acct_ks(group: u32) -> String {
+    format!("a{group}")
 }
 
 /// A read mode, as a follower serves it (R-CONS-3): `Bounded` by
@@ -117,9 +117,9 @@ enum Mode {
     AsOf(u64),
 }
 
-/// One transfer between two accounts of a range, and what its client was told.
+/// One transfer between two accounts of a group, and what its client was told.
 struct Transfer {
-    range: u32,
+    group: u32,
     from: u64,
     to: u64,
     amount: i64,
@@ -172,7 +172,7 @@ fn seed_base() -> u64 {
 
 /// Seeds that once found a bug, run with every scale (R-VER-6). 89: a
 /// leader kept proposals a later leader had truncated, and with them
-/// never advanced its idle range's commit timestamp.
+/// never advanced its idle group's commit timestamp.
 /// 65035: a replica that had paused for a snapshot was elected by members it
 /// knew to be outdated, and ended a swap a second time (E-0269).
 const REGRESSIONS: &[u64] = &[89, 65035];
@@ -214,7 +214,7 @@ fn set_retention(store: &mut Store, seed: u64, id: u64) {
 fn config(id: u64, seed: u64, clock: &Clock) -> ReplicaConfig {
     ReplicaConfig {
         id,
-        members: Members::default(), // Each range's own.
+        members: Members::default(), // Each group's own.
         // Tiny memtables, so freezes and flushes happen all the time.
         db: DbOptions {
             memtable_bytes: 4 << 10,
@@ -246,10 +246,10 @@ fn id_of(i: usize) -> u64 {
     i as u64 + 1
 }
 
-/// Each range and the members it is founded with, in a cluster of `nodes`.
+/// Each group and the members it is founded with, in a cluster of `nodes`.
 fn founded(nodes: u64) -> Vec<(u32, Members)> {
     let slots = (1..=nodes).collect();
-    ALL_RANGES
+    ALL_GROUPS
         .iter()
         .map(|&r| (r, founding_members(r, &slots, FACTOR)))
         .collect()
@@ -280,7 +280,7 @@ impl QueueWriter {
 
     /// Whatever was flushed since the last call was in the log first: every
     /// write submitted before its freeze is durable. Else a crash could
-    /// leave a range's state ahead of its log (E-0295).
+    /// leave a group's state ahead of its log (E-0295).
     fn check_flushes(&self, frozen: usize, ctx: &str) {
         let mut waiting = self.frozen.lock().unwrap();
         while waiting.len() > frozen {
@@ -325,7 +325,7 @@ impl LogWriter for QueueWriter {
 enum NetMsg {
     Raft(Message),
     Peer(ipb::PeerMessage),
-    /// What one node tells another about a range's placement.
+    /// What one node tells another about a group's placement.
     Carried(Carried),
     /// Any of these with its sender's clock (R-TXN-7).
     Stamped(u64, Box<NetMsg>),
@@ -406,7 +406,7 @@ impl linearize::Model for Register {
 type RegHistOp = Op<RegOp, Option<u64>>;
 
 struct Client {
-    range: u32,
+    group: u32,
     guess: u64,
     /// The request in flight: its token, node, deadline, history entry and
     /// key.
@@ -424,9 +424,9 @@ struct Client {
 /// Where a consumer resumes: each feed's position, and what it held.
 type Saved = (Vec<ChangesFrom>, Vec<BTreeMap<Tuple, Record>>);
 
-/// One change feed a consumer reads: a keyspace in a range.
+/// One change feed a consumer reads: a keyspace in a group.
 struct Feed {
-    range: u32,
+    group: u32,
     keyspace: String,
     from: ChangesFrom,
     /// Where its current round ended, once it has.
@@ -436,7 +436,7 @@ struct Feed {
     resolved: u64,
 }
 
-/// A consumer of change feeds across ranges (R-VER-7): it ends every
+/// A consumer of change feeds across groups (R-VER-7): it ends every
 /// feed's round at one timestamp, as the client's subscription does, and
 /// holds each feed's records. Now and then it loses what it read since
 /// its saved place, as a consumer that crashes would, and resumes there.
@@ -452,11 +452,11 @@ struct Consumer {
 
 impl Consumer {
     fn new() -> Consumer {
-        let feeds: Vec<Feed> = RANGES
+        let feeds: Vec<Feed> = GROUPS
             .iter()
             .flat_map(|r| [(*r, KS.to_string()), (*r, acct_ks(*r))])
-            .map(|(range, keyspace)| Feed {
-                range,
+            .map(|(group, keyspace)| Feed {
+                group,
                 keyspace,
                 from: ChangesFrom::Beginning,
                 watermark: None,
@@ -530,11 +530,11 @@ enum DeletePhase {
     Deleting(Vec<Token>, u64, Option<Tuple>),
 }
 
-/// A client of one range that sends batches and range deletes, as the
+/// A client of one group that sends batches and range deletes, as the
 /// client libraries and the server run them between them. Nobody else writes
 /// to its keyspace, so it knows what every answer must be.
 struct Bulk {
-    range: u32,
+    group: u32,
     guess: u64,
     /// The node it asked last.
     asked: u64,
@@ -551,9 +551,9 @@ struct Bulk {
 }
 
 impl Bulk {
-    fn new(range: u32) -> Bulk {
+    fn new(group: u32) -> Bulk {
         Bulk {
-            range,
+            group,
             guess: 1,
             asked: 1,
             registering: None,
@@ -566,9 +566,9 @@ impl Bulk {
         }
     }
 
-    /// Its session, one per range.
+    /// Its session, one per group.
     fn origin(&self, seq: u64) -> Origin {
-        let session = 0xb01c_0000 + u128::from(self.range);
+        let session = 0xb01c_0000 + u128::from(self.group);
         Origin { session, seq }
     }
 
@@ -621,9 +621,9 @@ struct Sim {
     clients: Vec<Client>,
     next_token: Token,
     next_value: u64,
-    /// Per (range, key): what clients saw.
+    /// Per (group, key): what clients saw.
     history: BTreeMap<(u32, u64), Vec<RegHistOp>>,
-    /// Each history entry's place: (range, key, position).
+    /// Each history entry's place: (group, key, position).
     places: Vec<(u32, u64, usize)>,
     /// History entries to leave out (failed reads).
     dropped: Vec<bool>,
@@ -642,12 +642,12 @@ struct Sim {
     moves: Vec<Transfer>,
     /// Transfers that nobody has answered, by their places in `moves`.
     asked: BTreeMap<Token, usize>,
-    /// Per range and applied index: the commit timestamp of a replica there,
+    /// Per group and applied index: the commit timestamp of a replica there,
     /// and which.
     agreed: BTreeMap<(u32, u64), (u64, u64)>,
     stats: BTreeMap<&'static str, u64>,
     consumer: Option<Consumer>,
-    /// Follower reads served by some replica: range, key, snapshot
+    /// Follower reads served by some replica: group, key, snapshot
     /// timestamp and value. Every replica must agree on each (R-CONS-4).
     snapshots: Vec<(u32, u64, u64, Option<u64>)>,
 }
@@ -693,11 +693,11 @@ impl Sim {
             })
             .collect();
         let mut rng = SimRng::new(seed);
-        let clients = RANGES
+        let clients = GROUPS
             .iter()
-            .flat_map(|r| std::iter::repeat_n(*r, CLIENTS_PER_RANGE))
-            .map(|range| Client {
-                range,
+            .flat_map(|r| std::iter::repeat_n(*r, CLIENTS_PER_GROUP))
+            .map(|group| Client {
+                group,
                 guess: rng.range(1, count + 1),
                 waiting: None,
                 next_at: 0,
@@ -747,21 +747,21 @@ impl Sim {
         self.nodes.len() as u64
     }
 
-    /// The nodes holding a replica of `range`.
-    fn holders(&self, range: u32) -> Vec<u64> {
-        if let Some(placed) = self.table().ranges.get(&range) {
+    /// The nodes holding a replica of `group`.
+    fn holders(&self, group: u32) -> Vec<u64> {
+        if let Some(placed) = self.table().groups.get(&group) {
             return placed.replicas.iter().map(|r| slot_of(r.id)).collect();
         }
         let all = founded(self.count());
-        let of = all.into_iter().find(|(r, _)| *r == range);
-        of.expect("a range of the cluster").1.voters
+        let of = all.into_iter().find(|(r, _)| *r == group);
+        of.expect("a group of the cluster").1.voters
     }
 
     fn cut(&self, a: u64, b: u64) -> bool {
         matches!(self.isolated, Some((n, until)) if self.now < until && (a == n || b == n))
     }
 
-    fn send(&mut self, range: u32, m: NetMsg) {
+    fn send(&mut self, group: u32, m: NetMsg) {
         let (from, to) = m.ends();
         let (from, to) = (slot_of(from), slot_of(to));
         if self.cut(from, to) || (self.faults && self.rng.chance(1, 30)) {
@@ -777,7 +777,7 @@ impl Sim {
         for _ in 0..copies {
             let at = self.now + self.rng.range(1, 15);
             self.seq += 1;
-            self.net.push((at, self.seq, range, m.clone()));
+            self.net.push((at, self.seq, group, m.clone()));
         }
     }
 
@@ -794,18 +794,18 @@ impl Sim {
         let mut outs = Vec::new();
         for (r, mut x) in store.replicas_mut() {
             x.handle_ready()
-                .unwrap_or_else(|e| panic!("seed {seed}: node {id} range {r}: {e}"));
+                .unwrap_or_else(|e| panic!("seed {seed}: node {id} group {r}: {e}"));
             outs.push((r, x.take_output()));
         }
         let ctx = format!("seed {seed}: node {id}");
         let logged = writer.completed().unwrap();
-        // A range that had to make room may have flushed.
+        // A group that had to make room may have flushed.
         let frozen = store.engine().frozen();
         writer.check_flushes(frozen, &ctx);
         store
             .maintain()
             .unwrap_or_else(|e| panic!("seed {seed}: node {id}: {e}"));
-        // It stops every range, so it must not wait for the disk (R-LAT-1).
+        // It stops every group, so it must not wait for the disk (R-LAT-1).
         assert_eq!(
             writer.completed().unwrap(),
             logged,
@@ -853,13 +853,13 @@ impl Sim {
         }
     }
 
-    fn read_value(&mut self, id: u64, range: u32, t: Token) -> Option<u64> {
+    fn read_value(&mut self, id: u64, group: u32, t: Token) -> Option<u64> {
         let key = self
             .clients
             .iter()
             .find_map(|c| c.waiting.filter(|w| w.0 == t).map(|w| w.4))
             .unwrap_or(0);
-        let x = self.store(id).unwrap().replica(range).unwrap();
+        let x = self.store(id).unwrap().replica(group).unwrap();
         x.db()
             .get(KS, &tuple![key])
             .unwrap()
@@ -943,7 +943,7 @@ impl Sim {
             if !self.clients_on || now < cl.next_at {
                 continue;
             }
-            let (range, node) = (cl.range, cl.guess);
+            let (group, node) = (cl.group, cl.guess);
             let key = self.rng.below(KEYS as usize) as u64;
             let t = self.next_token;
             self.next_token += 1;
@@ -964,8 +964,8 @@ impl Sim {
                 _ => RegOp::Get,
             };
             let h = self.places.len();
-            let list = self.history.entry((range, key)).or_default();
-            self.places.push((range, key, list.len()));
+            let list = self.history.entry((group, key)).or_default();
+            self.places.push((group, key, list.len()));
             self.dropped.push(false);
             list.push(Op {
                 call: now,
@@ -1000,7 +1000,7 @@ impl Sim {
             };
             self.clients[c].waiting = Some((t, node, now + 400, h, key));
             {
-                let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(range)) else {
+                let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(group)) else {
                     continue; // down: the request times out
                 };
                 match input {
@@ -1116,8 +1116,8 @@ impl Sim {
         let c = &mut self.bulk[b];
         c.deadline = self.now + BULK_WAIT_MS;
         c.asked = c.guess;
-        let (node, range) = (c.guess, c.range);
-        if let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(range)) {
+        let (node, group) = (c.guess, c.group);
+        if let Some(mut x) = self.store(node).and_then(|s| s.replica_mut(group)) {
             send(&mut x);
         }
         self.process(node);
@@ -1139,7 +1139,7 @@ impl Sim {
         let c = &mut self.bulk[b];
         for _ in 0..n {
             let pk = keys.swap_remove(rng.below(keys.len()));
-            let keyspace = bulk_ks(c.range);
+            let keyspace = bulk_ks(c.group);
             let key = pk.clone();
             // Each would have another result if it ran a second time.
             let op = match rng.below(8) {
@@ -1244,21 +1244,21 @@ impl Sim {
 
     /// Node `id` may read for a step: it picks the records and proposes to
     /// delete each, as the server does. False if `t` is no bulk client's.
-    fn bulk_read(&mut self, id: u64, range: u32, t: Token, res: &Result<(), Error>) -> bool {
+    fn bulk_read(&mut self, id: u64, group: u32, t: Token, res: &Result<(), Error>) -> bool {
         let Some(b) = self.bulk.iter().position(|c| {
             let phase = c.delete.as_ref().map(|d| &d.phase);
             matches!(phase, Some(DeletePhase::Reading(w)) if *w == t)
         }) else {
             return false;
         };
-        let ctx = format!("seed {}: bulk client of range {range}", self.seed);
+        let ctx = format!("seed {}: bulk client of group {group}", self.seed);
         if let Err(e) = res {
             self.bulk_refused(b, e);
             return true;
         }
         let d = self.bulk[b].delete.as_ref().unwrap();
         let req = ScanRequest {
-            keyspace: bulk_ks(range),
+            keyspace: bulk_ks(group),
             index: None,
             start: d.start.clone(),
             end: d.end.clone(),
@@ -1266,7 +1266,7 @@ impl Sim {
             limit: DELETE_STEP,
             cursor: None,
         };
-        let db = self.store(id).unwrap().replica(range).unwrap().db().clone();
+        let db = self.store(id).unwrap().replica(group).unwrap().db().clone();
         let page = db.scan(&req).unwrap_or_else(|e| panic!("{ctx}: {e}"));
         let next = page.cursor.map(|c| Db::scan_cursor_pk(&c).unwrap());
         let mut sent = Vec::new();
@@ -1274,7 +1274,7 @@ impl Sim {
         for i in page.items {
             let t = self.token();
             let op = WriteOp::Delete {
-                keyspace: bulk_ks(range),
+                keyspace: bulk_ks(group),
                 pk: i.record.pk,
                 cond: None,
             };
@@ -1287,7 +1287,7 @@ impl Sim {
         if none {
             self.bulk_deleted(b);
         } else {
-            let mut x = self.store(id).and_then(|s| s.replica_mut(range)).unwrap();
+            let mut x = self.store(id).and_then(|s| s.replica_mut(group)).unwrap();
             x.propose(Proposal::Write(items));
         }
         true
@@ -1301,7 +1301,7 @@ impl Sim {
         let DeletePhase::Deleting(_, deleted, next) = phase else {
             unreachable!("only a step that deletes is done");
         };
-        let ctx = format!("seed {}: range delete in range {}", self.seed, c.range);
+        let ctx = format!("seed {}: range delete in group {}", self.seed, c.group);
         // Up to where the next step starts, that key included.
         let upto = |k: &Tuple| next.as_ref().is_none_or(|n| k <= n);
         let gone: Vec<Tuple> = (c.model.keys())
@@ -1326,7 +1326,7 @@ impl Sim {
                 self.stat("range deletes");
             }
         }
-        *self.stats.entry("records deleted by range").or_default() += had;
+        *self.stats.entry("records deleted by group").or_default() += had;
         self.stat("delete steps");
         if again {
             self.stat("delete steps sent again");
@@ -1353,7 +1353,7 @@ impl Sim {
     }
 
     /// Take the answer to a bulk client's proposal. False if `t` is none.
-    fn bulk_answered(&mut self, range: u32, t: Token, res: &Result<Reply, Error>) -> bool {
+    fn bulk_answered(&mut self, group: u32, t: Token, res: &Result<Reply, Error>) -> bool {
         let ours = |c: &Bulk| {
             let phase = c.delete.as_ref().map(|d| &d.phase);
             c.registering == Some(t)
@@ -1368,7 +1368,7 @@ impl Sim {
             Err(Error::NotLeader { .. } | Error::Unavailable(_) | Error::Overloaded { .. })
         );
         let c = &mut self.bulk[b];
-        assert_eq!(c.range, range);
+        assert_eq!(c.group, group);
         if c.registering.is_some() {
             c.registering = None;
             match res {
@@ -1412,7 +1412,7 @@ impl Sim {
     fn bulk_batch_done(&mut self, b: usize) {
         let lost = self.bulk_rng.chance(1, 4);
         let c = &mut self.bulk[b];
-        let ctx = format!("seed {}: batch in range {}", self.seed, c.range);
+        let ctx = format!("seed {}: batch in group {}", self.seed, c.group);
         let mut repeated = 0;
         for w in &c.batch {
             if let Some(first) = &w.lost {
@@ -1471,16 +1471,16 @@ impl Sim {
     fn check_bulk(&mut self, ctx: &str) {
         for b in 0..self.bulk.len() {
             let c = &self.bulk[b];
-            assert!(c.idle(), "{ctx}: range {}'s bulk client is stuck", c.range);
-            let (range, model) = (c.range, c.model.clone());
-            for id in self.holders(range) {
-                let x = self.store(id).unwrap().replica(range).unwrap();
-                let all = ScanRequest::prefix(bulk_ks(range), None, tuple![], 1_000);
+            assert!(c.idle(), "{ctx}: group {}'s bulk client is stuck", c.group);
+            let (group, model) = (c.group, c.model.clone());
+            for id in self.holders(group) {
+                let x = self.store(id).unwrap().replica(group).unwrap();
+                let all = ScanRequest::prefix(bulk_ks(group), None, tuple![], 1_000);
                 let held = x.db().scan(&all).unwrap().items.into_iter();
                 let held: BTreeMap<Tuple, i64> = held
                     .map(|i| (i.record.pk, decode_number(&i.record.value).unwrap()))
                     .collect();
-                assert_eq!(held, model, "{ctx}: range {range} on node {id}");
+                assert_eq!(held, model, "{ctx}: group {group} on node {id}");
             }
         }
     }
@@ -1556,7 +1556,7 @@ impl Sim {
                 let mut cfg = config(i as u64 + 1, self.seed ^ (n.boots << 48), &self.clock);
                 let mut founded = founded.clone();
                 if n.id != cfg.id {
-                    // It is to join the meta range, and holds no other yet.
+                    // It is to join the meta group, and holds no other yet.
                     cfg.id = n.id;
                     founded[0].1 = Members::default();
                 }
@@ -1606,7 +1606,7 @@ impl Sim {
             }
         });
         due.sort_by_key(|m| (m.0, m.1));
-        for (_, _, range, m) in due {
+        for (_, _, group, m) in due {
             let (from, to) = m.ends();
             let (from, to) = (slot_of(from), slot_of(to));
             if self.cut(from, to) {
@@ -1626,7 +1626,7 @@ impl Sim {
                 self.moving.as_mut().unwrap().hear(c);
                 continue;
             }
-            let Some(mut x) = self.store(to).and_then(|s| s.replica_mut(range)) else {
+            let Some(mut x) = self.store(to).and_then(|s| s.replica_mut(group)) else {
                 continue;
             };
             match m {
@@ -1685,7 +1685,7 @@ impl Sim {
     fn check_agree(&mut self) {
         for n in &self.nodes {
             let Some(s) = &n.store else { continue };
-            for r in RANGES {
+            for r in GROUPS {
                 let x = s.replica(r).unwrap();
                 let at = x.db().applied_index();
                 if at == 0 || !x.active() {
@@ -1695,7 +1695,7 @@ impl Sim {
                 let (want, by) = *self.agreed.entry((r, at)).or_insert((ts, n.id));
                 assert_eq!(
                     ts, want,
-                    "seed {} at {}: range {r} at {at} on nodes {} and {by}",
+                    "seed {} at {}: group {r} at {at} on nodes {} and {by}",
                     self.seed, self.now, n.id
                 );
             }
@@ -1709,7 +1709,7 @@ impl Sim {
         };
         let told = m.step(self.now, self.faults && self.clients_on, &self.held());
         for c in told {
-            self.send(c.range, NetMsg::Carried(c));
+            self.send(c.group, NetMsg::Carried(c));
         }
         for k in std::mem::take(&mut m.stats) {
             self.stat(k);
@@ -1730,7 +1730,7 @@ impl Sim {
         let c = self.rng.below(self.clients.len());
         let key = self.rng.below(KEYS as usize) as u64;
         let id = self.rng.range(1, self.count() + 1);
-        let (range, session) = (self.clients[c].range, self.clients[c].session);
+        let (group, session) = (self.clients[c].group, self.clients[c].session);
         // Mostly `session`; else `bounded` by up to 1.5 s of the clock, or
         // `as_of` a timestamp near the replica's resolved one, either side.
         let mode = match self.rng.below(4) {
@@ -1745,7 +1745,7 @@ impl Sim {
             let Some(x) = self.nodes[(id - 1) as usize]
                 .store
                 .as_ref()
-                .and_then(|s| s.replica(range))
+                .and_then(|s| s.replica(group))
             else {
                 return;
             };
@@ -1779,7 +1779,7 @@ impl Sim {
             }
         };
         // The same client's session, and a 500 ms bound, against the
-        // range nobody writes to: whether a follower there could serve
+        // group nobody writes to: whether a follower there could serve
         // them, or only its leader (E-0154).
         if let Some(q) = self.nodes[(id - 1) as usize]
             .store
@@ -1805,19 +1805,19 @@ impl Sim {
             return;
         };
         if self.snapshots.len() < 5_000 {
-            self.snapshots.push((range, key, resolved, v));
+            self.snapshots.push((group, key, resolved, v));
         }
         if !matches!(mode, Mode::Session) {
             self.stat("follower_reads_other");
             return;
         }
         self.stat("follower_reads_session");
-        let ctx = format!("seed {}: client {c} range {range} key {key}", self.seed);
+        let ctx = format!("seed {}: client {c} group {group} key {key}", self.seed);
         let cl = &mut self.clients[c];
         cl.session = resolved;
         // The put whose value it saw: its call and return.
         let Some(v) = v else { return };
-        let put = self.history[&(range, key)]
+        let put = self.history[&(group, key)]
             .iter()
             .find(|o| matches!(o.input, RegOp::Put(w) if w == v))
             .unwrap_or_else(|| panic!("{ctx}: read {v}, which nobody wrote"));
@@ -1885,7 +1885,7 @@ impl Sim {
             limit,
             upto: c.target,
         };
-        let res = match self.store(node).and_then(|s| s.replica(f.range)) {
+        let res = match self.store(node).and_then(|s| s.replica(f.group)) {
             Some(x) => x.db().changes(&req),
             None => Err(Error::Unavailable("down".into())),
         };
@@ -1947,8 +1947,8 @@ impl Sim {
         let seed = self.seed;
         for (i, f) in c.feeds.iter().enumerate() {
             let mut want = None;
-            for id in self.holders(f.range) {
-                let Some(x) = self.store(id).and_then(|s| s.replica(f.range)) else {
+            for id in self.holders(f.group) {
+                let Some(x) = self.store(id).and_then(|s| s.replica(f.group)) else {
                     continue;
                 };
                 let Ok(at) = x.db().at(w) else {
@@ -1992,8 +1992,8 @@ impl Sim {
             match want {
                 Some(m) => assert_eq!(
                     held, m,
-                    "seed {seed}: feed {} of range {} at watermark {w}",
-                    f.keyspace, f.range
+                    "seed {seed}: feed {} of group {} at watermark {w}",
+                    f.keyspace, f.group
                 ),
                 None => self.stat("feed_unchecked"),
             }
@@ -2009,7 +2009,7 @@ impl Sim {
             .filter(|(pk, _)| **pk < tuple![LOG_PK])
             .map(|(_, r)| decode_number(&r.value).expect("an account holds a number"))
             .collect();
-        if accounts.len() == RANGES.len() * ACCOUNTS as usize {
+        if accounts.len() == GROUPS.len() * ACCOUNTS as usize {
             let total: i64 = accounts.iter().sum();
             assert_eq!(
                 total,
@@ -2025,34 +2025,34 @@ impl Sim {
         *self.stats.entry(k).or_default() += 1;
     }
 
-    /// The node leading `range`, if one is up and leads it.
-    fn leader(&mut self, range: u32) -> Option<u64> {
+    /// The node leading `group`, if one is up and leads it.
+    fn leader(&mut self, group: u32) -> Option<u64> {
         (1..=self.count()).find(|id| {
             self.store(*id)
-                .and_then(|s| s.replica(range))
+                .and_then(|s| s.replica(group))
                 .is_some_and(|x| x.is_leader())
         })
     }
 
-    /// Start a transfer within a range now and then.
+    /// Start a transfer within a group now and then.
     fn start_transfer(&mut self) {
         if !self.clients_on || !self.rng.chance(1, 20) {
             return;
         }
-        let range = RANGES[self.rng.below(RANGES.len())];
-        let Some(node) = self.leader(range) else {
+        let group = GROUPS[self.rng.below(GROUPS.len())];
+        let Some(node) = self.leader(group) else {
             return;
         };
         let from = self.rng.range(0, ACCOUNTS);
         let m = Transfer {
-            range,
+            group,
             from,
             to: (from + self.rng.range(1, ACCOUNTS)) % ACCOUNTS,
             amount: self.rng.range(1, 60) as i64,
             reported: None,
         };
         let k = self.moves.len();
-        let ks = acct_ks(range);
+        let ks = acct_ks(group);
         let add = |account, delta| WriteOp::Add {
             keyspace: ks.clone(),
             pk: tuple![account],
@@ -2088,7 +2088,7 @@ impl Sim {
         self.asked.insert(t, k);
         self.moves.push(m);
         self.stat("transfers");
-        let mut x = self.store(node).unwrap().replica_mut(range).unwrap();
+        let mut x = self.store(node).unwrap().replica_mut(group).unwrap();
         x.propose(Proposal::Write(vec![(
             t,
             Prepared::new(BatchOp::Txn(txn), None),
@@ -2106,16 +2106,16 @@ impl Sim {
         self.stat(if done { "committed" } else { "aborted" });
     }
 
-    /// Create the keyspace in every range, through each range's leader.
+    /// Create the keyspace in every group, through each group's leader.
     fn create_schema(&mut self) {
         let bulk = !self.bulk.is_empty();
-        let mut done = [false; RANGES.len()];
+        let mut done = [false; GROUPS.len()];
         for _ in 0..20_000 {
             if done.iter().all(|d| *d) {
                 return;
             }
             self.step();
-            for (i, r) in RANGES.iter().enumerate() {
+            for (i, r) in GROUPS.iter().enumerate() {
                 if done[i] {
                     continue;
                 }
@@ -2137,8 +2137,8 @@ impl Sim {
                         done[i] = true;
                     } else if x.is_leader() && propose {
                         if !cat.by_name.contains_key(KS) || !cat.by_name.contains_key(&ks) {
-                            // As the meta range's directory would place
-                            // them (R-PART-6): this range's own block.
+                            // As the meta group's directory would place
+                            // them (R-PART-6): this group's own block.
                             let sys = zeta_core::layout::system_ks(*r);
                             let def = |id, name: &str| KeyspaceDef::new(id, name, &[], true);
                             let after = x.db().catalog_installs();
@@ -2196,7 +2196,7 @@ fn run(
 ) -> (u64, u64, usize, u64, BTreeMap<&'static str, u64>) {
     let mut sim = Sim::of(nodes, seed, moving);
     if bulk {
-        sim.bulk = RANGES.iter().map(|r| Bulk::new(*r)).collect();
+        sim.bulk = GROUPS.iter().map(|r| Bulk::new(*r)).collect();
     }
     sim.create_schema();
     sim.clients_on = true;
@@ -2218,7 +2218,7 @@ fn run(
         if i == 19_999
             && let Some(m) = &sim.moving
         {
-            eprintln!("{}", m.standing(&sim.held(), &ALL_RANGES));
+            eprintln!("{}", m.standing(&sim.held(), &ALL_GROUPS));
         }
         assert!(
             i < 20_000,
@@ -2232,7 +2232,7 @@ fn run(
     }
     let ctx = format!("{nodes} nodes, seed {seed}");
     if bulk && moving {
-        // Bulk writes make the ranges' states many chunks long, so a replica
+        // Bulk writes make the groups' states many chunks long, so a replica
         // that moves late takes seconds to catch up, and until then its
         // leader keeps the log behind the snapshot (E-0077). Wait until
         // nothing has moved for longer than a leader keeps an idle snapshot.
@@ -2249,7 +2249,7 @@ fn run(
     check_transfers(&mut sim, &ctx);
     // The feed consumer catches up with every write, checked against the
     // database at each watermark on the way (R-VER-7).
-    let goal = RANGES
+    let goal = GROUPS
         .iter()
         .flat_map(|r| sim.holders(*r).into_iter().map(move |id| (*r, id)))
         .collect::<Vec<_>>()
@@ -2270,7 +2270,7 @@ fn run(
         c.emitted,
         c.checks
     );
-    // Idle for seconds, every range's resolved timestamp still keeps up
+    // Idle for seconds, every group's resolved timestamp still keeps up
     // with the clock on every replica: its leader proposes entries that
     // only move it (R-TXN-10).
     let wall = WALL_START_MS + sim.now;
@@ -2279,7 +2279,7 @@ fn run(
     let recent = zeta_core::hlc::from_millis(wall - if sim.fresh { 500 } else { 2_000 });
     // Replicas at the same index hold the same delete markers, whatever
     // retention their own leaders proposed with (R-CDC-5).
-    for r in RANGES {
+    for r in GROUPS {
         let mut seen: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
@@ -2291,13 +2291,13 @@ fn run(
             if let Some(m) = seen.get(&at) {
                 assert_eq!(
                     m, &markers,
-                    "{ctx}: range {r}: node {id}'s delete markers differ"
+                    "{ctx}: group {r}: node {id}'s delete markers differ"
                 );
             }
             seen.insert(at, markers);
         }
     }
-    for r in ALL_RANGES {
+    for r in ALL_GROUPS {
         for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             let resolved = x.db().resolved_ts().unwrap();
@@ -2307,33 +2307,33 @@ fn run(
             // put, every record that was to expire has (R-API-9).
             let expiries = x.db().check_expiries();
             if let Err(e) = x.db().check_changes().and(expiries) {
-                panic!("{ctx}: range {r} on node {id}: {e}");
+                panic!("{ctx}: group {r} on node {id}: {e}");
             }
             assert_eq!(
                 x.db().next_expiry_ms(),
                 u64::MAX,
-                "{ctx}: range {r} on node {id} still holds a record that expires"
+                "{ctx}: group {r} on node {id} still holds a record that expires"
             );
             assert!(
                 resolved >= recent,
-                "{ctx}: range {r} on node {id} resolved only up to {} ms, at {} ms",
+                "{ctx}: group {r} on node {id} resolved only up to {} ms, at {} ms",
                 zeta_core::hlc::millis(resolved),
                 wall
             );
         }
     }
-    // Settled, every range is led by its preferred node: the first it was
+    // Settled, every group is led by its preferred node: the first it was
     // founded on (R-PART-3).
-    for r in ALL_RANGES {
-        let want = match sim.table().ranges.get(&r) {
+    for r in ALL_GROUPS {
+        let want = match sim.table().groups.get(&r) {
             Some(p) => slot_of(p.replicas[0].id),
             None => 1 + u64::from(r) % sim.count(),
         };
         assert!(sim.holders(r).contains(&want));
         let led = sim.store(want).unwrap().replica(r).unwrap().is_leader();
-        assert!(led, "{ctx}: range {r} is not led by node {want}");
+        assert!(led, "{ctx}: group {r} is not led by node {want}");
     }
-    // The shared log stays bounded, the quiet range included: the ranges
+    // The shared log stays bounded, the quiet group included: the groups
     // keep at most their limits' worth of entries (twice, for snapshot
     // fetches and lagging followers), in a few segments.
     let segments_of = |sim: &Sim, id: u64| {
@@ -2363,8 +2363,8 @@ fn run(
         assert!(segments <= 12, "{ctx}: node {id}: {segments} log segments");
     }
     let mut installs = 0;
-    for r in RANGES {
-        // Idle ranges keep committing entries that only move their commit
+    for r in GROUPS {
+        // Idle groups keep committing entries that only move their commit
         // timestamp (E-0130), so wait for a moment when every replica has
         // applied the same entries before comparing them.
         for _ in 0..1_000 {
@@ -2392,7 +2392,7 @@ fn run(
             let state = ((x.applied(), x.db().commit_ts()), vals);
             match &first {
                 None => first = Some(state),
-                Some(f) => assert_eq!(f, &state, "{ctx}: range {r} diverged on node {id}"),
+                Some(f) => assert_eq!(f, &state, "{ctx}: group {r} diverged on node {id}"),
             }
         }
         // A final read of every key.
@@ -2417,9 +2417,9 @@ fn run(
             let Ok(at) = x.db().at(ts) else { continue };
             let got = at
                 .get(KS, &tuple![k])
-                .unwrap_or_else(|e| panic!("{ctx}: range {r} at {ts} on node {id}: {e}"))
+                .unwrap_or_else(|e| panic!("{ctx}: group {r} at {ts} on node {id}: {e}"))
                 .map(|r| u64::from_be_bytes(r.value[..8].try_into().unwrap()));
-            assert_eq!(got, v, "{ctx}: range {r} key {k} at {ts} on node {id}");
+            assert_eq!(got, v, "{ctx}: group {r} key {k} at {ts} on node {id}");
             rechecked += 1;
         }
     }
@@ -2444,7 +2444,7 @@ fn run(
         let v = linearize::check(&Register, None, &kept, 10_000_000);
         assert!(
             !matches!(v, Verdict::Violation { .. }),
-            "{ctx}: range {r} key {k} is not linearizable: {v:?}"
+            "{ctx}: group {r} key {k} is not linearizable: {v:?}"
         );
         undecided += matches!(v, Verdict::Unknown) as u64;
     }
@@ -2452,12 +2452,12 @@ fn run(
     (installs, sim.crashes, ops, sim.transfers, sim.stats)
 }
 
-/// An idle range deletes the records that expire along with the entry its
+/// An idle group deletes the records that expire along with the entry its
 /// leader proposes about once a second anyway, and a backlog of more than
 /// one entry may delete soon after, on every replica.
 // spec: R-API-9, R-TXN-10, R-LAT-3
 #[test]
-fn an_idle_range_deletes_what_has_expired() {
+fn an_idle_group_deletes_what_has_expired() {
     const TTL_MS: u64 = 300;
     const BACKLOG: u64 = 3_500;
     for_each_seed(6, |seed| {
@@ -2474,8 +2474,8 @@ fn an_idle_range_deletes_what_has_expired() {
                 sim.step();
             }
             let ctx = format!("seed {seed}, {records} records");
-            let range = RANGES[1];
-            let leader = sim.leader(range).expect("a settled range has a leader");
+            let group = GROUPS[1];
+            let leader = sim.leader(group).expect("a settled group has a leader");
             let put = |pk: u64| WriteOp::Put {
                 keyspace: KS.into(),
                 pk: tuple![1_000 + pk],
@@ -2491,11 +2491,11 @@ fn an_idle_range_deletes_what_has_expired() {
                 })
                 .collect();
             let store = sim.store(leader).unwrap();
-            let mut x = store.replica_mut(range).unwrap();
+            let mut x = store.replica_mut(group).unwrap();
             x.propose(Proposal::Write(ops));
             drop(x);
             let stored = |sim: &mut Sim, id| {
-                let x = sim.store(id).unwrap().replica(range).unwrap();
+                let x = sim.store(id).unwrap().replica(group).unwrap();
                 x.db().check_expiries().unwrap() as u64
             };
             let start = sim.now;
@@ -2516,18 +2516,18 @@ fn an_idle_range_deletes_what_has_expired() {
             for _ in 0..100 {
                 sim.step();
             }
-            for id in sim.holders(range) {
+            for id in sim.holders(group) {
                 assert_eq!(stored(&mut sim, id), 0, "{ctx}: on node {id}");
             }
         }
     });
 }
 
-/// An idle range's leader goes on proposing until the delete markers past
+/// An idle group's leader goes on proposing until the delete markers past
 /// the retention are purged, and then stops, on every replica alike.
 // spec: R-CDC-5, R-LAT-3
 #[test]
-fn an_idle_range_purges_a_burst_of_deletions() {
+fn an_idle_group_purges_a_burst_of_deletions() {
     const BURST: u64 = 7_000;
     for_each_seed(6, |seed| {
         let ctx = format!("seed {seed}");
@@ -2538,14 +2538,14 @@ fn an_idle_range_purges_a_burst_of_deletions() {
         for _ in 0..2_000 {
             sim.step();
         }
-        let range = RANGES[1];
-        let leader = sim.leader(range).expect("a settled range has a leader");
-        for id in sim.holders(range) {
+        let group = GROUPS[1];
+        let leader = sim.leader(group).expect("a settled group has a leader");
+        for id in sim.holders(group) {
             let store = sim.store(id).unwrap();
-            store.replica_mut(range).unwrap().set_cdc_retention(1_000);
+            store.replica_mut(group).unwrap().set_cdc_retention(1_000);
         }
         let markers = |sim: &mut Sim, id| {
-            let x = sim.store(id).unwrap().replica(range).unwrap();
+            let x = sim.store(id).unwrap().replica(group).unwrap();
             x.db().delete_markers(KS).unwrap()
         };
         for delete in [false, true] {
@@ -2574,7 +2574,7 @@ fn an_idle_range_purges_a_burst_of_deletions() {
                 .collect();
             let store = sim.store(leader).unwrap();
             store
-                .replica_mut(range)
+                .replica_mut(group)
                 .unwrap()
                 .propose(Proposal::Write(ops));
             for _ in 0..100 {
@@ -2591,9 +2591,9 @@ fn an_idle_range_purges_a_burst_of_deletions() {
             sim.step();
         }
         let mut applied = Vec::new();
-        for id in sim.holders(range) {
+        for id in sim.holders(group) {
             assert_eq!(markers(&mut sim, id), 0, "{ctx}: on node {id}");
-            let x = sim.store(id).unwrap().replica(range).unwrap();
+            let x = sim.store(id).unwrap().replica(group).unwrap();
             assert!(!x.db().purge_behind(), "{ctx}: on node {id}");
             x.db().check_changes().unwrap();
             applied.push(x.db().applied_index());
@@ -2602,7 +2602,7 @@ fn an_idle_range_purges_a_burst_of_deletions() {
         for _ in 0..3_000 {
             sim.step();
         }
-        let x = sim.store(leader).unwrap().replica(range).unwrap();
+        let x = sim.store(leader).unwrap().replica(group).unwrap();
         let more = x.db().applied_index() - applied.iter().max().unwrap();
         assert!(more <= 5, "{ctx}: {more} entries while idle");
     });
@@ -2611,35 +2611,35 @@ fn an_idle_range_purges_a_burst_of_deletions() {
 /// A replica's applied index and commit timestamp.
 type Applied = (u64, u64);
 
-/// Every range's accounts hold their funds plus exactly the transfers
+/// Every group's accounts hold their funds plus exactly the transfers
 /// recorded as committed, on every replica (R-TXN-1).
 fn check_transfers(sim: &mut Sim, ctx: &str) {
     let mut want: BTreeMap<(u32, u64), i64> = BTreeMap::new();
-    for r in RANGES {
+    for r in GROUPS {
         for a in 0..ACCOUNTS {
             want.insert((r, a), FUNDS);
         }
     }
     let mut recorded = 0;
     for (k, m) in sim.moves.iter().enumerate() {
-        let id = sim.holders(m.range)[0];
+        let id = sim.holders(m.group)[0];
         let store = sim.nodes[(id - 1) as usize].store.as_ref();
-        let x = store.unwrap().replica(m.range).unwrap();
+        let x = store.unwrap().replica(m.group).unwrap();
         let log = x
             .db()
-            .get(&acct_ks(m.range), &tuple![LOG_PK + k as u64])
+            .get(&acct_ks(m.group), &tuple![LOG_PK + k as u64])
             .unwrap_or_else(|e| panic!("{ctx}: transfer {k}'s record: {e:?}"));
         let done = log.is_some();
         if let Some(said) = m.reported {
             assert_eq!(said, done, "{ctx}: transfer {k} reported {said}");
         }
         if done {
-            *want.get_mut(&(m.range, m.from)).unwrap() -= m.amount;
-            *want.get_mut(&(m.range, m.to)).unwrap() += m.amount;
+            *want.get_mut(&(m.group, m.from)).unwrap() -= m.amount;
+            *want.get_mut(&(m.group, m.to)).unwrap() += m.amount;
             recorded += 1;
         }
     }
-    for r in RANGES {
+    for r in GROUPS {
         for id in sim.holders(r) {
             let x = sim.store(id).unwrap().replica(r).unwrap();
             for a in 0..ACCOUNTS {
@@ -2658,21 +2658,21 @@ fn check_transfers(sim: &mut Sim, ctx: &str) {
 
 // spec: R-STOR-5, R-VER-2, R-VER-3, R-HA-1, R-TXN-1, R-API-9
 #[test]
-fn ranges_sharing_nodes_stay_consistent_under_faults() {
+fn groups_sharing_nodes_stay_consistent_under_faults() {
     stay_consistent_under_faults(3, false, 16);
 }
 
-/// The same with more nodes than each range has replicas.
+/// The same with more nodes than each group has replicas.
 // spec: R-HA-1, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-1
 #[test]
-fn ranges_on_some_of_the_nodes_stay_consistent_under_faults() {
+fn groups_on_some_of_the_nodes_stay_consistent_under_faults() {
     stay_consistent_under_faults(5, false, 16);
 }
 
 /// The same while replicas move between the nodes, and disks are lost.
 // spec: R-PART-7, R-REPL-4, R-REPL-4c, R-VER-2, R-VER-3, R-TXN-1
 #[test]
-fn ranges_that_move_stay_consistent_under_faults() {
+fn groups_that_move_stay_consistent_under_faults() {
     stay_consistent_under_faults(6, true, 16);
 }
 
@@ -2706,7 +2706,7 @@ fn bulk_operations_stay_exact_under_faults() {
             "bulk requests unanswered",
             "range deletes",
             "delete steps sent again",
-            "records deleted by range",
+            "records deleted by group",
             "batches between delete steps",
         ] {
             assert!(total.get(k).is_some_and(|n| *n > 0), "{k}: none");
@@ -2736,7 +2736,7 @@ fn stay_consistent_under_faults(nodes: u64, moving: bool, runs: u64) {
         assert!(stats[k] > 0, "{k}: none");
     }
     if std::env::var("ZETA_SEED").is_err() {
-        assert!(installs > 0, "no range caught up from a snapshot");
+        assert!(installs > 0, "no group caught up from a snapshot");
         assert!(
             stats["flushes behind the log"] > 0,
             "no flush waited for the log"

@@ -298,7 +298,7 @@ pub struct Lsm {
 /// scan keeps only the plain history window.
 pub const MAX_PINS: usize = 4096;
 
-/// The first bytes of a key, which say what range it is of.
+/// The first bytes of a key, which say what group it is of.
 pub(crate) type Prefix = [u8; 2];
 
 struct BlobFile {
@@ -661,7 +661,7 @@ impl Lsm {
         Ok(out)
     }
 
-    /// Let these do what can be done on several cores, for all ranges that
+    /// Let these do what can be done on several cores, for all groups that
     /// share this engine. Until then each does its own. Only the first counts.
     pub fn set_workers(&self, workers: Arc<dyn Workers>) {
         let _ = self.workers.set(workers);
@@ -744,11 +744,11 @@ impl Lsm {
 
     /// As [`Lsm::write`], but without the write lock, so writers on several
     /// threads build their writes at once (R-PERF-4), and commit them at once
-    /// too if they are of different ranges ([`Memtable::apply`]). The caller guarantees that
-    /// no two writers in progress read or write the same keys: ranges
-    /// sharing the engine own disjoint keys, and each range's writes come
+    /// too if they are of different groups ([`Memtable::apply`]). The caller guarantees that
+    /// no two writers in progress read or write the same keys: groups
+    /// sharing the engine own disjoint keys, and each group's writes come
     /// from one thread. Nothing may freeze the memtable while such a
-    /// write is in progress (the node freezes with every range locked).
+    /// write is in progress (the node freezes with every group locked).
     pub fn write_disjoint<T>(
         &self,
         ts: u64,
@@ -1611,7 +1611,7 @@ impl Lsm {
             return Err(Error::InvalidArgument("keys outside the span".into()));
         }
         // Wait for merges and flushes in progress before taking the write
-        // lock, so writers (other ranges') never wait on them (T-029).
+        // lock, so writers (other groups') never wait on them (T-029).
         // Lock order: merge, flushing, write, swap; writers take only one of
         // the last two.
         let _m = self.merge.write().expect("merge lock poisoned");

@@ -45,7 +45,7 @@ pub(super) fn budget(ops: &[BatchOp]) -> usize {
 }
 
 /// Delete, at the start of a commit at `ts` and before it writes anything,
-/// up to `budget` of range `sys`'s records that are due, the earliest
+/// up to `budget` of group `sys`'s records that are due, the earliest
 /// first, reading at most [`MAX_SCAN_BYTES`] of them, keys included.
 pub(super) fn expire(
     w: &mut WriteView,
@@ -100,7 +100,7 @@ pub(super) fn expire(
     Ok(())
 }
 
-/// Call `f` with each entry of range `sys`'s index of expiries from
+/// Call `f` with each entry of group `sys`'s index of expiries from
 /// `from_ms` on, the earliest first, until it returns false.
 pub(super) fn scan_expiries(
     view: &ReadView,
@@ -118,7 +118,7 @@ pub(super) fn scan_expiries(
     })
 }
 
-/// When the first of range `sys`'s records to expire at or after `from_ms`
+/// When the first of group `sys`'s records to expire at or after `from_ms`
 /// does: `u64::MAX` if none does.
 pub(super) fn first_expiry(view: &ReadView, sys: u32, from_ms: u64) -> Result<u64> {
     let mut first = u64::MAX;
@@ -130,7 +130,7 @@ pub(super) fn first_expiry(view: &ReadView, sys: u32, from_ms: u64) -> Result<u6
 }
 
 impl Db {
-    /// No record of this range expires before this, in milliseconds since
+    /// No record of this group expires before this, in milliseconds since
     /// the Unix epoch (R-API-9); `u64::MAX` if none does. The first may expire
     /// later than it says, until a commit at that time has looked.
     pub fn next_expiry_ms(&self) -> u64 {
@@ -138,7 +138,7 @@ impl Db {
     }
 
     /// Check the index of expiries against the records, reading the whole
-    /// range (for tests and the simulator): each record that expires has
+    /// group (for tests and the simulator): each record that expires has
     /// its one entry, there are no others, and none is before
     /// [`Db::next_expiry_ms`] (R-API-9). Returns how many records with an
     /// expiry are stored, those that have expired included.

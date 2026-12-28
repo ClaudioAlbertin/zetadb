@@ -1,14 +1,14 @@
-//! Where ranges are to be, and how they get there (R-PART-7). Pure
+//! Where groups are to be, and how they get there (R-PART-7). Pure
 //! functions, so the server and the simulator run the same rules:
-//! - the meta range's leader decides what its table of placements says next
-//!   ([`plan_placement`]), one replica of one range at a time;
-//! - each range's leader moves the range's members towards the table
+//! - the meta group's leader decides what its table of placements says next
+//!   ([`plan_placement`]), one replica of one group at a time;
+//! - each group's leader moves the group's members towards the table
 //!   ([`plan_move`]), one change at a time, and announces what version of it
-//!   the range has carried out;
+//!   the group has carried out;
 //! - each node takes up and deletes its replicas by the table
 //!   ([`plan_replica`]).
 //!
-//! A copy of the table may be old. Three things make that harmless. A range's
+//! A copy of the table may be old. Three things make that harmless. A group's
 //! configuration records the version it follows, and no leader with an older
 //! copy changes it. A replica's id is never used twice. And a node deletes a
 //! replica only if its copy is newer than the entry that placed it.
@@ -22,29 +22,29 @@ use crate::membership::{SLOT_BITS, caught_up, founding_members, slot_of};
 use crate::{MemberChange, Replica};
 
 /// The first table, of a cluster founded by the nodes `slots`: the replicas
-/// that they created `ranges` with ([`founding_members`]), the first of
+/// that they created `groups` with ([`founding_members`]), the first of
 /// each preferred as its leader.
 pub fn first_placement(
-    ranges: impl IntoIterator<Item = u32>,
+    groups: impl IntoIterator<Item = u32>,
     slots: &BTreeSet<u64>,
     factor: usize,
 ) -> PlacementChange {
-    let place = |range: u32| {
-        let mut on = founding_members(range, slots, factor).voters;
-        let from = range as usize % slots.len().max(1);
+    let place = |group: u32| {
+        let mut on = founding_members(group, slots, factor).voters;
+        let from = group as usize % slots.len().max(1);
         let first = slots.iter().nth(from).copied().unwrap_or(0);
         on.sort_unstable_by_key(|&id| (id < first, id));
         let replica = |id| PlacedReplica { id, node: id };
-        (range, Place::On(on.into_iter().map(replica).collect()))
+        (group, Place::On(on.into_iter().map(replica).collect()))
     };
     PlacementChange {
         after: 0,
         factor: Some(factor as u32),
-        ranges: ranges.into_iter().map(place).collect(),
+        groups: groups.into_iter().map(place).collect(),
     }
 }
 
-/// What a range's leader does next.
+/// What a group's leader does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {
     Change(MemberChange),
@@ -52,7 +52,7 @@ pub enum Move {
     HandOver(u64),
 }
 
-/// The next step of a range's leader, `me`, from the members it has towards
+/// The next step of a group's leader, `me`, from the members it has towards
 /// those `placed` names, if any:
 /// 1. a learner that is not wanted is removed;
 /// 2. a wanted replica that is no member is added as a learner, one at a
@@ -129,7 +129,7 @@ pub fn plan_move(
     (placed.version > follows).then_some(Move::Change(MemberChange::Record))
 }
 
-/// The version of its placement that a range has carried out, 0 if none: its
+/// The version of its placement that a group has carried out, 0 if none: its
 /// leader's members are the ones `placed` names, and the change that says so
 /// cannot be undone (`settled`, [`Replica::conf_settled`]). Nobody needs the
 /// replicas then that were leaving.
@@ -149,7 +149,7 @@ pub fn carried(
     }
 }
 
-/// What a node does with its replica of a range.
+/// What a node does with its replica of a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
     /// Take this one up.
@@ -158,8 +158,8 @@ pub enum Hold {
     Retire,
 }
 
-/// By the node's copy of the table, `version` and the range's entry: what the
-/// node `node` does that holds replica `held` of the range, 0 for none, and
+/// By the node's copy of the table, `version` and the group's entry: what the
+/// node `node` does that holds replica `held` of the group, 0 for none, and
 /// held none later than `last`.
 pub fn plan_replica(
     version: u64,
@@ -178,32 +178,32 @@ pub fn plan_replica(
     mine.filter(|r| r.id > last).map(|r| Hold::Assign(r.id))
 }
 
-/// What a node did for a range to follow the table.
+/// What a node did for a group to follow the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// It took up this replica.
     Assigned(u64),
     /// It deleted this one.
     Retired(u64),
-    /// As leader, it proposed this change of the range's members.
+    /// As leader, it proposed this change of the group's members.
     Proposed(MemberChange),
     /// As leader, it hands over to this replica.
     HandingOver(u64),
 }
 
-/// Bring the node `node`, and `range` if it leads it, one step closer to its
-/// copy of the table; `x` is its replica of the range. Call it once a tick.
+/// Bring the node `node`, and `group` if it leads it, one step closer to its
+/// copy of the table; `x` is its replica of the group. Call it once a tick.
 /// `reachable(slot)` is whether an address of the node is known; for
 /// `matched` see [`plan_move`].
 pub fn follow(
     x: &mut Replica,
-    range: u32,
+    group: u32,
     table: &Placement,
     node: u64,
     reachable: impl Fn(u64) -> bool,
     matched: impl Fn(&Replica, u64) -> Option<u64>,
 ) -> io::Result<Option<Step>> {
-    let placed = table.ranges.get(&range);
+    let placed = table.groups.get(&group);
     let held = x.id();
     match plan_replica(table.version, placed, node, held, x.last_id()) {
         Some(Hold::Retire) => {
@@ -239,10 +239,10 @@ pub fn follow(
     })
 }
 
-/// A node, as the meta range's leader knows it.
+/// A node, as the meta group's leader knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
-    /// Its own id, that of its replica of the meta range.
+    /// Its own id, that of its replica of the meta group.
     pub id: u64,
     /// The zone it reported, empty if none: then it counts as one of its own.
     pub zone: String,
@@ -250,7 +250,7 @@ pub struct Node {
     pub removed: bool,
     pub live: bool,
     /// Not heard from for so long that a replica which may never have held
-    /// its range is better placed elsewhere.
+    /// its group is better placed elsewhere.
     pub lost: bool,
 }
 
@@ -300,7 +300,7 @@ impl<'a> Plan<'a> {
         self.gone(r) || self.nodes.get(&slot_of(r.id)).is_some_and(removed)
     }
 
-    /// The nodes that could have another replica of the range: not those
+    /// The nodes that could have another replica of the group: not those
     /// that have one, nor while they still hold one that is leaving.
     fn others<'b>(&'b self, x: &'b Placed) -> impl Iterator<Item = (u64, &'a Node)> + use<'a, 'b> {
         let nodes = self.nodes.iter().map(|(s, n)| (*s, n));
@@ -311,9 +311,9 @@ impl<'a> Plan<'a> {
     }
 
     /// Of those, the one to take a replica now, if any can: in the zone with
-    /// the fewest replicas of the range, and with the fewest of all. Only a
-    /// range in the middle of a move takes one that is busy taking up another,
-    /// or two such ranges could wait for each other.
+    /// the fewest replicas of the group, and with the fewest of all. Only a
+    /// group in the middle of a move takes one that is busy taking up another,
+    /// or two such groups could wait for each other.
     fn target(&self, x: &Placed) -> Option<(u64, &'a Node)> {
         let on = &x.replicas;
         self.others(x)
@@ -323,18 +323,18 @@ impl<'a> Plan<'a> {
             .map(|(s, n, _)| (s, n))
     }
 
-    fn change(&self, range: u32, place: Place) -> PlacementChange {
+    fn change(&self, group: u32, place: Place) -> PlacementChange {
         PlacementChange {
             after: self.table.version,
             factor: None,
-            ranges: vec![(range, place)],
+            groups: vec![(group, place)],
         }
     }
 
-    /// The range with the replica at `at` replaced by a new one on `node`, or
+    /// The group with the replica at `at` replaced by a new one on `node`, or
     /// one more if there is none.
-    fn put(&self, range: u32, at: usize, node: &Node) -> PlacementChange {
-        let mut on = self.table.ranges[&range].replicas.clone();
+    fn put(&self, group: u32, at: usize, node: &Node) -> PlacementChange {
+        let mut on = self.table.groups[&group].replicas.clone();
         let new = PlacedReplica {
             id: 0,
             node: node.id,
@@ -343,29 +343,29 @@ impl<'a> Plan<'a> {
             Some(r) => *r = new,
             None => on.push(new),
         }
-        self.change(range, Place::On(on))
+        self.change(group, Place::On(on))
     }
 
-    fn without(&self, range: u32, at: usize) -> PlacementChange {
-        let mut on = self.table.ranges[&range].replicas.clone();
+    fn without(&self, group: u32, at: usize) -> PlacementChange {
+        let mut on = self.table.groups[&group].replicas.clone();
         on.remove(at);
-        self.change(range, Place::On(on))
+        self.change(group, Place::On(on))
     }
 
-    /// The range without its replica at `at`. In its place comes, whichever is
+    /// The group without its replica at `at`. In its place comes, whichever is
     /// possible first:
     /// - a new one on the same node, if that is there but lost its data,
     ///   however many it gets back at once;
-    /// - one that is leaving, which still has the range;
+    /// - one that is leaving, which still has the group;
     /// - a new one on another node;
     /// - none, if every node left has one, and none that is leaving can come
     ///   back later.
-    fn replace(&self, range: u32, x: &Placed, at: usize) -> Option<PlacementChange> {
+    fn replace(&self, group: u32, x: &Placed, at: usize) -> Option<PlacementChange> {
         let r = &x.replicas[at];
         let slot = slot_of(r.id);
         let back = self.nodes.get(&slot);
         if let Some(n) = back.filter(|n| !n.removed && !n.lost && n.id != r.node) {
-            return n.live.then(|| self.put(range, at, n));
+            return n.live.then(|| self.put(group, at, n));
         }
         let holds = |r: &&PlacedReplica| {
             let node = self.nodes.get(&slot_of(r.id));
@@ -374,15 +374,15 @@ impl<'a> Plan<'a> {
         if let Some(r) = x.leaving.iter().find(holds) {
             let mut on = x.replicas.clone();
             on[at] = *r;
-            return Some(self.change(range, Place::On(on)));
+            return Some(self.change(group, Place::On(on)));
         }
         if let Some((_, n)) = self.target(x) {
-            return Some(self.put(range, at, n));
+            return Some(self.put(group, at, n));
         }
         let last = self.others(x).next().is_none()
             && x.leaving.iter().all(|r| self.unwanted(r))
             && x.replicas.len() > 1;
-        last.then(|| self.without(range, at))
+        last.then(|| self.without(group, at))
     }
 
     /// The one of `on` to give up: one on a node that is down, or else where
@@ -398,19 +398,19 @@ impl<'a> Plan<'a> {
 }
 
 /// The next change to the table, if any. The first that applies of:
-/// 1. the table says so once a range has carried out its entry, which is rid
+/// 1. the table says so once a group has carried out its entry, which is rid
 ///    then of the replicas that were leaving;
-/// 2. a range that has not carried out its entry yet is left alone, unless it
+/// 2. a group that has not carried out its entry yet is left alone, unless it
 ///    cannot: a replica whose node lost its data, or a new one whose node was
 ///    lost, is replaced, by one that was leaving if possible;
 /// 3. so is a replica on a removed node, or on one that lost its data, of any
-///    other range;
-/// 4. a range on fewer nodes than the factor, and than there are, gets one
+///    other group;
+/// 4. a group on fewer nodes than the factor, and than there are, gets one
 ///    more; one on more nodes than the factor gives one up;
-/// 5. a replica moves to a zone that has two fewer of its range;
+/// 5. a replica moves to a zone that has two fewer of its group;
 /// 6. a replica moves to a node that has two fewer, unless zones got less
 ///    even;
-/// 7. the preferred leader changes to a node that is it for two ranges fewer.
+/// 7. the preferred leader changes to a node that is it for two groups fewer.
 ///
 /// The last three wait until no replica is to be replaced (3).
 ///
@@ -420,8 +420,8 @@ impl<'a> Plan<'a> {
 /// up at a time for balance.
 ///
 /// `nodes` holds, by slot, each node with exactly one replica of the meta
-/// range. A removed node keeps that until no range is on it. `carried(range)`
-/// is the version the range has carried out, as its leader last announced, 0 if
+/// group. A removed node keeps that until no group is on it. `carried(group)`
+/// is the version the group has carried out, as its leader last announced, 0 if
 /// unknown.
 pub fn plan_placement(
     table: &Placement,
@@ -436,12 +436,12 @@ pub fn plan_placement(
         giving: BTreeSet::new(),
     };
     let mut settled = Vec::new();
-    for (&range, x) in &table.ranges {
+    for (&group, x) in &table.groups {
         for r in &x.replicas {
             *p.load.entry(slot_of(r.id)).or_default() += 1;
         }
         if x.done == x.version {
-            settled.push((range, x));
+            settled.push((group, x));
             continue;
         }
         let taken_up = x.replicas.iter().filter(|r| x.is_new(r) && !p.gone(r));
@@ -449,50 +449,50 @@ pub fn plan_placement(
         p.receiving.extend(taken_up);
         p.giving.extend(x.leaving.iter().map(|r| slot_of(r.id)));
     }
-    for (&range, x) in &table.ranges {
+    for (&group, x) in &table.groups {
         if x.done == x.version {
             continue;
         }
-        if carried(range) >= x.version {
-            return Some(p.change(range, Place::Done));
+        if carried(group) >= x.version {
+            return Some(p.change(group, Place::Done));
         }
         let stuck = |r: &PlacedReplica| {
             let lost = nodes.get(&slot_of(r.id)).is_some_and(|n| n.lost);
             p.gone(r) || x.is_new(r) && lost
         };
         let at = x.replicas.iter().position(stuck);
-        if let Some(c) = at.and_then(|at| p.replace(range, x, at)) {
+        if let Some(c) = at.and_then(|at| p.replace(group, x, at)) {
             return Some(c);
         }
     }
-    for (range, x) in &settled {
+    for (group, x) in &settled {
         let at = x.replicas.iter().position(|r| p.unwanted(r));
-        if let Some(c) = at.and_then(|at| p.replace(*range, x, at)) {
+        if let Some(c) = at.and_then(|at| p.replace(*group, x, at)) {
             return Some(c);
         }
     }
-    for (range, x) in &settled {
+    for (group, x) in &settled {
         let factor = table.factor as usize;
         if x.replicas.len() < factor
             && let Some((_, n)) = p.target(x)
         {
-            return Some(p.put(*range, x.replicas.len(), n));
+            return Some(p.put(*group, x.replicas.len(), n));
         }
         if x.replicas.len() > factor
             && let Some(at) = p.spare(&x.replicas)
         {
-            return Some(p.without(*range, at));
+            return Some(p.without(*group, at));
         }
     }
     // Rebuilding goes before balance.
     let unwanted = |x: &Placed| x.replicas.iter().any(|r| p.unwanted(r));
-    if table.ranges.values().any(unwanted) {
+    if table.groups.values().any(unwanted) {
         return None;
     }
     // The best move for balance: how much more even it makes the zones, and
     // then the nodes.
     let mut best: Option<((usize, usize), u32, usize, &Node)> = None;
-    for (range, x) in &settled {
+    for (group, x) in &settled {
         for (at, r) in x.replicas.iter().enumerate() {
             let from = slot_of(r.id);
             if p.giving.contains(&from) {
@@ -509,28 +509,28 @@ pub fn plan_placement(
                 let nodes = p.load(from).saturating_sub(p.load(to));
                 let even = crowd >= there && (zones > 0 || nodes >= 2);
                 if even && best.as_ref().is_none_or(|b| (zones, nodes) > b.0) {
-                    best = Some(((zones, nodes), *range, at, node));
+                    best = Some(((zones, nodes), *group, at, node));
                 }
             }
         }
     }
-    if let Some((_, range, at, node)) = best {
-        return Some(p.put(range, at, node));
+    if let Some((_, group, at, node)) = best {
+        return Some(p.put(group, at, node));
     }
     let mut leads = BTreeMap::<u64, usize>::new();
-    for x in table.ranges.values() {
+    for x in table.groups.values() {
         if let Some(r) = x.replicas.first() {
             *leads.entry(slot_of(r.id)).or_default() += 1;
         }
     }
     let leads = |r: &PlacedReplica| leads.get(&slot_of(r.id)).copied().unwrap_or(0);
-    settled.iter().find_map(|(range, x)| {
+    settled.iter().find_map(|(group, x)| {
         let (first, rest) = x.replicas.split_first()?;
         let (at, to) = rest.iter().enumerate().min_by_key(|(_, r)| leads(r))?;
         (leads(first) >= leads(to) + 2).then(|| {
             let mut on = x.replicas.clone();
             on.swap(0, at + 1);
-            p.change(*range, Place::On(on))
+            p.change(*group, Place::On(on))
         })
     })
 }

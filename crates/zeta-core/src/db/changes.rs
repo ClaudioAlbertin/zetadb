@@ -88,7 +88,7 @@ impl Db {
         )?)
     }
 
-    /// About how many bytes this range's delete markers take, by the minute
+    /// About how many bytes this group's delete markers take, by the minute
     /// of their commit timestamps (R-CDC-5), oldest first. At most one
     /// entry for each minute of the retention.
     pub fn marker_sizes(&self) -> Result<Vec<(u64, u64)>> {
@@ -109,7 +109,7 @@ impl Db {
         Ok(out)
     }
 
-    /// Check the change feeds against the records, reading the whole range
+    /// Check the change feeds against the records, reading the whole group
     /// (for tests and the simulator): in a keyspace that keeps a feed,
     /// each live record has exactly one entry, live, at its version's
     /// commit timestamp, and each deleted one at most one, a delete marker

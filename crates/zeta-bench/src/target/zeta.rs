@@ -2,10 +2,10 @@
 //!
 //! Records live in keyspace `bench` (or `bench0`..`bench{n-1}` with
 //! `--keyspaces n`, a tenant's records all in one, so a cluster of several
-//! ranges spreads the load, R-PART-5), keyed by id, with a non-unique
+//! groups spreads the load, R-PART-5), keyed by id, with a non-unique
 //! `by_tenant` index and a unique `by_ext` index. W7 keeps balances in
 //! `accounts` and transfers in `transfers`. A write is acknowledged once a
-//! majority of the range's replicas has it on disk.
+//! majority of the group's replicas has it on disk.
 //!
 //! W8 keeps prices in `items`, stock in `stock`, credit in `customers`
 //! (both numbers that `add` changes) and orders in `orders` and
@@ -45,7 +45,7 @@ pub struct Zeta {
 }
 
 /// W7 over several ledgers, each placed on purpose (`--placement`). Every
-/// placement spreads the ledgers over the ranges alike and runs the same
+/// placement spreads the ledgers over the groups alike and runs the same
 /// kind of transfers, so that only what a transfer crosses differs. An
 /// account belongs to ledger `id % n`, and to one of its two halves in turn.
 #[derive(Clone, Copy)]
@@ -82,11 +82,11 @@ impl Ledgers {
         }
     }
 
-    /// Every keyspace, with the one of `ranges` ranges it belongs in.
-    fn keyspaces(self, ranges: u64) -> Vec<(String, u64)> {
+    /// Every keyspace, with the one of `groups` groups it belongs in.
+    fn keyspaces(self, groups: u64) -> Vec<(String, u64)> {
         let mut all = Vec::new();
         for l in 0..self.n {
-            let (here, next) = (l % ranges, (l + 1) % ranges);
+            let (here, next) = (l % groups, (l + 1) % groups);
             let halves = [(l, here), (l + self.n, next)];
             match self.placement {
                 Placement::Together => {
@@ -98,9 +98,9 @@ impl Ledgers {
                     all.push((self.transfers_ks(l), next));
                 }
                 Placement::Split => {
-                    for (id, range) in halves {
-                        all.push((self.accounts_ks(id), range));
-                        all.push((self.transfers_ks(id), range));
+                    for (id, group) in halves {
+                        all.push((self.accounts_ks(id), group));
+                        all.push((self.transfers_ks(id), group));
                     }
                 }
             }
@@ -108,23 +108,23 @@ impl Ledgers {
         all
     }
 
-    /// Create the keyspaces in an empty cluster of `ranges` ranges. A new
-    /// one goes to the range with the fewest, the lowest first (R-PART-6),
+    /// Create the keyspaces in an empty cluster of `groups` groups. A new
+    /// one goes to the group with the fewest, the lowest first (R-PART-6),
     /// so an empty keyspace takes each turn that none of these wants.
-    async fn create(self, c: &Client, ranges: u64) {
-        for name in in_order(self.keyspaces(ranges), ranges) {
+    async fn create(self, c: &Client, groups: u64) {
+        for name in in_order(self.keyspaces(groups), groups) {
             c.create_keyspace(name).await.expect("create keyspace");
         }
     }
 }
 
-/// The order in which to create `keyspaces`, each given with its range, so
-/// that they land there: with fillers where a range has none left to take.
-fn in_order(mut keyspaces: Vec<(String, u64)>, ranges: u64) -> Vec<String> {
+/// The order in which to create `keyspaces`, each given with its group, so
+/// that they land there: with fillers where a group has none left to take.
+fn in_order(mut keyspaces: Vec<(String, u64)>, groups: u64) -> Vec<String> {
     let mut order = Vec::new();
     while !keyspaces.is_empty() {
-        for range in 0..ranges {
-            match keyspaces.iter().position(|k| k.1 == range) {
+        for group in 0..groups {
+            match keyspaces.iter().position(|k| k.1 == group) {
                 Some(i) => order.push(keyspaces.remove(i).0),
                 None => order.push(format!("filler{}", order.len())),
             }
@@ -159,7 +159,7 @@ impl Target for Zeta {
     async fn setup(cfg: &Config) {
         let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
         if let Some(l) = ledgers(cfg) {
-            return l.create(&c, cfg.ranges).await;
+            return l.create(&c, cfg.groups).await;
         }
         for t in 0..cfg.keyspaces {
             c.create_keyspace(ks(cfg.keyspaces, t))
@@ -273,7 +273,7 @@ impl Target for Zeta {
                         break;
                     }
                     if let Some(l) = ledgers {
-                        // A batch, as these lie in several ranges.
+                        // A batch, as these lie in several groups.
                         let ids = from..(from + PER_TXN).min(records);
                         let ops = ids.map(|id| {
                             let balance = encode_number(OPENING_BALANCE as i64);
@@ -469,31 +469,31 @@ mod tests {
     const RECORDS: u64 = 240;
 
     /// What the server does with new keyspaces (R-PART-6): each to the
-    /// range with the fewest, the lowest first.
-    fn placed(order: &[String], ranges: u64) -> std::collections::HashMap<String, u64> {
-        let mut count = vec![0u64; ranges as usize];
+    /// group with the fewest, the lowest first.
+    fn placed(order: &[String], groups: u64) -> std::collections::HashMap<String, u64> {
+        let mut count = vec![0u64; groups as usize];
         let mut at = std::collections::HashMap::new();
         for name in order {
-            let range = (0..ranges).min_by_key(|&r| (count[r as usize], r)).unwrap();
-            count[range as usize] += 1;
-            at.insert(name.clone(), range);
+            let group = (0..groups).min_by_key(|&r| (count[r as usize], r)).unwrap();
+            count[group as usize] += 1;
+            at.insert(name.clone(), group);
         }
         at
     }
 
     #[test]
     fn each_placement_crosses_what_it_says() {
-        for ranges in [1, 2, 3, 6, 12] {
+        for groups in [1, 2, 3, 6, 12] {
             for placement in [Placement::Together, Placement::Apart, Placement::Split] {
                 let l = Ledgers { n: N, placement };
-                let at = placed(&in_order(l.keyspaces(ranges), ranges), ranges);
+                let at = placed(&in_order(l.keyspaces(groups), groups), groups);
                 for (debit, credit) in (0..RECORDS).flat_map(|d| (0..RECORDS).map(move |c| (d, c)))
                 {
                     let (d, c) = l.accounts(debit, credit);
                     assert!(d != c && c < RECORDS && d % N == c % N, "{debit} {credit}");
                     let from = at[&l.accounts_ks(d)];
                     let (to, record) = (at[&l.accounts_ks(c)], at[&l.transfers_ks(d)]);
-                    let one = ranges == 1;
+                    let one = groups == 1;
                     assert_eq!(from == to, one || placement != Placement::Split);
                     assert_eq!(from == record, one || placement != Placement::Apart);
                 }

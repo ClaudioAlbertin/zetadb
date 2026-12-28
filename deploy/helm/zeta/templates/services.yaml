@@ -17,7 +17,7 @@ spec:
       port: 7400
 ---
 # Clients connect here, to any ready node; any node forwards a request to
-# its range's leader (R-WIRE-2).
+# its group's leader (R-WIRE-2).
 apiVersion: v1
 kind: Service
 metadata:

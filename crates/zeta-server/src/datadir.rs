@@ -118,22 +118,22 @@ pub(crate) fn pair_log_dir(cfg: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse to start on data written with another number of ranges: the
-/// keyspaces would map to other ranges. The count is kept in the data
-/// directory's `RANGES` file, written before any data is.
-pub(crate) fn check_ranges(cfg: &Config) -> Result<(), Error> {
-    let path = cfg.data.join("RANGES");
+/// Refuse to start on data written with another number of groups: the
+/// keyspaces would map to other groups. The count is kept in the data
+/// directory's `GROUPS` file, written before any data is.
+pub(crate) fn check_groups(cfg: &Config) -> Result<(), Error> {
+    let path = cfg.data.join("GROUPS");
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => Some(s.trim().parse::<u32>().map_err(|_| {
-            Error::Corruption(format!("{} does not hold a range count", path.display()))
+            Error::Corruption(format!("{} does not hold a group count", path.display()))
         })?),
         // Data, if any log segment or engine file is there. Anything else
-        // (`lost+found` on a fresh volume, a `RANGES.tmp` from a crash
+        // (`lost+found` on a fresh volume, a `GROUPS.tmp` from a crash
         // during the first start) is not.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if has_data(cfg) {
                 return Err(Error::Corruption(format!(
-                    "{} holds data but no RANGES file, which says how many ranges it has",
+                    "{} holds data but no GROUPS file, which says how many groups it has",
                     cfg.data.display()
                 )));
             }
@@ -144,20 +144,20 @@ pub(crate) fn check_ranges(cfg: &Config) -> Result<(), Error> {
     match existing {
         // A node that is still to found or join a cluster may be started again
         // with other settings.
-        Some(n) if n != cfg.ranges && (has_data(cfg) || cfg.data.join(NODE_FILE).exists()) => {
+        Some(n) if n != cfg.groups && (has_data(cfg) || cfg.data.join(NODE_FILE).exists()) => {
             Err(Error::InvalidArgument(format!(
-                "the data in {} has {n} ranges, not {}",
+                "the data in {} has {n} groups, not {}",
                 cfg.data.display(),
-                cfg.ranges
+                cfg.groups
             )))
         }
-        Some(n) if n == cfg.ranges => Ok(()),
+        Some(n) if n == cfg.groups => Ok(()),
         _ => {
             use std::io::Write;
             std::fs::create_dir_all(&cfg.data).map_err(unavailable)?;
-            let tmp = cfg.data.join("RANGES.tmp");
+            let tmp = cfg.data.join("GROUPS.tmp");
             let mut f = std::fs::File::create(&tmp).map_err(unavailable)?;
-            writeln!(f, "{}", cfg.ranges).map_err(unavailable)?;
+            writeln!(f, "{}", cfg.groups).map_err(unavailable)?;
             f.sync_all().map_err(unavailable)?;
             std::fs::rename(&tmp, &path).map_err(unavailable)?;
             std::fs::File::open(&cfg.data)
@@ -218,7 +218,7 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
     };
     let forgetful = has_data(cfg) && !was_clean;
     let recovering = if forgetful {
-        u64::from(cfg.all_ranges())
+        u64::from(cfg.all_groups())
     } else {
         0
     };
@@ -243,7 +243,7 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
-    /// Whether a range is still recovering.
+    /// Whether a group is still recovering.
     pub(crate) fn any(&self) -> bool {
         self.recovering.load(Ordering::Acquire) > 0
     }

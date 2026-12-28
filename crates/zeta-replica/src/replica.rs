@@ -95,7 +95,7 @@ pub struct Tuning {
     pub max_msg_bytes: u64,
     /// Bytes of entries per snapshot chunk (at least one entry).
     pub snapshot_chunk_bytes: usize,
-    /// Most bytes of proposals not yet committed, per range; one is always
+    /// Most bytes of proposals not yet committed, per group; one is always
     /// let in.
     pub max_uncommitted_bytes: u64,
     /// Keys deleted per tick of a replica that left the node, at most.
@@ -138,7 +138,7 @@ pub struct ReplicaConfig {
     pub seed: u64,
     /// Report every applied entry in [`Output::applied`] (for checkers).
     pub record_applied: bool,
-    /// The node's clock, shared by its ranges (R-TXN-7).
+    /// The node's clock, shared by its groups (R-TXN-7).
     pub hlc: Arc<zeta_core::hlc::Hlc>,
     pub ack: Ack,
 }
@@ -176,7 +176,7 @@ pub enum MemberChange {
     /// Make this learner a voter in the place of that voter, in one step.
     Swap(u64, u64),
     /// No change of the members: the configuration only records which version
-    /// of the range's placement it follows.
+    /// of the group's placement it follows.
     Record,
 }
 
@@ -185,16 +185,16 @@ pub enum Proposal {
     /// client session if sent in one (R-API-6). Each succeeds or fails on
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
-    /// A keyspace, in the meta range: name, indexes, whether it keeps a change feed,
-    /// and the cluster's range count to place it in (R-PART-6).
+    /// A keyspace, in the meta group: name, indexes, whether it keeps a change feed,
+    /// and the cluster's group count to place it in (R-PART-6).
     CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session (R-API-6); answered with `Reply::Ok`.
     RegisterSession(Token, u128),
-    /// In the meta range: change the table of nodes (R-REPL-4b); answered
+    /// In the meta group: change the table of nodes (R-REPL-4b); answered
     /// with `Reply::Ok`.
     Nodes(Token, zeta_core::NodeChange),
-    /// Change the table of placements (R-PART-7); in the meta range.
+    /// Change the table of placements (R-PART-7); in the meta group.
     Placement(Token, PlacementChange),
 }
 
@@ -268,7 +268,7 @@ pub struct Output {
     pub order: Vec<(order::To, order::Message)>,
 }
 
-/// Election timeouts a leader holds a range before it hands the range to
+/// Election timeouts a leader holds a group before it hands the group to
 /// its preferred leader ([`Replica::balance`]).
 const BALANCE_AFTER_ELECTIONS: u64 = 3;
 /// What a Raft snapshot message carries: only a marker. The state itself is
@@ -277,7 +277,7 @@ const STREAMED_SNAPSHOT: &[u8] = b"zeta-streamed-snapshot-1";
 
 /// What a snapshot's data says of its configuration, after the marker: the
 /// index of the configuration change it reflects, which may be later than
-/// the snapshot's own (E-0113), and the version of the range's placement it
+/// the snapshot's own (E-0113), and the version of the group's placement it
 /// follows (R-PART-7). `None` if the data is not ours.
 fn snapshot_conf(data: &[u8]) -> Option<(u64, u64)> {
     let (index, placed) = data
@@ -304,7 +304,7 @@ const CATCH_UP_RETRY_TICKS: u64 = 2;
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
 
-/// How far an idle range's last commit may fall behind its leader's clock
+/// How far an idle group's last commit may fall behind its leader's clock
 /// before the leader proposes an `Advance` entry, and how often it does
 /// at most (R-TXN-10).
 const ADVANCE_AFTER_MS: u64 = 1_000;
@@ -458,16 +458,16 @@ pub struct Replica {
     reads_by_index: VecDeque<(u64, Vec<Token>)>,
     was_leader: bool,
     snapshots_sent: Vec<u64>,
-    /// Whether this replica holds one range of an engine and log that
-    /// other ranges share ([`crate::store::Store`]). The store then decides
+    /// Whether this replica holds one group of an engine and log that
+    /// other groups share ([`crate::store::Store`]). The store then decides
     /// when the engine freezes, and this replica stops applying while a
-    /// snapshot of its range arrives (E-0081).
+    /// snapshot of its group arrives (E-0081).
     shared: bool,
     /// With a shared engine: the applied index the store has made durable
-    /// for this range, which bounds log compaction.
+    /// for this group, which bounds log compaction.
     durable_applied: u64,
     /// With a shared engine: a fully fetched snapshot waiting until no
-    /// memtable holds keys of the range, before Raft sees it.
+    /// memtable holds keys of the group, before Raft sees it.
     installing: Option<Fetch>,
     /// The snapshot this follower is fetching, if any.
     fetch: Option<Fetch>,
@@ -500,7 +500,7 @@ pub struct Replica {
     /// Raft lets wait to be committed.
     order_ours: VecDeque<OurOrder>,
     order_answers: Option<OrderAnswers>,
-    /// Whether reads at followers want this range resolved close to the
+    /// Whether reads at followers want this group resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
     /// As leader: when a message of each member last arrived, if that was
@@ -654,17 +654,17 @@ impl Replica {
         Self::open_parts(cfg, db, log, false)
     }
 
-    /// Range `range`'s replica on an engine and a log that other ranges
-    /// share (R-STOR-5): its state is the range's part of `engine`, its log
-    /// Raft group `range + 1` of `log` (group 1 is range 0, the only range
+    /// Group `group`'s replica on an engine and a log that other groups
+    /// share (R-STOR-5): its state is the group's part of `engine`, its log
+    /// number `group + 1` in `log` (1 is that of group 0, the only group
     /// before there were several).
-    pub fn open_range(
+    pub fn open_group(
         cfg: ReplicaConfig,
-        range: u32,
+        group: u32,
         engine: Arc<zeta_core::lsm::Lsm>,
         log: crate::log::SharedLog,
     ) -> io::Result<Replica> {
-        let db = Arc::new(Db::open_range(engine, range).map_err(io_err)?);
+        let db = Arc::new(Db::open_group(engine, group).map_err(io_err)?);
         // The voters only when the log has no configuration yet (E-0110),
         // and only for a replica: without one the group has no members here.
         let conf = if cfg.id == 0 {
@@ -672,7 +672,7 @@ impl Replica {
         } else {
             conf_state(&cfg.members)
         };
-        let log = RaftLog::found(log, u64::from(range) + 1, cfg.id, conf)?;
+        let log = RaftLog::found(log, u64::from(group) + 1, cfg.id, conf)?;
         Self::open_parts(cfg, db, log, true)
     }
 
@@ -817,7 +817,7 @@ impl Replica {
         Ok(r)
     }
 
-    /// Where the node held the range before, make this replica, still empty,
+    /// Where the node held the group before, make this replica, still empty,
     /// start from a snapshot no older than what was deleted then
     /// ([`Db::wiped_at`]): it answers its leader with that index until one
     /// arrives.
@@ -852,7 +852,7 @@ impl Replica {
         }
         // Invariant: a replica with an engine of its own is its node's only
         // one, and never leaves.
-        assert!(self.shared, "only a range of a shared engine is deleted");
+        assert!(self.shared, "only a group of a shared engine is deleted");
         self.gate.close();
         self.db.set_held(false);
         self.node.mut_store().retire()?;
@@ -1517,7 +1517,7 @@ impl Replica {
             f.msg = msg;
             return;
         }
-        // From here on this range writes nothing until it is installed.
+        // From here on this group writes nothing until it is installed.
         if let Err(e) = self.store_order() {
             self.order_failed = Some(e);
             return;
@@ -1594,7 +1594,7 @@ impl Replica {
                 }
                 let f = self.fetch.take().expect("matched above");
                 if self.shared {
-                    // Installed once the range's keys are out of the
+                    // Installed once the group's keys are out of the
                     // memtables: the store flushes them.
                     self.installing = Some(f);
                     self.try_install();
@@ -1624,14 +1624,14 @@ impl Replica {
                 let _ = self.node.step(f.msg);
                 self.fix_election_timeout();
             }
-            // The range wrote since the snapshot began to arrive, which
+            // The group wrote since the snapshot began to arrive, which
             // pausing should prevent: drop it; the leader sends the
             // snapshot again.
             Err(_) => self.installing = None,
         }
     }
 
-    /// With a shared engine: whether this range waits for the engine's
+    /// With a shared engine: whether this group waits for the engine's
     /// memtables to be flushed, to install a snapshot or delete its state.
     /// Not once they hold nothing of it: it goes on by itself at its next
     /// pass or tick, and further freezes would only write tiny runs.
@@ -1645,7 +1645,7 @@ impl Replica {
             .any(|s| !self.db.can_install(s).unwrap_or(true))
     }
 
-    /// With a shared engine: whether this range's log or applied bytes
+    /// With a shared engine: whether this group's log or applied bytes
     /// call for a checkpoint.
     pub fn wants_checkpoint(&self) -> bool {
         // Only if a freeze would let it compact: else every flush would
@@ -1656,8 +1656,8 @@ impl Replica {
                 || self.pins_log())
     }
 
-    /// This range keeps the shared log's oldest segment, and so every
-    /// later one, on disk while the log is past its limit: a quiet range
+    /// This group keeps the shared log's oldest segment, and so every
+    /// later one, on disk while the log is past its limit: a quiet group
     /// with a small log of its own, or one keeping entries for a lagging
     /// follower. It compacts anyway (T-028).
     fn pins_log(&self) -> bool {
@@ -1678,13 +1678,13 @@ impl Replica {
         }
     }
 
-    /// With a shared engine: the store froze the engine with this range's
+    /// With a shared engine: the store froze the engine with this group's
     /// writes up to its applied index in it.
     pub fn note_frozen(&mut self) {
         self.applied_bytes = 0;
     }
 
-    /// With a shared engine: this range's state is durable up to `applied`.
+    /// With a shared engine: this group's state is durable up to `applied`.
     pub fn set_durable(&mut self, applied: u64) {
         self.durable_applied = self.durable_applied.max(applied);
     }
@@ -1692,9 +1692,9 @@ impl Replica {
     /// Fail the proposals of an earlier term that can no longer commit:
     /// the log no longer reaches their index, or holds another term's
     /// entry there. Applying would fail them once an entry reaches that
-    /// index, but an idle range never writes one, and a pending proposal
+    /// index, but an idle group never writes one, and a pending proposal
     /// stops its leader from advancing the commit timestamp
-    /// ([`Replica::advance_if_idle`]), so the range's resolved timestamp
+    /// ([`Replica::advance_if_idle`]), so the group's resolved timestamp
     /// would never move again. Bounded by the proposals pending.
     fn drop_lost(&mut self) {
         let term = self.node.raft.term;
@@ -1717,13 +1717,13 @@ impl Replica {
         }
     }
 
-    /// As leader of a range whose last commit is more than
+    /// As leader of a group whose last commit is more than
     /// [`ADVANCE_AFTER_MS`] behind the clock, with nothing in flight that
     /// would commit anyway, propose an entry that only moves the commit
-    /// timestamp up to the clock: the range's resolved timestamp then keeps
+    /// timestamp up to the clock: the group's resolved timestamp then keeps
     /// up with time, for reads at a timestamp and for CDC (R-TXN-10). At
     /// most one a second, or every [`ADVANCE_WANTED_MS`] while followers
-    /// want fresher reads, and none while the range is busy. While the last
+    /// want fresher reads, and none while the group is busy. While the last
     /// entry left expired records or old delete markers behind, more than it
     /// may delete, it does so every tick, because applying the entry deletes
     /// more (R-API-9, R-CDC-5).
@@ -1754,7 +1754,7 @@ impl Replica {
             cmd: Some(ipb::command::Cmd::Advance(ipb::Advance {})),
             origin: None,
             ts: now,
-            ranges: 0,
+            groups: 0,
             cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
@@ -1763,8 +1763,8 @@ impl Replica {
         let _ = self.node.propose(vec![], data);
     }
 
-    /// Whether applying is paused: a snapshot of this shared-engine range
-    /// is arriving, and its install requires that the range writes
+    /// Whether applying is paused: a snapshot of this shared-engine group
+    /// is arriving, and its install requires that the group writes
     /// nothing meanwhile.
     fn paused(&self) -> bool {
         self.shared && (self.fetch.is_some() || self.installing.is_some())
@@ -1854,8 +1854,8 @@ impl Replica {
         self.cdc_retention_ms = ms;
     }
 
-    /// Say whether reads at followers want this range resolved close to
-    /// the clock. While they do, an idle range's leader proposes an
+    /// Say whether reads at followers want this group resolved close to
+    /// the clock. While they do, an idle group's leader proposes an
     /// `Advance` every 200 ms instead of every second (E-0154).
     pub fn want_fresh(&mut self, on: bool) {
         self.fresh_wanted = on;
@@ -1877,8 +1877,8 @@ impl Replica {
     /// leader ends it ([`Replica::tick`]), whatever needs a majority needs one
     /// of the old voters and one of the new.
     ///
-    /// `placed` is the version of the range's placement that the change
-    /// follows, 0 in the meta range. The configuration records it, so that a
+    /// `placed` is the version of the group's placement that the change
+    /// follows, 0 in the meta group. The configuration records it, so that a
     /// later leader with an older copy of the table does not undo the change
     /// (R-PART-7).
     pub fn propose_conf_change(&mut self, change: MemberChange, placed: u64) -> bool {
@@ -1935,7 +1935,7 @@ impl Replica {
 
     /// Whether a majority of the voters besides `id` answered since this was
     /// first asked. That a voter answered lately is not enough to remove
-    /// another: it may have been lost since, and then the range could be left
+    /// another: it may have been lost since, and then the group could be left
     /// without a majority for good.
     fn others_answer(&mut self, id: u64, voters: &[u64]) -> bool {
         let (now, lately) = (self.ticks, self.tuning.election_ticks as u64);
@@ -1975,7 +1975,7 @@ impl Replica {
         }
     }
 
-    /// The version of the range's placement that its members follow, 0 if
+    /// The version of the group's placement that its members follow, 0 if
     /// none.
     pub fn conf_placed(&self) -> u64 {
         self.node.store().conf_placed()
@@ -2026,7 +2026,7 @@ impl Replica {
 
     /// Propose a command. Replies arrive in [`Output::replies`].
     pub fn propose(&mut self, p: Proposal) {
-        let (cmd, waiting, ranges) = match p {
+        let (cmd, waiting, groups) = match p {
             Proposal::Write(ops) if self.order.is_some() => {
                 let e = Error::InvalidArgument("an ordered group".into());
                 self.fail(Waiting::Write(ops.into_iter().map(|(t, _)| t).collect()), e);
@@ -2061,8 +2061,8 @@ impl Replica {
             ),
             Proposal::RegisterSession(t, id) => (
                 ipb::command::Cmd::RegisterSession(wire::pb::RegisterSessionRequest {
-                    // Each range's log holds only its own sessions.
-                    range: 0,
+                    // Each group's log holds only its own sessions.
+                    group: 0,
                     session: wire::session_to_pb(id),
                 }),
                 Waiting::Admin(t),
@@ -2088,14 +2088,14 @@ impl Replica {
             // Only older versions' single-transaction entries carry one.
             origin: None,
             ts: self.hlc.now(),
-            ranges,
+            groups,
             cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
         self.propose_data(data, waiting, None);
     }
 
-    /// As the meta range's leader, propose a change to the table of
+    /// As the meta group's leader, propose a change to the table of
     /// placements (R-PART-7). Nobody waits for it: the caller sees it applied
     /// in [`Db::placement`], or proposes another. Whether it was proposed.
     pub fn propose_placement(&mut self, c: &PlacementChange) -> bool {
@@ -2106,7 +2106,7 @@ impl Replica {
     }
 
     /// As leader, propose installing keyspace definitions from the meta
-    /// range's directory at `version` (R-PART-6). Nobody waits for it: the
+    /// group's directory at `version` (R-PART-6). Nobody waits for it: the
     /// caller sees it applied in [`Db::catalog_version`]. Whether it was
     /// proposed.
     pub fn propose_install(&mut self, i: &CatalogInstall) -> bool {
@@ -2127,7 +2127,7 @@ impl Replica {
             cmd: Some(cmd),
             origin: None,
             ts,
-            ranges: 0,
+            groups: 0,
             cdc_retention_ms: self.cdc_retention_ms,
         }
         .encode_to_vec();
@@ -2517,7 +2517,7 @@ impl Replica {
             && (self.lease.term != self.term() || self.lease.until <= self.ticks + election / 2);
         // raft-rs silently drops ReadIndex requests until the leader has
         // committed an entry in its own term: wait for that. Asked last, as
-        // it may take the log's lock, which all of the node's ranges share.
+        // it may take the log's lock, which all of the node's groups share.
         if self.is_leader()
             && (!self.new_reads.is_empty() || renew)
             && self.node.raft.commit_to_current_term()
@@ -2597,9 +2597,9 @@ impl Replica {
         self.node.mut_store().sync()?;
         let back = self.db.install_snapshot_stage(stage).map_err(io_err)?;
         // Invariant: a whole-engine install never waits for a
-        // flush, and a shared-engine range hands a snapshot to Raft
+        // flush, and a shared-engine group hands a snapshot to Raft
         // only once it can be installed (`try_install`); nothing
-        // has written the range since, as applying is paused.
+        // has written the group since, as applying is paused.
         assert!(back.is_none(), "a snapshot install came back");
         // The installed state's commit timestamp, like an applied
         // entry's, is never given out again (R-TXN-10).
@@ -2762,7 +2762,7 @@ impl Replica {
         // that does not apply here would leave this replica's view of the
         // group wrong, so it stops the replica rather than being skipped.
         let conf = self.node.apply_conf_change(&cc).map_err(io_err)?;
-        // The meta range's changes follow no placement.
+        // The meta group's changes follow no placement.
         let follows = <[u8; 8]>::try_from(cc.context.as_ref()).map_or(0, u64::from_le_bytes);
         let placed = follows.max(self.conf_placed());
         let votes = conf.voters.contains(&self.id()) || conf.voters_outgoing.contains(&self.id());
@@ -2976,7 +2976,7 @@ impl Replica {
                 let changes = c.changes.unwrap_or(true);
                 let r = self
                     .db
-                    .define_keyspace_at(&c.name, &idx, changes, cmd.ranges, at)
+                    .define_keyspace_at(&c.name, &idx, changes, cmd.groups, at)
                     .map(drop);
                 if let Err(e) = &r
                     && fatal(e)
@@ -3128,13 +3128,13 @@ impl Replica {
         // has installed it: the leader keeps them.
         let pin = self.pin_in_use().filter(|_| self.is_leader());
         let max_log = self.max_log();
-        // A range of a shared log compacts only once its log has grown:
-        // each compaction syncs the shared log, and thousands of ranges
+        // A group of a shared log compacts only once its log has grown:
+        // each compaction syncs the shared log, and thousands of groups
         // compacting after every flush would each cost an fsync.
         let pins_log = self.pins_log();
         if pins_log && !self.paused() && self.db.applied_index() < self.applied {
             // The state records the index of commands only, and the log
-            // is never compacted past it, so a range whose last entries
+            // is never compacted past it, so a group whose last entries
             // are a new leader's empty ones would keep them, and every
             // segment after them, for good. Record that they were applied
             // (they change nothing else).
@@ -3421,7 +3421,7 @@ mod tests {
             cmd: Some(ipb::command::Cmd::Txn(wire::txn_to_pb(&txn))),
             origin: None,
             ts: 0,
-            ranges: 0,
+            groups: 0,
             cdc_retention_ms: 0,
         }
         .encode_to_vec();
@@ -3753,9 +3753,9 @@ mod tests {
         );
     }
 
-    /// An idle range's leader moves the commit timestamp up to its clock
+    /// An idle group's leader moves the commit timestamp up to its clock
     /// once it falls more than a second behind, with one entry, and adds
-    /// none while the range is recent.
+    /// none while the group is recent.
     // spec: R-TXN-10
     #[test]
     fn an_idle_leader_keeps_the_commit_timestamp_up_with_its_clock() {

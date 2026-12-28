@@ -1,5 +1,5 @@
-//! Ranges that leave a node and come back (R-REPL-4, E-0251): deleting a
-//! replica, crashes halfway, and taking up another one of the same range.
+//! Groups that leave a node and come back (R-REPL-4, E-0251): deleting a
+//! replica, crashes halfway, and taking up another one of the same group.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,13 +14,13 @@ use zeta_replica::raft::prelude::{Message, MessageType};
 use zeta_replica::store::Store;
 use zeta_replica::*;
 
-const RANGE: u32 = 1;
+const GROUP: u32 = 1;
 const KS: &str = "k";
 
 fn config(id: u64) -> ReplicaConfig {
     ReplicaConfig {
         id,
-        members: Members::default(), // Each range's own.
+        members: Members::default(), // Each group's own.
         db: DbOptions {
             memtable_bytes: 4 << 10,
             max_frozen: 2,
@@ -53,7 +53,7 @@ fn open(id: u64, vfs: &SimVfs) -> Store {
     };
     Store::open(
         &config(id),
-        &[(0, members.clone()), (RANGE, members)],
+        &[(0, members.clone()), (GROUP, members)],
         Arc::new(vfs.clone()),
         Arc::new(vfs.clone()),
         Arc::new(InlineWriter::default()),
@@ -80,7 +80,7 @@ impl Cluster {
         Cluster::with_spare(3)
     }
 
-    /// `n` nodes, of which the first three founded the range, and the rest
+    /// `n` nodes, of which the first three founded the group, and the rest
     /// hold no replica of it.
     fn with_spare(n: u64) -> Cluster {
         let nodes = (1..=n).map(|n| {
@@ -97,7 +97,7 @@ impl Cluster {
             network: Box::new(|_| true),
         };
         let l = c.leader();
-        let sys = zeta_core::layout::system_ks(RANGE);
+        let sys = zeta_core::layout::system_ks(GROUP);
         c.at(l).propose_install(&CatalogInstall {
             after: 0,
             version: 1,
@@ -109,7 +109,7 @@ impl Cluster {
 
     fn at(&mut self, n: u64) -> store::Guard<'_> {
         let store = &mut self.nodes.get_mut(&n).unwrap().1;
-        store.replica_mut(RANGE).unwrap()
+        store.replica_mut(GROUP).unwrap()
     }
 
     /// One tick on every node, and every message it leads to.
@@ -127,10 +127,10 @@ impl Cluster {
                     && self.fetched
                 {
                     self.crash_installing = None;
-                    let id = s.replica(RANGE).unwrap().id();
+                    let id = s.replica(GROUP).unwrap().id();
                     vfs.arm_failure_all(ops);
                     // Whether it fails or not, nothing it sends leaves.
-                    self.installed = s.replica(RANGE).unwrap().handle_ready().is_ok();
+                    self.installed = s.replica(GROUP).unwrap().handle_ready().is_ok();
                     *vfs = vfs.crash(&mut self.rng);
                     *s = open(id, vfs);
                 }
@@ -147,7 +147,7 @@ impl Cluster {
                 return;
             }
             for (r, mut m) in raft {
-                if r == RANGE && !(self.network)(&mut m) {
+                if r == GROUP && !(self.network)(&mut m) {
                     continue;
                 }
                 if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
@@ -170,7 +170,7 @@ impl Cluster {
         }
     }
 
-    /// The node leading the range, once one does.
+    /// The node leading the group, once one does.
     fn leader(&mut self) -> u64 {
         for _ in 0..200 {
             let ids: Vec<u64> = self.nodes.keys().copied().collect();
@@ -209,7 +209,7 @@ impl Cluster {
         r.map(|r| r.value[0])
     }
 
-    /// Propose a change to the range's members until its leader has
+    /// Propose a change to the group's members until its leader has
     /// applied it.
     fn change(&mut self, c: MemberChange) {
         for _ in 0..200 {
@@ -245,8 +245,8 @@ impl Cluster {
     }
 }
 
-/// A node is lost, and before its range's leader notices, the range is to do
-/// without another one. The leader keeps that, or the range would be left with
+/// A node is lost, and before its group's leader notices, the group is to do
+/// without another one. The leader keeps that, or the group would be left with
 /// two voters, one of them gone, and never commit again (#169).
 // spec: R-REPL-4, R-HA-1
 #[test]
@@ -270,13 +270,13 @@ fn no_healthy_voter_goes_just_after_another_was_lost() {
     c.put(1, 3);
 }
 
-/// A range leaves node 3, which deletes its replica, and comes back as
+/// A group leaves node 3, which deletes its replica, and comes back as
 /// another. Whenever the node crashes meanwhile, the deleted replica takes
 /// no part again, nothing stays of its state, and the new one holds every
 /// record, those that never changed included.
 // spec: R-REPL-4, R-STOR-3, R-PART-5
 #[test]
-fn a_range_leaves_a_node_and_comes_back() {
+fn a_group_leaves_a_node_and_comes_back() {
     let new = 3 | 9 << SLOT_BITS;
     let mut longest = 0;
     for crash_after in 0..16 {
@@ -304,7 +304,7 @@ fn a_range_leaves_a_node_and_comes_back() {
         }
         assert_eq!(c.at(3).db().resolved_ts().unwrap(), 0);
         assert!(c.at(3).db().catalog().by_name.is_empty());
-        // The range goes on without it.
+        // The group goes on without it.
         c.put(0, 2);
         assert_eq!(c.at(3).db().applied_index(), 0);
 
@@ -417,7 +417,7 @@ fn a_failed_write_never_brings_a_deleted_replica_back() {
         c.nodes[&3].0.arm_failure_all(ops);
         let s = &mut c.nodes.get_mut(&3).unwrap().1;
         for _ in 0..40 {
-            let mut x = s.replica_mut(RANGE).unwrap();
+            let mut x = s.replica_mut(GROUP).unwrap();
             x.tick();
             let failed = x.handle_ready().is_err();
             drop(x);
@@ -626,13 +626,13 @@ fn members_known_early_do_not_hide_a_later_change() {
     assert!(ran > 0, "never crashed with the members and no state");
 }
 
-/// A range that comes back to a node starts from a snapshot no older than
+/// A group that comes back to a node starts from a snapshot no older than
 /// what the node had: the deletions left from then would hide records of an
 /// older one, and entries that depend on those records would do something
 /// else than on the other nodes.
 // spec: R-REPL-4c, R-STOR-3, R-VER-6
 #[test]
-fn a_range_comes_back_no_older_than_it_left() {
+fn a_group_comes_back_no_older_than_it_left() {
     let (spare, new) = (4 | 9 << SLOT_BITS, 3 | 9 << SLOT_BITS);
     let mut c = Cluster::with_spare(4);
     c.put(1, 1);
@@ -783,12 +783,12 @@ fn halves_of_a_swap_without_their_commit_index_elect_no_second_leader() {
 }
 
 /// A new voter takes the place of another in one step. Whichever moment that
-/// has reached, the range goes on without the nodes of both, which one zone
+/// has reached, the group goes on without the nodes of both, which one zone
 /// may hold; and if instead the leader is lost, or restarts, the next one
 /// finishes it.
 // spec: R-REPL-4, R-PART-7, R-HA-1
 #[test]
-fn a_swap_of_two_voters_survives_any_failure_its_range_does() {
+fn a_swap_of_two_voters_survives_any_failure_its_group_does() {
     let new = 4 | 9 << SLOT_BITS;
     let (mut halfway, mut outgoing) = (0, 0);
     for after in 0..5 {

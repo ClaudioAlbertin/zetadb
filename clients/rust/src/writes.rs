@@ -469,7 +469,7 @@ impl Client {
     /// [`Error::Aborted`], which says which parts failed; nothing was
     /// applied.
     ///
-    /// One whose keyspaces lie in several ranges is not sent again once it
+    /// One whose keyspaces lie in several groups is not sent again once it
     /// may have run, as it could then be applied twice: if its answer is
     /// lost, it fails with [`Error::UnknownOutcome`] at once.
     pub fn txn(&self) -> Txn {

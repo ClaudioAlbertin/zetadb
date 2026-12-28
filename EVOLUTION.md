@@ -9442,3 +9442,13 @@ writes put together by the server, with `--max-batch`.
   disks, where the simulation with locks also had more nodes, moves and lost disks. And it needs the logs, so it cannot check a real cluster from what clients saw.
 - **Correction to E-0316.** The p99 of 282 ms of W7 on three ranges did not come back: three more runs had 11, 13 and 19 ms, against 41 ms with
   locks.
+
+## E-0318 · 2026-12-28 · Decision · A log is a group, data that moves is a shard
+
+Affects: R-PART-1, R-PART-2, R-REPL-2 and the words of most others; replaces the word "range" as entries before this one use it.
+
+"Range" stood for two things: a replicated log with its leader, and the data in it. They are to come apart, so that data can move between logs
+(`proposals/shards-and-groups.md`), and each needs a word. The owner chose **group** for the log and **shard** for the data. A shard is one keyspace
+with its indexes, for now. "Range" keeps only its ordinary meaning, as in a range of keys, which the old use was easy to confuse with. "Lane" was considered for the log.
+
+What is called a range in the entries above is a group here: `--ranges` is `--groups`, and the metrics `zeta_range_*` are `zeta_group_*`.

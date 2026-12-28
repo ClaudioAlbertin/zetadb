@@ -1293,7 +1293,7 @@ fn memtables_count_everything_they_hold() {
 }
 
 /// A range snapshot install waits for merges in progress without holding
-/// up writers meanwhile: other ranges share the engine (T-029).
+/// up writers meanwhile: other groups share the engine (T-029).
 // spec: R-LAT-1, R-STOR-5
 #[test]
 fn a_range_install_waiting_for_a_merge_lets_writes_through() {
@@ -1887,15 +1887,15 @@ fn the_engine_counts_its_work() {
     assert_eq!(lsm.stats().write_stalls, 1);
 }
 
-/// Ranges that share an engine commit at once. A reader sees each commit
-/// whole or not at all, never loses one it saw, and finds in one range all
+/// Groups that share an engine commit at once. A reader sees each commit
+/// whole or not at all, never loses one it saw, and finds in one group all
 /// that came before what it sees in another, also while memtables freeze.
 // spec: R-PERF-4, R-TXN-1
 #[test]
-fn ranges_commit_at_once() {
+fn groups_commit_at_once() {
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    const RANGES: u16 = 4;
+    const GROUPS: u16 = 4;
     const KEYS: u8 = 24;
     const COMMITS: u64 = 4_000;
     let opts = LsmOptions {
@@ -1907,9 +1907,9 @@ fn ranges_commit_at_once() {
     // Shared while a commit is built, as the node does it.
     let building = RwLock::new(());
     let done = AtomicBool::new(false);
-    let latest: Vec<_> = (0..RANGES).map(|_| AtomicU64::new(0)).collect();
+    let latest: Vec<_> = (0..GROUPS).map(|_| AtomicU64::new(0)).collect();
     std::thread::scope(|s| {
-        let writers: Vec<_> = (0..RANGES)
+        let writers: Vec<_> = (0..GROUPS)
             .map(|r| {
                 let (lsm, building, latest) = (&lsm, &building, &latest);
                 s.spawn(move || {
@@ -1926,19 +1926,19 @@ fn ranges_commit_at_once() {
             .collect();
         for _ in 0..2 {
             s.spawn(|| {
-                let mut seen = [0; RANGES as usize];
+                let mut seen = [0; GROUPS as usize];
                 while !done.load(Ordering::SeqCst) {
                     let least: Vec<_> = latest.iter().map(|l| l.load(Ordering::SeqCst)).collect();
                     let view = lsm.read();
-                    for r in 0..RANGES {
+                    for r in 0..GROUPS {
                         let at = |i| {
                             let v = view.get(&key(r, i)).unwrap();
                             v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))
                         };
                         let n = at(0);
-                        assert!((1..KEYS).all(|i| at(i) == n), "range {r} has part of {n}");
+                        assert!((1..KEYS).all(|i| at(i) == n), "group {r} has part of {n}");
                         let had = seen[usize::from(r)].max(least[usize::from(r)]);
-                        assert!(n >= had, "range {r} went back from {had} to {n}");
+                        assert!(n >= had, "group {r} went back from {had} to {n}");
                         seen[usize::from(r)] = n;
                     }
                     // The same state in one scan over all of them.
@@ -1974,7 +1974,7 @@ fn ranges_commit_at_once() {
     });
 }
 
-/// A range's state is replaced while others read. Whoever sees a commit that
+/// A group's state is replaced while others read. Whoever sees a commit that
 /// came after sees the new state too.
 // spec: R-STOR-5, R-CONS-1
 #[test]

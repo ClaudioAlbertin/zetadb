@@ -104,7 +104,7 @@ func TestSameLimitsAsRust(t *testing.T) {
 	}{
 		{"crates/zeta-core/src/limits.rs", "MAX_BATCH_OPS", maxBatchOps},
 		{"crates/zeta-core/src/limits.rs", "SESSION_WINDOW", sessionWindow},
-		{"crates/zeta-core/src/layout.rs", "META_RANGE", metaRange},
+		{"crates/zeta-core/src/layout.rs", "META_GROUP", metaGroup},
 		{"crates/zeta-core/src/hlc.rs", "LOGICAL_BITS", logicalBits},
 		{"crates/zeta-proto/src/lib.rs", "DEFAULT_REQUEST_BYTES", defaultRequestBytes},
 		{"crates/zeta-proto/src/lib.rs", "FRAME_TAG", frameTag},
@@ -168,14 +168,14 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
 			"get_many batch delete_range set_ttl",
 		"TopologyRequest":        "keyspaces",
-		"TopologyResponse":       "ranges leaders placements max_request_bytes leads holders",
+		"TopologyResponse":       "groups leaders placements max_request_bytes leads holders",
 		"Holders":                "slots",
-		"Placement":              "keyspace range",
+		"Placement":              "keyspace group",
 		"NodesRequest":           "action slots zone replication_factor",
 		"NodesResponse":          "nodes replication_factor",
 		"Node":                   "slot addr zone removed member live replicas",
 		"Origin":                 "session seq",
-		"RegisterSessionRequest": "session range",
+		"RegisterSessionRequest": "session group",
 		"Record":                 "pk value version keys expires_at_ms",
 		"WriteResult":            "version deleted existed incremented value",
 		"TxnFailure":             "is_condition index error",
@@ -191,7 +191,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			"batch delete_range timing",
 		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us order_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
-		"Span":  "name start_us took_us range sent_to node within",
+		"Span":  "name start_us took_us group sent_to node within",
 		"Tuple": "components", "UniqueKey": "index key", "Frame": "request response", "Empty": "",
 	}
 	msgs := pb.File_zeta_v1_zeta_proto.Messages()

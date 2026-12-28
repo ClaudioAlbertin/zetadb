@@ -1,5 +1,5 @@
 //! Threads that help a replica thread with a large batch of an ordered group
-//! (R-PERF-4). All the node's ranges share them.
+//! (R-PERF-4). All the node's groups share them.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +8,7 @@ use std::thread::{JoinHandle, Thread};
 
 use zeta_core::workers::{Piece, Workers};
 
-/// The most cores that work for one range at once: it gains little from more
+/// The most cores that work for one group at once: it gains little from more
 /// (E-0307).
 const WIDTH: usize = 4;
 
@@ -120,7 +120,7 @@ impl Workers for Cores {
     }
 
     /// The caller does whatever no other thread has begun, so one that wakes
-    /// late, or is busy with another range, holds nothing up.
+    /// late, or is busy with another group, holds nothing up.
     fn run(&self, all: Vec<Piece>) {
         let helpers = all.len().saturating_sub(1);
         let batch = Arc::new(Batch {

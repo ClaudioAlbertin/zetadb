@@ -26,7 +26,7 @@ pub(crate) struct Counters {
     /// How much later the next one is: 0 if all of a transaction's writes
     /// get one version, that of its place in the order.
     pub step: u64,
-    /// No record of the range expires before this (R-API-9); some may
+    /// No record of the group expires before this (R-API-9); some may
     /// expire later than it says.
     pub next_expiry_ms: u64,
     /// Expired records this commit deleted.

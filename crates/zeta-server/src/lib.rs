@@ -1,20 +1,20 @@
-//! The Zeta server: one node of a cluster of ranges, each its own Raft
+//! The Zeta server: one node of a cluster of groups, each its own Raft
 //! group, all fixed when the cluster is created, on as many nodes as the
-//! replication factor says. The meta range is on every node.
+//! replication factor says. The meta group is on every node.
 //!
 //! A request's way through the node (ARCHITECTURE §3):
 //! 1. A connection's task (`net`) reads its frame and starts a task for
 //!    it. Clients and the other nodes use the same port. A node works on a
 //!    limited number of requests at once and refuses the next with
 //!    `Overloaded` (R-LAT-2).
-//! 2. That task (`request`) finds the range of its keyspace. If another
+//! 2. That task (`request`) finds the group of its keyspace. If another
 //!    node leads it, the request is forwarded there (`forward`, R-WIRE-2)
 //!    or, if it asks for that, answered `NotLeader`. A transaction over
-//!    several ranges is coordinated here (`order`).
+//!    several groups is coordinated here (`order`).
 //! 3. A read runs on the same task against a snapshot, once the leader's
 //!    lease or a quorum allows it (`read`, R-HA-2).
 //! 4. A write waits until storage can take it (R-LAT-4), then enters the
-//!    input queue of its range's replica thread (`queue`).
+//!    input queue of its group's replica thread (`queue`).
 //! 5. The replica thread (`driver`) proposes waiting writes as one log
 //!    entry, ticks Raft, sends its messages to the peers, and hands each
 //!    result back to the task waiting for it. A write whose deadline has
@@ -70,7 +70,7 @@ use zeta_replica::store::Store;
 
 use crate::ctx::Ctx;
 use crate::datadir::{
-    CleanStop, REMOVED_FILE, check_log_dir, check_ranges, forgetful, pair_log_dir, removed_error,
+    CleanStop, REMOVED_FILE, check_groups, check_log_dir, forgetful, pair_log_dir, removed_error,
 };
 use crate::debts::{Debts, report_debt};
 use crate::export::Exporter;
@@ -132,7 +132,7 @@ impl Server {
         if cfg.data.join(REMOVED_FILE).exists() {
             return Err(removed_error(cfg.id));
         }
-        check_ranges(&cfg)?;
+        check_groups(&cfg)?;
         // One for the log even in the same directory, so that each counts
         // and times its own work (R-OBS-1).
         let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
@@ -147,7 +147,7 @@ impl Server {
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
         let Identity { id, founding } = identity(&cfg, &listener).await?;
-        // A node that founds the cluster creates its ranges with their
+        // A node that founds the cluster creates its groups with their
         // first members; one that joins creates them with none, and waits to
         // be added (R-REPL-4).
         let founded = |r| {
@@ -161,15 +161,15 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        // Replica threads, each driving a share of the ranges: as many as
+        // Replica threads, each driving a share of the groups: as many as
         // the node has cores (its CPU quota, in a container), and no more
-        // than it has ranges.
+        // than it has groups.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let threads = match cfg.replica_threads {
             0 => cores,
             n => n,
         }
-        .clamp(1, cfg.all_ranges().max(1));
+        .clamp(1, cfg.all_groups().max(1));
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..threads)
             .map(|_| smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM))
             .unzip();
@@ -188,7 +188,7 @@ impl Server {
         let wake = wakers.clone();
         let writer = logwriter::ThreadWriter::spawn(in_memory, move |done| wake.durable(done))
             .map_err(unavailable)?;
-        let ranges: Vec<_> = (0..cfg.all_ranges()).map(|r| (r, founded(r))).collect();
+        let groups: Vec<_> = (0..cfg.all_groups()).map(|r| (r, founded(r))).collect();
         // The node's clock for commit timestamps (R-TXN-7): the system
         // clock, in milliseconds.
         let hlc = Arc::new(zeta_core::hlc::Hlc::new(Arc::new(|| {
@@ -202,7 +202,7 @@ impl Server {
         let store = Store::open(
             &ReplicaConfig {
                 id,
-                members: Members::default(), // Each range's own.
+                members: Members::default(), // Each group's own.
                 db: cfg.db.clone(),
                 tuning,
                 seed,
@@ -210,18 +210,18 @@ impl Server {
                 hlc: hlc.clone(),
                 ack,
             },
-            &ranges,
+            &groups,
             vfs,
             log_vfs,
             writer.clone(),
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
-        // Each range's voters come from its log once it exists (E-0110):
+        // Each group's voters come from its log once it exists (E-0110):
         // the arguments only say how to reach them, by slot.
         let stored = store
             .replica(0)
-            // Invariant: the store opened every range asked for.
-            .expect("range 0 is open")
+            // Invariant: the store opened every group asked for.
+            .expect("group 0 is open")
             .conf();
         let stored = [stored.0, stored.1].concat();
         for &v in &stored {
@@ -235,18 +235,18 @@ impl Server {
         }
         let single = stored == [id] && cfg.peers.len() <= 1;
         let formed = id != slot_of(id)
-            || (0..cfg.all_ranges()).any(|r| {
+            || (0..cfg.all_groups()).any(|r| {
                 store
                     .replica(r)
-                    // Invariant: the store opened every range asked for.
-                    .expect("every range is open")
+                    // Invariant: the store opened every group asked for.
+                    .expect("every group is open")
                     .term()
                     > zeta_replica::log::INIT_TERM
             });
-        let (dbs, gates) = ranges
+        let (dbs, gates) = groups
             .iter()
             .map(|&(r, _)| {
-                // Invariant: the store opened every range asked for.
+                // Invariant: the store opened every group asked for.
                 let x = store.replica(r).expect("opened above");
                 (x.db().clone(), x.read_gate())
             })
@@ -255,7 +255,7 @@ impl Server {
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let gauges = Arc::new(metrics::Gauges::new(threads as usize));
-        let announced = Arc::new(Announced::new(cfg.all_ranges()));
+        let announced = Arc::new(Announced::new(cfg.all_groups()));
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
@@ -264,7 +264,7 @@ impl Server {
                     spawn_peer(
                         id,
                         a.clone(),
-                        cfg.all_ranges(),
+                        cfg.all_groups(),
                         hlc.clone(),
                         gauges.clone(),
                         announced.clone(),
@@ -280,7 +280,7 @@ impl Server {
             .transpose()
             .map_err(|e| Error::InvalidArgument(format!("cannot export traces: {e}")))?
             .map(Arc::new);
-        let leaders: Arc<Vec<_>> = Arc::new(ranges.iter().map(|_| AtomicU64::new(0)).collect());
+        let leaders: Arc<Vec<_>> = Arc::new(groups.iter().map(|_| AtomicU64::new(0)).collect());
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
@@ -301,11 +301,11 @@ impl Server {
             announced,
             debts: Arc::new(Debts::new(cfg.tick * cfg.tuning.election_ticks as u32)),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::new(cfg.all_ranges(), gauges.clone()),
+            forwarder: forward::Forwarder::new(cfg.all_groups(), gauges.clone()),
             metrics: metrics::Metrics::default(),
             gauges: gauges.clone(),
             disks,
-            status: Arc::new(ranges.iter().map(|_| Default::default()).collect()),
+            status: Arc::new(groups.iter().map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
             removed: Arc::new(AtomicBool::new(false)),
             cdc_retention: Arc::new(AtomicU64::new(cfg.retention_ms())),
@@ -327,7 +327,7 @@ impl Server {
         });
         driver::spawn_threads(&ctx, store, rxs, &wakers, &peer_tx, single)?;
         // A joining node keeps telling its peers it is there until it is
-        // settled in every range it is to hold (E-0114).
+        // settled in every group it is to hold (E-0114).
         let announce = (id != slot_of(id)).then(|| tokio::spawn(announce(ctx.clone())));
         // Every node asks its peers now and then whether it was removed:
         // one removed while down hears it from nobody else.
@@ -380,11 +380,11 @@ impl Server {
         self.id
     }
 
-    /// The number of the node leading a range as far as this node knows, 0
+    /// The number of the node leading a group as far as this node knows, 0
     /// if it does not.
-    pub fn leader_of(&self, range: u32) -> u64 {
-        if range < self.ctx.cfg.all_ranges() {
-            self.ctx.leader(range)
+    pub fn leader_of(&self, group: u32) -> u64 {
+        if group < self.ctx.cfg.all_groups() {
+            self.ctx.leader(group)
         } else {
             0
         }
@@ -394,7 +394,7 @@ impl Server {
     pub async fn stop(self) {
         let (tx, rx) = smpsc::channel();
         // Every replica thread acknowledges once it has handed off its own
-        // ranges, and then stops: wait for all of them, within one deadline.
+        // groups, and then stops: wait for all of them, within one deadline.
         let threads = self.input.0.len();
         let mut stopped = false;
         if self.input.send(Input::Shutdown(tx)).is_ok() {

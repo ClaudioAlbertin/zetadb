@@ -1,29 +1,29 @@
-//! A transaction across ranges (R-TXN-6), cut into the parts that they run,
+//! A transaction across groups (R-TXN-6), cut into the parts that they run,
 //! and its outcome from theirs.
 
 use crate::error::Error;
 use crate::types::{Txn, TxnOutcome, TxnPart, WriteOutcome};
 
-/// One range's share of a transaction, and where its conditions and
+/// One group's share of a transaction, and where its conditions and
 /// operations sit in the whole.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
-    pub range: u32,
+    pub group: u32,
     pub txn: Txn,
     conds: Vec<usize>,
     ops: Vec<usize>,
 }
 
-/// Split `txn` by range, `range_of` naming each keyspace's. First comes
+/// Split `txn` by group, `group_of` naming each keyspace's. First comes
 /// that of the first condition, or else of the first operation.
-pub fn split(txn: &Txn, range_of: impl Fn(&str) -> u32) -> Vec<Part> {
+pub fn split(txn: &Txn, group_of: impl Fn(&str) -> u32) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
-    let mut part = |range: u32| -> usize {
-        match parts.iter().position(|p| p.range == range) {
+    let mut part = |group: u32| -> usize {
+        match parts.iter().position(|p| p.group == group) {
             Some(i) => i,
             None => {
                 parts.push(Part {
-                    range,
+                    group,
                     txn: Txn::default(),
                     conds: Vec::new(),
                     ops: Vec::new(),
@@ -34,10 +34,10 @@ pub fn split(txn: &Txn, range_of: impl Fn(&str) -> u32) -> Vec<Part> {
     };
     let mut slots = Vec::new();
     for (i, c) in txn.conditions.iter().enumerate() {
-        slots.push((part(range_of(&c.keyspace)), Some(i), None));
+        slots.push((part(group_of(&c.keyspace)), Some(i), None));
     }
     for (i, o) in txn.ops.iter().enumerate() {
-        slots.push((part(range_of(o.keyspace())), None, Some(i)));
+        slots.push((part(group_of(o.keyspace())), None, Some(i)));
     }
     for (p, c, o) in slots {
         let part = &mut parts[p];

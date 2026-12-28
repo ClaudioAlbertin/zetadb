@@ -32,7 +32,7 @@ use session::Session;
 
 use crate::TraceContext;
 
-/// One node of the cluster, as the meta range's leader knows it
+/// One node of the cluster, as the meta group's leader knows it
 /// (R-REPL-4b).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -45,12 +45,12 @@ pub struct Node {
     /// Removed from the cluster: it is leaving while it has `replicas` or is
     /// a `member`, and out after.
     pub removed: bool,
-    /// It has a replica of the meta range, as every node of the cluster does
+    /// It has a replica of the meta group, as every node of the cluster does
     /// once it has joined.
     pub member: bool,
-    /// The meta range's leader heard from it recently.
+    /// The meta group's leader heard from it recently.
     pub live: bool,
-    /// How many replicas of the other ranges it has, those on their way in
+    /// How many replicas of the other groups it has, those on their way in
     /// or out included.
     pub replicas: u32,
 }
@@ -60,8 +60,8 @@ pub struct Node {
 ///
 /// Requests follow `NotLeader` redirects and survive failover within their
 /// deadline (R-HA-3). Reads are retried freely. Writes and transactions are
-/// sent in a client session (R-API-6), one per range, registered on the
-/// range's first write, so a
+/// sent in a client session (R-API-6), one per group, registered on the
+/// group's first write, so a
 /// write whose outcome is unknown is retried too, and takes effect exactly
 /// once. Only if no answer comes before the deadline, or the session
 /// expires after a send, does a write fail with `UnknownOutcome`: it may or
@@ -108,17 +108,17 @@ struct Shared {
     next_seed: AtomicUsize,
     /// The live nodes and what they hold, for reads that need not be strong.
     nodes: Mutex<LiveNodes>,
-    /// The cluster's ranges, learned on connecting.
-    ranges: AtomicU32,
+    /// The cluster's groups, learned on connecting.
+    groups: AtomicU32,
     /// Open connections, by node address.
     conns: Mutex<HashMap<String, Conn>>,
-    /// Each range's leader, as last heard.
+    /// Each group's leader, as last heard.
     leaders: Mutex<Vec<Option<String>>>,
-    /// Each keyspace's range, as a node reported it. A keyspace never
-    /// moves until ranges split, so an entry never goes stale. At most
+    /// Each keyspace's group, as a node reported it. A keyspace never
+    /// moves until groups split, so an entry never goes stale. At most
     /// [`MAX_PLACEMENTS`] entries.
     placements: Mutex<HashMap<String, u32>>,
-    /// The client session in each range, once registered.
+    /// The client session in each group, once registered.
     sessions: Mutex<HashMap<u32, Session>>,
     /// One registration at a time.
     registering: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
@@ -129,7 +129,7 @@ struct Shared {
 /// The cluster's live nodes, as last listed; none until they have been.
 struct LiveNodes {
     list: Vec<Node>,
-    /// The slots of the nodes holding each range; empty if unknown.
+    /// The slots of the nodes holding each group; empty if unknown.
     holders: Vec<pb::Holders>,
     /// When to list them again.
     due: Instant,
@@ -168,7 +168,7 @@ impl Client {
                     due: Instant::now(),
                 }),
                 session_ts: AtomicU64::new(0),
-                ranges: AtomicU32::new(1),
+                groups: AtomicU32::new(1),
                 conns: Mutex::new(HashMap::new()),
                 leaders: Mutex::new(vec![None]),
                 placements: Mutex::new(HashMap::new()),
@@ -183,7 +183,7 @@ impl Client {
             zone: None,
             trace: Bytes::new(),
         };
-        // Learn the ranges, and fail fast if no seed is reachable at all.
+        // Learn the groups, and fail fast if no seed is reachable at all.
         let mut last = None;
         for _ in 0..seeds.len() {
             match client.topology().await {
@@ -245,7 +245,7 @@ impl Client {
 
     /// The latest timestamp any request of this client, or of a handle
     /// cloned from it, was served at: a write's commit, or a read's
-    /// snapshot (R-CONS-4, R-CONS-6). It spans every range, so a range
+    /// snapshot (R-CONS-4, R-CONS-6). It spans every group, so a group
     /// idle for a while may need to catch up before it can serve a read
     /// at it.
     pub fn session_ts(&self) -> u64 {
@@ -297,7 +297,7 @@ impl Client {
         }
     }
 
-    /// The cluster's nodes, as the meta range's leader knows them
+    /// The cluster's nodes, as the meta group's leader knows them
     /// (R-REPL-4b).
     pub async fn nodes(&self) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::List, vec![], "")
@@ -309,7 +309,7 @@ impl Client {
     /// after the other: a node is out, and may be stopped, once it is no
     /// `member` any more. Until then [`Client::admit_nodes`] takes the removal
     /// back. Refused if the nodes left would not hold a live majority of the
-    /// cluster, or of the nodes that vote in the meta range.
+    /// cluster, or of the nodes that vote in the meta group.
     pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         self.nodes_call(pb::nodes_request::Action::Remove, slots.to_vec(), "")
             .await
@@ -329,7 +329,7 @@ impl Client {
             .await
     }
 
-    /// On how many nodes each range is to be, or on all of them if there are
+    /// On how many nodes each group is to be, or on all of them if there are
     /// fewer (R-HA-1).
     pub async fn replication_factor(&self) -> Result<u32, Error> {
         let list = self.nodes_request(pb::NodesRequest::default()).await?;
@@ -340,7 +340,7 @@ impl Client {
     }
 
     /// Change the replication factor (R-HA-1). Returns once it is decided;
-    /// the ranges then get replicas, or give them up, one after the other.
+    /// the groups then get replicas, or give them up, one after the other.
     pub async fn set_replication_factor(&self, replicas: u32) -> Result<(), Error> {
         let req = pb::NodesRequest {
             action: pb::nodes_request::Action::Replicate as i32,
@@ -458,21 +458,21 @@ impl Client {
     /// the order of `ops` (R-API-8). Not atomic as a group: use
     /// [`Client::txn`] for that. Each is executed at most once (R-API-6).
     /// Any number, but all share this handle's timeout: the writes of each
-    /// range go in requests of about 4 MiB, one after another, and those of
-    /// all ranges at once, so that none waits for another's leader. The
+    /// group go in requests of about 4 MiB, one after another, and those of
+    /// all groups at once, so that none waits for another's leader. The
     /// writes of a keyspace this client has not met go on their own, once it
     /// is looked up.
     pub async fn batch(&self, ops: &[WriteOp]) -> Vec<Result<WriteOutcome, Error>> {
         let deadline = self.deadline();
-        // By range, or by keyspace if its range is not known yet.
+        // By group, or by keyspace if its group is not known yet.
         let mut groups: std::collections::BTreeMap<_, Vec<(usize, pb::request::Op)>> =
             std::collections::BTreeMap::new();
         for (i, op) in ops.iter().enumerate() {
             let op = wire::write_op_to_pb(op);
             let ks = wire::request_keyspace(&op).unwrap_or_default();
-            let range = self.placement(ks);
-            let unknown = range.is_none().then(|| ks.to_string());
-            groups.entry((range, unknown)).or_default().push((i, op));
+            let group = self.placement(ks);
+            let unknown = group.is_none().then(|| ks.to_string());
+            groups.entry((group, unknown)).or_default().push((i, op));
         }
         let mut flight = tokio::task::JoinSet::new();
         for ops in groups.into_values() {
@@ -491,7 +491,7 @@ impl Client {
         out.into_iter().map(|r| r.unwrap_or_else(lost)).collect()
     }
 
-    /// Writes that all go to the first one's range, each with its place and
+    /// Writes that all go to the first one's group, each with its place and
     /// its result.
     async fn write_group(
         &self,
@@ -501,8 +501,8 @@ impl Client {
         let (places, ops): (Vec<_>, Vec<_>) = ops.into_iter().unzip();
         let ops: Vec<_> = ops.into_iter().enumerate().collect();
         let mut out = vec![None; ops.len()];
-        let r = match self.range(&ops[0].1, deadline).await {
-            Ok(range) => self.batch_in(range, &ops, &mut out, deadline).await,
+        let r = match self.group(&ops[0].1, deadline).await {
+            Ok(group) => self.batch_in(group, &ops, &mut out, deadline).await,
             Err(e) => Err(e),
         };
         // Invariant: `batch_in` answers every operation it was given,
@@ -515,7 +515,7 @@ impl Client {
     /// Delete every record of `keyspace` whose primary key falls within
     /// `start` and `end`, with the prefix semantics of a scan, in steps of
     /// at most 1000 records
-    /// (R-API-8). Not atomic: a record written into the range behind the
+    /// (R-API-8). Not atomic: a record written into the group behind the
     /// steps survives. Returns how many it deleted, and so does an error; it
     /// is safe to call again.
     pub async fn delete_range(
@@ -552,7 +552,7 @@ impl Client {
     /// are applied in order, all or nothing. An aborted transaction is an
     /// `Ok` outcome that says which parts failed (R-TXN-4).
     ///
-    /// One whose keyspaces lie in several ranges is not sent again once it
+    /// One whose keyspaces lie in several groups is not sent again once it
     /// may have run, as it could then be applied twice: if its answer is
     /// lost, it fails with `UnknownOutcome` at once.
     pub async fn txn(&self, txn: &Txn) -> Result<TxnOutcome, Error> {
@@ -772,7 +772,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A server that answers every other request with what `answer`
-    /// returns. Of its two ranges, 1 holds the keyspace "far", and 0 the
+    /// returns. Of its two groups, 1 holds the keyspace "far", and 0 the
     /// others. It is busy the first three times it is asked for "late".
     pub(crate) async fn fake_server(
         answer: impl FnMut(pb::request::Op) -> pb::response::Result + Send + 'static,
@@ -841,7 +841,7 @@ pub(crate) mod tests {
                         }
                         Op::Topology(t) => {
                             let mut t = pb::TopologyResponse {
-                                ranges: 2,
+                                groups: 2,
                                 leaders: vec![addr.to_string(); 2],
                                 leads: vec![true; 2],
                                 max_request_bytes: 0,
@@ -851,7 +851,7 @@ pub(crate) mod tests {
                                     .iter()
                                     .cloned()
                                     .map(|keyspace| pb::Placement {
-                                        range: Some(u32::from(keyspace == "far")),
+                                        group: Some(u32::from(keyspace == "far")),
                                         keyspace,
                                     })
                                     .collect(),
@@ -982,7 +982,7 @@ pub(crate) mod tests {
         pb::response::Result::Write(wire::write_outcome_to_pb(o))
     }
 
-    /// A node that does not lead the range may take less than its leader:
+    /// A node that does not lead the group may take less than its leader:
     /// a large request goes on to the leader, once there is one, and only
     /// the leader refuses it.
     // spec: R-DATA-8, R-WIRE-1
@@ -1106,11 +1106,11 @@ pub(crate) mod tests {
     }
 
     /// A keyspace no node knew yet is looked up again once a session is
-    /// refused: its writes went to the meta range, which holds the session,
+    /// refused: its writes went to the meta group, which holds the session,
     /// and ran where the keyspace is, which does not.
     // spec: R-API-6, R-API-8, R-PART-6
     #[tokio::test]
-    async fn a_refused_session_looks_the_range_up_again() {
+    async fn a_refused_session_looks_the_group_up_again() {
         for batched in [false, true] {
             let lookups = Arc::new(AtomicU64::new(0));
             let (asked, known) = (lookups.clone(), lookups.clone());
@@ -1139,7 +1139,7 @@ pub(crate) mod tests {
             let edit = move |t: &mut pb::TopologyResponse| {
                 for p in &mut t.placements {
                     if asked.fetch_add(1, Ordering::Relaxed) == 0 {
-                        p.range = None;
+                        p.group = None;
                     }
                 }
                 true
@@ -1159,7 +1159,7 @@ pub(crate) mod tests {
             }
             assert_eq!(lookups.load(Ordering::Relaxed), 2);
             assert_eq!(writes.load(Ordering::Relaxed), 2);
-            // The refused session is forgotten, the new one is in its range.
+            // The refused session is forgotten, the new one is in its group.
             let sessions = c.shared.sessions.lock().unwrap();
             assert_eq!(sessions.keys().collect::<Vec<_>>(), [&1]);
         }
@@ -1188,7 +1188,7 @@ pub(crate) mod tests {
                 })
             };
             let unknown = |t: &mut pb::TopologyResponse| {
-                t.placements.iter_mut().for_each(|p| p.range = None);
+                t.placements.iter_mut().for_each(|p| p.group = None);
                 true
             };
             let addr = fake_node(answer, unknown).await;
@@ -1244,12 +1244,12 @@ pub(crate) mod tests {
         c.put("late", tuple![1], "").await.unwrap();
     }
 
-    /// A transaction across ranges is sent once: after a lost answer its
+    /// A transaction across groups is sent once: after a lost answer its
     /// outcome is unknown, as sent again it could be applied twice. One
-    /// within a range is sent again in its session.
+    /// within a group is sent again in its session.
     // spec: R-API-5, R-API-6, R-PART-5
     #[tokio::test]
-    async fn a_transaction_across_ranges_is_not_sent_again() {
+    async fn a_transaction_across_groups_is_not_sent_again() {
         let calls = Arc::new(AtomicU32::new(0));
         let seen = calls.clone();
         let addr = fake_server(move |_| match seen.fetch_add(1, Ordering::Relaxed) {
@@ -1403,7 +1403,7 @@ pub(crate) mod tests {
     }
 
     /// Reads that need not be strong go to every live node, not only to the
-    /// seeds, and with a zone to those in it; but to one holding the range
+    /// seeds, and with a zone to those in it; but to one holding the group
     /// before any other. All follow the cluster.
     // spec: R-CONS-3, R-WIRE-2
     #[tokio::test]
@@ -1473,7 +1473,7 @@ pub(crate) mod tests {
         *holders.lock().unwrap() = [vec![1, 3], vec![2]];
         assert_eq!(reached(&c).await, [15, 0, 15]);
         assert_eq!(reached(&near).await, [0, 0, 30]);
-        assert_eq!(reached_for(&c, "far").await, [0, 30, 0], "another range");
+        assert_eq!(reached_for(&c, "far").await, [0, 30, 0], "another group");
         // Scans and change feeds too. What they answer does not matter.
         let scan = ScanRequest::prefix("far", None, tuple![], 10);
         let feed = ChangesRequest {
@@ -1632,10 +1632,10 @@ pub(crate) mod tests {
         assert_eq!(c.batch().await, []);
     }
 
-    /// A range that does not answer holds up only its own operations.
+    /// A group that does not answer holds up only its own operations.
     // spec: R-API-8
     #[tokio::test]
-    async fn batch_goes_to_all_ranges_at_once() {
+    async fn batch_goes_to_all_groups_at_once() {
         use crate::{Op, key};
         let addr = fake_node(
             |op| {

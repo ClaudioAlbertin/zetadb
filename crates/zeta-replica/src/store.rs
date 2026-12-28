@@ -1,21 +1,21 @@
-//! A node's ranges over one shared engine and one shared log (R-STOR-5,
+//! A node's groups over one shared engine and one shared log (R-STOR-5,
 //! step M2 of proposals/multi-raft.md).
 //!
-//! Each range is a [`Replica`] of its own Raft group. They share the
-//! storage engine, whose keys each range owns a span of
-//! (`zeta_core::layout`), and the log, where each is one group. The store
+//! Each Raft group has a [`Replica`] here. They share the
+//! storage engine, whose keys each group owns a span of
+//! (`zeta_core::layout`), and the log, where each has its number. The store
 //! owns what they share: it decides when the engine's memtable freezes,
-//! and tells each range what became durable for it.
+//! and tells each group what became durable for it.
 //!
-//! The freeze rule. A range applies committed entries before its own copy
+//! The freeze rule. A group applies committed entries before its own copy
 //! of them is durable (E-0048), so its state must never become durable
 //! ahead of its log, or recovery would find the state ahead of the log.
-//! With one range, `Db` freezes only up to the log's durable index. With
-//! many sharing a memtable, the store freezes whatever the ranges applied,
+//! With one group, `Db` freezes only up to the log's durable index. With
+//! many sharing a memtable, the store freezes whatever the groups applied,
 //! and the flush waits for the log: it installs only once every log write
 //! handed over before the freeze is durable. The store records each
-//! range's applied index with the freeze. Once that freeze is flushed, each
-//! range may compact its log up to the index recorded for it.
+//! group's applied index with the freeze. Once that freeze is flushed, each
+//! group may compact its log up to the index recorded for it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -33,22 +33,22 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// The freezes of the engine the node's ranges share, shared by the
+/// The freezes of the engine the node's groups share, shared by the
 /// threads driving them.
 struct Freezes {
     /// The tag of the last freeze.
     tag: u64,
-    /// Freezes not yet flushed: their tag, and each range's applied index
+    /// Freezes not yet flushed: their tag, and each group's applied index
     /// at the time, with the replica that had applied it: another may have
     /// taken its place since. Bounded by the engine's frozen memtables,
     /// which writers keep at `max_frozen` (`Lsm::make_room`).
     queue: VecDeque<(u64, Vec<Applied>)>,
 }
 
-/// A range, its replica's id, and the index it had applied.
+/// A group, its replica's id, and the index it had applied.
 type Applied = (u32, u64, u64);
 
-/// Tell a range's replica what became durable, unless another took its place.
+/// Tell a group's replica what became durable, unless another took its place.
 fn set_durable(x: &mut Replica, (_, id, applied): Applied) {
     if x.id() == id {
         x.set_durable(applied);
@@ -62,33 +62,33 @@ fn lock(m: &Mutex<Replica>) -> Guard<'_> {
     m.lock().expect("replica lock poisoned")
 }
 
-/// How often to put up with ranges that are at work before waiting for them.
+/// How often to put up with groups that are at work before waiting for them.
 const MAX_MISSED: u32 = 20;
 
 pub struct Store {
     engine: Arc<Lsm>,
     log: SharedLog,
     writer: Arc<dyn LogWriter>,
-    /// Every range of the node, each behind a lock: each is driven by one
+    /// Every group of the node, each behind a lock: each is driven by one
     /// thread, and the thread that maintains locks them all to freeze.
     replicas: Arc<BTreeMap<u32, Mutex<Replica>>>,
-    /// The ranges this handle drives.
+    /// The groups this handle drives.
     own: Vec<u32>,
     freezes: Arc<Mutex<Freezes>>,
-    /// How often in a row [`Store::wants_freeze`] found a range at work.
+    /// How often in a row [`Store::wants_freeze`] found a group at work.
     missed: u32,
 }
 
 impl Store {
-    /// Open ranges `ranges` of the node whose state machine is in `vfs`
+    /// Open groups `groups` of the node whose state machine is in `vfs`
     /// and whose log is in `log_vfs` (which may be the same), with log
     /// writes made durable by `writer`. Each is opened with `cfg`, but its
-    /// seed varied by range, and with the range's own members instead: of a
-    /// new range that does not name node `cfg.id`, the node holds no
+    /// seed varied by group, and with the group's own members instead: of a
+    /// new group that does not name node `cfg.id`, the node holds no
     /// replica.
     pub fn open(
         cfg: &ReplicaConfig,
-        ranges: &[(u32, Members)],
+        groups: &[(u32, Members)],
         vfs: Arc<dyn Vfs>,
         log_vfs: Arc<dyn Vfs>,
         writer: Arc<dyn LogWriter>,
@@ -96,7 +96,7 @@ impl Store {
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
         let log: SharedLog = LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer.clone())?;
         let mut replicas = BTreeMap::new();
-        for (r, members) in ranges {
+        for (r, members) in groups {
             let r = *r;
             let mut c = cfg.clone();
             c.id = members.held_by(r, cfg.id);
@@ -104,7 +104,7 @@ impl Store {
             c.seed = cfg.seed ^ (u64::from(r) << 32);
             replicas.insert(
                 r,
-                Mutex::new(Replica::open_range(c, r, engine.clone(), log.clone())?),
+                Mutex::new(Replica::open_group(c, r, engine.clone(), log.clone())?),
             );
         }
         Ok(Store {
@@ -115,14 +115,14 @@ impl Store {
             })),
             engine,
             log,
-            own: ranges.iter().map(|(r, _)| *r).collect(),
+            own: groups.iter().map(|(r, _)| *r).collect(),
             replicas: Arc::new(replicas),
             missed: 0,
         })
     }
 
-    /// Split into `parts` handles over the same ranges, part `i` driving
-    /// the ranges `r` with `r % parts == i`, one per replica thread
+    /// Split into `parts` handles over the same groups, part `i` driving
+    /// the groups `r` with `r % parts == i`, one per replica thread
     /// (R-PERF-4). Only one of them may [`Store::maintain`].
     pub fn split(self, parts: u32) -> Vec<Store> {
         (0..parts)
@@ -143,36 +143,36 @@ impl Store {
             .collect()
     }
 
-    /// The ranges this handle drives.
-    pub fn ranges(&self) -> impl Iterator<Item = u32> + '_ {
+    /// The groups this handle drives.
+    pub fn groups(&self) -> impl Iterator<Item = u32> + '_ {
         self.own.iter().copied()
     }
 
-    /// Any range of the node, locked.
-    pub fn replica(&self, range: u32) -> Option<Guard<'_>> {
-        self.replicas.get(&range).map(lock)
+    /// Any group of the node, locked.
+    pub fn replica(&self, group: u32) -> Option<Guard<'_>> {
+        self.replicas.get(&group).map(lock)
     }
 
-    pub fn replica_mut(&mut self, range: u32) -> Option<Guard<'_>> {
-        self.replica(range)
+    pub fn replica_mut(&mut self, group: u32) -> Option<Guard<'_>> {
+        self.replica(group)
     }
 
-    /// The ranges this handle drives, each locked in turn.
+    /// The groups this handle drives, each locked in turn.
     pub fn replicas_mut(&mut self) -> impl Iterator<Item = (u32, Guard<'_>)> {
         let replicas = &self.replicas;
         self.own.iter().map(move |r| (*r, lock(&replicas[r])))
     }
 
-    /// Hand each range this node leads to its preferred leader once that
+    /// Hand each group this node leads to its preferred leader once that
     /// is safe ([`Replica::balance`]), so that leaders spread evenly over the
     /// cluster's nodes, `nodes`, given in the order of their slots
     /// (R-PART-3): the first replica that the table of placements names for
-    /// the range and that votes, or without an entry [`preferred_leader`].
+    /// the group and that votes, or without an entry [`preferred_leader`].
     /// Cheap; call it once per pass. Returns the number of transfers started.
     pub fn balance(&mut self, nodes: &[u64], table: &Placement) -> usize {
         self.replicas_mut()
             .filter_map(|(r, mut x)| {
-                let preferred = |voters: &[u64]| match table.ranges.get(&r) {
+                let preferred = |voters: &[u64]| match table.groups.get(&r) {
                     Some(p) => {
                         let mut named = p.replicas.iter().map(|r| r.id);
                         named.find(|id| voters.contains(id))
@@ -184,7 +184,7 @@ impl Store {
             .count()
     }
 
-    /// The writer of the log that all of the node's ranges share.
+    /// The writer of the log that all of the node's groups share.
     pub fn log_writer(&self) -> &Arc<dyn LogWriter> {
         &self.writer
     }
@@ -198,7 +198,7 @@ impl Store {
         self.engine.background_work().map_err(io_err)
     }
 
-    /// Tell each range what flushes made durable for it. Locks one range at
+    /// Tell each group what flushes made durable for it. Locks one group at
     /// a time.
     fn note_flushed(&self) {
         let durable = self.engine.durable_tag();
@@ -213,9 +213,9 @@ impl Store {
         }
     }
 
-    /// Whether something calls for a freeze. Locks one range at a time. One
+    /// Whether something calls for a freeze. Locks one group at a time. One
     /// that is at work is asked next time instead, as whoever calls this has
-    /// ranges of its own to drive, but not forever.
+    /// groups of its own to drive, but not forever.
     fn wants_freeze(&mut self) -> bool {
         if self.engine.active_bytes() >= self.engine.memtable_bytes() {
             // Also while an earlier one waits for its flush; writers'
@@ -244,15 +244,15 @@ impl Store {
         wants
     }
 
-    /// Freeze the engine when something calls for it, and tell each range
-    /// what became durable. Call after every pass over the ranges. It stops
-    /// every range only to freeze, and waits for no disk once it has.
+    /// Freeze the engine when something calls for it, and tell each group
+    /// what became durable. Call after every pass over the groups. It stops
+    /// every group only to freeze, and waits for no disk once it has.
     pub fn maintain(&mut self) -> io::Result<()> {
         self.note_flushed();
         if !self.wants_freeze() {
             return Ok(());
         }
-        // Every range is locked, so that none applies while the memtable
+        // Every group is locked, so that none applies while the memtable
         // freezes: the applied indexes recorded with a freeze must be
         // exactly what it holds, and `Lsm::write_disjoint` requires that
         // no freeze runs while it builds. Only this thread freezes, so a
@@ -263,7 +263,7 @@ impl Store {
         for (_, x) in &mut replicas {
             x.store_order()?;
         }
-        // The index the range's state records, not the replica's applied
+        // The index the group's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
         // the log must not be compacted past what the state records.
         let applied: Vec<Applied> = replicas
@@ -284,12 +284,12 @@ impl Store {
             }
             return Ok(());
         }
-        // Ranges may have applied entries that their own log does not hold
+        // Groups may have applied entries that their own log does not hold
         // durably yet: leaders do, while their fsync runs (E-0048), and with
-        // many ranges one nearly always is. The flush waits for them
-        // instead of every range. A ready's entries are handed to the log
+        // many groups one nearly always is. The flush waits for them
+        // instead of every group. A ready's entries are handed to the log
         // writer before any of them is applied, so the last job submitted
-        // covers all that was applied; no range submits another meanwhile.
+        // covers all that was applied; no group submits another meanwhile.
         let job = self.log.lock().expect("log lock poisoned").last_job();
         let writer = self.writer.clone();
         let logged = move || {

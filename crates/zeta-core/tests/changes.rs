@@ -224,7 +224,7 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             for c in &mut consumers {
                 for _ in 0..rng.range(0, 4) {
                     // Now and then a round ending below the resolved
-                    // timestamp, as one of several ranges would.
+                    // timestamp, as one of several groups would.
                     let upto = rng
                         .chance(1, 3)
                         .then(|| rng.range(c.floor, db.resolved_ts().unwrap() + 1));
@@ -486,7 +486,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
     let page = ask(resolved - 1).unwrap();
     assert_eq!(page.watermark, Some(resolved - 1));
     assert_eq!(page.resolved, resolved);
-    // A start the range has not resolved gets no watermark (R-CDC-3).
+    // A start the group has not resolved gets no watermark (R-CDC-3).
     let resolved = db.resolved_ts().unwrap();
     for t in [resolved + 1, u64::MAX] {
         match db.changes(&req("a", ChangesFrom::Timestamp(t))) {

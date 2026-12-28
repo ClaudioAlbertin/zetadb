@@ -153,7 +153,7 @@ conflict, the goal order in §1.2 settles it.
   therefore removes all of its index entries without the client listing them.
 - **R-DATA-9** **Keys can be added to or removed from an existing record at any
   time**, without rewriting its value (`add_keys` and `remove_keys`, §3.1).
-  This is how a record becomes findable in new ways: by ID, by tenant range,
+  This is how a record becomes findable in new ways: by ID, by tenant group,
   by external reference, and so on.
 - **R-DATA-10** Index entries are **strongly consistent** with their records.
   A read through an index never sees an entry for a key the record no longer
@@ -163,7 +163,7 @@ conflict, the goal order in §1.2 settles it.
   - [OPEN] **Deferred indexes (Q-25).** Some indexes do not need to be
     readable at once: a poller that looks for work, a report, a search by
     status. For those, keeping every write atomic with its index entries,
-    often a cross-range transaction (R-API-2), costs write throughput for
+    often a cross-group transaction (R-API-2), costs write throughput for
     nothing. An index could instead be declared **deferred**: the write is
     acknowledged once the record commits, and its entries in that index are
     filled in afterwards, with a bounded and observable lag. Questions to
@@ -188,8 +188,8 @@ conflict, the goal order in §1.2 settles it.
   patterns for any key:
   - **exact** match on the full tuple;
   - **prefix** match on the first k components;
-  - **range** on component k+1 after an exact prefix of k components;
-  - **range** over full tuples (from/to bounds, either inclusive or exclusive);
+  - **group** on component k+1 after an exact prefix of k components;
+  - **group** over full tuples (from/to bounds, either inclusive or exclusive);
   - forward and reverse iteration, with a limit and a resumable cursor.
 - **R-DATA-7** Index definition: `{ name, unique: bool }`. Creating an index
   only changes metadata, so it takes effect immediately. A new index starts
@@ -202,12 +202,12 @@ conflict, the goal order in §1.2 settles it.
 - **R-DATA-11** [PROPOSED] **Versions.** Every successful `put`, `add_keys`
   and `remove_keys` gives the record a new version: the commit timestamp of the
   transaction it is part of (R-TXN-10). So versions also order writes across
-  records and ranges, and records that a transaction writes together have the
+  records and groups, and records that a transaction writes together have the
   same. Deletes, expiries, `set_ttl` and failed operations give none.
 
-There is no need to declare which keys are exact and which are range. Every
+There is no need to declare which keys are exact and which are group. Every
 index is ordered and supports both. What the client chooses is the **order of
-components** in a composite key, because that order decides which ranges are
+components** in a composite key, because that order decides which groups are
 contiguous. See E-0002.
 
 ### 2.3 Limits [PROPOSED]
@@ -225,12 +225,12 @@ value size.
 | Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
 | Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
-| Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
-| Max ranges that hold keyspaces | 1,022: the times they reserve say which range they are from (R-TXN-6) |
+| Max keyspaces per group | 65,535 *(tbd)*: each group owns a block of keyspace ids (E-0081) |
+| Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
-| Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
+| Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
 | Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
-| Max client sessions (R-API-6), per range | 16,384 *(tbd)* |
+| Max client sessions (R-API-6), per group | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
 
@@ -272,7 +272,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
-| `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
+| `scan(ks, index_or_primary, group, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
 | `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). |
@@ -295,7 +295,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - **Deleting a missing record** succeeds and reports `existed: false`.
   - **Scanning a non-unique index** returns one item per matching index entry,
     ordered by (index key, primary key). A record with several keys in the
-    range appears once for each key.
+    group appears once for each key.
   - **`create_keyspace` and `create_index`** are idempotent when the definition
     is identical, and fail with `AlreadyExists` when it differs.
 - **R-API-1** `cond` is an optional precondition: `version == v`,
@@ -362,20 +362,20 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     it may still retry `s`, so the reply to a request it may still retry
     is never overwritten. A retry whose slot holds a newer request is
     answered `UNAVAILABLE`: its outcome is unknown.
-  - **Per range.** With several ranges, each keeps its own sessions, up to
-    the limit, and a client registers one in each range it writes to
+  - **Per group.** With several groups, each keeps its own sessions, up to
+    the limit, and a client registers one in each group it writes to
     (R-PART-5).
   - **Eviction.** The number of sessions is bounded (§2.3). Registering
     one more evicts the session used least recently, by a counter in the
     replicated state, so every replica evicts the same one. A request in
     an unknown or evicted session is refused with `SESSION_EXPIRED` and
-    not executed. The client then looks up the keyspace's range again if it
+    not executed. The client then looks up the keyspace's group again if it
     was not known before (R-PART-6), and registers a new session there;
     requests it sent in the old one keep an unknown outcome.
   - **Retries.** A client retries reads, registrations and writes in a
     session after a failure whose outcome is unknown. Any other write it
     does not retry after it may have been sent, and so not a transaction
-    across ranges until those are deduplicated (R-PART-5): its outcome is
+    across groups until those are deduplicated (R-PART-5): its outcome is
     reported unknown (R-API-5). If its deadline passes after any attempt
     may have run, a write's outcome is reported unknown, never `DEADLINE_EXCEEDED`.
 
@@ -415,14 +415,14 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     in the order of `ops`. The operations run in no particular order and
     share neither a snapshot nor an outcome; the group is not atomic, which
     is what `txn` is for. Each write is idempotent within the client's
-    session (R-API-6). The client sends the batch to every range concerned
-    at once, with the writes for a range in one request, or in several where
+    session (R-API-6). The client sends the batch to every group concerned
+    at once, with the writes for a group in one request, or in several where
     one would be too large (R-WIRE-1) or have more writes than a session has
     numbers.
   - **Range delete.** `delete_range(ks, start, end)` deletes the records
     whose primary keys fall within the bounds, with the prefix semantics
     of `scan` (R-DATA-6), so a prefix deletes every key that starts with
-    it. It runs in steps: each step, on the range's leader, picks at most
+    it. It runs in steps: each step, on the group's leader, picks at most
     1000 records as a strong read would see them, deletes each like a
     `delete`, with its index entries and change feed entries, and reports
     how many it deleted and where the next step starts. Neither a step
@@ -449,14 +449,14 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `increment` starts from zero, and its unique keys are free. The timestamp is
     the one the operation takes effect at, never a replica's own clock, so
     every replica and every retry agrees:
-    - for a write or transaction, across ranges too, its commit timestamp;
+    - for a write or transaction, across groups too, its commit timestamp;
     - for any read, the timestamp it reads at.
   - **Strong reads are up to date.** A `strong` read is at a timestamp no
     earlier than the leader's clock (R-TXN-7), so once a record's expiry has
     passed there, no `strong` read that begins then returns it, and none
     ever returns it again, whichever node leads next. Clocks that disagree
     between nodes can shift an expiry by as much.
-  - **Deletion follows in the background** (R-LAT-3). As a range's resolved
+  - **Deletion follows in the background** (R-LAT-3). As a group's resolved
     timestamp (R-TXN-10) moves up, the records that expired by then are
     deleted, the earliest first, and a transaction deletes the expired records in its
     way. Such a deletion is a `delete` in every way, at the moment the record
@@ -492,16 +492,16 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 - **R-CONS-1** [DECIDED] **The default guarantee: serializable, with no stale reads.**
   This needs no special clocks and adds no latency (R-TXN-7).
   - **Serializable.** Every execution is equivalent to running all transactions
-    one at a time, in commit-timestamp order. This holds across all ranges.
+    one at a time, in commit-timestamp order. This holds across all groups.
   - **No stale reads.** A read sees every write that was acknowledged before
     the read began, for every key it reads. It makes no difference which
     client wrote, which node served the read, or how word of the write reached
     the reader (including channels outside Zeta).
-  - **Strictly serializable within a range.** Operations and transactions
-    that touch only one range are linearizable.
+  - **Strictly serializable within a group.** Operations and transactions
+    that touch only one group are linearizable.
 - **R-CONS-7** [DECIDED] **The one permitted anomaly.** Suppose:
   - transaction T1 is acknowledged before transaction T2 starts;
-  - T1 and T2 touch disjoint sets of ranges;
+  - T1 and T2 touch disjoint sets of groups;
   - and neither reads nor conditions on anything the other writes.
 
   Then T2 MAY receive a lower commit timestamp than T1. A reader that runs
@@ -509,7 +509,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   read that starts after both are acknowledged sees both.
   - **The way around it.** If the order matters, T2 includes a condition on a
     record that T1 wrote, such as `exists` or `version`. T2 then touches T1's
-    range and is ordered after T1 (R-TXN-7).
+    group and is ordered after T1 (R-TXN-7).
   - **Why it is allowed.** Removing this anomaly requires either a trusted
     bound on clock error (Spanner's commit-wait) or a central timestamp
     oracle (TiDB). Both conflict with the goals (E-0024).
@@ -531,22 +531,22 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
   | Mode | Guarantee | Served by |
   |---|---|---|
-  | `strong` (default) | R-CONS-1: serializable, and sees every write acknowledged before the read began. | The range's leaseholder (R-HA-2). |
+  | `strong` (default) | R-CONS-1: serializable, and sees every write acknowledged before the read began. | The group's leaseholder (R-HA-2). |
   | `session` | Read-your-writes and monotonic reads within a client session. | Any replica that has applied the session's latest commit timestamp. |
   | `bounded(max_staleness)` | A consistent snapshot no older than `max_staleness`. | The nearest replica that is fresh enough. |
   | `as_of(ts)` | A consistent snapshot at exactly `ts`. | Any replica that has closed `ts`. |
 
   - [PROPOSED] **Nearest** (E-0155). A client sends reads in every mode
-    but `strong` to the live nodes, as the meta range's leader lists them
-    (R-K8S-3), that hold the range (R-WIRE-2), in turn. One told the zone it
+    but `strong` to the live nodes, as the meta group's leader lists them
+    (R-K8S-3), that hold the group (R-WIRE-2), in turn. One told the zone it
     runs in sends them to those in that zone, while there are any. While no
-    live node is known to hold the range, any will do. It lists the nodes
+    live node is known to hold the group, any will do. It lists the nodes
     again every 10 s while it sends such reads, and uses its seeds until it
     has the first list. A node that is not fresh enough, or does not hold
-    the range, sends the read on to the leader.
+    the group, sends the read on to the leader.
 
 - **R-CONS-4** **Non-strong reads are always consistent snapshots.** They are
-  never torn or partially applied, even across ranges. Staleness is always
+  never torn or partially applied, even across groups. Staleness is always
   explicit and bounded; it is never silent or unbounded, as it is with
   Postgres read replicas. Each leader regularly publishes a **closed
   timestamp**, a promise that no new write will commit below it. A follower
@@ -562,7 +562,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `session` read carries the session's latest timestamp, the highest
     any of its responses reported. Every response reports a timestamp: a
     read's snapshot, or for a write the commit timestamp or a later one
-    of its range. Any replica serves a non-strong read from a snapshot at
+    of its group. Any replica serves a non-strong read from a snapshot at
     or below its resolved timestamp: `session` and `bounded` at the
     resolved timestamp itself, if fresh enough. One that cannot sends the
     read to the leader as R-WIRE-2 does any request (a redirect or a
@@ -577,8 +577,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `get_many`, also when there is no such record; not with the reads of a
     `batch`. An `as_of` read at it sees the same state. What was read is at
     most as old as its timestamp says, but for clock skew, and can be more
-    recent: a leader that serves a read as a strong one reports its range's
-    last commit, in an idle range usually up to about a second ago
+    recent: a leader that serves a read as a strong one reports its group's
+    last commit, in an idle group usually up to about a second ago
     (R-TXN-10), or the state it began at if it had to wait (R-TXN-6). That can be further back than a `bounded` read's bound
     although the data is current.
 
@@ -613,7 +613,7 @@ keeps the guarantee of R-CONS-1.
   aborted transaction is a result, not a request error. A committed one
   returns the outcome of each operation. A transaction that is empty, or
   holds a value over the size limit, is refused as a request error. One that
-  would make its range write or read too much (§2.3) is aborted at the
+  would make its group write or read too much (§2.3) is aborted at the
   condition or operation that goes past it, with `LimitExceeded`: a small
   request can rewrite many large records, and every replica does so in one
   commit. A transaction of conditions alone checks several
@@ -660,13 +660,13 @@ keeps the guarantee of R-CONS-1.
   - **Between nodes.** Nodes read and write the same stream, with frames
     of `zeta.internal.v1.NodeFrame`, a superset of `Frame` that adds a
     replica message, a hello, a probe and a probe reply in fields the
-    public `Frame` reserves. A replica message names its range, carries
+    public `Frame` reserves. A replica message names its group, carries
     the sender's HLC (R-TXN-7) and holds either a Raft message (raft-rs's
     own encoding, as `bytes`) or one of Zeta's replication messages. A
-    node opens each connection to a peer with a hello naming its range
+    node opens each connection to a peer with a hello naming its group
     count; the peer closes a connection whose count differs from its own,
     or that sends replica messages before a hello, since nodes with
-    different counts would place keyspaces in different ranges. A probe
+    different counts would place keyspaces in different groups. A probe
     comes alone on a connection of its own, and is answered with one
     probe reply, after which the connection closes.
 - **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
@@ -682,11 +682,11 @@ keeps the guarantee of R-CONS-1.
     learns where to go. A node forwarding a request sets it, so a
     request is forwarded at most once.
   - Every node knows where to forward, whether it holds a replica of the
-    range or not: each leader tells all nodes which ranges it leads, on
+    group or not: each leader tells all nodes which groups it leads, on
     each change and once a second (E-0256). About a keyspace it does not
-    know, it asks the meta range's leader where that is, and forwards the
+    know, it asks the meta group's leader where that is, and forwards the
     request there.
-  - A node also tells clients which nodes hold each range, as the leaders
+  - A node also tells clients which nodes hold each group, as the leaders
     announce it (E-0258). A client sends what any replica may serve (reads
     that need not be strong, change feeds) to a live one of those, in its
     own zone if it can. One that knows less sends it to any live node,
@@ -719,7 +719,7 @@ delivers each record's latest state, not necessarily every intermediate
 version.
 
 - **R-CDC-1** `subscribe(keyspaces[], filter?, from)` streams the state of the
-  chosen keyspaces. `filter` can narrow it to a primary-key prefix or range.
+  chosen keyspaces. `filter` can narrow it to a primary-key prefix or group.
   `from` is `beginning` (every live record, then changes), `now`, a
   timestamp, or a cursor. After a cursor, it delivers every record whose
   state changed since, at its latest state; a record changed several times
@@ -739,9 +739,9 @@ version.
     `delete` when the record is deleted, which is some time later. Until
     then the consumer holds the record with its expiry, and leaves out of
     its view at T those whose expiry T has reached.
-  - **Across ranges** (E-0140). A range's feed is exact only at its own
+  - **Across groups** (E-0140). A group's feed is exact only at its own
     watermarks, and holds each record's latest state rather than older
-    ones. A subscription over several ranges therefore ends their rounds
+    ones. A subscription over several groups therefore ends their rounds
     at one timestamp, and emits a watermark only when all of them have
     reached it.
 - **R-CDC-4** **Resume without gaps.** Every event and watermark carries an
@@ -762,10 +762,10 @@ version.
     across all of a node's keyspaces, but the last minute is always kept.
     Each log entry carries the retention its leader arrived at, and every
     replica purges by the entry's value, so replicas keep the same markers
-    even while nodes differ. Each range purges older markers about once a
+    even while nodes differ. Each group purges older markers about once a
     second, a bounded number at a time. While some are left it goes on in
     each batch of writes, faster than batches add new ones, and an idle
-    range's leader proposes entries for it. A round reads the
+    group's leader proposes entries for it. A round reads the
     markers as of its own watermark, so it expires only once that falls out
     of the history kept. A cursor expires once it is below how far the purge
     has gone, whether or not a deletion it needed was purged.
@@ -811,15 +811,15 @@ version.
   It is in the **extended** tier and runs only on explicit request (§10.1). A
   24 h soak is the eventual target, once the infrastructure exists.
 - **R-PERF-4** [PROPOSED] **Scale up with cores.** A node uses the cores it
-  is given. On a load spread over its ranges, a node's throughput grows
+  is given. On a load spread over its groups, a node's throughput grows
   roughly linearly from 2 to 64 cores *(tbd: the slope and the reference
   workloads)*, and more cores never lower throughput or raise p99. Threads
   share as little as possible on the request path: no lock, queue or
   structure that every write passes through, unless a benchmark shows it
   costs nothing at the core counts measured. How is open: thread-per-core
-  with nothing shared (R-EXEC-1), replica threads per group of ranges, a
-  pipeline split across threads, or parallel execution within a range
-  (E-0098, T-040). Today a node runs replica threads per group of ranges
+  with nothing shared (R-EXEC-1), replica threads that each run several groups, a
+  pipeline split across threads, or parallel execution within a group
+  (E-0098, T-040). Today a node runs replica threads that each run several groups
   (E-0103); the others stay open.
 - **R-PERF-5** [PROPOSED] **Measure at a rate, not as fast as possible.**
   Latency is measured under an open-loop load: requests fall due at a
@@ -891,7 +891,7 @@ Latency targets, measured at the server and excluding the client's network hop:
 | GC pauses | Rust; no runtime garbage collection. |
 | Allocator stalls / OOM | Memory is bounded and allocated up front (§4.3). |
 | Unbounded queueing | Bounded queues, deadlines (R-API-3), load shedding (R-LAT-2). |
-| Hot partition | Ranges split automatically by load as well as by size (R-PART-2). |
+| Hot partition | Shards split automatically by load as well as by size (R-PART-2). |
 
 - **R-LAT-3** Every background activity MUST have an explicit, bounded budget
   and MUST be scheduled on the same deterministic scheduler as foreground work.
@@ -907,8 +907,8 @@ Latency targets, measured at the server and excluding the client's network hop:
   stop. A write that cannot be admitted in time to commit before its
   deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
   R-API-5), and a rejected write does not delay later ones. A transaction
-  across ranges is paced once, by the node that coordinates it, before any
-  range hears of it (R-TXN-6). The hard
+  across groups is paced once, by the node that coordinates it, before any
+  group hears of it (R-TXN-6). The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
   The present policy does not reach this under every load: with far more
@@ -980,12 +980,12 @@ Requirements, whatever the design:
   R-CONS-3 and R-CDC-3 require.
   - [PROPOSED] Every version carries its commit timestamp (R-TXN-10). Storage
     keeps every version newer than `snapshot_retention` (R-CONS-2) behind the
-    range's last commit timestamp, plus each key's newest version older than that. A replica
+    group's last commit timestamp, plus each key's newest version older than that. A replica
     serves a read at a timestamp only from its history floor on, and fails
     it with `SnapshotExpired` below. The floor is that horizon, or the
-    range's last commit timestamp if earlier (a range that has not
+    group's last commit timestamp if earlier (a group that has not
     committed since lost no history), but never below the commit timestamp
-    of the range snapshot it last installed.
+    of the group snapshot it last installed.
 - **R-STOR-5** One node hosts thousands of partition replicas. They share one
   storage engine and one write-ahead log per node, with no per-partition files
   and no per-partition fsync.
@@ -1040,127 +1040,129 @@ The system tolerates, with no data loss:
 
 - **R-PART-1** Every record and index entry lives in **one ordered keyspace**
   (`keyspace_id | index_id | key…`). This keyspace is divided into contiguous
-  **ranges**, and each range is replicated independently. A secondary index is
-  therefore **global**: its entries are spread across ranges by index key, not
+  **shards**. Each shard belongs to a **group**, which replicates its shards
+  independently of the other groups. Until R-PART-2 exists, a shard is a whole
+  keyspace and stays in its group (R-PART-5). A secondary index is
+  therefore **global**: its entries are spread across shards by index key, not
   kept next to their records.
-- **R-PART-2** Ranges **split and merge automatically**, by size and by load.
+- **R-PART-2** Shards **split and merge automatically**, by size and by load.
   Replicas and leadership are **rebalanced automatically** across nodes. All of
   this is paced (R-LAT-3).
-- **R-PART-3** **Every node is active.** Write coordination for ranges is
+- **R-PART-3** **Every node is active.** Write coordination for groups is
   spread evenly across nodes and zones. Losing one node affects only the
-  ranges it coordinated, about 1/N of them. No component is a cluster-wide
+  groups it coordinated, about 1/N of them. No component is a cluster-wide
   single leader or a throughput bottleneck. This includes metadata: the
-  partition map is itself a replicated range that clients cache (R-WIRE-2).
+  partition map is itself a replicated group that clients cache (R-WIRE-2).
 - **R-PART-4** [OPEN] **Co-located indexes**, an optional optimization: an index
   declared as co-located stores its entries under the record's own key prefix
   (e.g. by tenant). Writes then stay in a single partition, at the cost of a
   hot tenant being unable to split past its prefix. Revisit after the W6
   benchmarks.
-- **R-PART-5** [PROPOSED] **Fixed ranges, until splits exist** (step M2 of
+- **R-PART-5** [PROPOSED] **Fixed groups, until splits exist** (step M2 of
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
-  - **Count.** A cluster has a fixed number of ranges for keyspaces, set
-    when it is created (default 12), and the meta range beside them
-    (R-PART-6). Each range is its own Raft group, on as many nodes as
+  - **Count.** A cluster has a fixed number of groups for keyspaces, set
+    when it is created (default 12), and the meta group beside them
+    (R-PART-6). Each group is its own Raft log, on as many nodes as
     the replication factor says (R-HA-1). A node refuses to start on data written with
     another count.
-  - **First replicas** (E-0259). Range r is founded on consecutive nodes,
+  - **First replicas** (E-0259). Group r is founded on consecutive nodes,
     in the order of their slots, starting with the one at place r modulo
     their number. The nodes that found a cluster do not know each other's
     zones yet: replicas then move to where R-HA-1's rule about zones holds
     (R-PART-7).
-  - **Placement.** A keyspace lives wholly in one range, which the meta
-    range chooses when the keyspace is created (R-PART-6). Its records,
-    index entries and catalog entry are in that range, so a write never
-    spans ranges because of an index.
-  - **Routing.** A request goes to the leader of its keyspace's range. A
-    node that does not lead that range forwards the request there, or
-    answers `NOT_LEADER` with that range's leader if the request asks
+  - **Placement.** A keyspace lives wholly in one group, which the meta
+    group chooses when the keyspace is created (R-PART-6). Its records,
+    index entries and catalog entry are in that group, so a write never
+    spans groups because of an index.
+  - **Routing.** A request goes to the leader of its keyspace's group. A
+    node that does not lead that group forwards the request there, or
+    answers `NOT_LEADER` with that group's leader if the request asks
     not to be forwarded (R-WIRE-2). A client learns the count, the
-    leaders a node knows of, the ranges the node leads itself, those of the
+    leaders a node knows of, the groups the node leads itself, those of the
     keyspaces it names, and the largest request the node takes (§2.3), with
-    a topology request, and caches the keyspaces' ranges.
+    a topology request, and caches the keyspaces' groups.
   - **Transactions.** A transaction whose keyspaces lie in different
-    ranges goes to the range of its first condition or else of its first
+    groups goes to the group of its first condition or else of its first
     operation, and the node that receives it coordinates
-    it across the ranges (R-TXN-6). Until T-059 it is not deduplicated by
+    it across the groups (R-TXN-6). Until T-059 it is not deduplicated by
     its session, so a client does not send it again once it may have run.
-  - **Sessions and versions.** Each range keeps its own client sessions
-    (R-API-6): a client registers a session in each range it writes to.
-    Versions are commit timestamps (R-DATA-11), comparable across ranges.
-  - **Leaders.** A range's preferred leader is the first replica that the
+  - **Sessions and versions.** Each group keeps its own client sessions
+    (R-API-6): a client registers a session in each group it writes to.
+    Versions are commit timestamps (R-DATA-11), comparable across groups.
+  - **Leaders.** A group's preferred leader is the first replica that the
     table of placements names for it and that votes, and the table makes every
-    node that of about as many ranges (R-PART-3, R-PART-7). The meta range's is
+    node that of about as many groups (R-PART-3, R-PART-7). The meta group's is
     the voter on the node with the lowest slot.
-    A leader that has held a range for three election timeouts hands it
+    A leader that has held a group for three election timeouts hands it
     to the preferred node once that node is active and has the whole
     log. Zones are not considered for leaders yet.
 - **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
-  **The meta range** (step M3 of `proposals/multi-raft.md`, E-0144,
-  E-0250). Range 0 is the meta range. It holds the **directory**: every
+  **The meta group** (step M3 of `proposals/multi-raft.md`, E-0144,
+  E-0250). Group 0 is the meta group. It holds the **directory**: every
   keyspace's definition (its id, indexes and change-feed setting) and so
-  the range it lives in. It never holds a keyspace itself. There is one
-  meta range, and it never splits.
-  - **Members** (E-0259). Every node has a replica of the meta range. Up to
+  the group it lives in. It never holds a keyspace itself. There is one
+  meta group, and it never splits.
+  - **Members** (E-0259). Every node has a replica of the meta group. Up to
     five of them vote, or as many as the replication factor if that is more;
     the others are learners. A lower factor takes no vote away. One of those becomes a voter when there are too
     few, but none if that made an even number of three or more: it would
     only make each majority larger. A removal can leave an even number.
-  - **Schema changes** go to the meta range, and nowhere else. Creating
-    a keyspace places it in the range that holds the fewest keyspaces,
+  - **Schema changes** go to the meta group, and nowhere else. Creating
+    a keyspace places it in the group that holds the fewest keyspaces,
     the lowest-numbered on a tie, and gives it the next id of that
-    range's block.
-  - **Installing.** Every other range installs the definitions of its own
+    group's block.
+  - **Installing.** Every other group installs the definitions of its own
     keyspaces from the directory, as a command in its own log, so that
     its replicas apply writes against the same definitions in the same
     order. Its leader proposes the install once its replica of the meta
-    range shows the range behind. An install applies only after as many
+    group shows the group behind. An install applies only after as many
     installs as it names, so one computed before another applied changes
     nothing, and never replaces a definition with an older one.
-  - **Answers.** A schema change is answered once the keyspace's range
+  - **Answers.** A schema change is answered once the keyspace's group
     has installed it, so a request after it finds it in place. A request
-    for a keyspace the directory holds but its range has not installed
+    for a keyspace the directory holds but its group has not installed
     yet waits for the install, up to its deadline. A request for a
-    keyspace a node's directory does not hold goes where the meta range's
+    keyspace a node's directory does not hold goes where the meta group's
     leader says it is (R-WIRE-2). It is answered `KEYSPACE_NOT_FOUND` only
     on that leader's word, given once its directory holds every committed
     change and still lacks it; with no such leader, `NOT_LEADER`.
 
-- **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263, E-0265). The meta range holds
-  the **table of placements**: the replication factor and, for each other range,
+- **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263, E-0265). The meta group holds
+  the **table of placements**: the replication factor and, for each other group,
   the replicas it is to have, on which nodes, those that are to leave, and
-  whether the range has carried that out. Its
-  leader decides what the table says; the ranges carry it out. The meta range
+  whether the group has carried that out. Its
+  leader decides what the table says; the groups carry it out. The meta group
   itself is on every node and not in the table (R-PART-6).
   - **Identities.** The table gives each new replica its id, one that no
-    replica of the range had on that node. A replica belongs to a node's data:
+    replica of the group had on that node. A replica belongs to a node's data:
     if the node loses it, the replica is gone, and its place gets a new one.
-  - **Carrying it out.** Each range's leader moves the range's members towards
+  - **Carrying it out.** Each group's leader moves the group's members towards
     the table, one change at a time (R-REPL-4): it adds what is missing, and
     once that is caught up, puts it in the place of a replica that is to go.
     If there is none to go, it only promotes it, and if there is none to add, it
-    removes what is to go once all replicas the table names vote. So a range has no fewer replicas with its
+    removes what is to go once all replicas the table names vote. So a group has no fewer replicas with its
     data while it moves than before. A node takes up the replicas the table gives it,
     and deletes one (R-REPL-4c) only once the table no longer names it, which
-    is after the range does without it for good.
+    is after the group does without it for good.
   - **A move that fails is undone.** If a new replica's node is lost before the
-    range has carried out its entry, or a replica's node loses its data
+    group has carried out its entry, or a replica's node loses its data
     meanwhile, a replica that was leaving stays instead, if its node has it.
-    Only without one does the range get another new replica, or, if there is no
+    Only without one does the group get another new replica, or, if there is no
     node for that, make do with one fewer.
   - **Old copies.** Nodes act on their own copy of the table, which may be old.
-    A range's members therefore record the version of the table they follow, and
+    A group's members therefore record the version of the table they follow, and
     no leader with an older one changes them. A node deletes no replica by a
     copy older than the replica.
   - **What it aims for**, in this order: no replica on a node that was removed
-    or that lost its data; each range on as many nodes as the factor, or on all
-    if there are fewer; the replicas of a range in different zones, as far as
+    or that lost its data; each group on as many nodes as the factor, or on all
+    if there are fewer; the replicas of a group in different zones, as far as
     there are enough; every node with as many replicas as the others, give or
-    take one; every node the preferred leader of as many ranges (R-PART-3).
+    take one; every node the preferred leader of as many groups (R-PART-3).
   - **What it leaves alone.** A node that is only down keeps its replicas
-    (R-HA-5) and gets no new ones. A range moves one replica at a time, and a
+    (R-HA-5) and gets no new ones. A group moves one replica at a time, and a
     node takes up one at a time, except for those it lost with its data and
     those that a move cannot go on without. Moves for balance wait until no
-    range lacks a replica.
+    group lacks a replica.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
@@ -1169,17 +1171,17 @@ The system tolerates, with no data loss:
   one, and `zeta replication N` changes it at any time after (E-0266): the table of
   placements holds it, and the settings nodes are started with later do not
   count. Placed so that **every zone
-  holds at most one replica** of each range, if there are as many zones
+  holds at most one replica** of each group, if there are as many zones
   (R-PART-7). A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
   no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
   R-STOR-3 states its own loss window.)
-- **R-REPL-2** **Multi-Raft.** Each range is its own Raft group. Pre-vote and
+- **R-REPL-2** **Multi-Raft.** There are several Raft groups, each with its own log and leader. Pre-vote and
   check-quorum are enabled. Leaders are spread evenly across nodes and zones
   (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
-  range. All of a node's ranges share one write-ahead log (R-STOR-5).
+  group. All of a node's groups share one write-ahead log (R-STOR-5).
 - **R-REPL-3** [PROPOSED] **The configuration is data** (E-0110). A
-  range's voters and learners are recorded in its log when the range is
+  group's voters and learners are recorded in its log when the group is
   created, and later only through the log: a configuration change, or a
   snapshot that carries one. A node takes them from its own data on every
   start, never from its arguments, which only say how to reach its peers.
@@ -1187,18 +1189,18 @@ The system tolerates, with no data loss:
   voters it is next opened with.
   Each recorded configuration names the configuration change it results
   from, so a restart never applies that change twice, and the version of the
-  table of placements that it follows (R-PART-7). A range created
+  table of placements that it follows (R-PART-7). A group created
   with voters starts after an empty snapshot at index 1, so a replica
   that joins it later always catches up from a snapshot, which carries
   the configuration, and never from the log's first entries alone.
-- **R-REPL-4** [PROPOSED] **Membership changes** (E-0113). A range's
+- **R-REPL-4** [PROPOSED] **Membership changes** (E-0113). A group's
   leader changes its members one at a time, each change adding a
   learner, making a learner a voter, removing a member, putting a learner
   in the place of a voter, or only recording
   the version of the table that the members follow. Putting one in the place
   of another changes two voters, so it goes through a joint configuration
   (E-0267): until the leader ends it, which it does at once, whatever needs a
-  majority needs one of the voters before and one of those after. So a range
+  majority needs one of the voters before and one of those after. So a group
   that moves a replica survives what it survives at rest: with a voter more
   for a moment instead, losing the two nodes of one zone could stop it. A
   replica that restarts with a change in its log that another one follows takes it as
@@ -1207,7 +1209,7 @@ The system tolerates, with no data loss:
   another, though it votes (E-0269): otherwise the members from before could elect a second
   leader. A leader removes a voter only after a majority of those that stay has
   answered it since it was to do so: one that answered shortly before may be lost
-  by now, and the range would be left without a majority for good.
+  by now, and the group would be left without a majority for good.
   A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
   short that log is. A replica whose data was lost never rejoins under its
@@ -1220,29 +1222,29 @@ The system tolerates, with no data loss:
     replica's identity is its node's slot (the node's place among its
     peers, by which they reach it) plus an incarnation: 0 for the nodes
     that create the cluster, a random one for a node that joins it. That
-    is the identity of the node, and of its replica of the meta range; its
-    later replicas of other ranges get theirs from the table of placements
+    is the identity of the node, and of its replica of the meta group; its
+    later replicas of other groups get theirs from the table of placements
     (R-PART-7). A
     node records its identity in its data. A node whose data is empty
     asks every peer before it starts:
-    - If any belongs to a cluster that has formed (some range has moved past
+    - If any belongs to a cluster that has formed (some group has moved past
       the term it was created in, so some replica may have voted), it joins
       as a new replica.
     - If every peer answers, and all would found the cluster with the same
-      slots, replication factor and range count, which together say who
+      slots, replication factor and group count, which together say who
       votes where, it is a founder. It records these with its identity.
       If a peer has recorded other slots already, this node among them, it
       goes by those instead (E-0259).
     - Otherwise it asks again.
 
-    A founder creates its ranges, by what it recorded, only once every
+    A founder creates its groups, by what it recorded, only once every
     founder has recorded the same, or the cluster has formed. So before any
-    range has a leader, all of its founders are sure to take part, however
+    group has a leader, all of its founders are sure to take part, however
     late they start. A
     node that joined announces its identity and address to its peers,
-    often until it is settled in the meta range, as a voter or a learner and the
-    only member of its slot, and until no range counts on a replica that it lost
-    with its data (R-PART-7), and rarely afterwards. The meta range's leader adds an
+    often until it is settled in the meta group, as a voter or a learner and the
+    only member of its slot, and until no group counts on a replica that it lost
+    with its data (R-PART-7), and rarely afterwards. The meta group's leader adds an
     announced replica as a learner, and makes it a voter
     once it has nearly caught up, if another of its slot votes or too few nodes
     do. Removal never depends on announcements, which may be stale: a
@@ -1251,26 +1253,26 @@ The system tolerates, with no data loss:
     replica of its slot takes its place. A node added to grow the cluster joins the
     same way. A member leaves for good only by an explicit removal
     (R-REPL-4b): a missing node looks the same as a removed one. The other
-    ranges come to a node, new or empty, by the table of placements.
-  - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta range
+    groups come to a node, new or empty, by the table of placements.
+  - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta group
     keeps a table of nodes by slot: whether each was removed, and the
     zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
     removed; `zeta nodes admit SLOT...` lets them back in. A removed node's
     replicas move to other nodes first (R-PART-7), or if every other node has
-    one, the range is on one node fewer. Only once no range has a replica there
-    does the meta range's leader take it out of the meta range too,
+    one, the group is on one node fewer. Only once no group has a replica there
+    does the meta group's leader take it out of the meta group too,
     learners first, and a voter only while the voters left would hold a live
     majority (heard from within two election timeouts), and never adds or
     promotes it again. Then the node is **out**. A leader on such a node hands its
     leadership to another voter first; it never removes itself. So a removal
-    costs no range a
-    replica it needs: a range that has lost its majority keeps the node, live or
+    costs no group a
+    replica it needs: a group that has lost its majority keeps the node, live or
     not, until the majority is back. Until it is out, a node serves as before,
     and admitting it takes the removal back.
     A removal is refused unless most of the nodes left are live, and most of
-    those of them that vote in the meta range; removing down to one node is
+    those of them that vote in the meta group; removing down to one node is
     allowed. One removal is made at a time. A node learns that it is out from
-    the meta range's leader, which every node asks now and then. Only the leader
+    the meta group's leader, which every node asks now and then. Only the leader
     answers, and only knowing all that was committed, so a peer with a
     stale table cannot mark an admitted node's data. The node then says nothing
     to the others any more, marks its data, and is never ready (E-0268). One
@@ -1278,14 +1280,14 @@ The system tolerates, with no data loss:
     refuses to start on marked data: it comes back only once admitted,
     with empty data, as a new replica (R-REPL-4a).
   - **R-REPL-4c** [PROPOSED] **Deleting a replica** (E-0251). A node may
-    hold no replica of a range. It then takes no part in the range's group
+    hold no replica of a group. It then takes no part in the group
     and answers no request about its records, whatever is left of them. A
     node deletes a replica once
-    the range does without it: first, durably and at once, its log with its
+    the group does without it: first, durably and at once, its log with its
     term and vote, leaving a record of its identity; then its records, a
     bounded part at a time. It never takes up that identity again, nor an
     older one, so a replica that deleted its votes cannot vote again. It may
-    later take up a newer replica of the same range, which starts empty and
+    later take up a newer replica of the same group, which starts empty and
     joins as any other, but from a snapshot no older than the state it
     deleted (E-0260).
 - **R-REPL-5** [PROPOSED] **Nothing leaves before what it rests on**
@@ -1293,10 +1295,10 @@ The system tolerates, with no data loss:
   sends and acknowledges no entries in it before the term, and its vote in it, are
   durable, whatever R-STOR-3 allows for entries. A leader
   may send entries before they are durable themselves, but not before its term
-  is. Otherwise a range's only voter, elected by its own vote, could forget the
+  is. Otherwise a group's only voter, elected by its own vote, could forget the
   term in a crash, lead it again with other entries, and leave a learner
   with the first ones.
-- **R-HA-2** **Leaseholder reads.** Each range has a leaseholder, normally the
+- **R-HA-2** **Leaseholder reads.** Each group has a leaseholder, normally the
   same node as the Raft leader. It serves `strong` reads (R-CONS-1)
   locally, without a consensus round. The lease relies on a bounded
   clock drift; if the bound is broken, it falls back to the ReadIndex
@@ -1330,25 +1332,25 @@ The system tolerates, with no data loss:
     transfer sends anything. This relies on a write being acknowledged only
     after the leader applied it.
 - **R-TXN-6** [PROPOSED] **Order.** Every transaction has a **place** in one order that all
-  ranges keep, and takes effect there. It is known before the transaction
+  groups keep, and takes effect there. It is known before the transaction
   runs, which is possible as every transaction arrives whole (R-TXN-1). There
   are no locks, and nothing is undone (`proposals/ordered-groups.md`,
   E-0308 to E-0316).
   - **One mechanism.** A single write is a transaction of one operation, and
-    one within a single range has one participant, which needs no messages.
-    All take the same path. The meta range (R-PART-6) holds no client's data
+    one within a single group has one participant, which needs no messages.
+    All take the same path. The meta group (R-PART-6) holds no client's data
     and is not part of the order.
-  - **The place is a time.** The leader of each range concerned reserves a
+  - **The place is a time.** The leader of each group concerned reserves a
     time, later than any it has given out, logged, heard of or read at. The
-    ranges tell each other, and the highest is the transaction's place. No
-    two ranges ever give out the same time. The place is the commit timestamp
+    groups tell each other, and the highest is the transaction's place. No
+    two groups ever give out the same time. The place is the commit timestamp
     (R-TXN-10) and the version of what the transaction writes (R-DATA-2).
-  - **The log.** Each range logs its part with the place: **one consensus
-    round**, in all ranges at once. Transactions on the same record stand in
+  - **The log.** Each group logs its part with the place: **one consensus
+    round**, in all groups at once. Transactions on the same record stand in
     each log in the order of their places.
   - **Running it.** Once its part is committed and everything before it on the
-    same records is decided, a range checks its conditions and answers yes, or
-    no and why, naming the place. The transaction happened if all ranges
+    same records is decided, a group tests its conditions and answers yes, or
+    no and why, naming the place. The transaction happened if all groups
     answered yes at the same place. The client is told then, and the outcome
     is logged later, on a budget (R-LAT-3). Deadlock is impossible, as a
     transaction waits only for earlier ones, and, for a limited time, for
@@ -1356,7 +1358,7 @@ The system tolerates, with no data loss:
   - **Reads.** A strong read takes a timestamp later than any place that may
     have been acknowledged, and waits for the undecided transactions before it
     on the records it reads. It holds up nobody.
-  - **Refusals.** A range that hears nothing from another one for too long, or
+  - **Refusals.** A group that hears nothing from another one for too long, or
     has too much waiting, refuses its part. That is logged as well, and
     announced once it is committed. Of a part and a refusal, the first in the
     log counts. The transaction then did not happen, and the node that
@@ -1364,22 +1366,22 @@ The system tolerates, with no data loss:
     failures and under overload, never because of another transaction.
   - **Failover.** What is committed is final, and what was only reserved is
     lost and sent again. A new leader reads the waiting transactions from its
-    log, asks the other ranges for their answers, and comes to the same
+    log, asks the other groups for their answers, and comes to the same
     result; it needs no coordinator for that. The log says up to which time a
     leader may give out times, and a later one starts above it. One that
-    hands its range over says how far it really got, and none reserves for
+    hands its group over says how far it really got, and none reserves for
     longer than an election takes, so that no leader's clock starts ahead of
     real time (R-CONS-3).
-  - **A repeated part** never runs twice: a range remembers a transaction
-    until every range concerned has logged the outcome and no late copy can be
+  - **A repeated part** never runs twice: a group remembers a transaction
+    until every group concerned has logged the outcome and no late copy can be
     accepted any more.
   - **Turns.** A node coordinates a limited number of transactions across
-    ranges at once. The others wait their turn before any range hears of
+    groups at once. The others wait their turn before any group hears of
     them, for at most half of the time they have left, and are then refused
-    as overloaded (R-LAT-2). One that waits for a range without a leader has
-    no turn meanwhile, so that those between other ranges go on (R-HA-3).
-- **R-TXN-9** [PROPOSED] **Multi-range strong reads, for now.** A
-  strong read of keys in several ranges reads them all, then reads their
+    as overloaded (R-LAT-2). One that waits for a group without a leader has
+    no turn meanwhile, so that those between other groups go on (R-HA-3).
+- **R-TXN-9** [PROPOSED] **Multi-group strong reads, for now.** A
+  strong read of keys in several groups reads them all, then reads their
   versions and expiries again. If none changed, the
   values all held at one instant between the two passes, and the read returns
   them. Otherwise it retries, and after a few tries reads as
@@ -1391,29 +1393,29 @@ The system tolerates, with no data loss:
     read, and never while a transaction before it on such a key is undecided
     (R-TXN-6).
   - **Writes.** The commit timestamp of a transaction is the highest time
-    that the leaseholders of its participant ranges reserved for it
+    that the leaseholders of its participant groups reserved for it
     (R-TXN-6). This adds no wait and no consensus round.
-  - **Single-range strong reads.** The leaseholder serves the read at its
+  - **Single-group strong reads.** The leaseholder serves the read at its
     current HLC or later, or a little earlier if nothing changed or expired since. It waits only for transactions on the keys being
     read whose place is at or below the read timestamp, or may turn out to be.
-  - **Multi-range strong reads**, such as scans across ranges or `get`s of
+  - **Multi-group strong reads**, such as scans across groups or `get`s of
     several keys:
     - **First round.** The coordinator picks a read timestamp `ts` from its
-      own HLC and reads every range in parallel at `ts`.
+      own HLC and reads every group in parallel at `ts`.
       - Each leaseholder advances its HLC to at least `ts` and returns its HLC
         `h_i`.
       - It also flags whether it holds a version of any requested key with a
         timestamp in (`ts`, `h_i`].
-      - If no range flags anything, the result is the snapshot at `ts`, and
+      - If no group flags anything, the result is the snapshot at `ts`, and
         that is the common case.
-    - **Second round, only if some range flagged.** The coordinator re-reads
-      every touched range at `ts' = max(h_i)`, as a plain snapshot read with
+    - **Second round, only if some group flagged.** The coordinator re-reads
+      every touched group at `ts' = max(h_i)`, as a plain snapshot read with
       no further checks.
       - The invariant above guarantees that every write acknowledged before
         the read began has a timestamp of at most `ts'`.
       - Any version above `ts'` therefore came from a write that was concurrent
         with the read. Excluding it is correct.
-    - So a multi-range strong read needs **at most one extra round**, and only
+    - So a multi-group strong read needs **at most one extra round**, and only
       when a write lands in that narrow window. A read never restarts more
       than once.
   - **What clock skew can and cannot do.** Clock skew can affect only the
@@ -1429,19 +1431,19 @@ The system tolerates, with no data loss:
   - **Format.** A timestamp is 64 bits: wall-clock milliseconds in the high
     44, a logical counter in the low 20.
   - **A transaction's** is its place in the order (R-TXN-6), the same on all
-    replicas and in all ranges it concerns. No two transactions have the
+    replicas and in all groups it concerns. No two transactions have the
     same.
   - **Versions** are commit timestamps too (R-DATA-2).
-  - **Resolved timestamp.** The log of a range says up to which time no
+  - **Resolved timestamp.** The log of a group says up to which time no
     transaction will be logged any more. A replica resolves that time, or the
     one just before its first undecided transaction, if that is earlier: no
-    change will ever commit at or below it. It serves as the range's closed
+    change will ever commit at or below it. It serves as the group's closed
     timestamp (R-CONS-4) and CDC watermark (R-CDC-3). Whatever is logged says
-    so, and the leader of an idle range logs it every second *(tbd)*.
+    so, and the leader of an idle group logs it every second *(tbd)*.
     [PROPOSED] (E-0154) For 10 s after the leader serves a `session` or
-    `bounded` read as a strong one because the range was not resolved far
+    `bounded` read as a strong one because the group was not resolved far
     enough, it does so every 200 ms, so followers can serve such reads;
-    ranges nobody reads that way stay at a second. It also does so while
+    groups nobody reads that way stay at a second. It also does so while
     expired records remain to be deleted (R-API-9).
 - **R-REPL-1** The transaction layer and the replication layer are separated
   by a narrow interface. Leaderless consensus (Accord/EPaxos) was rejected for
@@ -1450,8 +1452,8 @@ The system tolerates, with no data loss:
 ### 6.4 Failover and zone loss [DECIDED: wait by default; easy re-replication]
 
 - **R-HA-3** **RTO.** Failover is automatic, with no human involved. Writes to
-  ranges whose leader was lost resume within **≤ 2 s *(tbd)*** of the failure,
-  once a new leader is elected and the old lease expires. Other ranges are not
+  groups whose leader was lost resume within **≤ 2 s *(tbd)*** of the failure,
+  once a new leader is elected and the old lease expires. Other groups are not
   interrupted. Clients retry transparently within the request deadline.
 - **R-HA-4** Graceful shutdown (rolling upgrades, node drains) MUST **hand off
   coordination before stopping**. A planned restart MUST NOT cause an
@@ -1500,7 +1502,7 @@ The system tolerates, with no data loss:
   - [PROPOSED] The node reads its Node object from the API server once at
     startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE`
     overrides it. A node without a zone runs without one. Each node
-    records its zone in the meta range's table of nodes (R-REPL-4b), so
+    records its zone in the meta group's table of nodes (R-REPL-4b), so
     that an evacuation finds a zone's nodes even while they are down.
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
@@ -1515,22 +1517,22 @@ The system tolerates, with no data loss:
     restart. A node refuses to start with values that contradict each
     other. What must be equal on every node, or is part of the replicated
     state, is not a setting yet: the election timeout, the clock
-    difference allowed, and the sessions remembered per range.
+    difference allowed, and the sessions remembered per group.
 - **R-K8S-5** Readiness means "caught up and able to serve". Liveness MUST NOT
   restart a node because it is slow, which would turn a latency problem into an
   availability problem.
-  - [PROPOSED] Ready: the node knows every range's leader, and since it
-    started it has at least once applied every range it holds up to its
+  - [PROPOSED] Ready: the node knows every group's leader, and since it
+    started it has at least once applied every group it holds up to its
     leader's commit index, as the leader's appends (or a snapshot's index) carry
     it, after hearing from
     that leader for at least the longest election timeout. It then stays
     caught up: falling behind under load does not make it unready, which
     would only move its load onto the others. A node that joined
-    (R-REPL-4a) is ready only once it is settled in the meta range, and every
-    range that had a replica on the data its node lost has another in its
+    (R-REPL-4a) is ready only once it is settled in the meta group, and every
+    group that had a replica on the data its node lost has another in its
     place: until then the lost one still
     counts towards the quorum, and a rollout that moved on to the next
-    pod could stop a range. It does not wait for replicas that it is to take
+    pod could stop a group. It does not wait for replicas that it is to take
     over from other nodes, as those stay until it has them. Alive: the admin endpoint
     answers; it never looks at replication or latency. A node replaying
     its log has no endpoint yet, so the chart's startup probe allows it
@@ -1541,14 +1543,14 @@ The system tolerates, with no data loss:
   `<set>-0` to `<set>-<size - 1>`, reached at
   `<pod>.<headless service>:<port>`. Every member derives the same voters
   from the StatefulSet's name and size alone, so neither a restart nor a
-  partial view of DNS can form a second cluster (R-K8S-2): each range
+  partial view of DNS can form a second cluster (R-K8S-2): each group
   needs a majority of those voters to elect a leader. The size is used
   only when a node's data is created: afterwards its voters come from its
-  data (R-REPL-3), so restarting with another size changes no range's
+  data (R-REPL-3), so restarting with another size changes no group's
   voters. A pod beyond the size is refused. A larger size adds nodes,
   which join as R-REPL-4a says, and a pod that lost its volume
   rejoins as a new replica; the chart refuses to shrink a cluster or
-  change its range count. Pods start in parallel, and the
+  change its group count. Pods start in parallel, and the
   headless Service publishes them before they are ready, since no member
   can be ready before a majority runs.
 
@@ -1561,13 +1563,13 @@ The system tolerates, with no data loss:
   replication state, CDC lag, disk latency and space, and load-shedding
   counts. The server keeps
   no subscriptions (R-CDC-1), so it reports CDC lag as how far each
-  range's resolved timestamp trails its clock, which bounds every feed's
+  group's resolved timestamp trails its clock, which bounds every feed's
   lag; a consumer's own lag is the age of its last watermark (E-0147).
   - [PROPOSED] (E-0239) Names and units follow Prometheus's conventions.
     Nothing is an average or a quantile, so that nodes can be added up. A
     label has few values, known in advance: a metric is never labelled by
-    key, keyspace, session or client. A label for each range is allowed
-    while the number of ranges is fixed (R-PART-5). Each metric is
+    key, keyspace, session or client. A label for each group is allowed
+    while the number of groups is fixed (R-PART-5). Each metric is
     described in docs/cluster.md.
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.
@@ -1587,8 +1589,8 @@ The system tolerates, with no data loss:
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
   logs alone, at level DEBUG, on every node it ran on. The line says which operation it was,
-  in which range, how long it took and in which stages, and, if another node
-  ran it, how that node spent its time; a range that gave no answer in
+  in which group, how long it took and in which stages, and, if another node
+  ran it, how that node spent its time; a group that gave no answer in
   time is named. The lines of one request share a trace
   id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
   that only waited for the timestamp they asked for are not slow. A malformed
@@ -1638,7 +1640,7 @@ is encrypted at rest or left to the volume layer.
   problems (Principle 2). The library MUST be a pure state machine that does no
   I/O and has no runtime or threads of its own, so that it runs unchanged
   under deterministic simulation. Our code supplies storage, transport, timers
-  and multi-range batching around it.
+  and multi-group batching around it.
   - Choice [PROPOSED]: **`raft-rs`**, the Raft library that TiKV uses in
     production. It is pure state-machine Raft, with pre-vote, check-quorum,
     learners, joint consensus and ReadIndex. Zeta builds it from its own copy
@@ -1690,7 +1692,7 @@ tier.
   exactly the guarantee in R-CONS-1, including cross-partition transactions:
   - serializability;
   - no stale reads;
-  - strict serializability within a range.
+  - strict serializability within a group.
 
   The checker MUST permit the R-CONS-7 anomaly and MUST flag anything beyond
   it. The simulator injects large clock skew, to prove that correctness does
@@ -1726,7 +1728,7 @@ tier.
 | Q-10 | Expected scale | §1 | Resolved: 10⁴–10⁵+ writes/s (E-0008) |
 | Q-11 | Concrete latency targets and reference hardware | §4.1 | Open |
 | Q-12 | Multi-Raft with parallel commit, or leaderless (Accord-style) | §6.3 | Decided: Multi-Raft (E-0018) |
-| Q-18 | Cross-range consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
+| Q-18 | Cross-group consistency without special clocks | §6.3 | Decided: serializable with no stale reads, R-CONS-1, R-CONS-7, R-TXN-7 (E-0024) |
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
 | Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0221) |
@@ -1737,6 +1739,6 @@ tier.
 | Q-21 | Idempotent requests, so that a retry after a timeout never applies a write twice | §3.1 | Proposed: sessions with remembered replies, R-API-6 (E-0075) |
 | Q-22 | Licence: permissive or source-available. This affects whether cloud providers adopt Zeta. The owner decides. | — | Decided: MIT (E-0234) |
 | Q-23 | Online upgrades and compatibility of the on-disk and wire formats across versions | §5, §3.4 | Open |
-| Q-24 | Across regions: how standby regions replicate (per range or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
+| Q-24 | Across regions: how standby regions replicate (per group or per node, log shipping or learners), how failover is decided, and when it ships | §6.4 | Open: R-HA-6 sets the targets |
 | Q-25 | Deferred indexes, filled in after the write is acknowledged | §2.1 | Open (idea) |
 | Q-26 | Relaxed durability (R-STOR-3): a majority in memory or the leader alone, the bound on how far the disk lags, and how the mode is chosen | §5 | Proposed: one setting, `ack`, with two opt-in values, `memory` (process memory, E-0189) and `leader`, meant to be chosen per keyspace (for now `--ack memory`, node-wide); an ephemeral cluster deferred (proposals/durability-modes.md, E-0183, E-0187); details open |

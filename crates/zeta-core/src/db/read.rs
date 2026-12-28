@@ -34,7 +34,7 @@ impl Db {
 
     /// Keep the history of snapshot `ts` for a scan that reads at it, for
     /// `scan_idle_ms` from `now` (a timestamp), and never more than
-    /// `scan_max_ms` past `ts` (R-CONS-2, E-0152). Every range sharing
+    /// `scan_max_ms` past `ts` (R-CONS-2, E-0152). Every group sharing
     /// this engine keeps it. False if it cannot: the snapshot is too old
     /// already, or too many are pinned; the scan then has only the plain
     /// history window.
@@ -118,7 +118,7 @@ impl Db {
         }
     }
 
-    /// The range's state at commit timestamp `ts`, to read from (R-STOR-4,
+    /// The group's state at commit timestamp `ts`, to read from (R-STOR-4,
     /// R-CONS-3). `NotResolved` if a change may still commit at or below
     /// `ts`, and `SnapshotExpired` if `ts` is below the history this
     /// replica keeps.
@@ -144,8 +144,8 @@ impl Db {
         At { db: self, view, ts }
     }
 
-    /// The range's resolved timestamp (R-TXN-10): no change will ever
-    /// commit at or below it. 0 if the node holds no replica of the range, or
+    /// The group's resolved timestamp (R-TXN-10): no change will ever
+    /// commit at or below it. 0 if the node holds no replica of the group, or
     /// one that has nothing yet.
     pub fn resolved_ts(&self) -> Result<u64> {
         let view = self.store.read();
@@ -155,14 +155,14 @@ impl Db {
         }
     }
 
-    /// The oldest timestamp this replica can read the range at (R-STOR-4).
+    /// The oldest timestamp this replica can read the group at (R-STOR-4).
     pub fn history_floor(&self) -> Result<u64> {
         self.floor_in(&self.store.read())
     }
 
-    /// Say whether the node holds a replica of the range. Without one the
+    /// Say whether the node holds a replica of the group. Without one the
     /// database answers no read, whatever is left in it: every node has a
-    /// `Db` for every range, and other threads read it at any time.
+    /// `Db` for every group, and other threads read it at any time.
     pub fn set_held(&self, held: bool) {
         self.held.store(held, std::sync::atomic::Ordering::Release);
     }
@@ -171,7 +171,7 @@ impl Db {
         self.held.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Whether the node holds no replica of the range, or one that has
+    /// Whether the node holds no replica of the group, or one that has
     /// nothing yet in `view`: a read of it would find records missing that
     /// are not. The flag is looked at after the view was taken, so whatever
     /// is deleted or taken up around a read, one of the two says so.
@@ -191,13 +191,13 @@ impl Db {
         meta_u64_in(view, self.sys, COMMIT_TS)
     }
 
-    /// The oldest timestamp the range reads exactly at in `view`, taken
+    /// The oldest timestamp the group reads exactly at in `view`, taken
     /// just before. A flush or compaction drops a version only for a newer
     /// one of the same key at or below its horizon, so a read at `ts` is
-    /// exact unless the range committed in (`ts`, horizon]: from the
-    /// horizon on, or from the range's last commit if earlier (an idle or
-    /// lagging range on an engine others move on). Never below the last
-    /// installed snapshot's commit timestamp, under which the range holds
+    /// exact unless the group committed in (`ts`, horizon]: from the
+    /// horizon on, or from the group's last commit if earlier (an idle or
+    /// lagging group on an engine others move on). Never below the last
+    /// installed snapshot's commit timestamp, under which the group holds
     /// newest versions only.
     pub(super) fn floor_in(&self, view: &ReadView) -> Result<u64> {
         // The horizon after taking the view: a flush or compaction whose
@@ -360,7 +360,7 @@ impl Db {
     }
 }
 
-/// The range's state at one commit timestamp ([`Db::at`]).
+/// The group's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
     pub(crate) view: ReadView,

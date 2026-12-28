@@ -53,14 +53,14 @@ OPTIONS:
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
     --placement P       zeta: W7 and W7z over several ledgers instead of one,
                         each placed on purpose, to measure what crossing
-                        ranges costs (only W7 and W7z then run):
+                        groups costs (only W7 and W7z then run):
                         together: a ledger's accounts and transfers in one
-                        range, so that no transfer crosses;
-                        apart: its transfers in the next range;
-                        split: half of its accounts in the next range, each
+                        group, so that no transfer crosses;
+                        apart: its transfers in the next group;
+                        split: half of its accounts in the next group, each
                         transfer going from one half to the other and
                         recorded with the debit
-    --ranges N          zeta: the ranges of the cluster (its own --ranges),
+    --groups N          zeta: the groups of the cluster (its own --groups),
                         which --placement places the keyspaces in
     --ledgers N         zeta: ledgers with --placement (default 12)
     --order-style S     postgres, mariadb: how W8 places an order.
@@ -101,11 +101,11 @@ pub enum Mode {
 /// Where W7 over several ledgers keeps each of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Accounts and transfers in one range.
+    /// Accounts and transfers in one group.
     Together,
-    /// Transfers in another range than the accounts.
+    /// Transfers in another group than the accounts.
     Apart,
-    /// The two accounts of a transfer in different ranges.
+    /// The two accounts of a transfer in different groups.
     Split,
 }
 
@@ -131,7 +131,7 @@ pub struct Config {
     pub keyspaces: u64,
     /// `--placement`, if given.
     pub placement: Option<Placement>,
-    pub ranges: u64,
+    pub groups: u64,
     pub ledgers: u64,
     /// `--order-style`, if given.
     pub order_style: Option<String>,
@@ -179,7 +179,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         build: None,
         keyspaces: 1,
         placement: None,
-        ranges: 1,
+        groups: 1,
         ledgers: 12,
         order_style: None,
         write_style: None,
@@ -229,7 +229,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
                     p => return Err(format!("unknown --placement {p}")),
                 })
             }
-            "--ranges" => c.ranges = number(a, v()?)?,
+            "--groups" => c.groups = number(a, v()?)?,
             "--ledgers" => c.ledgers = number(a, v()?)?,
             "--order-style" => c.order_style = Some(v()?.to_string()),
             "--write-style" => c.write_style = Some(v()?.to_string()),
@@ -253,7 +253,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         ("--inflight", c.inflight as u64),
         ("--records", c.records),
         ("--keyspaces", c.keyspaces),
-        ("--ranges", c.ranges),
+        ("--groups", c.groups),
         ("--ledgers", c.ledgers),
     ] {
         if n == 0 {

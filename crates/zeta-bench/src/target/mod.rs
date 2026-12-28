@@ -129,7 +129,7 @@ impl Shop {
 /// Keys for the ordered key-value stores, which have no tables or indexes
 /// (TiKV, FoundationDB): `r{id}` → version (8 bytes) ‖ value;
 /// `t{tenant}{id}` → empty, the tenant index; `eext-{id}` → id, the
-/// unique index. Integers are big-endian, so ranges sort numerically, and
+/// unique index. Integers are big-endian, so groups sort numerically, and
 /// both stores hold the same bytes.
 pub mod kv {
     pub fn rec(id: u64) -> Vec<u8> {

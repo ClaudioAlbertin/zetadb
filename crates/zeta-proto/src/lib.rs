@@ -578,7 +578,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
     })
 }
 
-/// The keyspace whose range a request goes to: its own, or for a
+/// The keyspace whose group a request goes to: its own, or for a
 /// transaction its anchor's, the keyspace of its first condition or else
 /// of its first operation (R-TXN-6). `None` for a request that names no
 /// keyspace, or a schema change.
@@ -626,41 +626,41 @@ pub fn txn_keyspaces(t: &pb::TxnRequest) -> impl Iterator<Item = &str> {
     conditions.chain(ops)
 }
 
-/// The range a request goes to in a cluster of `ranges` ranges, where
-/// `locate` says which range holds a keyspace, as the meta range's
-/// directory does (R-PART-6): its keyspace's range, or for a registration
-/// the one it names. A schema change goes to the meta range, and so does
+/// The group a request goes to in a cluster of `groups` groups, where
+/// `locate` says which group holds a keyspace, as the meta group's
+/// directory does (R-PART-6): its keyspace's group, or for a registration
+/// the one it names. A schema change goes to the meta group, and so does
 /// a request about a keyspace `locate` does not know, where the directory
-/// is. A topology request goes anywhere (range 0).
-pub fn request_range(
+/// is. A topology request goes anywhere (group 0).
+pub fn request_group(
     op: &pb::request::Op,
-    ranges: u32,
+    groups: u32,
     locate: impl Fn(&str) -> Option<u32>,
 ) -> Result<u32, Error> {
     use pb::request::Op;
-    let named = |range: u32| {
-        if range >= ranges {
+    let named = |group: u32| {
+        if group >= groups {
             return Err(Error::InvalidArgument(format!(
-                "range {range} does not exist; the cluster has {ranges}"
+                "group {group} does not exist; the cluster has {groups}"
             )));
         }
-        Ok(range)
+        Ok(group)
     };
     match op {
-        Op::RegisterSession(r) => return named(r.range),
-        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return Ok(META_RANGE),
+        Op::RegisterSession(r) => return named(r.group),
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return Ok(META_GROUP),
         Op::Topology(_) => return Ok(0),
         _ => {}
     }
     Ok(request_keyspace(op)
         .and_then(locate)
-        .filter(|r| *r < ranges)
-        .unwrap_or(META_RANGE))
+        .filter(|r| *r < groups)
+        .unwrap_or(META_GROUP))
 }
 
-pub use zeta_core::layout::META_RANGE;
+pub use zeta_core::layout::META_GROUP;
 
-/// A change to the meta range's table of nodes, as its log entry holds it.
+/// A change to the meta group's table of nodes, as its log entry holds it.
 pub fn node_change_to_pb(c: &zeta_core::NodeChange) -> ipb::NodeChange {
     use ipb::node_change::Kind;
     use zeta_core::NodeChange as C;
@@ -703,8 +703,8 @@ pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementC
         id: r.id,
         node: r.node,
     };
-    let range = |(range, place): &(u32, Place)| ipb::RangePlacement {
-        range: *range,
+    let group = |(group, place): &(u32, Place)| ipb::GroupPlacement {
+        group: *group,
         replicas: match place {
             Place::On(on) => on.iter().map(replica).collect(),
             Place::Done => Vec::new(),
@@ -713,7 +713,7 @@ pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementC
     ipb::PlacementChange {
         after: c.after,
         factor: c.factor.unwrap_or(0),
-        ranges: c.ranges.iter().map(range).collect(),
+        groups: c.groups.iter().map(group).collect(),
     }
 }
 
@@ -721,7 +721,7 @@ pub fn placement_change_from_pb(
     c: ipb::PlacementChange,
 ) -> Result<zeta_core::PlacementChange, Error> {
     use zeta_core::{Place, PlacedReplica};
-    let range = |r: ipb::RangePlacement| {
+    let group = |r: ipb::GroupPlacement| {
         let on = r.replicas.iter().map(|r| PlacedReplica {
             id: r.id,
             node: r.node,
@@ -730,12 +730,12 @@ pub fn placement_change_from_pb(
             true => Place::Done,
             false => Place::On(on.collect()),
         };
-        (r.range, place)
+        (r.group, place)
     };
     Ok(zeta_core::PlacementChange {
         after: c.after,
         factor: (c.factor > 0).then_some(c.factor),
-        ranges: c.ranges.into_iter().map(range).collect(),
+        groups: c.groups.into_iter().map(group).collect(),
     })
 }
 
@@ -1248,7 +1248,7 @@ mod tests {
         request_frame(&mut out, 42, true, req.clone());
         response_frame(&mut out, 7, pb::Response::default());
         let replica = ipb::ReplicaMessage {
-            range: 3,
+            group: 3,
             hlc: 1 << 56,
             kind: Some(ipb::replica_message::Kind::Raft(Bytes::from_static(b"x"))),
         };

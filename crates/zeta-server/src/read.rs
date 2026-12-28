@@ -14,11 +14,11 @@ use crate::queue::{Input, submit};
 use crate::trace::{self, Stage};
 use crate::{now_ms, unavailable};
 
-/// How long a range is advanced more often after its leader last served a
+/// How long a group is advanced more often after its leader last served a
 /// `session` or `bounded` read as a strong one (E-0154).
 pub(crate) const FRESH_WANTED_FOR_MS: u64 = 10_000;
 
-/// Run a strong read of the meta range (R-HA-2). Under the leader's lease it runs on this
+/// Run a strong read of the meta group (R-HA-2). Under the leader's lease it runs on this
 /// task, with no hop to the replica thread (E-0104), and its result counts
 /// only if the lease held from before the read to after it; otherwise it
 /// runs after a permit from the replica thread.
@@ -27,8 +27,8 @@ pub(crate) async fn strong_read<T>(
     deadline: Instant,
     f: impl Fn() -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let range = layout::META_RANGE;
-    let gate = &ctx.gates[range as usize];
+    let group = layout::META_GROUP;
+    let gate = &ctx.gates[group as usize];
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     if let Some(ticket) = gate.open(now()) {
         let r = trace::time(Stage::Read, &f);
@@ -36,7 +36,7 @@ pub(crate) async fn strong_read<T>(
             return r;
         }
     }
-    read_permit(ctx, range, deadline).await?;
+    read_permit(ctx, group, deadline).await?;
     trace::time(Stage::Read, f)
 }
 
@@ -100,11 +100,11 @@ pub(crate) enum Fresh<'a> {
     At(zeta_core::db::At<'a>),
     /// Here, as a strong read.
     Strong,
-    /// At the range's leader.
+    /// At the group's leader.
     Elsewhere,
 }
 
-/// Where to serve a read in `mode` (`None`: strong) of range `range`,
+/// Where to serve a read in `mode` (`None`: strong) of group `group`,
 /// whose scan cursor, if any, reads at `at_cursor` (R-CONS-3..5). Any
 /// replica serves it from a snapshot it has resolved; one that has not
 /// sends it to the leader, which serves a `session` or `bounded` read as
@@ -113,14 +113,14 @@ pub(crate) enum Fresh<'a> {
 pub(crate) fn fresh<'a>(
     ctx: &Ctx,
     db: &'a Db,
-    range: u32,
+    group: u32,
     mode: Option<Mode>,
     at_cursor: Option<u64>,
 ) -> Result<Fresh<'a>, Error> {
     let Some(mode) = mode else {
         return Ok(Fresh::Strong);
     };
-    let leader = ctx.leads(range);
+    let leader = ctx.leads(group);
     let exact = at_cursor.or(match mode {
         Mode::AsOf(t) => Some(t),
         _ => None,
@@ -140,9 +140,9 @@ pub(crate) fn fresh<'a>(
     let stale = |exact: bool, e: Error| match (leader, exact) {
         (false, _) => Ok(Fresh::Elsewhere),
         (true, false) => {
-            // Followers would have served it, were the range resolved
+            // Followers would have served it, were the group resolved
             // closer to the clock: have it advanced more often (E-0154).
-            ctx.status[range as usize]
+            ctx.status[group as usize]
                 .stale_reads_at
                 .store(now_ms(), Ordering::Relaxed);
             Ok(Fresh::Strong)
@@ -177,27 +177,27 @@ pub(crate) fn fresh<'a>(
     }
 }
 
-/// Send a read this replica cannot serve to the range's leader: forward
+/// Send a read this replica cannot serve to the group's leader: forward
 /// it, or, if asked not to, answer `NotLeader` naming the leader.
 pub(crate) async fn redirect(
     ctx: &Ctx,
-    range: u32,
+    group: u32,
     req: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
 ) -> Result<pb::Response, Error> {
-    match (ctx.leader_addr(range), req) {
+    match (ctx.leader_addr(group), req) {
         (Some(addr), Some(req)) if !no_forward => ctx.forwarder.forward(&addr, req, deadline).await,
         (addr, _) => Err(Error::NotLeader { leader: addr }),
     }
 }
 
 /// Wait for a strong-read permit from the leader (R-HA-2).
-pub(crate) async fn read_permit(ctx: &Ctx, range: u32, deadline: Instant) -> Result<(), Error> {
+pub(crate) async fn read_permit(ctx: &Ctx, group: u32, deadline: Instant) -> Result<(), Error> {
     let (tx, rx) = oneshot::channel();
     // From before it is queued: the thread can answer before this task goes on.
     let start = Instant::now();
-    submit(ctx, Input::Read(range, tx))?;
+    submit(ctx, Input::Read(group, tx))?;
     let permit = tokio::time::timeout_at(deadline.into(), rx).await;
     trace::spent(Stage::Lease, start, start.elapsed());
     match permit {

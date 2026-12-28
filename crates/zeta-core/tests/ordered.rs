@@ -153,16 +153,16 @@ fn a_snapshot_has_what_is_not_settled() {
     }
 }
 
-/// A group whose order stands still, as for a range without a leader, goes on
+/// A group whose order stands still, as for a group without a leader, goes on
 /// with transactions on other records. What was there before them is needed
-/// until it settles, however far the ranges beside it are by then.
+/// until it settles, however far the groups beside it are by then.
 // spec: R-STOR-4, R-CONS-4, R-REPL-3
 #[test]
 fn history_is_kept_until_it_settles() {
     let vfs = Arc::new(SimVfs::new());
     let store = Arc::new(Lsm::open(vfs, "db", DbOptions::default()).unwrap());
-    let open = |range| {
-        let db = Db::open_range(store.clone(), range).unwrap();
+    let open = |group| {
+        let db = Db::open_group(store.clone(), group).unwrap();
         db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
         db.begin_order(None).unwrap();
         db
@@ -226,7 +226,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
     let open = || {
         let vfs = Arc::new(SimVfs::new());
         let store = Arc::new(Lsm::open(vfs, "db", DbOptions::default()).unwrap());
-        let db = Db::open_range(store.clone(), 1).unwrap();
+        let db = Db::open_group(store.clone(), 1).unwrap();
         db.create_keyspace(KS, &[]).unwrap();
         db.begin_order(None).unwrap();
         run(&db, at(100), 1, None);
@@ -321,7 +321,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     let dbs: Vec<_> = stores
         .iter()
         .map(|s| {
-            let db = Db::open_range(s.clone(), 1).unwrap();
+            let db = Db::open_group(s.clone(), 1).unwrap();
             db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
             db.begin_order(None).unwrap();
             run(&db, at(100), 0, None);
@@ -584,7 +584,7 @@ fn running_together_is_running_one_by_one() {
             if let Some(seed) = seed {
                 store.set_workers(Arc::new(Shuffled(Mutex::new(SimRng::new(seed)))));
             }
-            let db = Db::open_range(store, 1).unwrap();
+            let db = Db::open_group(store, 1).unwrap();
             db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
             db.register_session_at(9, None).unwrap();
             db.begin_order(None).unwrap();
@@ -810,7 +810,7 @@ fn a_read_sees_all_or_nothing_of_an_expired_record() {
     for round in 0..8 {
         let store = Lsm::open(Arc::new(SimVfs::new()), "s", DbOptions::default());
         let store = Arc::new(store.unwrap());
-        let db = Arc::new(Db::open_range(store.clone(), 1).unwrap());
+        let db = Arc::new(Db::open_group(store.clone(), 1).unwrap());
         db.create_keyspace(KS, &[IndexDef::new("u", true)]).unwrap();
         db.begin_order(None).unwrap();
         for pk in 0..8 {

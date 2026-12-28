@@ -1,4 +1,4 @@
-//! Snapshots of a range (R-REPL-3): sending one in chunks, and receiving
+//! Snapshots of a group (R-REPL-3): sending one in chunks, and receiving
 //! one into runs of its own until it is installed.
 
 use std::ops::Bound;
@@ -14,7 +14,7 @@ use super::placement::load_placement;
 use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, load_state, meta_u64_in};
 
 impl Db {
-    /// Scan this range's keys in `view` after `after`, in order, with each
+    /// Scan this group's keys in `view` after `after`, in order, with each
     /// version's commit timestamp.
     pub(super) fn scan_span(
         &self,
@@ -23,7 +23,7 @@ impl Db {
         f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let (lo, hi) = self.span();
-        // `after` may come from a peer: never below the range.
+        // `after` may come from a peer: never below the group.
         let lo = match after {
             Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
             _ => Bound::Included(lo.as_slice()),
@@ -32,8 +32,8 @@ impl Db {
         view.scan_ts(lo, hi, false, f)
     }
 
-    /// Append this range's entries in `view` after `after` to `out`:
-    /// every key with the newest version at or below the range's commit
+    /// Append this group's entries in `view` after `after` to `out`:
+    /// every key with the newest version at or below the group's commit
     /// timestamp and, in an ordered group ([`Db::begin_order`]), those above
     /// it. Ends once there are `max_bytes`, if need be between two versions of
     /// a key. Returns the last entry and whether that was all.
@@ -45,7 +45,7 @@ impl Db {
         out: &mut Vec<u8>,
     ) -> Result<(Option<LastEntry>, bool)> {
         let (lo, hi) = self.span();
-        // `after` may come from a peer: never outside the range.
+        // `after` may come from a peer: never outside the group.
         let (lo, after) = match after {
             Some((k, _)) if hi.as_deref().is_some_and(|h| k >= h) => return Ok((None, true)),
             Some((k, ts)) if k >= lo.as_slice() => (Bound::Excluded(k), Some(ts)),
@@ -149,14 +149,14 @@ impl Db {
         drop(w);
         SnapshotStage {
             index,
-            // A shared engine keeps the other ranges' keys: the snapshot
-            // replaces only this range's, deleting those it no longer has.
+            // A shared engine keeps the other groups' keys: the snapshot
+            // replaces only this group's, deleting those it no longer has.
             sink: if self.shared {
                 self.store.range_sink()
             } else {
                 self.store.run_sink()
             },
-            // The range's commit timestamp may be above the snapshot's, if it
+            // The group's commit timestamp may be above the snapshot's, if it
             // is an ordered group, and what is written after the install must
             // not be hidden. What the install replaces is, whatever its
             // timestamps.
@@ -171,15 +171,15 @@ impl Db {
         }
     }
 
-    /// Start deleting everything this range holds, with a shared engine:
+    /// Start deleting everything this group holds, with a shared engine:
     /// the state to install is an empty one, at log index 0. Two things stay,
-    /// as the range may come back to this node with the same records, and none
+    /// as the group may come back to this node with the same records, and none
     /// of them may lie below the deletions, which would hide it: the commit
-    /// timestamp, and the index the range was at ([`Db::wiped_at`]).
+    /// timestamp, and the index the group was at ([`Db::wiped_at`]).
     /// [`Db::wipe_step`] fills the stage.
     pub fn begin_wipe(&self) -> SnapshotStage {
-        // Invariant: only ranges of a shared engine leave a node.
-        assert!(self.shared, "only a range of a shared engine is deleted");
+        // Invariant: only groups of a shared engine leave a node.
+        assert!(self.shared, "only a group of a shared engine is deleted");
         let mut stage = self.begin_snapshot_stage(0, 0);
         stage.ts = self.commit_ts();
         stage.commit_ts = stage.ts;
@@ -191,7 +191,7 @@ impl Db {
         stage
     }
 
-    /// The log index that the range was at when it was deleted from this node
+    /// The log index that the group was at when it was deleted from this node
     /// ([`Db::begin_wipe`]), 0 once it holds something again. Only a snapshot
     /// from there on may be installed: the engine still holds deletions from
     /// up to that index, and they would hide records of an older one.
@@ -199,7 +199,7 @@ impl Db {
         meta_u64_in(&self.store.read(), self.sys, WIPED_AT)
     }
 
-    /// Delete about `keys` more of the range's keys in `stage`
+    /// Delete about `keys` more of the group's keys in `stage`
     /// ([`Db::begin_wipe`]). Whether it is complete, to be installed as a
     /// snapshot is.
     pub fn wipe_step(&self, stage: &mut SnapshotStage, keys: usize) -> Result<bool> {
@@ -233,8 +233,8 @@ impl Db {
 
     /// Add a snapshot entry, committed at `ts`, to the stage's sink: a
     /// deletion if there is no `v`. With a
-    /// shared engine, it first deletes this range's old keys between the
-    /// previous entry and `key`, or up to the end of the range if `key` is
+    /// shared engine, it first deletes this group's old keys between the
+    /// previous entry and `key`, or up to the end of the group if `key` is
     /// `None`.
     ///
     /// Every key keeps its commit timestamp (E-0125), which is below every
@@ -302,7 +302,7 @@ impl Db {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
             }
             if k < lo.as_slice() || hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
-                return Err(Error::Corruption("snapshot entry outside the range".into()));
+                return Err(Error::Corruption("snapshot entry outside the group".into()));
             }
             prev = Some((k, ts));
             Ok(())
@@ -356,7 +356,7 @@ impl Db {
 
     /// Whether a fully received `stage` can be installed now: always with
     /// an engine of its own; with a shared one, once no memtable holds keys
-    /// of the range. An error if the range wrote since the stage began, as
+    /// of the group. An error if the group wrote since the stage began, as
     /// it then never can be.
     pub fn can_install(&self, stage: &SnapshotStage) -> Result<bool> {
         if !self.shared {
@@ -365,7 +365,7 @@ impl Db {
         let _w = self.lock_writer();
         if stage.begun != Some(self.write_mark()) {
             return Err(Error::InvalidArgument(
-                "the range wrote while its snapshot arrived".into(),
+                "the group wrote while its snapshot arrived".into(),
             ));
         }
         let (lo, hi) = self.span();
@@ -373,10 +373,10 @@ impl Db {
     }
 
     /// Replace the database with a fully received snapshot, durably. With
-    /// a shared engine only this range's keys are replaced, and only if the
-    /// range wrote nothing since the stage began (the deletions of its old
+    /// a shared engine only this group's keys are replaced, and only if the
+    /// group wrote nothing since the stage began (the deletions of its old
     /// keys were worked out from its state then): otherwise this fails. If
-    /// a memtable still holds keys of the range, nothing is installed and
+    /// a memtable still holds keys of the group, nothing is installed and
     /// the stage comes back: flush the engine, then try again.
     pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<Option<SnapshotStage>> {
         if !stage.done {
@@ -387,7 +387,7 @@ impl Db {
         if self.shared {
             if stage.begun != Some(self.write_mark()) {
                 return Err(Error::InvalidArgument(
-                    "the range wrote while its snapshot arrived".into(),
+                    "the group wrote while its snapshot arrived".into(),
                 ));
             }
             let (lo, hi) = self.span();
@@ -446,7 +446,7 @@ impl Db {
         match self.install_snapshot_stage(stage)? {
             None => Ok(()),
             Some(_) => Err(Error::InvalidArgument(
-                "a memtable holds keys of the range; flush it first".into(),
+                "a memtable holds keys of the group; flush it first".into(),
             )),
         }
     }
@@ -491,15 +491,15 @@ pub struct SnapshotChunk {
 pub struct SnapshotStage {
     index: u64,
     sink: crate::lsm::RunSink,
-    /// With a shared engine, this range's state when the stage began: its
+    /// With a shared engine, this group's state when the stage began: its
     /// keys that the snapshot lacks are deleted.
     old: Option<ReadView>,
-    /// With a shared engine, the range's write mark when the stage began.
+    /// With a shared engine, the group's write mark when the stage began.
     begun: Option<u64>,
     /// Meta entries the installed state takes from the snapshot's own index
     /// and term, in key order, not yet written.
     overrides: Vec<(Vec<u8>, Vec<u8>)>,
-    /// When a range is wiped, its last commit timestamp; otherwise 0. What
+    /// When a group is wiped, its last commit timestamp; otherwise 0. What
     /// the stage writes of its own is no older.
     ts: u64,
     /// The snapshot's commit timestamp, once its entry was read.

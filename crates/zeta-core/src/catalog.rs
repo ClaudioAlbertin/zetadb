@@ -253,13 +253,13 @@ impl Catalog {
             .ok_or_else(|| Error::KeyspaceNotFound(name.to_string()))
     }
 
-    /// The id for a new keyspace in the range whose system keyspace is
-    /// `sys`: the ids after `sys`, within the range's block.
+    /// The id for a new keyspace in the group whose system keyspace is
+    /// `sys`: the ids after `sys`, within the group's block.
     pub fn next_keyspace_id(&self, sys: u32) -> Result<u32> {
         let max = self.by_name.values().map(|k| k.id).max().unwrap_or(sys);
         match max.checked_add(1) {
-            Some(id) if crate::layout::range_of(id) == crate::layout::range_of(sys) => Ok(id),
-            _ => Err(Error::LimitExceeded("keyspaces per range")),
+            Some(id) if crate::layout::group_of(id) == crate::layout::group_of(sys) => Ok(id),
+            _ => Err(Error::LimitExceeded("keyspaces per group")),
         }
     }
 }

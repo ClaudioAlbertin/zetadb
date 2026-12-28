@@ -36,8 +36,8 @@ pub trait Shell: Sync {
         self.sleep_until(at)
     }
 
-    /// Whether this node leads `range`, as far as it knows.
-    fn leads(&self, range: u32) -> bool;
+    /// Whether this node leads `group`, as far as it knows.
+    fn leads(&self, group: u32) -> bool;
 
     /// How far storage is behind: this node's, or that of the quorum its
     /// commits wait for, whichever presses harder.
@@ -81,7 +81,7 @@ pub enum NotSent {
 /// A write or a transaction on its way to a replica thread, encoded for the
 /// log already by the task that received it.
 pub struct Write {
-    pub range: u32,
+    pub group: u32,
     pub op: Prepared,
     /// What it holds of the budget for bytes until the thread takes it.
     pub bytes: usize,
@@ -201,22 +201,22 @@ impl Drop for Reserved<'_> {
 /// it is over, as the groups keep it until then.
 pub async fn admit<S: Shell>(
     s: &S,
-    range: u32,
+    group: u32,
     bytes: usize,
     deadline: u64,
 ) -> Result<Reserved<'_>, Error> {
     let held = Reserved::new(s.admission(), bytes);
     let held = held.ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    pace(s, range, bytes, deadline).await?;
+    pace(s, group, bytes, deadline).await?;
     Ok(held)
 }
 
-/// Queue a write of `bytes` for this node's replica of `range`, once storage
+/// Queue a write of `bytes` for this node's replica of `group`, once storage
 /// can take it. Its bytes count against the node's budget while it waits.
 /// Its result is the [`outcome`] of what this returns.
 pub async fn enqueue<S: Unordered>(
     s: &S,
-    range: u32,
+    group: u32,
     op: BatchOp,
     origin: Option<Origin>,
     bytes: usize,
@@ -224,9 +224,9 @@ pub async fn enqueue<S: Unordered>(
 ) -> Result<S::Answer, Error> {
     let held =
         Reserved::new(s.admission(), bytes).ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    pace(s, range, bytes, deadline).await?;
+    pace(s, group, bytes, deadline).await?;
     let w = Write {
-        range,
+        group,
         // Encoded here, on this task, not on the replica thread.
         op: Prepared::new(op, origin),
         bytes,
@@ -246,12 +246,12 @@ pub async fn enqueue<S: Unordered>(
 /// once with `Overloaded`, unexecuted, and takes no share of the rate.
 /// Only the leader paces: a follower forwards nothing and answers
 /// `NotLeader` without delay.
-async fn pace<S: Shell>(s: &S, range: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
-    if !s.leads(range) {
+async fn pace<S: Shell>(s: &S, group: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
+    if !s.leads(group) {
         return Ok(());
     }
     // A commit waits for a quorum, so writes go no faster than the slower
-    // of this node's storage and the quorum's (T-022). The ranges share
+    // of this node's storage and the quorum's (T-022). The groups share
     // the node's engine, and so one pacer, fed one debt for the node.
     let debt = s.debt();
     let now = s.now();

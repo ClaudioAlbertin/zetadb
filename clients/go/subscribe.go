@@ -142,7 +142,7 @@ type feed struct {
 	from     From
 	// watermark is that of its last round; nil before.
 	watermark *uint64
-	// resolved is the timestamp last reported for its range.
+	// resolved is the timestamp last reported for its group.
 	resolved uint64
 	// done says whether it finished the current round.
 	done bool
@@ -343,7 +343,7 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 // startRound starts a round in every keyspace. Alone, a keyspace's round
 // ends where its replica has resolved. Together, at one timestamp: at least
 // every keyspace's last watermark (a round that outlived the history may
-// have ended later than asked), and otherwise as far as all their ranges
+// have ended later than asked), and otherwise as far as all their groups
 // have resolved.
 func (s *Subscription) startRound() {
 	resolved := s.feeds[0].resolved

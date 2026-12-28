@@ -13,17 +13,17 @@ import (
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
-// Where a request goes: the range that holds its keyspace, the node that
+// Where a request goes: the group that holds its keyspace, the node that
 // leads it, and trying again elsewhere.
 
 const (
 	// listNodesEvery is how often a client lists the live nodes, at most.
 	listNodesEvery = 10 * time.Second
-	// metaRange is the range that holds the directory of keyspaces.
-	metaRange = 0
-	// maxRanges is the most ranges a cluster can have.
-	maxRanges = 1 << 16
-	// maxPlacements is how many keyspaces' ranges a client remembers.
+	// metaGroup is the group that holds the directory of keyspaces.
+	metaGroup = 0
+	// maxGroups is the most groups a cluster can have.
+	maxGroups = 1 << 16
+	// maxPlacements is how many keyspaces' groups a client remembers.
 	maxPlacements = 1 << 16
 	// retryPause comes before retrying when no leader is known or a node
 	// is unreachable.
@@ -32,17 +32,17 @@ const (
 	maxRetryWait = time.Second
 )
 
-// topology asks the next seed how many ranges the cluster has, and who
+// topology asks the next seed how many groups the cluster has, and who
 // leads them.
 func (c *Client) topology(ctx context.Context, deadline time.Time) error {
 	t, err := c.askTopology(ctx, deadline)
 	if err != nil {
 		return err
 	}
-	if t.GetRanges() == 0 || t.GetRanges() > maxRanges {
-		return unavailable("a topology of %d ranges cannot be right", t.GetRanges())
+	if t.GetGroups() == 0 || t.GetGroups() > maxGroups {
+		return unavailable("a topology of %d groups cannot be right", t.GetGroups())
 	}
-	leaders := make([]string, t.GetRanges())
+	leaders := make([]string, t.GetGroups())
 	copy(leaders, t.GetLeaders())
 	c.shared.mu.Lock()
 	defer c.shared.mu.Unlock()
@@ -52,7 +52,7 @@ func (c *Client) topology(ctx context.Context, deadline time.Time) error {
 }
 
 func (c *Client) askTopology(ctx context.Context, deadline time.Time, keyspaces ...string) (*pb.TopologyResponse, error) {
-	cn, err := c.conn(ctx, deadline, metaRange, "")
+	cn, err := c.conn(ctx, deadline, metaGroup, "")
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func (c *Client) askTopology(ctx context.Context, deadline time.Time, keyspaces 
 	return nil, unavailable("unexpected response to a topology request")
 }
 
-// placement returns the range that holds keyspace, if this client knows it.
+// placement returns the group that holds keyspace, if this client knows it.
 func (s *shared) placement(keyspace string) (uint32, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -82,10 +82,10 @@ func (s *shared) placement(keyspace string) (uint32, bool) {
 	return r, ok
 }
 
-// rangeOf returns the range that holds keyspace. One this client has not
-// met yet is looked up first; one no node knows goes to the meta range,
+// groupOf returns the group that holds keyspace. One this client has not
+// met yet is looked up first; one no node knows goes to the meta group,
 // which answers for it (R-PART-6).
-func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace string) (uint32, error) {
+func (c *Client) groupOf(ctx context.Context, deadline time.Time, keyspace string) (uint32, error) {
 	s := c.shared
 	if r, ok := s.placement(keyspace); ok {
 		return r, nil
@@ -120,20 +120,20 @@ func (c *Client) rangeOf(ctx context.Context, deadline time.Time, keyspace strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range t.GetPlacements() {
-		if p.Range != nil && int(*p.Range) < len(s.leaders) && p.GetKeyspace() == keyspace {
+		if p.Group != nil && int(*p.Group) < len(s.leaders) && p.GetKeyspace() == keyspace {
 			if len(s.placements) >= maxPlacements {
 				clear(s.placements)
 			}
-			s.placements[keyspace] = *p.Range
-			return *p.Range, nil
+			s.placements[keyspace] = *p.Group
+			return *p.Group, nil
 		}
 	}
-	return metaRange, nil
+	return metaGroup, nil
 }
 
-// crossesRanges reports whether these keyspaces, one or more, lie in several
-// ranges, or may.
-func (c *Client) crossesRanges(ctx context.Context, deadline time.Time, keyspaces []string) (bool, error) {
+// crossesGroups reports whether these keyspaces, one or more, lie in several
+// groups, or may.
+func (c *Client) crossesGroups(ctx context.Context, deadline time.Time, keyspaces []string) (bool, error) {
 	names := make(map[string]bool)
 	for _, k := range keyspaces {
 		names[k] = true
@@ -141,16 +141,16 @@ func (c *Client) crossesRanges(ctx context.Context, deadline time.Time, keyspace
 	if len(names) < 2 {
 		return false, nil
 	}
-	ranges := make(map[uint32]bool)
+	groups := make(map[uint32]bool)
 	for name := range names {
-		rng, err := c.rangeOf(ctx, deadline, name)
+		group, err := c.groupOf(ctx, deadline, name)
 		if err != nil {
 			return false, err
 		}
 		c.shared.mu.Lock()
 		_, known := c.shared.placements[name]
 		c.shared.mu.Unlock()
-		if ranges[rng] = true; !known || len(ranges) > 1 {
+		if groups[group] = true; !known || len(groups) > 1 {
 			return true, nil
 		}
 	}
@@ -164,10 +164,10 @@ type dial struct {
 	err  error
 }
 
-// conn returns a connection for range rng: to the node at `to` (a leader
-// hint) if given, else to the range's known leader, else to any node
+// conn returns a connection for group group: to the node at `to` (a leader
+// hint) if given, else to the group's known leader, else to any node
 // already connected, else to the next seed.
-func (c *Client) conn(ctx context.Context, deadline time.Time, rng uint32, to string) (*conn, error) {
+func (c *Client) conn(ctx context.Context, deadline time.Time, group uint32, to string) (*conn, error) {
 	s := c.shared
 	s.mu.Lock()
 	if s.isClosed() {
@@ -175,8 +175,8 @@ func (c *Client) conn(ctx context.Context, deadline time.Time, rng uint32, to st
 		return nil, &Error{kind: ErrClosed}
 	}
 	addr := to
-	if addr == "" && int(rng) < len(s.leaders) {
-		addr = s.leaders[rng]
+	if addr == "" && int(group) < len(s.leaders) {
+		addr = s.leaders[group]
 	}
 	if addr != "" {
 		if cn := s.conns[addr]; cn != nil && !cn.isClosed() {
@@ -274,12 +274,12 @@ func (s *shared) forgetLeaderLocked(addr string) {
 	}
 }
 
-// setLeader notes a range's leader as a node reported it; empty: unknown.
-func (s *shared) setLeader(rng uint32, leader string) {
+// setLeader notes a group's leader as a node reported it; empty: unknown.
+func (s *shared) setLeader(group uint32, leader string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if int(rng) < len(s.leaders) {
-		s.leaders[rng] = leader
+	if int(group) < len(s.leaders) {
+		s.leaders[group] = leader
 	}
 }
 
@@ -342,7 +342,7 @@ func (c *Client) readMode() *pb.ReadMode {
 // (R-CONS-3, R-CONS-5).
 func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request) (*pb.Response, error) {
 	deadline := c.deadline(ctx)
-	rng, err := c.rangeOf(ctx, deadline, keyspace)
+	group, err := c.groupOf(ctx, deadline, keyspace)
 	if err != nil {
 		return nil, err
 	}
@@ -354,12 +354,12 @@ func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request)
 	}
 	to := ""
 	if spread {
-		to = c.pickNode(rng, req.GetScan())
+		to = c.pickNode(group, req.GetScan())
 	}
-	return c.sendTo(ctx, req, rng, to, deadline, new(bool))
+	return c.sendTo(ctx, req, group, to, deadline, new(bool))
 }
 
-// pickNode returns a node for a read any replica of range rng may serve: a
+// pickNode returns a node for a read any replica of group group may serve: a
 // live one holding it in the client's zone, else any live one holding it, in
 // turn. If none is known to hold it, any live node, which passes the read on; a
 // seed until they have been listed. It lists them again now and then, while
@@ -368,7 +368,7 @@ func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request)
 // All pages of one scan go to one node, picked from what the scan asks for:
 // the node that served the first page holds the snapshot's history while the
 // scan runs (E-0152). Another node coming or going does not change which.
-func (c *Client) pickNode(rng uint32, scan *pb.ScanRequest) string {
+func (c *Client) pickNode(group uint32, scan *pb.ScanRequest) string {
 	s := c.shared
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -377,10 +377,10 @@ func (c *Client) pickNode(rng uint32, scan *pb.ScanRequest) string {
 		go c.listNodes()
 	}
 	var holders []uint64
-	if int(rng) < len(s.holders) {
-		holders = s.holders[rng].GetSlots()
+	if int(group) < len(s.holders) {
+		holders = s.holders[group].GetSlots()
 	}
-	// The best nodes there are: holding the range and near, only holding it,
+	// The best nodes there are: holding the group and near, only holding it,
 	// only near, any.
 	var kinds [4][]string
 	for _, n := range s.live {
@@ -444,7 +444,7 @@ func (c *Client) listNodes() {
 	c.shared.learnHolders(t.GetHolders())
 }
 
-// learnHolders takes in which nodes hold each range. Of a range the node asked
+// learnHolders takes in which nodes hold each group. Of a group the node asked
 // could not tell, what was known stands. The caller holds the lock.
 func (s *shared) learnHolders(holders []*pb.Holders) {
 	for r := range min(len(holders), len(s.holders)) {
@@ -455,9 +455,9 @@ func (s *shared) learnHolders(holders []*pb.Holders) {
 	s.holders = holders
 }
 
-// send sends a request to range rng's leader: see sendTo.
-func (c *Client) send(ctx context.Context, req *pb.Request, rng uint32, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
-	return c.sendTo(ctx, req, rng, "", deadline, maybeExecuted)
+// send sends a request to group group's leader: see sendTo.
+func (c *Client) send(ctx context.Context, req *pb.Request, group uint32, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
+	return c.sendTo(ctx, req, group, "", deadline, maybeExecuted)
 }
 
 // sendTo sends one request, to the node at `to` first if given, following
@@ -466,7 +466,7 @@ func (c *Client) send(ctx context.Context, req *pb.Request, rng uint32, deadline
 // unknown, and maybeExecuted notes that one was, and so is an idempotent
 // schema change. Any other write is not: its unknown outcome is returned
 // (R-API-5).
-func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to string, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
+func (c *Client) sendTo(ctx context.Context, req *pb.Request, group uint32, to string, deadline time.Time, maybeExecuted *bool) (*pb.Response, error) {
 	s := c.shared
 	read, retryAfterSend := false, req.Origin != nil
 	switch op := req.Op.(type) {
@@ -495,7 +495,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 		if left <= 0 || ctx.Err() != nil {
 			return nil, gaveUp()
 		}
-		cn, err := c.conn(ctx, deadline, rng, to)
+		cn, err := c.conn(ctx, deadline, group, to)
 		to = ""
 		if err != nil {
 			switch {
@@ -514,7 +514,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			return nil, gaveUp()
 		}
 		var resp *pb.Response
-		ce := cn.takes(ctx, size, rng, left)
+		ce := cn.takes(ctx, size, group, left)
 		if ce == nil {
 			// What asking left of it.
 			if left = time.Until(deadline); left <= 0 {
@@ -532,13 +532,13 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, rng uint32, to str
 			if ce.err.Message != cn.addr {
 				to = ce.err.Message
 			}
-			// The node is healthy; it just does not lead this range.
-			s.setLeader(rng, to)
+			// The node is healthy; it just does not lead this group.
+			s.setLeader(group, to)
 			if to == "" {
 				// An election or a leadership hand-off is in progress, or
 				// this node is cut off or stopping: give it a moment, then
 				// ask the next seed. A stopping node keeps answering this
-				// way, so its connection is closed; the other ranges it
+				// way, so its connection is closed; the other groups it
 				// leads keep their hints, and only reconnect.
 				s.dropConn(cn)
 				c.pause(ctx, retryPause)

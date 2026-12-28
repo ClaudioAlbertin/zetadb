@@ -1,4 +1,4 @@
-//! Forwarding client requests to the leader of their range (R-WIRE-2), so
+//! Forwarding client requests to the leader of their group (R-WIRE-2), so
 //! a client that does not follow leaders itself is served by any node.
 //!
 //! One multiplexed connection per peer, opened when first needed, carries
@@ -53,7 +53,7 @@ impl Conn {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
 
-    async fn open(addr: &str, ranges: u32, gauges: Arc<Gauges>) -> Result<Conn, Error> {
+    async fn open(addr: &str, groups: u32, gauges: Arc<Gauges>) -> Result<Conn, Error> {
         // A connect timeout, and on Linux a dead-peer timeout (E-0111).
         let stream = crate::net::dial_peer(addr)
             .await
@@ -68,7 +68,7 @@ impl Conn {
             // a client's, and may be refused (R-LAT-2).
             wire::encode_frame(
                 &mut buf,
-                &node_frame(Body::Hello(ipb::PeerHello { ranges })),
+                &node_frame(Body::Hello(ipb::PeerHello { groups })),
             );
             while let Some(f) = rx.recv().await {
                 buf.extend_from_slice(&f);
@@ -130,16 +130,16 @@ impl Conn {
 
 /// The node's forwarding connections, one per peer address.
 pub struct Forwarder {
-    /// This node's range count, which a hello names.
-    ranges: u32,
+    /// This node's group count, which a hello names.
+    groups: u32,
     gauges: Arc<Gauges>,
     conns: Mutex<HashMap<String, Conn>>,
 }
 
 impl Forwarder {
-    pub fn new(ranges: u32, gauges: Arc<Gauges>) -> Forwarder {
+    pub fn new(groups: u32, gauges: Arc<Gauges>) -> Forwarder {
         Forwarder {
-            ranges,
+            groups,
             gauges,
             conns: Mutex::default(),
         }
@@ -155,7 +155,7 @@ impl Forwarder {
         {
             return Ok(c.clone());
         }
-        let c = Conn::open(addr, self.ranges, self.gauges.clone()).await?;
+        let c = Conn::open(addr, self.groups, self.gauges.clone()).await?;
         let mut conns = self.conns.lock().expect("forward lock");
         // Another request may have connected meanwhile: keep one.
         Ok(match conns.get(addr) {
@@ -325,7 +325,7 @@ mod tests {
                     .unwrap()
             };
             let hello = crate::net::decode_node_frame(next().await);
-            assert!(matches!(hello, Some(Body::Hello(h)) if h.ranges == 1));
+            assert!(matches!(hello, Some(Body::Hello(h)) if h.groups == 1));
             let body = next().await;
             let Some(pb::frame::Body::Request(req)) = pb::Frame::decode(body).unwrap().body else {
                 panic!("not a request");

@@ -1,6 +1,6 @@
 //! Reading a keyspace's change feed (R-CDC-1..4, E-0131).
 //!
-//! A round reads, as of the range's resolved timestamp `W`, every feed
+//! A round reads, as of the group's resolved timestamp `W`, every feed
 //! entry committed after the cursor's timestamp `c` and at or before `W`,
 //! with each record's state at `W`, and ends with the watermark `W`. A
 //! record changed again after `W` still has its entry at or below `W` in
@@ -311,7 +311,7 @@ impl Db {
 
 /// How long delete markers are kept (R-CDC-5).
 pub const CDC_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-/// Feed entries a range visits at least in the purge that starts about once
+/// Feed entries a group visits at least in the purge that starts about once
 /// a second (R-LAT-3). While that leaves some, each entry goes on with
 /// at least twice what it added, so the purge keeps up with any rate of
 /// deletions.
@@ -341,7 +341,7 @@ pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
 }
 
 /// Remove, within this commit, delete markers at or below `cutoff` from
-/// the feeds of range `sys`'s keyspaces, visiting at most `budget` feed
+/// the feeds of group `sys`'s keyspaces, visiting at most `budget` feed
 /// entries (R-CDC-5). Each keyspace goes on from where its last purge
 /// stopped, so live records' entries are passed once. Whether that was all
 /// there is to purge.
@@ -355,11 +355,11 @@ pub(crate) fn purge_markers(
     if cutoff == 0 {
         return Ok(true);
     }
-    let range = layout::range_of(sys);
+    let group = layout::group_of(sys);
     let mut ids: Vec<u32> = cat
         .by_name
         .values()
-        .filter(|d| d.changes && layout::range_of(d.id) == range)
+        .filter(|d| d.changes && layout::group_of(d.id) == group)
         .map(|d| d.id)
         .collect();
     ids.sort_unstable();
@@ -408,7 +408,7 @@ pub(crate) fn purge_markers(
                 Ok(true)
             })?;
         // Nothing to visit: leave `E` where it is, sound and unwritten,
-        // so an idle range adds no write a second per keyspace.
+        // so an idle group adds no write a second per keyspace.
         if seen.is_empty() {
             continue;
         }

@@ -261,7 +261,7 @@ struct Group {
     conf: Option<ConfState>,
     /// The index of the configuration change `conf` reflects, 0 if none.
     conf_index: u64,
-    /// The version of the range's entry in the table of placements that
+    /// The version of the group's entry in the table of placements that
     /// `conf` follows (R-PART-7), 0 if none.
     conf_placed: u64,
 }
@@ -299,7 +299,7 @@ impl Group {
 }
 
 /// What a group's log holds, to be read without the lock of the node's log:
-/// a replica asks on every pass, and with many ranges their threads would
+/// a replica asks on every pass, and with many groups their threads would
 /// spend most of an idle node's time on that lock (E-0279). Only the replica
 /// that owns the group changes it, so it always reads what it last wrote.
 #[derive(Default)]
@@ -932,7 +932,7 @@ impl RaftLog {
         self.summary.conf_index.load(Ordering::Acquire)
     }
 
-    /// The version of the range's entry in the table of placements that the
+    /// The version of the group's entry in the table of placements that the
     /// configuration follows, 0 if none.
     pub fn conf_placed(&self) -> u64 {
         self.summary.conf_placed.load(Ordering::Acquire)
@@ -940,7 +940,7 @@ impl RaftLog {
 
     /// Record a new configuration, as of the configuration change at
     /// `index` (or a snapshot's), that follows version `placed` of the
-    /// range's placement. Not durable until a flush. The index may
+    /// group's placement. Not durable until a flush. The index may
     /// be lower than before: a snapshot's configuration can be older than
     /// one this replica was given early (E-0252), and the changes between
     /// the two are then applied again.
@@ -1146,7 +1146,7 @@ impl RaftLog {
         drop(gr);
         l.push_compact(g);
         // No fsync of its own: the record goes with the writer's next one,
-        // shared with every other range's appends and compactions (T-030),
+        // shared with every other group's appends and compactions (T-030),
         // and the segments it frees are deleted once it is durable.
         let job = l.submit()?;
         l.compacted_in = Some(job);

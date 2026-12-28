@@ -62,7 +62,7 @@ const WAKE_HERE: usize = 2;
 /// Answer waiting requests from a thread outside the runtime. To wake one from
 /// there takes a lock that all of the runtime's threads share, so more than a
 /// few are left to a task: it wakes them from inside, mostly without that lock.
-/// `all` is what one log entry or one pass over a range has answers to.
+/// `all` is what one log entry or one pass over a group has answers to.
 pub(crate) fn answer_all<T: Send + 'static>(all: Vec<T>, answer: impl Fn(T) + Send + 'static) {
     if all.len() <= WAKE_HERE {
         all.into_iter().for_each(answer);
@@ -191,7 +191,7 @@ impl Turn {
 }
 
 /// Input for the replica thread. Everything but the node-wide ones names
-/// its range.
+/// its group.
 pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
@@ -199,7 +199,7 @@ pub(crate) enum Input {
     CreateIndex(u32, String, IndexDef, ReplyTx),
     /// Register a client session (R-API-6).
     RegisterSession(u32, u128, ReplyTx),
-    /// Change the meta range's table of nodes (R-REPL-4b).
+    /// Change the meta group's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
     /// For the ordered group.
@@ -223,7 +223,7 @@ pub(crate) enum Input {
     Persisted,
 }
 
-/// The replica threads' input queues; range `r` is driven by thread
+/// The replica threads' input queues; group `r` is driven by thread
 /// `r % len` (R-PERF-4).
 #[derive(Clone)]
 pub(crate) struct Router(pub(crate) Vec<smpsc::SyncSender<Input>>);
@@ -234,7 +234,7 @@ impl Router {
     #[allow(clippy::result_large_err)]
     pub(crate) fn try_send(&self, i: Input) -> Result<(), smpsc::TrySendError<Input>> {
         let n = self.0.len() as u32;
-        match i.range() {
+        match i.group() {
             Some(r) => self.0[(r % n) as usize].try_send(i),
             None => {
                 // Node-wide inputs go to every thread.
@@ -293,10 +293,10 @@ impl Wakers {
         self.wake(|i, awaited| i == 0 || awaited.reached(done));
     }
 
-    /// Send it to the thread of its range. Dropped if that is full.
+    /// Send it to the thread of its group. Dropped if that is full.
     pub(crate) fn send(&self, i: Input) {
         if let Some(q) = self.queues.upgrade()
-            && let Some(r) = i.range()
+            && let Some(r) = i.group()
         {
             let _ = q[r as usize % q.len()].try_send(i);
         }
@@ -334,7 +334,7 @@ impl Wakers {
 }
 
 impl Input {
-    fn range(&self) -> Option<u32> {
+    fn group(&self) -> Option<u32> {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
             Input::Order(r, _) | Input::Part(r, ..) | Input::OrderRead(r, ..) => Some(*r),
@@ -382,8 +382,8 @@ impl Shell for Ctx {
         trace::wait(Stage::Pacing, self.sleep_until(at))
     }
 
-    fn leads(&self, range: u32) -> bool {
-        Ctx::leads(self, range)
+    fn leads(&self, group: u32) -> bool {
+        Ctx::leads(self, group)
     }
 
     fn debt(&self) -> Debt {
@@ -612,7 +612,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             data: dir.clone(),
             tick: Duration::from_millis(10),
-            ranges: 1,
+            groups: 1,
             ..crate::Config::default()
         };
         // A run for each 256 KiB written.

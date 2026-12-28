@@ -14,7 +14,7 @@
 //! little below the rate writes were arriving at; then every adjustment
 //! period the rate falls while the debt grows and rises while it shrinks.
 //!
-//! Every connection shares one pacer, as every range shares the engine whose
+//! Every connection shares one pacer, as every group shares the engine whose
 //! debt it follows. No write ever waits for another in it (R-EXEC-1, E-0292):
 //! a write reads the rate and takes its turn with atomic operations, and only
 //! what changes the rate, about once per adjustment period while writes keep coming, is behind a lock,

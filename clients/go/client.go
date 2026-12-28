@@ -1,10 +1,10 @@
 // Package zeta is the Go client for Zeta, a distributed key-value database.
 //
 // A [Client] holds one multiplexed connection to each node it talks to. It
-// finds the node that leads the range holding each keyspace, follows the
+// finds the node that leads the group holding each keyspace, follows the
 // cluster through failovers, and retries what is safe to retry: a write is
 // numbered in a session, so that a retry after a lost answer is never
-// applied twice (except for a transaction across ranges).
+// applied twice (except for a transaction across groups).
 //
 // Every call ends with its context. One whose context has no deadline ends
 // after 5 seconds, unless [Client.WithTimeout] sets another time.
@@ -81,21 +81,21 @@ type shared struct {
 	// that need not be strong go; none until they have been. listDue is when
 	// to list them again.
 	live []Node
-	// holders are the nodes that hold each range; empty if unknown.
+	// holders are the nodes that hold each group; empty if unknown.
 	holders []*pb.Holders
 	listDue time.Time
 	// conns holds the open connections, and dials those being opened, by
 	// node address.
 	conns map[string]*conn
 	dials map[string]*dial
-	// leaders is each range's leader as last heard; empty: unknown. There
-	// is one entry per range of the cluster.
+	// leaders is each group's leader as last heard; empty: unknown. There
+	// is one entry per group of the cluster.
 	leaders []string
-	// placements is each keyspace's range, as a node reported it. A
-	// keyspace never moves until ranges split, so an entry never goes
+	// placements is each keyspace's group, as a node reported it. A
+	// keyspace never moves until groups split, so an entry never goes
 	// stale. At most maxPlacements entries.
 	placements map[string]uint32
-	// sessions holds the client session in each range, once registered,
+	// sessions holds the client session in each group, once registered,
 	// and registering the registrations under way.
 	sessions    map[uint32]*session
 	registering map[uint32]chan struct{}
@@ -120,7 +120,7 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 			registering: make(map[uint32]chan struct{}),
 		},
 	}
-	// Learn the ranges, and fail fast if no seed is reachable at all.
+	// Learn the groups, and fail fast if no seed is reachable at all.
 	var err error
 	for range seeds {
 		if err = c.topology(ctx, c.deadline(ctx)); err == nil {
@@ -209,9 +209,9 @@ func (c *Client) WithReadMode(mode ReadMode) *Client {
 // [ReadAsOf].
 func (c *Client) SessionTS() Timestamp { return Timestamp(c.shared.sessionTS.Load()) }
 
-// toMeta sends a request that goes to the meta range.
+// toMeta sends a request that goes to the meta group.
 func (c *Client) toMeta(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-	return c.send(ctx, req, metaRange, c.deadline(ctx), new(bool))
+	return c.send(ctx, req, metaGroup, c.deadline(ctx), new(bool))
 }
 
 // CreateKeyspace creates a keyspace with the indexes given. Creating one
@@ -324,7 +324,7 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 // returns each operation's outcome. An aborted transaction fails with an
 // [*AbortedError] that says which parts failed; nothing was applied.
 //
-// One whose keyspaces lie in several ranges is not sent again once it may
+// One whose keyspaces lie in several groups is not sent again once it may
 // have run, as it could then be applied twice: if its answer is lost, it
 // fails with [ErrUnknownOutcome] at once.
 func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, error) {
@@ -352,12 +352,12 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	if len(keyspaces) == 0 {
 		return nil, invalid("an empty transaction")
 	}
-	// It goes to its anchor's range: that of its first condition, or else
+	// It goes to its anchor's group: that of its first condition, or else
 	// of its first operation (R-TXN-6).
 	anchor := keyspaces[0]
 	req := &pb.Request{Op: &pb.Request_Txn{Txn: txn}}
 	deadline := c.deadline(ctx)
-	crosses, err := c.crossesRanges(ctx, deadline, keyspaces)
+	crosses, err := c.crossesGroups(ctx, deadline, keyspaces)
 	if err != nil {
 		return nil, err
 	}
@@ -365,9 +365,9 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	if crosses {
 		// The server does not know such a transaction again (T-059), so it
 		// is not sent again once it may have run.
-		var rng uint32
-		if rng, err = c.rangeOf(ctx, deadline, anchor); err == nil {
-			resp, err = c.send(ctx, req, rng, deadline, new(bool))
+		var group uint32
+		if group, err = c.groupOf(ctx, deadline, anchor); err == nil {
+			resp, err = c.send(ctx, req, group, deadline, new(bool))
 		}
 	} else {
 		resp, err = c.callInSession(ctx, anchor, req, deadline)
@@ -383,18 +383,18 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 
 // writeBatch performs independent writes, and returns each one's result in the
 // order of ops. Each is applied at most once. All share the client's timeout:
-// the writes of each range go in requests of about 4 MiB, one after another,
-// and those of all ranges at once, so that none waits for another's leader.
+// the writes of each group go in requests of about 4 MiB, one after another,
+// and those of all groups at once, so that none waits for another's leader.
 // The writes of a keyspace this client has not met go on their own, once it is
 // looked up.
 func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 	deadline := c.deadline(ctx)
 	results := make([]*BatchResult, len(ops))
-	type group struct {
-		rng     uint32
-		unknown string // The keyspace, if its range is not known yet.
+	type dest struct {
+		group   uint32
+		unknown string // The keyspace, if its group is not known yet.
 	}
-	groups := make(map[group][]*batchedWrite)
+	groups := make(map[dest][]*batchedWrite)
 	for i, op := range ops {
 		var e encoder
 		req := e.write(op).alone
@@ -402,9 +402,9 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 			results[i] = &BatchResult{Err: e.err} // It alone.
 			continue
 		}
-		var g group
+		var g dest
 		var ok bool
-		if g.rng, ok = c.shared.placement(op.keyspace); !ok {
+		if g.group, ok = c.shared.placement(op.keyspace); !ok {
 			g.unknown = op.keyspace
 		}
 		groups[g] = append(groups[g], &batchedWrite{at: i, req: req})
@@ -412,9 +412,9 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 	var wg sync.WaitGroup
 	for _, writes := range groups {
 		wg.Go(func() {
-			rng, err := c.rangeOf(ctx, deadline, ops[writes[0].at].keyspace)
+			group, err := c.groupOf(ctx, deadline, ops[writes[0].at].keyspace)
 			if err == nil {
-				err = c.writeBatchIn(ctx, rng, ops, writes, results, deadline)
+				err = c.writeBatchIn(ctx, group, ops, writes, results, deadline)
 			}
 			if err != nil {
 				// The writes answered before it keep their answers.
@@ -439,7 +439,7 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 // [KeyPrefix] or [KeyRange], as in a [Client.Scan].
 //
 // It deletes in steps of at most 1000 records, each with the client's timeout.
-// It is not atomic: a record written into the range behind the steps survives.
+// It is not atomic: a record written into the group behind the steps survives.
 // It returns how many it deleted, too few if a step had to be tried again;
 // after an error, how many before it.
 //
@@ -456,13 +456,13 @@ func (c *Client) DeleteRange(ctx context.Context, keyspace string, keys KeySpan)
 	}
 	for {
 		deadline := c.deadline(ctx)
-		rng, err := c.rangeOf(ctx, deadline, keyspace)
+		group, err := c.groupOf(ctx, deadline, keyspace)
 		if err != nil {
 			return deleted, err
 		}
 		resp, err := c.send(ctx, &pb.Request{Op: &pb.Request_DeleteRange{DeleteRange: &pb.DeleteRangeRequest{
 			Keyspace: keyspace, Start: from, End: to,
-		}}}, rng, deadline, new(bool))
+		}}}, group, deadline, new(bool))
 		if err != nil {
 			return deleted, err
 		}

@@ -1,5 +1,5 @@
-//! What an ordered group (`zeta_replica::order`, which every range but the
-//! meta range is) needs of the engine: to run a transaction as of its place
+//! What an ordered group (`zeta_replica::order`, which every group but the
+//! meta group is) needs of the engine: to run a transaction as of its place
 //! in the order, whatever ran before it with a later place.
 //!
 //! Every change is written at a timestamp that all replicas agree on, however

@@ -27,7 +27,7 @@ fn node(id: u64, zone: &str) -> Node {
 
 impl Cluster {
     /// Nodes 1, 2 and on, in these zones.
-    fn new(ranges: u32, zones: &[&str], factor: usize) -> Cluster {
+    fn new(groups: u32, zones: &[&str], factor: usize) -> Cluster {
         let nodes: BTreeMap<u64, Node> = (1..).zip(zones).map(|(s, z)| (s, node(s, z))).collect();
         let mut c = Cluster {
             db: Db::open(Arc::new(SimVfs::new()), "s", DbOptions::default()).unwrap(),
@@ -35,7 +35,7 @@ impl Cluster {
             nodes,
         };
         let slots = c.nodes.keys().copied().collect();
-        c.apply(first_placement(1..=ranges, &slots, factor));
+        c.apply(first_placement(1..=groups, &slots, factor));
         c
     }
 
@@ -46,8 +46,8 @@ impl Cluster {
             .change_placement_at(&change, Some(self.index))
             .unwrap();
         // At most one replica comes with a change, and one goes.
-        for (range, x) in &self.db.placement().ranges {
-            let Some(was) = before.ranges.get(range) else {
+        for (group, x) in &self.db.placement().groups {
+            let Some(was) = before.groups.get(group) else {
                 continue;
             };
             let new = x.replicas.iter().filter(|r| !was.replicas.contains(r));
@@ -61,11 +61,11 @@ impl Cluster {
         }
     }
 
-    /// The version that a range has carried out: its entry's, once each
-    /// new replica could get the range's data. A node that lost its data has
+    /// The version that a group has carried out: its entry's, once each
+    /// new replica could get the group's data. A node that lost its data has
     /// none of the replicas it had.
-    fn carried(&self, range: u32) -> u64 {
-        let x = &self.db.placement().ranges[&range];
+    fn carried(&self, group: u32) -> u64 {
+        let x = &self.db.placement().groups[&group];
         let there = |r: &PlacedReplica| {
             let node = self.nodes.get(&slot_of(r.id));
             node.is_some_and(|n| n.id == r.node && (n.live || !x.is_new(r)))
@@ -77,7 +77,7 @@ impl Cluster {
         }
     }
 
-    /// The next change to the table, if the ranges do what they can.
+    /// The next change to the table, if the groups do what they can.
     fn next(&self) -> Option<PlacementChange> {
         self.plan(|r| self.carried(r))
     }
@@ -98,7 +98,7 @@ impl Cluster {
                 Place::On(on) => on.iter().filter(|r| r.id == 0).count(),
                 Place::Done => 0,
             };
-            placed += c.ranges.iter().map(new).sum::<usize>();
+            placed += c.groups.iter().map(new).sum::<usize>();
             self.apply(c);
         }
         panic!("never settles: {:?}", self.db.placement());
@@ -118,7 +118,7 @@ impl Cluster {
     fn loads(&self, of: impl Fn(&Placed) -> Vec<PlacedReplica>) -> BTreeMap<u64, usize> {
         let stay = self.nodes.iter().filter(|(_, n)| !n.removed);
         let mut n: BTreeMap<u64, usize> = stay.map(|(s, _)| (*s, 0)).collect();
-        for x in self.db.placement().ranges.values() {
+        for x in self.db.placement().groups.values() {
             for r in of(x) {
                 *n.get_mut(&slot_of(r.id)).expect("on a removed node") += 1;
             }
@@ -126,27 +126,27 @@ impl Cluster {
         n
     }
 
-    /// Every range has its replicas, on nodes of their own, in as many zones
+    /// Every group has its replicas, on nodes of their own, in as many zones
     /// as can be, and every node about as many as the others.
     fn check(&self) {
         let t = self.db.placement();
         let stay: Vec<&Node> = self.nodes.values().filter(|n| !n.removed).collect();
         let want = (t.factor as usize).min(stay.len());
         let zones: BTreeSet<&str> = stay.iter().map(|n| n.zone.as_str()).collect();
-        for (range, x) in &t.ranges {
+        for (group, x) in &t.groups {
             assert!(
                 x.leaving.is_empty(),
-                "range {range}: {x:?} {:?}",
+                "group {group}: {x:?} {:?}",
                 self.nodes
             );
-            assert_eq!(x.replicas.len(), want, "range {range}: {x:?}");
+            assert_eq!(x.replicas.len(), want, "group {group}: {x:?}");
             let slots: BTreeSet<u64> = x.replicas.iter().map(|r| slot_of(r.id)).collect();
             assert_eq!(slots.len(), want);
             if !zones.contains("") {
                 let in_zones: BTreeSet<&str> =
                     slots.iter().map(|s| self.nodes[s].zone.as_str()).collect();
                 // Unless a zone has too few nodes to be one of them.
-                assert_eq!(in_zones.len(), want.min(zones.len()), "range {range}");
+                assert_eq!(in_zones.len(), want.min(zones.len()), "group {group}");
             }
         }
         if zones.len() <= 1 {
@@ -162,7 +162,7 @@ impl Cluster {
 #[test]
 fn replicas_spread_over_zones_and_nodes() {
     assert_eq!(Cluster::new(10, &[""; 5], 3).settle(), 0);
-    // Two ranges more: two nodes got two replicas more than another.
+    // Two groups more: two nodes got two replicas more than another.
     assert_eq!(Cluster::new(12, &[""; 5], 3).settle(), 1);
     let zones = ["a", "a", "b", "b", "c", "c"];
     let mut c = Cluster::new(12, &zones, 3);
@@ -193,7 +193,7 @@ fn replicas_leave_removed_nodes_and_return_to_empty_ones() {
     c.settle();
     c.nodes.get_mut(&3).unwrap().removed = true;
     c.settle();
-    assert_eq!(c.db.placement().ranges[&1].replicas.len(), 2);
+    assert_eq!(c.db.placement().groups[&1].replicas.len(), 2);
     c.nodes.get_mut(&3).unwrap().removed = false;
     c.settle();
 
@@ -204,8 +204,8 @@ fn replicas_leave_removed_nodes_and_return_to_empty_ones() {
     let new = 2 | 77 << SLOT_BITS;
     c.nodes.get_mut(&2).unwrap().id = new;
     assert_eq!(c.settle(), had[&2]);
-    for (range, x) in &c.db.placement().ranges {
-        assert_eq!(slots(x), slots(&was.ranges[range]));
+    for (group, x) in &c.db.placement().groups {
+        assert_eq!(slots(x), slots(&was.groups[group]));
         for r in x.replicas.iter().filter(|r| slot_of(r.id) == 2) {
             assert!(r.node == new && r.id != 2);
         }
@@ -213,7 +213,7 @@ fn replicas_leave_removed_nodes_and_return_to_empty_ones() {
 }
 
 /// A node that is down keeps its replicas and gets none; a new replica on a
-/// node that was lost is placed elsewhere; and a range is left alone until it
+/// node that was lost is placed elsewhere; and a group is left alone until it
 /// has carried out its entry.
 // spec: R-PART-7, R-HA-5
 #[test]
@@ -224,17 +224,17 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
     }
     assert_eq!(c.next(), None);
     c.nodes.get_mut(&1).unwrap().removed = true;
-    // Range 3 is on 4, 5 and 1; ranges it shares with nobody else.
+    // Group 3 is on 4, 5 and 1; groups it shares with nobody else.
     let change = c.next().unwrap();
-    let (range, Place::On(on)) = &change.ranges[0] else {
+    let (group, Place::On(on)) = &change.groups[0] else {
         panic!("{change:?}")
     };
-    let range = *range;
+    let group = *group;
     let to = on.iter().find(|r| r.id == 0).unwrap().node;
     assert_ne!(to, 2);
     c.apply(change);
     let carried = |_| 0;
-    let waits = |p: Option<PlacementChange>| p.is_none_or(|p| p.ranges[0].0 != range);
+    let waits = |p: Option<PlacementChange>| p.is_none_or(|p| p.groups[0].0 != group);
     assert!(waits(c.plan(carried)));
     let n = c.nodes.get_mut(&to).unwrap();
     n.live = false;
@@ -242,28 +242,28 @@ fn only_a_new_replica_leaves_a_node_that_is_down() {
     c.nodes.get_mut(&to).unwrap().lost = true;
     c.nodes.insert(6, node(6, ""));
     let change = c.plan(carried).unwrap();
-    assert_eq!(change.ranges[0].0, range);
+    assert_eq!(change.groups[0].0, group);
     c.apply(change);
-    let x = &c.db.placement().ranges[&range];
-    // The replica that was to go still has the range, so it stays for now.
+    let x = &c.db.placement().groups[&group];
+    // The replica that was to go still has the group, so it stays for now.
     assert!(x.replicas.contains(&PlacedReplica { id: 1, node: 1 }));
     assert_eq!(x.leaving.len(), 1);
     assert_eq!(slot_of(x.leaving[0].id), to);
     c.settle_down();
-    let x = &c.db.placement().ranges[&range];
+    let x = &c.db.placement().groups[&group];
     assert!(x.replicas.iter().all(|r| ![1, to].contains(&slot_of(r.id))));
 }
 
-/// A move to a node that is lost is undone, and leaves the range with the
+/// A move to a node that is lost is undone, and leaves the group with the
 /// replicas it had.
 // spec: R-PART-7, R-HA-5
 #[test]
 fn a_move_that_fails_is_undone() {
     let mut c = Cluster::new(1, &[""; 3], 3);
-    let was = c.db.placement().ranges[&1].replicas.clone();
+    let was = c.db.placement().groups[&1].replicas.clone();
     c.nodes.insert(4, node(4 | 9 << SLOT_BITS, ""));
     let on = |c: &Cluster| {
-        let x = c.db.placement().ranges[&1].clone();
+        let x = c.db.placement().groups[&1].clone();
         let mut on: Vec<u64> = x.replicas.iter().map(|r| slot_of(r.id)).collect();
         on.sort_unstable();
         (on, x)
@@ -276,9 +276,9 @@ fn a_move_that_fails_is_undone() {
     c.apply(PlacementChange {
         after: c.db.placement().version,
         factor: None,
-        ranges: vec![(1, Place::On(on_four))],
+        groups: vec![(1, Place::On(on_four))],
     });
-    let x = c.db.placement().ranges[&1].clone();
+    let x = c.db.placement().groups[&1].clone();
     let left = x.leaving[0];
     let down = |c: &mut Cluster, slot: u64| {
         let n = c.nodes.get_mut(&slot).unwrap();
@@ -295,19 +295,19 @@ fn a_move_that_fails_is_undone() {
     assert!(was.iter().all(|r| x.replicas.contains(r)), "the same ones");
 }
 
-/// A new replica on a node that never returns does not hold up its range, even
-/// if the range's entry changed since. One that held the range is waited for,
+/// A new replica on a node that never returns does not hold up its group, even
+/// if the group's entry changed since. One that held the group is waited for,
 /// whatever its leader last announced.
 // spec: R-PART-7, R-HA-5
 #[test]
-fn a_replica_is_new_until_its_range_is_done() {
+fn a_replica_is_new_until_its_group_is_done() {
     let mut c = Cluster::new(1, &[""; 3], 3);
     c.nodes.insert(4, node(4, ""));
     c.nodes.get_mut(&3).unwrap().removed = true;
     let first = c.next().unwrap();
     c.apply(first);
     let has = |c: &Cluster, slot: u64| {
-        let x = c.db.placement().ranges[&1].clone();
+        let x = c.db.placement().groups[&1].clone();
         x.replicas.iter().any(|r| slot_of(r.id) == slot)
     };
     assert!(has(&c, 4));
@@ -323,7 +323,7 @@ fn a_replica_is_new_until_its_range_is_done() {
     c.settle_down();
     assert!(!has(&c, 4) && has(&c, 5));
 
-    // Node 5 took part. Nothing is known of the range now, as after a change
+    // Node 5 took part. Nothing is known of the group now, as after a change
     // of leader, and node 5 is down.
     let n = c.nodes.get_mut(&5).unwrap();
     (n.live, n.lost) = (false, true);
@@ -341,10 +341,10 @@ fn a_lower_factor_keeps_the_live_replicas() {
     c.apply(PlacementChange {
         after: 0,
         factor: Some(3),
-        ranges: Vec::new(),
+        groups: Vec::new(),
     });
     c.settle_down();
-    let x = c.db.placement().ranges[&1].clone();
+    let x = c.db.placement().groups[&1].clone();
     let mut on: Vec<u64> = x.replicas.iter().map(|r| r.id).collect();
     on.sort_unstable();
     assert_eq!(on, [1, 3, 5]);
@@ -380,7 +380,7 @@ fn placement_settles_whatever_comes() {
                     c.apply(PlacementChange {
                         after: 0,
                         factor,
-                        ranges: Vec::new(),
+                        groups: Vec::new(),
                     });
                 }
                 _ => {
@@ -415,7 +415,7 @@ fn placement_settles_whatever_comes() {
 /// nothing by an older table or without a live majority.
 // spec: R-PART-7, R-REPL-4
 #[test]
-fn a_range_moves_one_change_at_a_time() {
+fn a_group_moves_one_change_at_a_time() {
     let r = |id: u64| PlacedReplica { id, node: id };
     let new = 5 | 40 << SLOT_BITS;
     let placed = |on: &[u64], version| Placed {

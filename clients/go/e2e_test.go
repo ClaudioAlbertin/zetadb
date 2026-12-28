@@ -36,8 +36,8 @@ type cluster struct {
 	args  [][]string // of each node, to start it again
 }
 
-// start runs a cluster of n nodes with this many ranges, for the test.
-func start(t *testing.T, n, ranges int) *cluster {
+// start runs a cluster of n nodes with this many groups, for the test.
+func start(t *testing.T, n, groups int) *cluster {
 	t.Helper()
 	bin := os.Getenv("ZETA_SERVER")
 	if bin == "" {
@@ -57,7 +57,7 @@ func start(t *testing.T, n, ranges int) *cluster {
 	}
 	for i, addr := range cl.addrs {
 		args := []string{"--listen", addr, "--data", filepath.Join(t.TempDir(), "data"),
-			"--admin", "off", "--ranges", fmt.Sprint(ranges),
+			"--admin", "off", "--groups", fmt.Sprint(groups),
 		}
 		if n > 1 {
 			args = append(args, "--id", fmt.Sprint(i+1), "--peers", strings.Join(peers, ","))
@@ -371,7 +371,7 @@ func TestIfValue(t *testing.T) {
 func TestTransactions(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
-	ks := []string{"a", "b", "c", "d"} // Spread over the ranges.
+	ks := []string{"a", "b", "c", "d"} // Spread over the groups.
 	for _, k := range ks {
 		require.NoError(t, c.CreateKeyspace(ctx, k, zeta.UniqueIndex("u")))
 	}
@@ -704,7 +704,7 @@ func TestBatchFailover(t *testing.T) {
 	t.Parallel()
 	cl := start(t, 3, 3)
 	c, ctx := cl.connect(t), t.Context()
-	// In a range each, which three nodes lead between them.
+	// In a group each, which three nodes lead between them.
 	ks := []string{"a", "b", "c"}
 	for _, k := range ks {
 		require.NoError(t, c.CreateKeyspace(ctx, k))

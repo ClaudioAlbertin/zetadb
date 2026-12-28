@@ -182,7 +182,7 @@ message GetManyRequest {
   repeated Tuple pks = 2;
 }
 
-// Many single writes of one range, each with its own result (R-API-8):
+// Many single writes of one group, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
 // add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
 // as many as a session has numbers for.
@@ -315,35 +315,35 @@ message Request {
   }
 }
 
-// How the cluster's keyspaces are split into ranges, and which node leads
+// How the cluster's keyspaces are split into groups, and which node leads
 // each, as far as the answering node knows. Answered with `topology`.
 message TopologyRequest {
-  // Keyspaces whose ranges to report, at most 64.
+  // Keyspaces whose groups to report, at most 64.
   repeated string keyspaces = 1;
 }
 
 message TopologyResponse {
-  // The cluster's ranges, the meta range (range 0) included, fixed when
+  // The cluster's groups, the meta group (group 0) included, fixed when
   // it was created. A keyspace lives wholly in one of the others, which
-  // the meta range chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
-  // its range's leader; a transaction to its anchor's (R-TXN-6). A
-  // schema change goes to the meta range.
-  uint32 ranges = 1;
-  // Each range's leader's client address; empty if unknown.
+  // the meta group chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
+  // its group's leader; a transaction to its anchor's (R-TXN-6). A
+  // schema change goes to the meta group.
+  uint32 groups = 1;
+  // Each group's leader's client address; empty if unknown.
   repeated string leaders = 2;
-  // The requested keyspaces' ranges, in the order asked, as far as the
+  // The requested keyspaces' groups, in the order asked, as far as the
   // node knows them.
   repeated Placement placements = 3;
   // The largest request this node takes from a client, in bytes of the
   // frame's body. It closes the connection on a larger one, so a client
   // checks before it sends.
   uint64 max_request_bytes = 4;
-  // Whether this node leads each range. A range's requests are its
+  // Whether this node leads each group. A group's requests are its
   // leader's to refuse: too large for another node, one may still go to
   // the leader. With a keyspace it does not know, the node first makes
-  // sure that it still leads the meta range, and says no if it cannot.
+  // sure that it still leads the meta group, and says no if it cannot.
   repeated bool leads = 5;
-  // The nodes that hold each range, to which reads that need not be strong,
+  // The nodes that hold each group, to which reads that need not be strong,
   // scans and change feeds best go. Any other node passes them on.
   repeated Holders holders = 6;
 }
@@ -356,20 +356,20 @@ message Holders {
 message Placement {
   string keyspace = 1;
   // Unset: the node knows no such keyspace (yet). From the node that
-  // leads the meta range (`leads`), it means that there is none.
-  optional uint32 range = 2;
+  // leads the meta group (`leads`), it means that there is none.
+  optional uint32 group = 2;
 }
 
 // The cluster's nodes (R-REPL-4b), answered with `nodes`: list them,
 // remove nodes from the cluster for good, admit removed ones again, or
-// remove every node of a zone (R-HA-5). Goes to the meta range's leader.
+// remove every node of a zone (R-HA-5). Goes to the meta group's leader.
 message NodesRequest {
   enum Action {
     // List the nodes; changes nothing.
     LIST = 0;
     // Remove the nodes `slots` names: their replicas go to other nodes, and
     // then they are out, for good. Refused if the nodes left would not hold a
-    // live majority of the cluster or of those that vote in the meta range.
+    // live majority of the cluster or of those that vote in the meta group.
     REMOVE = 1;
     // Admit the removed nodes `slots` names again.
     ADMIT = 2;
@@ -377,7 +377,7 @@ message NodesRequest {
     EVACUATE = 3;
     // Between nodes only: node `slots[0]` runs in zone `zone`.
     ZONE = 4;
-    // Keep `replication_factor` replicas of each range from now on, or one on
+    // Keep `replication_factor` replicas of each group from now on, or one on
     // every node if there are fewer nodes. Replicas are added or taken out one
     // after the other.
     REPLICATE = 5;
@@ -389,9 +389,9 @@ message NodesRequest {
 }
 
 message NodesResponse {
-  // Every node the meta range's leader knows, by slot.
+  // Every node the meta group's leader knows, by slot.
   repeated Node nodes = 1;
-  // On how many nodes each range is to be; 0 while the cluster is forming.
+  // On how many nodes each group is to be; 0 while the cluster is forming.
   uint32 replication_factor = 2;
 }
 
@@ -404,12 +404,12 @@ message Node {
   // Removed from the cluster: it is leaving while `replicas` is not 0 or
   // `member` is set, and out after.
   bool removed = 4;
-  // It has a replica of the meta range, as every node of the cluster does
+  // It has a replica of the meta group, as every node of the cluster does
   // once it has joined.
   bool member = 5;
-  // The meta range's leader heard from it recently.
+  // The meta group's leader heard from it recently.
   bool live = 6;
-  // How many replicas of the other ranges it has, those on their way in or
+  // How many replicas of the other groups it has, those on their way in or
   // out included (R-PART-7).
   uint32 replicas = 7;
 }
@@ -420,12 +420,12 @@ message Origin {
   uint64 seq = 2;
 }
 
-// Register a client session in one range; idempotent. Answered with `ok`.
-// Each range keeps its own sessions: a client registers one in every range
+// Register a client session in one group; idempotent. Answered with `ok`.
+// Each group keeps its own sessions: a client registers one in every group
 // it writes to (R-API-6).
 message RegisterSessionRequest {
   bytes session = 1; // 16 bytes, big-endian
-  uint32 range = 2;
+  uint32 group = 2;
 }
 
 message Record {
@@ -574,7 +574,7 @@ message Span {
   // Since the node took the request.
   uint64 start_us = 2;
   uint64 took_us = 3;
-  optional uint32 range = 4;
+  optional uint32 group = 4;
   // Where it sent the request, if it did.
   string sent_to = 5;
   // The node that ran it, if that is another one; 0 if not.
@@ -584,7 +584,7 @@ message Span {
 
 message Response {
   // A read's snapshot timestamp; a write's or transaction's commit
-  // timestamp, or a later one of its range; 0 if none (R-CONS-4).
+  // timestamp, or a later one of its group; 0 if none (R-CONS-4).
   fixed64 ts = 9;
   // The id of the request answered. Set only on the response a frame
   // carries, not on those inside it.

@@ -296,7 +296,7 @@ mod tests {
 
     /// A write that leaves the state as it is now may still have to come
     /// later, where it changes it: the checker once fixed it at the first
-    /// point it fitted (found with deletes in the range simulator, seed
+    /// point it fitted (found with deletes in the group simulator, seed
     /// 318).
     // spec: R-VER-3
     #[test]

@@ -224,10 +224,10 @@ impl Drop for Registered<'_> {
 }
 
 /// Tell those who wait when their time has come, and all of them once another
-/// node leads some range. One timer for everybody: with one for each of them,
+/// node leads some group. One timer for everybody: with one for each of them,
 /// the runtime's threads mostly wait for each other to set theirs.
 pub(crate) async fn watch(ctx: Arc<Ctx>) {
-    let leaders = || (0..ctx.cfg.all_ranges()).map(|r| ctx.leader(r)).collect();
+    let leaders = || (0..ctx.cfg.all_groups()).map(|r| ctx.leader(r)).collect();
     let mut before: Vec<u64> = leaders();
     loop {
         tokio::time::sleep(LOOK).await;
@@ -249,10 +249,10 @@ pub(crate) async fn watch(ctx: Arc<Ctx>) {
 
 /// Send it to whoever leads the group. It may get lost on its way. An error
 /// says that it is not even that far.
-fn send(ctx: &Ctx, range: u32, m: Message, turn: &Arc<Turn>) -> Result<(), Error> {
-    let node = ctx.leader(range);
+fn send(ctx: &Ctx, group: u32, m: Message, turn: &Arc<Turn>) -> Result<(), Error> {
+    let node = ctx.leader(group);
     if node == ctx.cfg.id {
-        let sent = ctx.input.try_send(Input::Part(range, m, turn.clone()));
+        let sent = ctx.input.try_send(Input::Part(group, m, turn.clone()));
         return sent.map_err(|e| match e {
             TrySendError::Full(_) => ctx.gauges.refuse(Refused::Queue, None),
             TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
@@ -261,7 +261,7 @@ fn send(ctx: &Ctx, range: u32, m: Message, turn: &Arc<Turn>) -> Result<(), Error
     let Some(p) = ctx.peers.get(&node) else {
         return Err(Error::NotLeader { leader: None });
     };
-    p.send(PeerMsg::Part(range, m, turn.deadline()));
+    p.send(PeerMsg::Part(group, m, turn.deadline()));
     Ok(())
 }
 
@@ -286,21 +286,21 @@ pub(crate) fn name(keyspace: &str, index: Option<&str>, key: &zeta_core::Tuple) 
     [name].into()
 }
 
-/// Transactions across ranges a node coordinates at once; the others wait
+/// Transactions across groups a node coordinates at once; the others wait
 /// their turn, before they are sent anywhere. With fewer, a node whose commits
 /// are slow has nothing to do while they wait (E-0302).
 pub(crate) const MAX_COORDINATED: usize = 1024;
 
 /// Wait for a turn to coordinate. One that does not come in half the time
 /// left is refused, so that whoever gets one has the time to use it. Who waits
-/// for a range without a leader has no turn meanwhile: the others go on
+/// for a group without a leader has no turn meanwhile: the others go on
 /// (R-HA-3).
 async fn take_turn<'a>(
     ctx: &'a Ctx,
     parts: &[coord::Part],
     deadline: Instant,
 ) -> Result<SemaphorePermit<'a>, Error> {
-    let led = || parts.iter().all(|p| ctx.leader(p.range) != 0);
+    let led = || parts.iter().all(|p| ctx.leader(p.group) != 0);
     loop {
         while !led() {
             if Instant::now() + LOOK >= deadline {
@@ -336,8 +336,8 @@ pub(crate) async fn run(
     bytes: usize,
     deadline: Instant,
 ) -> Result<(TxnOutcome, u64), Error> {
-    let first = parts.iter().map(|p| p.range).find(|r| ctx.leads(*r));
-    let first = first.unwrap_or(parts[0].range);
+    let first = parts.iter().map(|p| p.group).find(|r| ctx.leads(*r));
+    let first = first.unwrap_or(parts[0].group);
     let _held = intake::admit(ctx, first, bytes, ctx.since_epoch(deadline)).await?;
     // With more at once, the groups have so many that they refuse some, which
     // costs as much as running them.
@@ -359,7 +359,7 @@ pub(crate) async fn run(
     r
 }
 
-/// Encoded here, not on the range's thread.
+/// Encoded here, not on the group's thread.
 fn body(txn: &zeta_core::Txn) -> Arc<Body> {
     let body = Body::from(txn.clone());
     body.encoded();
@@ -374,9 +374,9 @@ async fn attempts(
     mut place: Option<SemaphorePermit<'_>>,
 ) -> Result<(TxnOutcome, u64), Error> {
     let deadline = turn.deadline();
-    let mut groups: Vec<u32> = parts.iter().map(|p| p.range).collect();
+    let mut groups: Vec<u32> = parts.iter().map(|p| p.group).collect();
     groups.sort_unstable();
-    let bodies: BTreeMap<u32, _> = parts.iter().map(|p| (p.range, body(&p.txn))).collect();
+    let bodies: BTreeMap<u32, _> = parts.iter().map(|p| (p.group, body(&p.txn))).collect();
     let single = groups.len() == 1;
     let mut first = true;
     // Whether a copy that nobody has answered for may be in the log.
@@ -459,7 +459,7 @@ async fn attempts(
                     unsure = true;
                     again = Instant::now() + AGAIN;
                     if !single {
-                        // A node may be gone. Those between other ranges need
+                        // A node may be gone. Those between other groups need
                         // not wait until that is noticed (R-HA-3).
                         place = None;
                         let said = me.said();
@@ -503,7 +503,7 @@ async fn attempts(
         });
         let at = places.next().flatten();
         let Some(at) = at.filter(|_| places.all(|p| p == at)) else {
-            // It did nothing, and not for its own conditions: a range has too
+            // It did nothing, and not for its own conditions: a group has too
             // much to do, or none leads it.
             unsure = false;
             if Instant::now() + pause >= deadline {
@@ -515,7 +515,7 @@ async fn attempts(
             continue;
         };
         let failed = said.values().any(|a| matches!(a, Answer::No { .. }));
-        let said = parts.iter().map(|p| match said.remove(&p.range) {
+        let said = parts.iter().map(|p| match said.remove(&p.group) {
             Some(Answer::Yes { outcomes, .. }) => Ok(outcomes),
             Some(Answer::No { failed, .. }) => Err(failed),
             _ => Err(Vec::new()),
@@ -526,10 +526,10 @@ async fn attempts(
     }
 }
 
-/// The same without asking the range's thread, if that is not needed.
-fn read_aside(ctx: &Ctx, range: u32, names: &Names) -> Option<u64> {
-    let reads = ctx.status[range as usize].order_reads.get()?;
-    let gate = &ctx.gates[range as usize];
+/// The same without asking the group's thread, if that is not needed.
+fn read_aside(ctx: &Ctx, group: u32, names: &Names) -> Option<u64> {
+    let reads = ctx.status[group as usize].order_reads.get()?;
+    let gate = &ctx.gates[group as usize];
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     // It leads for all of this, so nobody else has answered a client.
     let ticket = gate.open(now())?;
@@ -537,25 +537,25 @@ fn read_aside(ctx: &Ctx, range: u32, names: &Names) -> Option<u64> {
     gate.held(ticket, now()).then_some(ts)
 }
 
-/// Wait until a strong read of `range` may read these records, or all
+/// Wait until a strong read of `group` may read these records, or all
 /// of them. Returns as of which timestamp, which is `at` if there is one: an
 /// earlier read's, that this one goes on with.
 pub(crate) async fn read_ts(
     ctx: &Ctx,
-    range: u32,
+    group: u32,
     names: Option<Names>,
     at: Option<u64>,
     deadline: Instant,
 ) -> Result<u64, Error> {
     if at.is_none()
         && let Some(names) = &names
-        && let Some(ts) = read_aside(ctx, range, names)
+        && let Some(ts) = read_aside(ctx, group, names)
     {
         return Ok(ts);
     }
     let (tx, rx) = oneshot::channel();
     let start = Instant::now();
-    submit(ctx, Input::OrderRead(range, names, at, tx))?;
+    submit(ctx, Input::OrderRead(group, names, at, tx))?;
     let read = tokio::time::timeout_at(deadline.into(), rx).await;
     trace::spent(Stage::Order, start, start.elapsed());
     match read {
@@ -610,25 +610,25 @@ mod tests {
         assert_eq!(me.all().map(|all| all.len()), Some(1));
     }
 
-    /// With as many transactions across ranges under way as a node
+    /// With as many transactions across groups under way as a node
     /// coordinates, one more waits for its turn. If that does not come while
     /// half its time is left, it is refused, and nothing of it ran.
     // spec: R-TXN-6, R-LAT-2, R-API-5
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_transaction_across_ranges_waits_for_its_turn() {
+    async fn a_transaction_across_groups_waits_for_its_turn() {
         let dir = std::env::temp_dir().join(format!("zeta-turns-{}", std::process::id()));
         let server = crate::Server::start(crate::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             data: dir.clone(),
             tick: Duration::from_millis(10),
-            ranges: 2,
+            groups: 2,
             ..crate::Config::default()
         })
         .await
         .unwrap();
         let ctx = server.ctx.clone();
         let c = Client::connect(server.addr).await.unwrap();
-        // Each new keyspace goes to the range with the fewest.
+        // Each new keyspace goes to the group with the fewest.
         for ks in ["a", "b"] {
             c.create_keyspace(ks, &[]).await.unwrap();
         }
@@ -669,8 +669,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A transaction that waits for a range without a leader does not keep
-    /// its turn, so those between other ranges go on.
+    /// A transaction that waits for a group without a leader does not keep
+    /// its turn, so those between other groups go on.
     // spec: R-HA-3, R-TXN-6
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transaction_that_waits_for_a_leader_gives_its_turn_back() {
@@ -684,7 +684,7 @@ mod tests {
                 peers: (1..).zip(addrs.map(|a| a.to_string())).collect(),
                 data: dir.join(format!("n{id}")),
                 tick: Duration::from_millis(10),
-                ranges: 2,
+                groups: 2,
                 ..crate::Config::default()
             }))
         };

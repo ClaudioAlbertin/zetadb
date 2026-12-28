@@ -17,11 +17,11 @@
 //! before entries for tuples that extend `t`, and exact lookups never match
 //! longer keys.
 //!
-//! Each range owns a block of [`KEYSPACES_PER_RANGE`] keyspace ids, so its
-//! keys form one contiguous span ([`range_span`]). The first keyspace of
-//! the block holds the range's system data: its catalog, metadata and
-//! client sessions. The range's own keyspaces take the ids after it. Range
-//! 0 is keyspace 0 and up, the layout from before ranges existed.
+//! Each group owns a block of [`KEYSPACES_PER_GROUP`] keyspace ids, so its
+//! keys form one contiguous span ([`group_span`]). The first keyspace of
+//! the block holds the group's system data: its catalog, metadata and
+//! client sessions. The group's own keyspaces take the ids after it. Group
+//! 0 is keyspace 0 and up, the layout from before groups existed.
 
 use std::ops::Bound;
 
@@ -29,35 +29,35 @@ use crate::tuple::Tuple;
 
 pub const SEP: u8 = 0x02;
 pub const PREFIX_LEN: usize = 6;
-/// Keyspace ids per range: range `r` owns `[r << 16, (r + 1) << 16)`.
-pub const RANGE_SHIFT: u32 = 16;
-pub const KEYSPACES_PER_RANGE: u32 = 1 << RANGE_SHIFT;
-/// The most ranges the layout can name.
-pub const MAX_RANGES: u32 = 1 << (32 - RANGE_SHIFT);
+/// Keyspace ids per group: group `r` owns `[r << 16, (r + 1) << 16)`.
+pub const GROUP_SHIFT: u32 = 16;
+pub const KEYSPACES_PER_GROUP: u32 = 1 << GROUP_SHIFT;
+/// The most groups the layout can name.
+pub const MAX_GROUPS: u32 = 1 << (32 - GROUP_SHIFT);
 
-/// Range `range`'s system keyspace: the first of its block. The caller
-/// checks `range < MAX_RANGES`.
-pub fn system_ks(range: u32) -> u32 {
-    assert!(range < MAX_RANGES, "range id {range} out of bounds");
-    range << RANGE_SHIFT
+/// Group `group`'s system keyspace: the first of its block. The caller
+/// checks `group < MAX_GROUPS`.
+pub fn system_ks(group: u32) -> u32 {
+    assert!(group < MAX_GROUPS, "group id {group} out of bounds");
+    group << GROUP_SHIFT
 }
 
-/// The range that owns keyspace `ks`.
-pub fn range_of(ks: u32) -> u32 {
-    ks >> RANGE_SHIFT
+/// The group that owns keyspace `ks`.
+pub fn group_of(ks: u32) -> u32 {
+    ks >> GROUP_SHIFT
 }
 
-/// Every storage key of range `range`: `[lo, hi)`, or to the end of the
-/// keyspace for the last range (`hi` is `None`).
-pub fn range_span(range: u32) -> (Vec<u8>, Option<Vec<u8>>) {
-    let lo = system_ks(range).to_be_bytes().to_vec();
-    let hi = (range + 1 < MAX_RANGES).then(|| system_ks(range + 1).to_be_bytes().to_vec());
+/// Every storage key of group `group`: `[lo, hi)`, or to the end of the
+/// keyspace for the last group (`hi` is `None`).
+pub fn group_span(group: u32) -> (Vec<u8>, Option<Vec<u8>>) {
+    let lo = system_ks(group).to_be_bytes().to_vec();
+    let hi = (group + 1 < MAX_GROUPS).then(|| system_ks(group + 1).to_be_bytes().to_vec());
     (lo, hi)
 }
 
 /// What all of them start with.
-pub fn range_prefix(range: u32) -> [u8; 2] {
-    let [a, b, ..] = system_ks(range).to_be_bytes();
+pub fn group_prefix(group: u32) -> [u8; 2] {
+    let [a, b, ..] = system_ks(group).to_be_bytes();
     [a, b]
 }
 
@@ -69,7 +69,7 @@ pub const SESSION_INDEX: u16 = 2;
 /// Remembered replies: `id · slot` (u16, big-endian) → sequence number
 /// and reply.
 pub const REPLY_INDEX: u16 = 3;
-/// Change feeds (R-CDC-1..6), in a range's system keyspace: one entry per
+/// Change feeds (R-CDC-1..6), in a group's system keyspace: one entry per
 /// record of each keyspace that keeps a feed, `ks · commit_ts · enc(pk)`
 /// → [`CHANGE_LIVE`] or [`CHANGE_DELETED`], at the commit timestamp of
 /// the record's latest state.
@@ -82,32 +82,32 @@ pub const DELETED_INDEX: u16 = 9;
 /// entry visited at `E` if the purge stopped there: every marker above
 /// `E` is still kept.
 pub const PURGED_INDEX: u16 = 10;
-/// The meta range's directory (R-PART-6): in range [`META_RANGE`]'s
+/// The meta group's directory (R-PART-6): in group [`META_GROUP`]'s
 /// system keyspace, each keyspace's name → its definition, whose id names
-/// the range it lives in.
+/// the group it lives in.
 pub const DIRECTORY_INDEX: u16 = 11;
-/// The cluster's nodes (R-REPL-4b): in range [`META_RANGE`]'s system
+/// The cluster's nodes (R-REPL-4b): in group [`META_GROUP`]'s system
 /// keyspace, each node's slot → whether it was removed, and its zone.
 pub const NODES_INDEX: u16 = 12;
-/// When records expire (R-API-9), in a range's system keyspace: one entry
+/// When records expire (R-API-9), in a group's system keyspace: one entry
 /// per record that does, `expires_at_ms · ks · enc(pk)`, so the earliest
 /// come first.
 pub const EXPIRY_INDEX: u16 = 13;
-/// How much the delete markers of each minute take (R-CDC-5), in a range's
+/// How much the delete markers of each minute take (R-CDC-5), in a group's
 /// system keyspace: the minute of their commit timestamps (u64 BE) → bytes
 /// (u64 BE), about, before compression.
 pub const MARKER_SIZE_INDEX: u16 = 14;
-/// Where each range's replicas are to be (R-PART-7): in range
-/// [`META_RANGE`]'s system keyspace, range (u32 BE) → its replicas; under
-/// the meta range's own number, the table's version and the factor.
+/// Where each group's replicas are to be (R-PART-7): in group
+/// [`META_GROUP`]'s system keyspace, group (u32 BE) → its replicas; under
+/// the meta group's own number, the table's version and the factor.
 pub const PLACEMENT_INDEX: u16 = 15;
 /// The transactions that an ordered group has in its log and remembers
 /// ([`crate::db::Db::begin_order`]), in its system keyspace: the caller's key
 /// and row.
 pub const ORDER_INDEX: u16 = 16;
-/// The range that holds the directory and the catalog of every keyspace
+/// The group that holds the directory and the catalog of every keyspace
 /// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
-pub const META_RANGE: u32 = 0;
+pub const META_GROUP: u32 = 0;
 pub const PRIMARY_INDEX: u16 = 0;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
@@ -145,14 +145,14 @@ pub fn record_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
 pub fn parse_record_key(key: &[u8]) -> Option<(u32, &[u8])> {
     let ks = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
     let index = u16::from_be_bytes(key.get(4..PREFIX_LEN)?.try_into().ok()?);
-    let is_system = ks & ((1 << RANGE_SHIFT) - 1) == 0;
+    let is_system = ks & ((1 << GROUP_SHIFT) - 1) == 0;
     if is_system || index != PRIMARY_INDEX || key.last() != Some(&SEP) {
         return None;
     }
     Some((ks, &key[PREFIX_LEN..key.len() - 1]))
 }
 
-/// A record's change feed entry (R-CDC-1): in its range's system
+/// A record's change feed entry (R-CDC-1): in its group's system
 /// keyspace, by keyspace, then commit timestamp, then primary key.
 pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
     let mut k = change_prefix(ks);
@@ -163,20 +163,20 @@ pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
 
 /// Every change feed entry of keyspace `ks` starts with this.
 pub fn change_prefix(ks: u32) -> Vec<u8> {
-    let mut k = prefix(system_ks(range_of(ks)), CHANGES_INDEX);
+    let mut k = prefix(system_ks(group_of(ks)), CHANGES_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k
 }
 
-/// A record's entry in its range's index of expiries (R-API-9).
+/// A record's entry in its group's index of expiries (R-API-9).
 pub fn expiry_key(ks: u32, expires_at_ms: u64, pk_enc: &[u8]) -> Vec<u8> {
-    let mut k = expiry_from(system_ks(range_of(ks)), expires_at_ms);
+    let mut k = expiry_from(system_ks(group_of(ks)), expires_at_ms);
     k.extend_from_slice(&ks.to_be_bytes());
     k.extend_from_slice(pk_enc);
     k
 }
 
-/// Where the entries of range `sys` that expire at `expires_at_ms` or
+/// Where the entries of group `sys` that expire at `expires_at_ms` or
 /// later start in its index of expiries.
 pub fn expiry_from(sys: u32, expires_at_ms: u64) -> Vec<u8> {
     let mut k = prefix(sys, EXPIRY_INDEX);
@@ -184,7 +184,7 @@ pub fn expiry_from(sys: u32, expires_at_ms: u64) -> Vec<u8> {
     k
 }
 
-/// The expiry, keyspace and encoded primary key an entry of range `sys`'s
+/// The expiry, keyspace and encoded primary key an entry of group `sys`'s
 /// index of expiries names, or `None` for any other key.
 pub fn parse_expiry_key(sys: u32, key: &[u8]) -> Option<(u64, u32, &[u8])> {
     let r = key.strip_prefix(&prefix(sys, EXPIRY_INDEX)[..])?;
@@ -193,43 +193,43 @@ pub fn parse_expiry_key(sys: u32, key: &[u8]) -> Option<(u64, u32, &[u8])> {
     Some((expires_at_ms, ks, &r[12..]))
 }
 
-/// Keyspace `name`'s entry in the meta range's directory.
+/// Keyspace `name`'s entry in the meta group's directory.
 pub fn directory_key(name: &str) -> Vec<u8> {
-    let mut k = prefix(system_ks(META_RANGE), DIRECTORY_INDEX);
+    let mut k = prefix(system_ks(META_GROUP), DIRECTORY_INDEX);
     k.extend_from_slice(name.as_bytes());
     k
 }
 
-/// Node `slot`'s entry in the meta range's table of nodes.
+/// Node `slot`'s entry in the meta group's table of nodes.
 pub fn node_key(slot: u64) -> Vec<u8> {
-    let mut k = prefix(system_ks(META_RANGE), NODES_INDEX);
+    let mut k = prefix(system_ks(META_GROUP), NODES_INDEX);
     k.extend_from_slice(&slot.to_be_bytes());
     k
 }
 
-/// Range `range`'s entry in the meta range's table of placements.
-pub fn placement_key(range: u32) -> Vec<u8> {
-    let mut k = prefix(system_ks(META_RANGE), PLACEMENT_INDEX);
-    k.extend_from_slice(&range.to_be_bytes());
+/// Group `group`'s entry in the meta group's table of placements.
+pub fn placement_key(group: u32) -> Vec<u8> {
+    let mut k = prefix(system_ks(META_GROUP), PLACEMENT_INDEX);
+    k.extend_from_slice(&group.to_be_bytes());
     k
 }
 
 /// Where keyspace `ks`'s marker purge stands.
 pub fn purged_key(ks: u32) -> Vec<u8> {
-    let mut k = prefix(system_ks(range_of(ks)), PURGED_INDEX);
+    let mut k = prefix(system_ks(group_of(ks)), PURGED_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k
 }
 
 /// Where a deleted record's marker timestamp is kept.
 pub fn deleted_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
-    let mut k = prefix(system_ks(range_of(ks)), DELETED_INDEX);
+    let mut k = prefix(system_ks(group_of(ks)), DELETED_INDEX);
     k.extend_from_slice(&ks.to_be_bytes());
     k.extend_from_slice(pk_enc);
     k
 }
 
-/// Where the size of range system keyspace `sys`'s delete markers of a
+/// Where the size of group system keyspace `sys`'s delete markers of a
 /// minute is kept.
 pub fn marker_size_key(sys: u32, minute: u64) -> Vec<u8> {
     let mut k = prefix(sys, MARKER_SIZE_INDEX);

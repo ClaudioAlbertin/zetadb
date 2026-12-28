@@ -46,9 +46,9 @@ pub(crate) async fn execute(
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
-/// Run a request; one that its range cannot serve yet did nothing: run it
+/// Run a request; one that its group cannot serve yet did nothing: run it
 /// again, from `again`, once it can. That is a read at a timestamp not
-/// resolved yet (R-CONS-5), and a request for a keyspace the range has not
+/// resolved yet (R-CONS-5), and a request for a keyspace the group has not
 /// installed yet (R-PART-6).
 async fn run_waiting(
     ctx: &Arc<Ctx>,
@@ -57,9 +57,9 @@ async fn run_waiting(
     deadline: Instant,
     again: impl Fn() -> Result<pb::Request, Error>,
 ) -> Result<pb::Response, Error> {
-    let range_of = |req: &pb::Request| {
+    let group_of = |req: &pb::Request| {
         let op = req.op.as_ref();
-        op.and_then(|op| wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k)).ok())
+        op.and_then(|op| wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k)).ok())
             .unwrap_or(0)
     };
     // About a keyspace this node does not know: to where it is (R-WIRE-2).
@@ -77,12 +77,12 @@ async fn run_waiting(
             Place::Here => wait_located(ctx, k, deadline).await?,
         }
     }
-    let range = range_of(&req);
+    let group = group_of(&req);
     // The node that runs a transaction, leader or not, sends each part to
-    // its keyspace's range, so it has to know them all. One that is nowhere
+    // its keyspace's group, so it has to know them all. One that is nowhere
     // fails its part.
     if let Some(pb::request::Op::Txn(t)) = &req.op
-        && (no_forward || ctx.leader_addr(range).is_none())
+        && (no_forward || ctx.leader_addr(group).is_none())
     {
         for k in wire::txn_keyspaces(t) {
             if ctx.locate(k).is_none() && !matches!(find(ctx, k, deadline).await?, Place::Nowhere) {
@@ -108,13 +108,13 @@ async fn run_waiting(
                 unresolved = (unresolved * 2).min(MAX_RESOLVE_PAUSE);
             }
             Err(Error::KeyspaceNotFound(k)) if ctx.locate(&k).is_some() => {
-                // Created, but its range has not installed it yet: that
-                // range's leader is about to (R-PART-6). Or that leader's
+                // Created, but its group has not installed it yet: that
+                // group's leader is about to (R-PART-6). Or that leader's
                 // copy of the directory is behind this one.
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(unavailable(format!(
-                        "keyspace {k} is not yet installed in its range"
+                        "keyspace {k} is not yet installed in its group"
                     )));
                 }
                 let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
@@ -123,9 +123,9 @@ async fn run_waiting(
             // A replica only knows that it does not lead.
             Err(Error::NotLeader { leader: None }) => {
                 // The directory may have learned of the keyspace meanwhile.
-                let range = again().as_ref().map_or(range, range_of);
+                let group = again().as_ref().map_or(group, group_of);
                 return Err(Error::NotLeader {
-                    leader: ctx.leader_addr(range),
+                    leader: ctx.leader_addr(group),
                 });
             }
             r => return r,
@@ -136,14 +136,14 @@ async fn run_waiting(
 /// The longest pause between two looks at whether a timestamp is resolved.
 const MAX_RESOLVE_PAUSE: Duration = Duration::from_millis(8);
 
-/// How long a range's leader waits for an install it proposed before it
+/// How long a group's leader waits for an install it proposed before it
 /// proposes another.
 pub(crate) const INSTALL_RETRY: Duration = Duration::from_millis(500);
 
-/// Keyspaces one topology request may ask the ranges of.
+/// Keyspaces one topology request may ask the groups of.
 const MAX_PLACEMENTS: usize = 64;
 
-/// The pause between two looks at whether a range has installed a
+/// The pause between two looks at whether a group has installed a
 /// keyspace definition.
 const INSTALL_PAUSE: Duration = Duration::from_millis(2);
 
@@ -160,11 +160,11 @@ async fn wait_located(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Er
     Ok(())
 }
 
-/// Wait until the range holding keyspace `name` has installed the
+/// Wait until the group holding keyspace `name` has installed the
 /// definition of it that the directory holds now (R-PART-6). A schema change's reply waits
 /// for this, so that a request after it finds the change in place.
 async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
-    let dir = ctx.dbs[layout::META_RANGE as usize].directory();
+    let dir = ctx.dbs[layout::META_GROUP as usize].directory();
     loop {
         if ctx.installed(&dir, name) {
             return Ok(());
@@ -172,7 +172,7 @@ async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), 
         let now = Instant::now();
         if now >= deadline {
             return Err(unavailable(format!(
-                "keyspace {name} is defined, but not yet installed in its range"
+                "keyspace {name} is defined, but not yet installed in its group"
             )));
         }
         let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
@@ -191,19 +191,19 @@ fn response(ts: u64, result: pb::response::Result) -> pb::Response {
 
 /// Where a keyspace is that this node's directory lacks.
 enum Place {
-    /// In a range the node at this address leads.
+    /// In a group the node at this address leads.
     At(String),
-    /// In a range this node leads: its directory is about to have it.
+    /// In a group this node leads: its directory is about to have it.
     Here,
     Nowhere,
 }
 
-/// Find a keyspace this node's directory lacks. Only the meta range's
+/// Find a keyspace this node's directory lacks. Only the meta group's
 /// leader can tell (R-PART-6): ask it, or, on that node, make sure the
 /// directory has every change committed. Whatever fails here, the request
 /// this is for has not run.
 async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Error> {
-    let meta = layout::META_RANGE;
+    let meta = layout::META_GROUP;
     let unknown = || Error::NotLeader { leader: None };
     if ctx.leads(meta) {
         read_permit(ctx, meta, deadline).await?;
@@ -226,21 +226,21 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
         Err(_) => return Err(unknown()),
     };
     let t = match answer.result {
-        // Its word counts only while it leads the meta range.
+        // Its word counts only while it leads the meta group.
         Some(pb::response::Result::Topology(t)) if t.leads.first() == Some(&true) => t,
         _ => return Err(unknown()),
     };
-    let Some(range) = t.placements.first().and_then(|p| p.range) else {
+    let Some(group) = t.placements.first().and_then(|p| p.group) else {
         return Ok(Place::Nowhere);
     };
-    match t.leaders.get(range as usize) {
+    match t.leaders.get(group as usize) {
         Some(a) if Some(a) == ctx.peer_addr(ctx.cfg.id).as_ref() => Ok(Place::Here),
         Some(a) if !a.is_empty() => Ok(Place::At(a.clone())),
         _ => Err(unknown()),
     }
 }
 
-/// Run one request on this node, or forward it to the leader of its range.
+/// Run one request on this node, or forward it to the leader of its group.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
@@ -249,7 +249,7 @@ pub(crate) async fn run(
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
-    // A range another node leads: forward the request there, unless it
+    // A group another node leads: forward the request there, unless it
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
     // and is answered `NotLeader`. A read that need not be strong runs
     // here first (R-CONS-3).
@@ -259,12 +259,12 @@ pub(crate) async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
-        if let Some(addr) = ctx.leader_addr(range) {
+        let group = wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k))?;
+        if let Some(addr) = ctx.leader_addr(group) {
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
     }
-    // Only the meta range's leader knows which nodes are live.
+    // Only the meta group's leader knows which nodes are live.
     let lists =
         matches!(&req.op, Some(Op::Nodes(n)) if n.action() == pb::nodes_request::Action::List);
     let original = (mode.is_some() || feed || lists).then(|| req.clone());
@@ -290,18 +290,18 @@ pub(crate) async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let range = wire::request_range(&op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
-    // No keyspace is in the meta range: it is nowhere, or this node learned
+    let group = wire::request_group(&op, ctx.cfg.all_groups(), |k| ctx.locate(k))?;
+    // No keyspace is in the meta group: it is nowhere, or this node learned
     // only just now where.
-    if range == layout::META_RANGE
+    if group == layout::META_GROUP
         && let Some(k) = wire::request_keyspace(&op)
     {
         return Err(Error::KeyspaceNotFound(k.to_string()));
     }
     let call = Call {
         ctx,
-        db: &ctx.dbs[range as usize],
-        range,
+        db: &ctx.dbs[group as usize],
+        group,
         mode,
         original,
         no_forward,
@@ -331,7 +331,7 @@ pub(crate) async fn run(
         Op::CreateIndex(c) => call.create_index(c).await,
         Op::RegisterSession(r) => {
             let session = wire::session_from_pb(&r.session)?;
-            call.ask(|tx| Input::RegisterSession(range, session, tx))
+            call.ask(|tx| Input::RegisterSession(group, session, tx))
                 .await
         }
         Op::Nodes(n) => call.nodes(n).await,
@@ -348,14 +348,14 @@ pub(crate) async fn run(
 /// operation.
 struct Call<'a> {
     ctx: &'a Arc<Ctx>,
-    /// This node's replica of the request's range.
+    /// This node's replica of the request's group.
     db: &'a Arc<Db>,
-    range: u32,
+    group: u32,
     /// How stale a read may be; `None` for a strong one.
     mode: Option<Mode>,
     /// The request as it came, if another node may have to run it: a read
     /// this replica is not fresh enough for, or a listing of nodes, which
-    /// goes to the meta range's leader.
+    /// goes to the meta group's leader.
     original: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
@@ -363,7 +363,7 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn leads(&self) -> bool {
-        self.ctx.leads(self.range)
+        self.ctx.leads(self.group)
     }
 
     /// The operator's limits on keys to store and on values (R-DATA-8),
@@ -383,15 +383,15 @@ impl Call<'_> {
             return Err(Error::LimitExceeded(over));
         }
         Err(Error::NotLeader {
-            leader: self.ctx.leader_addr(self.range),
+            leader: self.ctx.leader_addr(self.group),
         })
     }
 
-    /// Send the request on to its range's leader.
+    /// Send the request on to its group's leader.
     async fn redirect(self) -> Result<pb::Response, Error> {
         redirect(
             self.ctx,
-            self.range,
+            self.group,
             self.original,
             self.no_forward,
             self.deadline,
@@ -413,7 +413,7 @@ impl Call<'_> {
             Some(Mode::AsOf(t)) => Some(t),
             _ => None,
         });
-        let served = match fresh(self.ctx, self.db, self.range, self.mode, cursor) {
+        let served = match fresh(self.ctx, self.db, self.group, self.mode, cursor) {
             // The leader knows when nothing can change there any more before
             // its log says so.
             Err(Error::NotResolved { .. }) if self.leads() => Fresh::Strong,
@@ -422,7 +422,7 @@ impl Call<'_> {
         let snapshot = match served {
             Fresh::At(snapshot) => snapshot,
             Fresh::Strong => {
-                let ts = order::read_ts(self.ctx, self.range, names, exact, self.deadline).await?;
+                let ts = order::read_ts(self.ctx, self.group, names, exact, self.deadline).await?;
                 self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return self.redirect().await,
@@ -565,7 +565,7 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let ts = order::read_ts(self.ctx, self.range, None, None, self.deadline).await?;
+        let ts = order::read_ts(self.ctx, self.group, None, None, self.deadline).await?;
         let page = self.db.as_of(ts)?.scan(&req)?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
@@ -613,9 +613,9 @@ impl Call<'_> {
         let value = compared.chain(written).max().unwrap_or(0);
         let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
         // What names a keyspace that is nowhere goes with the first part, whose
-        // range does not have it either: it says so in its turn.
-        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(self.range));
-        // One across ranges runs on any node, but a client that follows
+        // group does not have it either: it says so in its turn.
+        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(self.group));
+        // One across groups runs on any node, but a client that follows
         // leaders is better served by the first one's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
         self.check_sizes(key, value, runs)?;
@@ -630,8 +630,8 @@ impl Call<'_> {
         // The node's default, resolved here so that the log entry says for
         // every replica (R-CDC-5).
         let changes = c.changes.unwrap_or(self.ctx.cfg.changes);
-        let range = self.range;
-        let input = |tx| Input::CreateKeyspace(range, c.name, indexes, changes, tx);
+        let group = self.group;
+        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, tx);
         ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
         Ok(self.done())
@@ -643,8 +643,8 @@ impl Call<'_> {
             .index
             .map(wire::index_def_from_pb)
             .ok_or_else(|| Error::InvalidArgument("missing index".into()))?;
-        let range = self.range;
-        let input = |tx| Input::CreateIndex(range, c.keyspace, index, tx);
+        let group = self.group;
+        let input = |tx| Input::CreateIndex(group, c.keyspace, index, tx);
         ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
         Ok(self.done())
@@ -653,8 +653,8 @@ impl Call<'_> {
     /// List the nodes, or change one and answer with the list.
     async fn nodes(self, n: pb::NodesRequest) -> Result<pb::Response, Error> {
         if n.action() != pb::nodes_request::Action::List {
-            let range = self.range;
-            let input = |tx| Input::Nodes(range, n, tx);
+            let group = self.group;
+            let input = |tx| Input::Nodes(group, n, tx);
             ask(self.ctx, self.deadline, input).await?;
         } else if !self.leads() {
             return self.redirect().await;
@@ -682,7 +682,7 @@ impl Call<'_> {
             ops: vec![op],
             ..Default::default()
         };
-        let parts = coord::split(&txn, |_| self.range);
+        let parts = coord::split(&txn, |_| self.group);
         match self.order(&parts, origin, bytes).await? {
             (TxnOutcome::Committed(mut o), ts) => {
                 let o = wire::write_outcome_to_pb(o.remove(0));
@@ -701,17 +701,17 @@ impl Call<'_> {
         bytes: usize,
     ) -> Result<(TxnOutcome, u64), Error> {
         let ctx = self.ctx;
-        let here = matches!(parts, [p] if p.range == self.range);
+        let here = matches!(parts, [p] if p.group == self.group);
         if here && !self.leads() {
             // Before any of it is sent, so that whoever asked can go elsewhere.
             return Err(Error::NotLeader {
-                leader: ctx.leader_addr(self.range),
+                leader: ctx.leader_addr(self.group),
             });
         }
-        // One across ranges is not yet deduplicated by its session (T-059).
+        // One across groups is not yet deduplicated by its session (T-059).
         let origin = origin.filter(|_| here);
         let (outcome, ts) = order::run(ctx, parts, origin, bytes, self.deadline).await?;
-        // Created, but its range had not installed it, or it was nowhere when
+        // Created, but its group had not installed it, or it was nowhere when
         // the parts were made: again (R-PART-6).
         if let TxnOutcome::Aborted(failed) = &outcome {
             for (_, e) in failed {
@@ -740,7 +740,7 @@ fn record_response((record, ts): (Option<Record>, u64)) -> pb::Response {
     response(ts, pb::response::Result::Get(pb::GetResponse { record }))
 }
 
-/// Which node leads each range, and where the keyspaces asked about live.
+/// Which node leads each group, and where the keyspaces asked about live.
 async fn topology(
     ctx: &Ctx,
     t: pb::TopologyRequest,
@@ -749,35 +749,35 @@ async fn topology(
     if t.keyspaces.len() > MAX_PLACEMENTS {
         return Err(Error::LimitExceeded("keyspaces in a topology request"));
     }
-    let ranges = 0..ctx.cfg.all_ranges();
-    let leaders = ranges
+    let groups = 0..ctx.cfg.all_groups();
+    let leaders = groups
         .clone()
         // Unknown, or a single node (which has no peer addresses): empty.
         .map(|r| ctx.peer_addr(ctx.leader(r)).unwrap_or_default())
         .collect();
-    let mut leads: Vec<bool> = ranges.map(|r| ctx.leads(r)).collect();
-    // The meta range's leader says that a keyspace does not exist only once
+    let mut leads: Vec<bool> = groups.map(|r| ctx.leads(r)).collect();
+    // The meta group's leader says that a keyspace does not exist only once
     // its directory has every change committed (R-PART-6). If it cannot make
     // sure, it may no longer be that leader.
-    let meta = layout::META_RANGE as usize;
+    let meta = layout::META_GROUP as usize;
     if leads[meta] && t.keyspaces.iter().any(|k| ctx.locate(k).is_none()) {
-        leads[meta] = read_permit(ctx, layout::META_RANGE, deadline).await.is_ok();
+        leads[meta] = read_permit(ctx, layout::META_GROUP, deadline).await.is_ok();
     }
     let placements = t
         .keyspaces
         .into_iter()
         .map(|k| pb::Placement {
-            range: ctx.locate(&k),
+            group: ctx.locate(&k),
             keyspace: k,
         })
         .collect();
-    let holders = (0..ctx.cfg.all_ranges())
+    let holders = (0..ctx.cfg.all_groups())
         .map(|r| pb::Holders {
             slots: ctx.announced.holders(r),
         })
         .collect();
     let topology = pb::TopologyResponse {
-        ranges: ctx.cfg.all_ranges(),
+        groups: ctx.cfg.all_groups(),
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
@@ -787,7 +787,7 @@ async fn topology(
     Ok(response(0, pb::response::Result::Topology(topology)))
 }
 
-/// Run single writes of one range at once, each as a request of its own
+/// Run single writes of one group at once, each as a request of its own
 /// with its own origin, and give each one's response in order: a write
 /// result or an error (R-API-8). The replica's batching proposes them
 /// together.
@@ -875,10 +875,10 @@ fn all_redirected(results: &[pb::Response]) -> Option<Error> {
 }
 
 /// The cluster's nodes as this node knows them (R-REPL-4b): those of the
-/// table of nodes, its peers, and the meta range's members, with what
-/// this node's replica of the meta range says of each.
+/// table of nodes, its peers, and the meta group's members, with what
+/// this node's replica of the meta group says of each.
 fn node_list(ctx: &Ctx) -> pb::NodesResponse {
-    let meta = layout::META_RANGE as usize;
+    let meta = layout::META_GROUP as usize;
     let table = ctx.dbs[meta].nodes();
     let placement = ctx.dbs[meta].placement();
     let s = &ctx.status[meta];

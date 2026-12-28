@@ -1,11 +1,11 @@
-//! The meta range's table of nodes (R-REPL-4b).
+//! The meta group's table of nodes (R-REPL-4b).
 
 use std::sync::Arc;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
 /// Removing, admitting and recording a zone change only what they name,
-/// each idempotent; the table is the meta range's alone.
+/// each idempotent; the table is the meta group's alone.
 // spec: R-REPL-4b
 #[test]
 fn the_table_of_nodes_records_removals_and_zones() {
@@ -31,7 +31,7 @@ fn the_table_of_nodes_records_removals_and_zones() {
     let store = Arc::new(
         zeta_core::lsm::Lsm::open(Arc::new(SimVfs::new()), "s", DbOptions::default()).unwrap(),
     );
-    let other = Db::open_range(store, 1).unwrap();
+    let other = Db::open_group(store, 1).unwrap();
     assert!(matches!(
         other.change_nodes_at(&NodeChange::Remove(vec![2]), Some(1)),
         Err(Error::InvalidArgument(_))
@@ -40,7 +40,7 @@ fn the_table_of_nodes_records_removals_and_zones() {
 
 /// The table of placements changes only by a change planned against its
 /// present version. New replicas get ids that no replica of the slot had, and
-/// those they replace leave until the range reports that it does without
+/// those they replace leave until the group reports that it does without
 /// them. It survives a restart, and an error changes nothing.
 // spec: R-PART-7
 #[test]
@@ -49,10 +49,10 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
     let open = || Db::open(vfs.clone(), "state", DbOptions::default()).unwrap();
     let db = open();
     let r = |id, node| PlacedReplica { id, node };
-    let change = |after, ranges| PlacementChange {
+    let change = |after, groups| PlacementChange {
         after,
         factor: (after == 0).then_some(3),
-        ranges,
+        groups,
     };
     let founders = vec![r(1, 1), r(2, 2), r(3, 3)];
     db.change_placement_at(&change(0, vec![(1, Place::On(founders.clone()))]), Some(5))
@@ -63,7 +63,7 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
         assert!(matches!(e, Error::InvalidArgument(_)), "{e}");
         assert_eq!(db.placement(), was);
     };
-    // Planned before another change; a range, and a replica, unknown; two on
+    // Planned before another change; a group, and a replica, unknown; two on
     // one node; none at all.
     refused(change(4, vec![(1, Place::Done)]), 6);
     refused(change(5, vec![(2, Place::Done)]), 6);
@@ -78,19 +78,19 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
     db.change_placement_at(&change(5, vec![(1, Place::On(on))]), Some(7))
         .unwrap();
     let new = r(3 | 7 << SLOT_BITS, node);
-    let x = db.placement().ranges[&1].clone();
+    let x = db.placement().groups[&1].clone();
     assert_eq!((x.version, &x.leaving), (7, &vec![r(3, 3)]));
     assert_eq!(x.replicas, [r(1, 1), r(2, 2), new]);
-    // Another order is nothing for the range to carry out.
+    // Another order is nothing for the group to carry out.
     let on = vec![r(2, 2), r(1, 1), new];
     db.change_placement_at(&change(7, vec![(1, Place::On(on))]), Some(8))
         .unwrap();
     db.change_placement_at(&change(8, vec![(1, Place::Done)]), Some(9))
         .unwrap();
     let t = db.placement();
-    assert_eq!((t.version, t.factor, t.ranges[&1].version), (9, 3, 7));
-    assert_eq!(t.ranges[&1].replicas, [r(2, 2), r(1, 1), new]);
-    assert!(t.ranges[&1].leaving.is_empty());
+    assert_eq!((t.version, t.factor, t.groups[&1].version), (9, 3, 7));
+    assert_eq!(t.groups[&1].replicas, [r(2, 2), r(1, 1), new]);
+    assert!(t.groups[&1].leaving.is_empty());
     // Node 2 cannot take up another while it still holds the one that leaves.
     let on = vec![r(1, 1), new];
     db.change_placement_at(&change(9, vec![(1, Place::On(on))]), Some(10))
@@ -100,13 +100,13 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
         11,
     );
     // But that one may come back, for another to go.
-    let x = db.placement().ranges[&1].clone();
+    let x = db.placement().groups[&1].clone();
     assert_eq!((x.version, x.done, &x.leaving), (10, 7, &vec![r(2, 2)]));
     let on = vec![r(1, 1), r(2, 2)];
     db.change_placement_at(&change(10, vec![(1, Place::On(on))]), Some(11))
         .unwrap();
     let t = db.placement();
-    let x = &t.ranges[&1];
+    let x = &t.groups[&1];
     assert_eq!((x.version, x.done, &x.leaving), (11, 7, &vec![new]));
 
     while db.checkpoint().unwrap() < 11 {
