@@ -9616,3 +9616,25 @@ five runs of 3 s, one group for each node:
 
 The spread between runs is up to 8 % for W7 and W8. An idle node on its own takes more memory, 77 MB instead of 29 MB on ten cores, as it has eight replica threads
 and not two, for groups that may begin. Whether a cluster does more with more nodes was not measured: that takes several machines.
+
+## E-0324 · 2026-12-28 · Experiment · All of the work on ordering and shards, against the version before it
+
+Affects: R-PERF-1, R-PART-5. On the branch of the experiment only.
+
+Each step was only measured against the one before, so this compares the end with the beginning: 8688a80, with locks and its default of 12 ranges, and 1b4a93d, with one group for each node.
+Natively on one laptop with a RAM disk, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of five runs of 2 s in turn, no errors. Each cell is k/s, p50, p99.
+
+| Load | 1 node, before | 1 node, now | 3 nodes, before | 3 nodes, now |
+|---|---|---|---|---|
+| W1 | 284.9, 3.2, 12.1 ms | 285.9, 3.2, 12.9 ms | 269.2, 3.3, 13.0 ms | 276.4, 3.2, 13.3 ms |
+| W2 | 120.9, 8.5, 13.3 ms | 107.5, 9.7, 14.8 ms | 101.3, 9.7, 16.1 ms | 85.2, 11.6, 22.9 ms |
+| W3 | 120.0, 8.7, 13.0 ms | 131.6, 7.8, 12.7 ms | 102.4, 9.8, 16.9 ms | 97.2, 10.0, 19.8 ms |
+| W4 | 37.9, 21.6, 97 ms | 38.1, 23.5, 82 ms | 36.3, 21.3, 108 ms | 37.0, 24.0, 85 ms |
+| W5 | 166.2, 4.4, 25.7 ms | 158.8, 6.0, 18.1 ms | 151.5, 4.9, 26.1 ms | 133.5, 6.9, 18.5 ms |
+| W7 | 30.7, 25.5, 115 ms | 101.2, 10.3, 16 ms | 23.4, 32.4, 159 ms | 44.9, 17.9, 95 ms |
+| W7z | 11.7, 0.6, 521 ms | 92.1, 11.4, 18 ms | 4.2, 1.5, 1,564 ms | 38.0, 20.7, 188 ms |
+| W8 | 5.2, 1.0, 821 ms | 42.7, 24.4, 40 ms | 2.0, 4.2, 2,212 ms | 18.2, 50.9, 232 ms |
+
+- **Transactions gain 2 to 9 times,** most where records are popular. With all data in one group, three nodes do 76.7 k/s in W7, 76.0 in W7z and 36.5 in W8, about twice what they do across three groups.
+- **Inserts lose 11 to 16 %,** and the mix, W5, 4 to 12 %. The steps hid it, as none was compared with the beginning. The number of groups is not the cause: W2 on three nodes does 83.5 k/s with
+  one group and 84.9 with twelve, against 105.0 before with one range. Which change brought it is not known (issue #219).
