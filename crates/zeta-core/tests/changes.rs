@@ -429,7 +429,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         .cursor;
     let u64_at = |c: &[u8], i: usize| u64::from_be_bytes(c[i..i + 8].try_into().unwrap());
     let set = |c: &mut Vec<u8>, i: usize, v: u64| c[i..i + 8].copy_from_slice(&v.to_be_bytes());
-    let (upto, after_ts) = (u64_at(&mid, 13), u64_at(&mid, 29 + 10));
+    let (upto, after_ts) = (u64_at(&mid, 13), u64_at(&mid, 29 + 6));
     assert!(
         after_ts <= upto && u64_at(&mid, 21) == upto,
         "a bootstrap's quiet is its W"

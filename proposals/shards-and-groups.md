@@ -6,15 +6,15 @@ Date: 2026-12-28. Status: **for the owner to decide**; to be built on the branch
 
 > A **shard** is data: a keyspace with its indexes, for now. A **group** is a replicated log with a leader, and it owns shards. There are about as many groups as nodes, so that each node leads one. A shard changes its group by a transaction, without its data being copied.
 
-Today the word "shard" means both. A keyspace is placed in one of 12 logs when it is created and stays there for good, wherever load and transactions would rather have it.
+Before this, one word, "range", meant both. A keyspace was placed in one of 12 logs when it was created and stayed there for good, wherever load and transactions would rather have had it.
 
 ```mermaid
 flowchart LR
-  subgraph now [Today]
+  subgraph now [Before]
     direction TB
-    k1[keyspace a] --> r1[shard 1 = log 1]
-    k2[keyspace b] --> r2[shard 2 = log 2]
-    k3[keyspace c] --> r3[shard 1 = log 1]
+    k1[keyspace a] --> r1[range 1 = log 1]
+    k2[keyspace b] --> r2[range 2 = log 2]
+    k3[keyspace c] --> r1
   end
   subgraph then [Proposed]
     direction TB
@@ -132,8 +132,8 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 
 | Step | What | Done when |
 |---|---|---|
-| 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour | Tests pass unchanged |
-| 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners | Simulations pass with several shards in a group; no loss in W1, W7 and W8 |
+| 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour. **Done (E-0318)** | Tests pass unchanged |
+| 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done but for the sessions (E-0319)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8 |
 | 3 | A shard moves between groups on the same nodes, by hand | The simulation moves shards all the time, with every fault it has, and finds nothing |
 | 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
 | 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |

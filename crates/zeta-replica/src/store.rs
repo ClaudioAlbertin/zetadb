@@ -2,7 +2,7 @@
 //! step M2 of proposals/multi-raft.md).
 //!
 //! Each Raft group has a [`Replica`] here. They share the
-//! storage engine, whose keys each group owns a span of
+//! storage engine, where each has its own keys and those of its shards
 //! (`zeta_core::layout`), and the log, where each has its number. The store
 //! owns what they share: it decides when the engine's memtable freezes,
 //! and tells each group what became durable for it.

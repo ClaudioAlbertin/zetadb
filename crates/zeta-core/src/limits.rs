@@ -11,8 +11,9 @@ pub const MAX_KEY_BYTES: usize = u16::MAX as usize;
 pub const DEFAULT_MAX_KEY_BYTES: usize = 1 << 10;
 /// The longest name, whose length a catalog entry holds in two bytes.
 pub const MAX_NAME_BYTES: usize = u16::MAX as usize;
-/// An index's id has two bytes, and 0 is the primary key.
-pub const MAX_INDEXES_PER_KEYSPACE: usize = u16::MAX as usize;
+/// An index's id has two bytes, 0 is the primary key, and the last few are
+/// for what else belongs to a shard.
+pub const MAX_INDEXES_PER_KEYSPACE: usize = crate::layout::FIRST_OTHER as usize - 1;
 /// A record holds how many index keys it has in two bytes.
 pub const MAX_KEYS_PER_RECORD: usize = u16::MAX as usize;
 /// The size of a record's index keys together, each with its index's name
@@ -62,6 +63,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "snapshot size",
     "changes per add",
     "batch size",
+    "keyspaces",
     "request size",
 ];
 
@@ -73,6 +75,16 @@ pub fn limit_name(s: &str) -> &'static str {
         .find(|n| **n == s)
         .copied()
         .unwrap_or("unknown limit")
+}
+
+/// Refuse a keyspace's indexes, `n` of them with names of `sizes` bytes, if
+/// they are more than the formats can hold.
+pub(crate) fn check_indexes(n: usize, sizes: impl Iterator<Item = usize>) -> Result<()> {
+    const WHAT: &str = "indexes per keyspace";
+    if n > MAX_INDEXES_PER_KEYSPACE {
+        return Err(Error::LimitExceeded(WHAT));
+    }
+    check_key_set(WHAT, n, sizes)
 }
 
 /// Refuse a record's index keys, or a keyspace's indexes, `what`, if they

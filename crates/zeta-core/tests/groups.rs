@@ -1,11 +1,13 @@
 //! Several groups sharing one storage engine (R-STOR-5, step M2 of
 //! proposals/multi-raft.md): each keeps its own catalog, versions,
-//! sessions and applied index in its own span of keys, recovers apart, and
-//! a snapshot of one replaces that group's keys and nothing else.
+//! sessions and applied index, and keyspaces whose keys lie between those of
+//! others. It recovers apart, and a snapshot of one replaces that group's keys
+//! and nothing else.
 
 mod common;
 
 use common::*;
+use std::ops::Bound;
 use std::sync::Arc;
 use zeta_core::lsm::Lsm;
 use zeta_core::model::Model;
@@ -90,7 +92,7 @@ fn groups_share_an_engine_and_recover_apart() {
             assert_same_state(db, &models[i], &format!("{ctx}, group {}", ids[i]));
             assert_eq!(db.applied_index(), at[i], "{ctx}");
             for def in db.catalog().by_name.values() {
-                assert_eq!(layout::group_of(def.id), ids[i], "{ctx}: keyspace ids");
+                assert_eq!(def.group, ids[i], "{ctx}: a keyspace's group");
             }
         }
         flush(&store);
@@ -141,6 +143,25 @@ fn a_group_snapshot_replaces_that_group_alone() {
         let newer = rng.chance(1, 2);
         setup_shuffled(&mut rng, &src, &mut m1);
         setup_shuffled(&mut rng, &src3, &mut m3);
+        // A keyspace that only one of them has, or neither.
+        let only = |db: &Db, model: &mut Model, name: &str| {
+            db.create_keyspace(name, &[]).unwrap();
+            model.create_keyspace(name, &[]).unwrap();
+            let op = WriteOp::Put {
+                keyspace: name.into(),
+                pk: tuple![1u64],
+                value: vec![1],
+                keys: None,
+                cond: None,
+                ttl_ms: None,
+            };
+            assert!(same(&db.write(op.clone()), &model.apply(&op)));
+            db.catalog().get(name).unwrap().id
+        };
+        let added = rng.chance(1, 2);
+        if added {
+            only(&src, &mut m1, "added");
+        }
         let (mut at1, mut at3) = (0, 0);
         churn(&mut rng, &src, &mut m1, 120, &mut at1);
         churn(&mut rng, &src3, &mut m3, 40, &mut at3);
@@ -159,8 +180,13 @@ fn a_group_snapshot_replaces_that_group_alone() {
             dst.stamp_next(1 << 41);
         }
         setup_shuffled(&mut rng, &dst, &mut stale);
+        let gone = rng.chance(1, 2).then(|| {
+            only(&dst, &mut stale, "gone");
+            only(&dst, &mut stale, "gone too")
+        });
         let mut sat = 0;
-        let n = rng.range(0, 80) as usize;
+        // A replica that has applied nothing answers no read.
+        let n = rng.range(1, 80) as usize;
         churn(&mut rng, &dst, &mut stale, n, &mut sat);
         for (i, db) in others.iter().enumerate() {
             setup_shuffled(&mut rng, db, &mut om[i]);
@@ -171,7 +197,7 @@ fn a_group_snapshot_replaces_that_group_alone() {
         let index = src.pin_snapshot(0).unwrap();
         assert_eq!(index, at1);
         let pinned = m1.clone();
-        let mut stage = dst.begin_snapshot_stage(index, 4);
+        let mut stage = dst.begin_snapshot_stage(index, 4).unwrap();
         let mut after: Option<(Vec<u8>, u64)> = None;
         let mut chunks = 0;
         loop {
@@ -205,6 +231,24 @@ fn a_group_snapshot_replaces_that_group_alone() {
         assert_same_state(&dst, &pinned, &format!("{ctx}: installed group"));
         assert_eq!(dst.applied_index(), index, "{ctx}");
         assert_eq!(dst.last_snapshot().unwrap(), Some((index, 4)), "{ctx}");
+        let get = |name: &str| dst.get(name, &tuple![1u64]);
+        match added {
+            true => assert!(get("added").unwrap().is_some(), "{ctx}"),
+            false => assert!(get("added").is_err(), "{ctx}"),
+        }
+        assert!(get("gone").is_err(), "{ctx}");
+        dst.check_expiries().unwrap();
+        if let Some(id) = gone {
+            let (lo, hi) = layout::span(id);
+            let (lo, hi) = (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]));
+            let mut left = 0;
+            let count = |_: &[u8], _: &[u8]| {
+                left += 1;
+                Ok(true)
+            };
+            store.read().scan(lo, hi, false, count).unwrap();
+            assert_eq!(left, 0, "{ctx}: nothing is left of it");
+        }
         for (i, db) in others.iter().enumerate() {
             assert_same_state(db, &om[i], &format!("{ctx}: neighbour {i}"));
         }
@@ -261,7 +305,7 @@ fn a_group_that_writes_during_its_snapshot_does_not_install_it() {
     setup(&dst, &mut stale);
     let mut sat = 0;
     churn(&mut rng, &dst, &mut stale, 20, &mut sat);
-    let mut stage = dst.begin_snapshot_stage(index, 2);
+    let mut stage = dst.begin_snapshot_stage(index, 2).unwrap();
     dst.append_snapshot_chunk(&mut stage, &c.data, true)
         .unwrap();
     churn(&mut rng, &dst, &mut stale, 1, &mut sat);
@@ -269,7 +313,7 @@ fn a_group_that_writes_during_its_snapshot_does_not_install_it() {
     assert!(dst.install_snapshot_stage(stage).is_err());
     assert_same_state(&dst, &stale, "refused install");
     // A stage begun now installs.
-    let mut stage = dst.begin_snapshot_stage(index, 2);
+    let mut stage = dst.begin_snapshot_stage(index, 2).unwrap();
     dst.append_snapshot_chunk(&mut stage, &c.data, true)
         .unwrap();
     assert!(dst.install_snapshot_stage(stage).unwrap().is_none());
@@ -346,10 +390,10 @@ fn the_meta_group_places_keyspaces_and_groups_install_them() {
         .define_keyspace_at("b", &[], false, 3, Some(2))
         .unwrap();
     let c = meta.define_keyspace_at("c", &[], true, 3, Some(3)).unwrap();
-    assert_eq!(layout::group_of(a.id), 1);
-    assert_eq!(layout::group_of(b.id), 2);
-    assert_eq!(layout::group_of(c.id), 1);
-    assert_ne!(a.id, c.id);
+    assert_eq!([a.group, b.group, c.group], [1, 2, 1]);
+    // Numbers say nothing about the group.
+    let first = layout::FIRST_SHARD;
+    assert_eq!([a.id, b.id, c.id], [first, first + 1, first + 2]);
     // Idempotent for the same definition, refused for another.
     assert_eq!(
         meta.define_keyspace_at("b", &[], false, 3, Some(4))

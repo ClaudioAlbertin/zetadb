@@ -2138,13 +2138,13 @@ impl Sim {
                     } else if x.is_leader() && propose {
                         if !cat.by_name.contains_key(KS) || !cat.by_name.contains_key(&ks) {
                             // As the meta group's directory would place
-                            // them (R-PART-6): this group's own block.
-                            let sys = zeta_core::layout::system_ks(*r);
-                            let def = |id, name: &str| KeyspaceDef::new(id, name, &[], true);
+                            // them (R-PART-6), in any numbers.
+                            let id = zeta_core::layout::FIRST_SHARD + 3 * *r;
+                            let def = |id, name: &str| KeyspaceDef::new(id, *r, name, &[], true);
                             let after = x.db().catalog_installs();
-                            let mut defs = vec![def(sys + 1, KS), def(sys + 2, &ks)];
+                            let mut defs = vec![def(id, KS), def(id + 1, &ks)];
                             if bulk {
-                                defs.push(def(sys + 3, &bulk_ks(*r)));
+                                defs.push(def(id + 2, &bulk_ks(*r)));
                             }
                             x.propose_install(&CatalogInstall {
                                 after,

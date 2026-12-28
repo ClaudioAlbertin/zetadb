@@ -209,12 +209,11 @@ impl Ctx {
         let Ok(def) = dir.keyspaces.get(name) else {
             return true;
         };
-        let group = layout::group_of(def.id);
-        let Some(db) = self.dbs.get(group as usize) else {
+        let Some(db) = self.dbs.get(def.group as usize) else {
             return true;
         };
         db.catalog().by_name.get(name) == Some(def)
-            || self.announced.installed_version(group) >= dir.version
+            || self.announced.installed_version(def.group) >= dir.version
     }
 
     /// Nanoseconds since `epoch`, the clock of the read gates, of writes on

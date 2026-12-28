@@ -192,10 +192,8 @@ fn history_is_kept_until_it_settles() {
             while store.background_work().unwrap() {}
         }
         let old = store.read().at(at(150));
-        old.get(&zeta_core::layout::record_key(
-            65_536 + 1,
-            &tuple![1u64].encode(),
-        ))
+        let ks = db.catalog().get(KS).unwrap().id;
+        old.get(&zeta_core::layout::record_key(ks, &tuple![1u64].encode()))
     };
     assert!(holds(3_600_000).unwrap().is_some());
     let get = |ts| db.as_of(ts).unwrap().get(KS, &tuple![1u64]).unwrap();
@@ -251,7 +249,7 @@ fn a_snapshot_says_what_was_gone_before_a_change_that_is_not_settled() {
     let c = db.snapshot_chunk(index, None, usize::MAX).unwrap().unwrap();
     store.freeze(store.durable_tag() + 1);
     while store.background_work().unwrap() {}
-    let mut stage = to.begin_snapshot_stage(index, 1);
+    let mut stage = to.begin_snapshot_stage(index, 1).unwrap();
     to.append_snapshot_chunk(&mut stage, &c.data, true).unwrap();
     assert!(to.install_snapshot_stage(stage).unwrap().is_none());
     for db in [&db, &to] {
@@ -370,7 +368,7 @@ fn a_snapshot_hides_every_version_it_does_not_have() {
     };
     flush();
     let index = from.pin_snapshot(0).unwrap();
-    let mut stage = to.begin_snapshot_stage(index, 2);
+    let mut stage = to.begin_snapshot_stage(index, 2).unwrap();
     // In many chunks.
     while !stage.is_done() {
         let c = from.snapshot_chunk(index, stage.after(), 64);
@@ -405,7 +403,7 @@ fn a_chunk_is_bounded_however_many_versions_a_record_has() {
         run_txn(&from, at(200 + i), &put(1, None));
     }
     let index = from.pin_snapshot(0).unwrap();
-    let mut stage = to.begin_snapshot_stage(index, 2);
+    let mut stage = to.begin_snapshot_stage(index, 2).unwrap();
     let mut chunks = 0;
     while !stage.is_done() {
         let c = from.snapshot_chunk(index, stage.after(), 1000).unwrap();
@@ -835,4 +833,32 @@ fn a_read_sees_all_or_nothing_of_an_expired_record() {
         db.run_batch(jobs.collect()).unwrap();
         assert!(watched.looked.load(Ordering::Relaxed) >= 8);
     }
+}
+
+/// What a transaction would write is kept from when it was tried. If the group
+/// looked for expired records since, it still learns of those that this adds.
+// spec: R-API-9
+#[test]
+fn a_record_tried_before_a_look_expires_all_the_same() {
+    let db = open();
+    db.begin_order(None).unwrap();
+    run(&db, at(100), 1, Some(50));
+    let job = |todo| Job {
+        ts: at(200),
+        txn: Arc::new(put(2, Some(100))),
+        keys: [].into(),
+        todo,
+    };
+    let tried = match db.run_batch(vec![job(Todo::Try)]).unwrap().pop() {
+        Some(Did::Tried(TxnOutcome::Committed(_), Some(t))) => t,
+        _ => panic!("it works out"),
+    };
+    // Deletes the first, and finds no other.
+    db.settle(at(180), None).unwrap();
+    assert_eq!(db.check_expiries().unwrap(), 0);
+    db.run_batch(vec![job(Todo::Do(Some(tried)))]).unwrap();
+    assert_eq!(db.check_expiries().unwrap(), 1);
+    db.settle(at(400), None).unwrap();
+    assert_eq!(db.commit_ts(), at(400));
+    assert_eq!(db.check_expiries().unwrap(), 0);
 }

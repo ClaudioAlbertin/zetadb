@@ -10,7 +10,9 @@
 //! ([`Db::at`]), except by a leader that knows better ([`Db::as_of`]).
 
 use std::ops::Bound;
+use std::sync::Arc;
 
+use crate::catalog::KeyspaceDef;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
@@ -20,13 +22,13 @@ use crate::session::{self, Admission, Remembered};
 use crate::tuple::Tuple;
 use crate::types::{Origin, TxnOutcome};
 
-use super::expiry::{EXPIRE_WHEN_IDLE, first_expiry, scan_expiries};
+use super::expiry::{EXPIRE_WHEN_IDLE, first_expiry, visit_due};
 use super::ops::delete_record;
 use super::{At, Db, ORDERED, SESSION_CLOCK, WriterState, record_applied};
 
 /// An expired record that is still stored.
 struct Due {
-    ks: u32,
+    ks: Arc<KeyspaceDef>,
     pk_enc: Vec<u8>,
     /// The commit timestamp of its version.
     at: u64,
@@ -55,7 +57,7 @@ impl Db {
         let mut g = self.lock_writer();
         let ts = g.commit_ts;
         // Not `next_expiry_ms`, which replicas may differ in.
-        let first = first_expiry(&self.store.read(), self.sys, 0)?;
+        let first = first_expiry(&self.store.read(), &self.catalog())?;
         if first <= crate::hlc::millis(ts) {
             drop(g);
             self.write_batch_at(&[], at)?;
@@ -96,21 +98,17 @@ impl Db {
         let Some(last) = due.iter().map(Due::expiry).max() else {
             return Ok(());
         };
-        let cat = self.catalog();
         let mut n = g.counters();
         let settled = g.commit_ts;
         assert!(due.iter().all(|d| d.expiry() > settled), "expired unseen");
         self.commit(last, |w| {
             for d in due {
-                let ks = cat
-                    .by_id(d.ks)
-                    .ok_or_else(|| Error::Corruption("expiry: no such keyspace".into()))?;
                 w.write_ts(Some(d.expiry()));
-                let feed = ks.changes.then_some(d.expiry());
-                delete_record(w, ks, &d.pk_enc, &d.record, Some(d.at), feed, &mut n)?;
+                let feed = d.ks.changes.then_some(d.expiry());
+                delete_record(w, &d.ks, &d.pk_enc, &d.record, Some(d.at), feed, &mut n)?;
             }
             w.write_ts(Some(settled));
-            crate::feed::note_markers(w, self.sys)
+            crate::feed::note_markers(w)
         })?;
         self.count_expired(due.len() as u64);
         Ok(())
@@ -147,28 +145,24 @@ impl Db {
         self.store.make_room()?;
         let now = crate::hlc::millis(resolved);
         if g.next_expiry_ms <= now {
-            let (mut found, mut next) = (Vec::new(), u64::MAX);
             let view = self.store.read();
-            scan_expiries(&view, self.sys, g.next_expiry_ms, |t, ks, pk_enc| {
-                if t > now || found.len() == EXPIRE_WHEN_IDLE {
-                    next = t;
-                    return Ok(false);
-                }
-                found.push((t, ks, pk_enc.to_vec()));
-                Ok(true)
-            })?;
-            let mut due = Vec::with_capacity(found.len());
-            let mut read = 0;
-            for (t, ks, pk_enc) in found {
-                if read >= MAX_SCAN_BYTES {
-                    next = t;
-                    break;
-                }
-                let d = stored(&view, ks, pk_enc)?;
-                let d = d.ok_or_else(|| Error::Corruption("expiry: no such record".into()))?;
-                read += d.pk_enc.len() + d.len;
-                due.push(d);
-            }
+            let (mut due, mut read) = (Vec::new(), 0);
+            let next = visit_due(
+                &view,
+                &self.catalog(),
+                g.next_expiry_ms,
+                now,
+                |_, ks, pk_enc| {
+                    if due.len() == EXPIRE_WHEN_IDLE || read >= MAX_SCAN_BYTES {
+                        return Ok(false);
+                    }
+                    let d = stored(&view, ks, pk_enc)?;
+                    let d = d.ok_or_else(|| Error::Corruption("expiry: no such record".into()))?;
+                    read += d.pk_enc.len() + d.len;
+                    due.push(d);
+                    Ok(true)
+                },
+            )?;
             self.delete_due(&mut g, &due)?;
             g.next_expiry_ms = next;
         }
@@ -310,13 +304,13 @@ pub(super) fn remember_in(
     w.insert(&key, &session::encode_reply(o.seq, &reply))
 }
 
-fn stored(view: &ReadView, ks: u32, pk_enc: Vec<u8>) -> Result<Option<Due>> {
-    let found = view.get_ts_with(&layout::record_key(ks, &pk_enc), |b| {
+fn stored(view: &ReadView, ks: &Arc<KeyspaceDef>, pk_enc: &[u8]) -> Result<Option<Due>> {
+    let found = view.get_ts_with(&layout::record_key(ks.id, pk_enc), |b| {
         b.map(|(at, b)| StoredRecord::decode(b).map(|record| (at, b.len(), record)))
     })?;
     Ok(found.transpose()?.map(|(at, len, record)| Due {
-        ks,
-        pk_enc,
+        ks: ks.clone(),
+        pk_enc: pk_enc.to_vec(),
         at,
         len,
         record,

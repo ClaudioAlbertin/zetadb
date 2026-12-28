@@ -2,9 +2,9 @@
 //! last freeze, tagged with the commit sequence number that wrote it, so a
 //! reader sees exactly the commits up to its snapshot.
 //!
-//! Groups that share an engine write at once, each into its own part of the
-//! memtable. A storage key starts with its group's number, so the parts in
-//! order hold the keys in order. A part is several trees, and a key's hash says
+//! Groups that share an engine write at once, each into parts of the memtable
+//! that are its own. A storage key starts with the number of a group or of a
+//! shard, which has a part, so the parts in order hold the keys in order. A part is several trees, and a key's hash says
 //! which it is in, so that several cores can write one group's changes at once
 //! (E-0307). The memtable is one to everybody else: it is read in the order of
 //! the keys, and it freezes and is flushed as a whole.
@@ -229,8 +229,8 @@ pub(super) const TREES: usize = 4;
 
 type Tree = BTreeMap<Key, Versions>;
 
-/// The keys that start with the same two bytes, those of a group
-/// ([`crate::layout::group_of`]), in trees by their hash.
+/// The keys under one number ([`crate::layout`]), those of a shard or a
+/// group's own, in trees by their hash.
 #[derive(Default)]
 struct Part {
     trees: [RwLock<Tree>; TREES],
@@ -360,20 +360,34 @@ impl ForTree {
 }
 
 /// The number of a key's part. Parts are in the order of their keys.
-fn part_of(key: &[u8]) -> u16 {
+fn part_of(key: &[u8]) -> u32 {
     let at = |i| key.get(i).copied().unwrap_or(0);
-    u16::from_be_bytes([at(0), at(1)])
+    u32::from_be_bytes([at(0), at(1), at(2), at(3)])
 }
 
-type Parts = Box<[OnceLock<Part>]>;
+/// One for each value of a byte, made when first needed.
+type Slots<T> = Box<[OnceLock<T>]>;
 
-fn slots<T>() -> Box<[OnceLock<T>]> {
+fn slots<T>() -> Slots<T> {
     (0..256).map(|_| OnceLock::new()).collect()
 }
 
+/// Those of `slots` that exist and have a number from `lo` to `hi`, in order,
+/// with the first number of each. The numbers in `slots` start at `at`, `1 <<
+/// shift` in each, and some are from `lo` to `hi`.
+fn some<T>(
+    slots: &Slots<T>,
+    (at, shift): (u32, u32),
+    (lo, hi): (u32, u32),
+) -> impl DoubleEndedIterator<Item = (u32, &T)> {
+    let first = (lo.max(at) - at) >> shift;
+    let last = ((hi - at) >> shift).min(255);
+    (first..=last).filter_map(move |i| Some((at | i << shift, slots[i as usize].get()?)))
+}
+
 pub struct Memtable {
-    /// By the two bytes of their number, made when first written to.
-    parts: Box<[OnceLock<Parts>]>,
+    /// By the four bytes of their number.
+    parts: Slots<Slots<Slots<Slots<Part>>>>,
     bytes: AtomicUsize,
     /// A filter over the hashes ([`super::run::hash`]) of the keys
     /// written: two bits in one word per key. Most lookups are of keys a
@@ -416,25 +430,25 @@ impl Memtable {
         self.bytes() == 0
     }
 
-    fn part(&self, n: u16) -> Option<&Part> {
-        let [hi, lo] = n.to_be_bytes().map(usize::from);
-        self.parts[hi].get()?[lo].get()
+    fn part(&self, n: u32) -> Option<&Part> {
+        let [a, b, c, d] = n.to_be_bytes().map(usize::from);
+        self.parts[a].get()?[b].get()?[c].get()?[d].get()
     }
 
     /// The parts from `lo` to `hi` that exist, in order.
-    fn parts(&self, lo: u16, hi: u16) -> impl DoubleEndedIterator<Item = &Part> {
-        let [first, last] = [lo, hi].map(|n| usize::from(n >> 8));
-        let some = (first..=last).filter_map(|i| Some((i, self.parts[i].get()?)));
-        some.flat_map(move |(i, parts)| {
-            let all = parts.iter().enumerate();
-            all.filter(move |(j, _)| (usize::from(lo)..=usize::from(hi)).contains(&(i << 8 | j)))
-                .filter_map(|(_, p)| p.get())
-        })
+    fn parts(&self, lo: u32, hi: u32) -> impl DoubleEndedIterator<Item = &Part> {
+        let of = (lo, hi);
+        some(&self.parts, (0, 24), of)
+            .flat_map(move |(at, s)| some(s, (at, 16), of))
+            .flat_map(move |(at, s)| some(s, (at, 8), of))
+            .flat_map(move |(at, s)| some(s, (at, 0), of))
+            .map(|(_, part)| part)
     }
 
-    fn lock(&self, n: u16, tree: usize) -> RwLockWriteGuard<'_, Tree> {
-        let [hi, lo] = n.to_be_bytes().map(usize::from);
-        let part = self.parts[hi].get_or_init(slots)[lo].get_or_init(Part::default);
+    fn lock(&self, n: u32, tree: usize) -> RwLockWriteGuard<'_, Tree> {
+        let [a, b, c, d] = n.to_be_bytes().map(usize::from);
+        let part = self.parts[a].get_or_init(slots)[b].get_or_init(slots)[c].get_or_init(slots)[d]
+            .get_or_init(Part::default);
         // Invariant: no code panics while holding this lock.
         part.trees[tree].write().expect("memtable lock poisoned")
     }
@@ -495,7 +509,7 @@ impl Memtable {
     /// until then.
     pub fn apply_tree(&self, seq: u64, tree: usize, all: ForTree) {
         let mut added = 0;
-        let mut locked: Option<(u16, RwLockWriteGuard<'_, Tree>)> = None;
+        let mut locked: Option<(u32, RwLockWriteGuard<'_, Tree>)> = None;
         for w in all.0.into_iter().flatten() {
             self.note(w.h);
             added += OVERHEAD;
@@ -564,7 +578,7 @@ impl Memtable {
             Bound::Included(k) | Bound::Excluded(k) => part_of(k),
             Bound::Unbounded => open,
         };
-        let parts = self.parts(part(lo, 0), part(hi, u16::MAX));
+        let parts = self.parts(part(lo, 0), part(hi, u32::MAX));
         let (lo, hi) = (lo.map(Probe::new), hi.map(Probe::new));
         let mut found = Vec::new();
         let mut visit = |part: &Part| {
@@ -606,7 +620,7 @@ impl Memtable {
         horizon: impl Fn(&[u8]) -> u64,
         mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> crate::Result<()>,
     ) -> crate::Result<()> {
-        for part in self.parts(0, u16::MAX) {
+        for part in self.parts(0, u32::MAX) {
             let trees = part.read();
             for (k, vs) in Merged::new(trees.each_ref().map(|t| t.iter()), false) {
                 let mut last = None;

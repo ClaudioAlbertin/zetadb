@@ -4,9 +4,12 @@
 //! some of the records expired by its own commit timestamp, on every
 //! replica alike, which changes no answer.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::ops::Bound;
+use std::sync::Arc;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::hlc;
 use crate::layout;
@@ -45,11 +48,10 @@ pub(super) fn budget(ops: &[BatchOp]) -> usize {
 }
 
 /// Delete, at the start of a commit at `ts` and before it writes anything,
-/// up to `budget` of group `sys`'s records that are due, the earliest
-/// first, reading at most [`MAX_SCAN_BYTES`] of them, keys included.
+/// up to `budget` of the group's records that are due, the earliest first,
+/// reading at most [`MAX_SCAN_BYTES`] of them, keys included.
 pub(super) fn expire(
     w: &mut WriteView,
-    sys: u32,
     cat: &Catalog,
     ts: u64,
     budget: usize,
@@ -59,73 +61,160 @@ pub(super) fn expire(
     if n.next_expiry_ms > now {
         return Ok(());
     }
-    let bad =
-        |what: &str, ks, pk: &[u8]| Error::Corruption(format!("expiry: {what} {ks}/{pk:02x?}"));
     let mut due = Vec::new();
     let mut read = 0;
-    // The earliest record this commit has not looked at.
-    let mut next = u64::MAX;
     let view = w.base();
-    // From the bound, not from the index's start: that is where the
-    // tombstones of all the records expired before are.
-    scan_expiries(view, sys, n.next_expiry_ms, |t, ks, pk_enc| {
-        if t > now || due.len() == budget || read >= MAX_SCAN_BYTES {
-            next = t;
+    n.next_expiry_ms = visit_due(view, cat, n.next_expiry_ms, now, |t, ks, pk_enc| {
+        if due.len() == budget || read >= MAX_SCAN_BYTES {
             return Ok(false);
         }
-        let rkey = layout::record_key(ks, pk_enc);
+        let bad = |what: &str| Error::Corruption(format!("expiry: {what} {}/{pk_enc:02x?}", ks.id));
+        let rkey = layout::record_key(ks.id, pk_enc);
         let (len, at, current) = view
             .get_ts_with(&rkey, |b| {
                 b.map(|(at, b)| (b.len(), at, StoredRecord::decode(b)))
             })?
-            .ok_or_else(|| bad("an entry of no record", ks, pk_enc))?;
+            .ok_or_else(|| bad("an entry of no record"))?;
         let current = current?;
         if current.expires_at_ms != Some(t) {
-            let what = "an entry of another time than its record's";
-            return Err(bad(what, ks, pk_enc));
+            return Err(bad("an entry of another time than its record's"));
         }
         read += len;
-        due.push((ks, pk_enc.to_vec(), at, current));
+        due.push((ks.clone(), pk_enc.to_vec(), at, current));
         Ok(true)
     })?;
-    n.next_expiry_ms = next;
-    for (ks, pk_enc, at, current) in due {
-        let def = cat
-            .by_id(ks)
-            .ok_or_else(|| bad("an entry of no keyspace", ks, &pk_enc))?;
+    for (def, pk_enc, at, current) in due {
         let feed = def.changes.then_some(ts);
-        delete_record(w, def, &pk_enc, &current, Some(at), feed, n)?;
+        delete_record(w, &def, &pk_enc, &current, Some(at), feed, n)?;
         n.expired += 1;
     }
     Ok(())
 }
 
-/// Call `f` with each entry of group `sys`'s index of expiries from
-/// `from_ms` on, the earliest first, until it returns false.
-pub(super) fn scan_expiries(
+/// How many entries of a keyspace [`visit_due`] reads at once, and about how
+/// many bytes of them.
+const LOOK: usize = 64;
+const LOOK_BYTES: usize = 16 << 10;
+
+/// Where [`visit_due`] is in a keyspace.
+struct Look<'a> {
+    ks: &'a Arc<KeyspaceDef>,
+    /// Read and not yet visited.
+    found: VecDeque<(u64, Vec<u8>)>,
+    /// The last entry read.
+    last: Option<Vec<u8>>,
+    /// None that is left is before this.
+    next: u64,
+}
+
+impl Look<'_> {
+    fn go_on(&mut self, view: &ReadView, from: u64) -> Result<()> {
+        let ks = self.ks.id;
+        let first = layout::expiry_from(ks, self.next.max(from));
+        let lo = match &self.last {
+            Some(k) => Bound::Excluded(k.as_slice()),
+            // From there, not from the index's start: that is where the
+            // tombstones of all the records expired before are.
+            None => Bound::Included(first.as_slice()),
+        };
+        let mut bytes = 0;
+        let found = &mut self.found;
+        scan_expiries(view, ks, lo, |t, pk_enc| {
+            bytes += pk_enc.len();
+            found.push_back((t, pk_enc.to_vec()));
+            Ok(found.len() < LOOK && bytes < LOOK_BYTES)
+        })?;
+        if let Some((t, pk_enc)) = found.back() {
+            self.last = Some(layout::expiry_key(ks, *t, pk_enc));
+        }
+        self.next = found.front().map_or(u64::MAX, |(t, _)| *t);
+        Ok(())
+    }
+}
+
+/// Call `f` with the group's entries of records that expire by `now`, the
+/// earliest first, and at the same time by keyspace, until it returns false
+/// and so leaves that one. No entry is before `from`. It looks only into the
+/// keyspaces that may have the next one. Which those are may differ between
+/// replicas, what it visits does not. Returns before when no record that is
+/// left expires.
+pub(super) fn visit_due(
     view: &ReadView,
-    sys: u32,
-    from_ms: u64,
-    mut f: impl FnMut(u64, u32, &[u8]) -> Result<bool>,
+    cat: &Catalog,
+    from: u64,
+    now: u64,
+    mut f: impl FnMut(u64, &Arc<KeyspaceDef>, &[u8]) -> Result<bool>,
+) -> Result<u64> {
+    let due = cat.by_name.values().map(|ks| Look {
+        ks,
+        found: VecDeque::new(),
+        last: None,
+        next: ks.first_expiry.get(),
+    });
+    let mut looks: Vec<Look> = due.filter(|l| l.next <= now).collect();
+    let at = |i: usize, l: &Look| Reverse((l.next, l.ks.id, i));
+    let mut order: BinaryHeap<_> = looks.iter().enumerate().map(|(i, l)| at(i, l)).collect();
+    while let Some(Reverse((t, _, i))) = order.pop() {
+        let l = &mut looks[i];
+        match l.found.pop_front() {
+            // Only now is it worth to know when its first one is.
+            None => l.go_on(view, from)?,
+            Some((_, pk_enc)) => {
+                if !f(t, l.ks, &pk_enc)? {
+                    break;
+                }
+                // If none is left of those read, there may be more at `t`.
+                l.next = l.found.front().map_or(t, |(t, _)| *t);
+            }
+        }
+        if l.next <= now {
+            order.push(at(i, l));
+        }
+    }
+    for l in &looks {
+        l.ks.first_expiry.set(l.next);
+    }
+    let left = cat.by_name.values().map(|ks| ks.first_expiry.get());
+    Ok(left.min().unwrap_or(u64::MAX))
+}
+
+/// Call `f` with each entry of keyspace `ks`'s index of expiries from
+/// `lo` on, the earliest first, until it returns false.
+fn scan_expiries(
+    view: &ReadView,
+    ks: u32,
+    lo: Bound<&[u8]>,
+    mut f: impl FnMut(u64, &[u8]) -> Result<bool>,
 ) -> Result<()> {
-    let lo = layout::expiry_from(sys, from_ms);
-    let (_, hi) = layout::prefix_range(&layout::prefix(sys, layout::EXPIRY_INDEX));
+    let (_, hi) = layout::prefix_range(&layout::prefix(ks, layout::EXPIRY_INDEX));
     let hi = hi.as_ref().map(Vec::as_slice);
-    view.scan(Bound::Included(&lo), hi, false, |k, _| {
-        let (t, ks, pk_enc) = layout::parse_expiry_key(sys, k)
+    view.scan(lo, hi, false, |k, _| {
+        let (t, pk_enc) = layout::parse_expiry_key(k)
             .ok_or_else(|| Error::Corruption("bad expiry entry".into()))?;
-        f(t, ks, pk_enc)
+        f(t, pk_enc)
     })
 }
 
-/// When the first of group `sys`'s records to expire at or after `from_ms`
+/// When the first of a keyspace's records to expire at or after `from_ms`
 /// does: `u64::MAX` if none does.
-pub(super) fn first_expiry(view: &ReadView, sys: u32, from_ms: u64) -> Result<u64> {
+pub(super) fn first_of(view: &ReadView, ks: u32, from_ms: u64) -> Result<u64> {
     let mut first = u64::MAX;
-    scan_expiries(view, sys, from_ms, |t, _, _| {
+    let lo = layout::expiry_from(ks, from_ms);
+    scan_expiries(view, ks, Bound::Included(&lo), |t, _| {
         first = t;
         Ok(false)
     })?;
+    Ok(first)
+}
+
+/// When the first of all the group's records to expire does.
+pub(super) fn first_expiry(view: &ReadView, cat: &Catalog) -> Result<u64> {
+    let mut first = u64::MAX;
+    for ks in cat.by_name.values() {
+        let t = first_of(view, ks.id, 0)?;
+        ks.first_expiry.set(t);
+        first = first.min(t);
+    }
     Ok(first)
 }
 
@@ -146,7 +235,7 @@ impl Db {
         let guard = self.lock_writer();
         let view = self.store.read();
         let mut records = std::collections::BTreeSet::new();
-        self.scan_span(&view, None, |k, _, v| {
+        self.scan_all(&view, |k, _, v| {
             if let Some((ks, pk_enc)) = layout::parse_record_key(k)
                 && let Some(t) = StoredRecord::decode(v)?.expires_at_ms
             {
@@ -156,16 +245,18 @@ impl Db {
         })?;
         let bad = |m: String| Error::Corruption(format!("expiry: {m}"));
         let mut entries = std::collections::BTreeSet::new();
-        scan_expiries(&view, self.sys, 0, |t, ks, pk_enc| {
-            entries.insert((t, ks, pk_enc.to_vec()));
-            if t < guard.next_expiry_ms {
-                return Err(bad(format!(
-                    "{ks}/{pk_enc:02x?} expires at {t}, before the bound {}",
-                    guard.next_expiry_ms
-                )));
-            }
-            Ok(true)
-        })?;
+        for ks in self.catalog().by_name.values() {
+            let bound = guard.next_expiry_ms.max(ks.first_expiry.get());
+            let lo = layout::expiry_from(ks.id, 0);
+            scan_expiries(&view, ks.id, Bound::Included(&lo), |t, pk_enc| {
+                entries.insert((t, ks.id, pk_enc.to_vec()));
+                if t < bound {
+                    let what = format!("{}/{pk_enc:02x?} expires at {t}", ks.id);
+                    return Err(bad(format!("{what}, before the bound {bound}")));
+                }
+                Ok(true)
+            })?;
+        }
         if let Some(e) = records.symmetric_difference(&entries).next() {
             return Err(bad(format!("{e:02x?} is in only one of records and index")));
         }

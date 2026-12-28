@@ -1,27 +1,32 @@
 //! How records and index entries map onto the single ordered byte keyspace
 //! (SPEC R-PART-1).
 //!
-//! Every storage key starts with a 6-byte prefix: keyspace id (u32 BE) then
-//! index id (u16 BE). Index id 0 is the primary key.
+//! Every storage key starts with a 6-byte prefix: a number (u32 BE), then an
+//! index id (u16 BE). The number is a group's or a shard's:
 //!
-//! | Entry | Storage key | Value |
+//! - **A group's own things** lie under its number, which is below
+//!   [`FIRST_SHARD`]: how far it has applied its log, its time, the
+//!   transactions that wait, client sessions, and which shards it owns.
+//! - **All that belongs to a shard** lies under the shard's number and nowhere
+//!   else, and does not say which group owns it, but for the definition. A
+//!   shard is a keyspace, and the number its id.
+//!
+//! So a group's state is its own stretch of keys and one for each of its
+//! shards ([`span`]).
+//!
+//! | Entry of a shard | Storage key | Value |
 //! |---|---|---|
 //! | Record | `prefix(ks, 0) · enc(pk) · SEP` | [`crate::record::StoredRecord`] |
 //! | Unique index entry | `prefix(ks, i) · enc(key) · SEP` | `enc(pk)` |
 //! | Non-unique index entry | `prefix(ks, i) · enc(key) · SEP · enc(pk)` | empty |
-//! | Change feed entry | `prefix(sys, 8) · ks · commit_ts · enc(pk)` | kind: live or deleted |
-//! | Delete marker | `prefix(sys, 9) · ks · enc(pk)` | commit_ts |
-//! | Expiry | `prefix(sys, 13) · expires_at_ms · ks · enc(pk)` | empty |
+//! | Change feed entry | `prefix(ks, CHANGES) · commit_ts · enc(pk)` | kind: live or deleted |
+//! | Delete marker | `prefix(ks, DELETED) · enc(pk)` | commit_ts |
+//! | Expiry | `prefix(ks, EXPIRY) · expires_at_ms · enc(pk)` | empty |
+//! | Definition | `prefix(ks, DEFINITION)` | [`crate::catalog::KeyspaceDef`] |
 //!
 //! `SEP` (0x02) is below every tuple tag, so an entry for tuple `t` sorts
 //! before entries for tuples that extend `t`, and exact lookups never match
 //! longer keys.
-//!
-//! Each group owns a block of [`KEYSPACES_PER_GROUP`] keyspace ids, so its
-//! keys form one contiguous span ([`group_span`]). The first keyspace of
-//! the block holds the group's system data: its catalog, metadata and
-//! client sessions. The group's own keyspaces take the ids after it. Group
-//! 0 is keyspace 0 and up, the layout from before groups existed.
 
 use std::ops::Bound;
 
@@ -29,39 +34,36 @@ use crate::tuple::Tuple;
 
 pub const SEP: u8 = 0x02;
 pub const PREFIX_LEN: usize = 6;
-/// Keyspace ids per group: group `r` owns `[r << 16, (r + 1) << 16)`.
-pub const GROUP_SHIFT: u32 = 16;
-pub const KEYSPACES_PER_GROUP: u32 = 1 << GROUP_SHIFT;
+/// The first number of a shard. Those below are the groups'.
+pub const FIRST_SHARD: u32 = 1 << 16;
 /// The most groups the layout can name.
-pub const MAX_GROUPS: u32 = 1 << (32 - GROUP_SHIFT);
+pub const MAX_GROUPS: u32 = FIRST_SHARD;
 
-/// Group `group`'s system keyspace: the first of its block. The caller
-/// checks `group < MAX_GROUPS`.
+/// The number that group `group`'s own things lie under. The caller checks
+/// `group < MAX_GROUPS`.
 pub fn system_ks(group: u32) -> u32 {
     assert!(group < MAX_GROUPS, "group id {group} out of bounds");
-    group << GROUP_SHIFT
+    group
 }
 
-/// The group that owns keyspace `ks`.
-pub fn group_of(ks: u32) -> u32 {
-    ks >> GROUP_SHIFT
+/// Every storage key under number `id`: `[lo, hi)`.
+pub fn span(id: u32) -> ([u8; 4], [u8; 4]) {
+    // Invariant: no shard gets the last number.
+    let next = id.checked_add(1).expect("a number after it");
+    (id.to_be_bytes(), next.to_be_bytes())
 }
 
-/// Every storage key of group `group`: `[lo, hi)`, or to the end of the
-/// keyspace for the last group (`hi` is `None`).
-pub fn group_span(group: u32) -> (Vec<u8>, Option<Vec<u8>>) {
-    let lo = system_ks(group).to_be_bytes().to_vec();
-    let hi = (group + 1 < MAX_GROUPS).then(|| system_ks(group + 1).to_be_bytes().to_vec());
-    (lo, hi)
+/// The number, the index id and the rest of a storage key.
+pub fn parse(key: &[u8]) -> Option<(u32, u16, &[u8])> {
+    let (id, rest) = key.split_first_chunk()?;
+    let (index, rest) = rest.split_first_chunk()?;
+    Some((u32::from_be_bytes(*id), u16::from_be_bytes(*index), rest))
 }
 
-/// What all of them start with.
-pub fn group_prefix(group: u32) -> [u8; 2] {
-    let [a, b, ..] = system_ks(group).to_be_bytes();
-    [a, b]
-}
-
-pub const CATALOG_INDEX: u16 = 0;
+/// The shards that a group owns, under its own number: shard (u32 BE) →
+/// nothing. It sorts before all else of the group, so whoever reads a snapshot
+/// knows them first.
+pub const SHARDS_INDEX: u16 = 0;
 pub const META_INDEX: u16 = 1;
 /// Client sessions (R-API-6): one header per session, `id` (16 bytes,
 /// big-endian) → when it was last used.
@@ -69,34 +71,13 @@ pub const SESSION_INDEX: u16 = 2;
 /// Remembered replies: `id · slot` (u16, big-endian) → sequence number
 /// and reply.
 pub const REPLY_INDEX: u16 = 3;
-/// Change feeds (R-CDC-1..6), in a group's system keyspace: one entry per
-/// record of each keyspace that keeps a feed, `ks · commit_ts · enc(pk)`
-/// → [`CHANGE_LIVE`] or [`CHANGE_DELETED`], at the commit timestamp of
-/// the record's latest state.
-pub const CHANGES_INDEX: u16 = 8;
-/// Delete markers' timestamps, `ks · enc(pk)` → commit timestamp (u64
-/// BE), so that a later write of the key finds its marker.
-pub const DELETED_INDEX: u16 = 9;
-/// How far each keyspace's old delete markers are purged (R-CDC-5),
-/// `ks` → `E` (u64 BE), then the encoded primary key of the last feed
-/// entry visited at `E` if the purge stopped there: every marker above
-/// `E` is still kept.
-pub const PURGED_INDEX: u16 = 10;
 /// The meta group's directory (R-PART-6): in group [`META_GROUP`]'s
-/// system keyspace, each keyspace's name → its definition, whose id names
-/// the group it lives in.
+/// system keyspace, each keyspace's name → its definition, which names
+/// the group that owns it.
 pub const DIRECTORY_INDEX: u16 = 11;
 /// The cluster's nodes (R-REPL-4b): in group [`META_GROUP`]'s system
 /// keyspace, each node's slot → whether it was removed, and its zone.
 pub const NODES_INDEX: u16 = 12;
-/// When records expire (R-API-9), in a group's system keyspace: one entry
-/// per record that does, `expires_at_ms · ks · enc(pk)`, so the earliest
-/// come first.
-pub const EXPIRY_INDEX: u16 = 13;
-/// How much the delete markers of each minute take (R-CDC-5), in a group's
-/// system keyspace: the minute of their commit timestamps (u64 BE) → bytes
-/// (u64 BE), about, before compression.
-pub const MARKER_SIZE_INDEX: u16 = 14;
 /// Where each group's replicas are to be (R-PART-7): in group
 /// [`META_GROUP`]'s system keyspace, group (u32 BE) → its replicas; under
 /// the meta group's own number, the table's version and the factor.
@@ -109,6 +90,29 @@ pub const ORDER_INDEX: u16 = 16;
 /// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
 pub const META_GROUP: u32 = 0;
 pub const PRIMARY_INDEX: u16 = 0;
+/// The index ids from here on are not those of indexes, but of what else
+/// belongs to a shard.
+pub const FIRST_OTHER: u16 = 0xFFF0;
+/// The shard's definition.
+pub const DEFINITION_INDEX: u16 = FIRST_OTHER;
+/// Change feeds (R-CDC-1..6): one entry per record of a keyspace that keeps
+/// a feed, `commit_ts · enc(pk)` → [`CHANGE_LIVE`] or [`CHANGE_DELETED`], at
+/// the commit timestamp of the record's latest state.
+pub const CHANGES_INDEX: u16 = FIRST_OTHER + 1;
+/// Delete markers' timestamps, `enc(pk)` → commit timestamp (u64 BE), so
+/// that a later write of the key finds its marker.
+pub const DELETED_INDEX: u16 = FIRST_OTHER + 2;
+/// How far old delete markers are purged (R-CDC-5): `E` (u64 BE), then the
+/// encoded primary key of the last feed entry visited at `E` if the purge
+/// stopped there: every marker above `E` is still kept.
+pub const PURGED_INDEX: u16 = FIRST_OTHER + 3;
+/// How much the delete markers of each minute take (R-CDC-5): the minute of
+/// their commit timestamps (u64 BE) → bytes (u64 BE), about, before
+/// compression.
+pub const MARKER_SIZE_INDEX: u16 = FIRST_OTHER + 4;
+/// When records expire (R-API-9): one entry per record that does,
+/// `expires_at_ms · enc(pk)`, so the earliest come first.
+pub const EXPIRY_INDEX: u16 = FIRST_OTHER + 5;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
 
@@ -143,17 +147,15 @@ pub fn record_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
 /// The keyspace and encoded primary key of a record's storage key, or
 /// `None` for any other key.
 pub fn parse_record_key(key: &[u8]) -> Option<(u32, &[u8])> {
-    let ks = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
-    let index = u16::from_be_bytes(key.get(4..PREFIX_LEN)?.try_into().ok()?);
-    let is_system = ks & ((1 << GROUP_SHIFT) - 1) == 0;
-    if is_system || index != PRIMARY_INDEX || key.last() != Some(&SEP) {
+    let (ks, index, rest) = parse(key)?;
+    if ks < FIRST_SHARD || index != PRIMARY_INDEX || rest.last() != Some(&SEP) {
         return None;
     }
-    Some((ks, &key[PREFIX_LEN..key.len() - 1]))
+    Some((ks, &rest[..rest.len() - 1]))
 }
 
-/// A record's change feed entry (R-CDC-1): in its group's system
-/// keyspace, by keyspace, then commit timestamp, then primary key.
+/// A record's change feed entry (R-CDC-1): by commit timestamp, then
+/// primary key.
 pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
     let mut k = change_prefix(ks);
     k.extend_from_slice(&ts.to_be_bytes());
@@ -163,34 +165,49 @@ pub fn change_key(ks: u32, ts: u64, pk_enc: &[u8]) -> Vec<u8> {
 
 /// Every change feed entry of keyspace `ks` starts with this.
 pub fn change_prefix(ks: u32) -> Vec<u8> {
-    let mut k = prefix(system_ks(group_of(ks)), CHANGES_INDEX);
-    k.extend_from_slice(&ks.to_be_bytes());
-    k
+    prefix(ks, CHANGES_INDEX)
 }
 
-/// A record's entry in its group's index of expiries (R-API-9).
+/// A record's entry in its keyspace's index of expiries (R-API-9).
 pub fn expiry_key(ks: u32, expires_at_ms: u64, pk_enc: &[u8]) -> Vec<u8> {
-    let mut k = expiry_from(system_ks(group_of(ks)), expires_at_ms);
-    k.extend_from_slice(&ks.to_be_bytes());
+    let mut k = expiry_from(ks, expires_at_ms);
     k.extend_from_slice(pk_enc);
     k
 }
 
-/// Where the entries of group `sys` that expire at `expires_at_ms` or
+/// Where the entries of keyspace `ks` that expire at `expires_at_ms` or
 /// later start in its index of expiries.
-pub fn expiry_from(sys: u32, expires_at_ms: u64) -> Vec<u8> {
-    let mut k = prefix(sys, EXPIRY_INDEX);
+pub fn expiry_from(ks: u32, expires_at_ms: u64) -> Vec<u8> {
+    let mut k = prefix(ks, EXPIRY_INDEX);
     k.extend_from_slice(&expires_at_ms.to_be_bytes());
     k
 }
 
-/// The expiry, keyspace and encoded primary key an entry of group `sys`'s
-/// index of expiries names, or `None` for any other key.
-pub fn parse_expiry_key(sys: u32, key: &[u8]) -> Option<(u64, u32, &[u8])> {
-    let r = key.strip_prefix(&prefix(sys, EXPIRY_INDEX)[..])?;
-    let expires_at_ms = u64::from_be_bytes(r.get(..8)?.try_into().ok()?);
-    let ks = u32::from_be_bytes(r.get(8..12)?.try_into().ok()?);
-    Some((expires_at_ms, ks, &r[12..]))
+/// The expiry and encoded primary key an entry of an index of expiries
+/// names, or `None` for any other key.
+pub fn parse_expiry_key(key: &[u8]) -> Option<(u64, &[u8])> {
+    let (_, index, rest) = parse(key)?;
+    let (t, pk_enc) = rest.split_first_chunk()?;
+    (index == EXPIRY_INDEX).then_some((u64::from_be_bytes(*t), pk_enc))
+}
+
+/// That group `sys` owns shard `id`.
+pub fn shard_key(sys: u32, id: u32) -> Vec<u8> {
+    let mut k = prefix(sys, SHARDS_INDEX);
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The shard that such a key names, or `None` for any other key.
+pub fn parse_shard_key(key: &[u8]) -> Option<u32> {
+    let (sys, index, rest) = parse(key)?;
+    let own = sys < FIRST_SHARD && index == SHARDS_INDEX;
+    own.then(|| rest.try_into().ok().map(u32::from_be_bytes))?
+}
+
+/// Where the definition of shard `id` is.
+pub fn definition_key(id: u32) -> Vec<u8> {
+    prefix(id, DEFINITION_INDEX)
 }
 
 /// Keyspace `name`'s entry in the meta group's directory.
@@ -216,23 +233,19 @@ pub fn placement_key(group: u32) -> Vec<u8> {
 
 /// Where keyspace `ks`'s marker purge stands.
 pub fn purged_key(ks: u32) -> Vec<u8> {
-    let mut k = prefix(system_ks(group_of(ks)), PURGED_INDEX);
-    k.extend_from_slice(&ks.to_be_bytes());
-    k
+    prefix(ks, PURGED_INDEX)
 }
 
 /// Where a deleted record's marker timestamp is kept.
 pub fn deleted_key(ks: u32, pk_enc: &[u8]) -> Vec<u8> {
-    let mut k = prefix(system_ks(group_of(ks)), DELETED_INDEX);
-    k.extend_from_slice(&ks.to_be_bytes());
+    let mut k = prefix(ks, DELETED_INDEX);
     k.extend_from_slice(pk_enc);
     k
 }
 
-/// Where the size of group system keyspace `sys`'s delete markers of a
-/// minute is kept.
-pub fn marker_size_key(sys: u32, minute: u64) -> Vec<u8> {
-    let mut k = prefix(sys, MARKER_SIZE_INDEX);
+/// Where the size of keyspace `ks`'s delete markers of a minute is kept.
+pub fn marker_size_key(ks: u32, minute: u64) -> Vec<u8> {
+    let mut k = prefix(ks, MARKER_SIZE_INDEX);
     k.extend_from_slice(&minute.to_be_bytes());
     k
 }
@@ -247,12 +260,6 @@ pub fn unique_entry_key(ks: u32, index: u16, key_enc: &[u8]) -> Vec<u8> {
 pub fn nonunique_entry_key(ks: u32, index: u16, key_enc: &[u8], pk_enc: &[u8]) -> Vec<u8> {
     let mut k = unique_entry_key(ks, index, key_enc);
     k.extend_from_slice(pk_enc);
-    k
-}
-
-pub fn catalog_key(sys: u32, name: &str) -> Vec<u8> {
-    let mut k = prefix(sys, CATALOG_INDEX);
-    k.extend_from_slice(name.as_bytes());
     k
 }
 

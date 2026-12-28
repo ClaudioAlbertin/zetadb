@@ -948,7 +948,7 @@ impl Replica {
         }
         let mut stage = match self.wiping.take() {
             Some(s) => s,
-            None => self.db.begin_wipe(),
+            None => self.db.begin_wipe().map_err(io_err)?,
         };
         if (stage.is_done()
             || self
@@ -1518,11 +1518,18 @@ impl Replica {
             return;
         }
         // From here on this group writes nothing until it is installed.
-        if let Err(e) = self.store_order() {
-            self.order_failed = Some(e);
-            return;
-        }
-        let stage = self.db.begin_snapshot_stage(index, term);
+        let begun = self.store_order();
+        let begun = begun.and_then(|()| {
+            let stage = self.db.begin_snapshot_stage(index, term);
+            stage.map_err(io_err)
+        });
+        let stage = match begun {
+            Ok(stage) => stage,
+            Err(e) => {
+                self.order_failed = Some(e);
+                return;
+            }
+        };
         self.fetch = Some(Fetch {
             msg,
             stage,

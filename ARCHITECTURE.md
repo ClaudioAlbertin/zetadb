@@ -382,28 +382,36 @@ written independently of the encoding, and tests check that the two agree.
 
 #### Keys in the engine (`layout.rs`)
 
-Everything lives in one ordered byte keyspace (R-PART-1). Records,
-indexes and system data are all keys in it. `ks_id` is the keyspace's id;
-`sys` is the id of the group's system keyspace (next subsection).
+Everything lives in one ordered byte keyspace (R-PART-1), and every key
+starts with a number of four bytes: that of a shard, or that of a group.
 
-| Entry | Key | Value |
+- **All that belongs to a shard** lies under its number `ks`. A shard is a
+  keyspace, and the number its id.
+- **What is a group's own** lies under the group's number `sys`, which is below
+  65,536; those of shards are not.
+
+| Entry of a shard | Key | Value |
 |---|---|---|
-| Record | `ks_id(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value. A record that expires has format byte 2 and its expiry after the version |
-| Unique index entry | `ks_id · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
-| Non-unique index entry | `ks_id · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Catalog | `sys · 0u16 · name` | `KeyspaceDef`: format byte (2), id, name, indexes, change feed flag (format 1 had none: off). Outside the meta group, written only by `InstallCatalog` |
+| Record | `ks(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value. A record that expires has format byte 2 and its expiry after the version |
+| Unique index entry | `ks · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
+| Non-unique index entry | `ks · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
+| Definition | `ks · 0xFFF0` | `KeyspaceDef`: format byte (3), id, group, name, indexes, change feed flag. Outside the meta group, written only by `InstallCatalog` |
+| Change feed entry (R-CDC-1) | `ks · 0xFFF1 · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
+| Delete marker | `ks · 0xFFF2 · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
+| Marker purge (R-CDC-5) | `ks · 0xFFF3` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
+| Size of delete markers | `ks · 0xFFF4 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
+| Expiry (R-API-9, §3.11) | `ks · 0xFFF5 · expiry ms(u64 BE) · enc(pk)` | empty |
+
+| Entry of a group | Key | Value |
+|---|---|---|
+| Shard it owns | `sys(u32) · 0u16 · ks(u32)` | empty |
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `session_clock`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Session (R-API-6) | `sys · 2u16 · id(u128 BE)` | the session clock at its last use (u64 BE) |
 | Remembered reply | `sys · 3u16 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
-| Change feed entry (R-CDC-1) | `sys · 8u16 · ks(u32) · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
-| Size of delete markers | `sys · 14u16 · minute(u64)` | bytes (u64 BE) of the markers with commit timestamps in that minute |
-| Delete marker | `sys · 9u16 · ks(u32) · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
-| Marker purge (R-CDC-5) | `sys · 10u16 · ks(u32)` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
-| Directory (R-PART-6) | `sys0 · 11u16 · name`, group 0 only | `KeyspaceDef`, as in the catalog; its id names the keyspace's group |
-| Table of nodes (R-REPL-4b) | `sys0 · 12u16 · slot(u64 BE)`, group 0 only | removed flag (one byte), then the zone it reported (§3.6) |
-| Table of placements (R-PART-7) | `sys0 · 15u16 · group(u32 BE)`, group 0 only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version and the replication factor |
+| Directory (R-PART-6) | `0 · 11u16 · name`, meta group only | `KeyspaceDef`, which names the group that owns the keyspace |
+| Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), then the zone it reported (§3.6) |
+| Table of placements (R-PART-7) | `0 · 15u16 · group(u32 BE)`, meta group only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version and the replication factor |
 | Ordered group (E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
-| Expiry (R-API-9, §3.11) | `sys · 13u16 · expiry ms(u64 BE) · ks(u32) · enc(pk)` | empty |
 
 Three details make this work:
 
@@ -415,23 +423,41 @@ Three details make this work:
   (R-DATA-3).
 - Change feed entries are a secondary index on commit time (§3.10).
 
-#### Groups own blocks of keyspace ids
+#### Groups own shards
 
-A group owns a block of 65,536 keyspace ids (E-0081). The first id of the
-block is the group's system keyspace; its user keyspaces take the ids
-after it. So all of a group's keys form one contiguous span
-(`layout::group_span`), which a snapshot copies and replaces whole.
+A shard's number says nothing about its group, so that a shard can change
+its group later without a stored key changing
+([proposals/shards-and-groups.md](proposals/shards-and-groups.md)). The meta
+group gives numbers out one after the other and never again. The definition of
+the shard names its group.
+
+A group's state is therefore several stretches of keys: its own, and one for
+each shard (`layout::span`). Those of other groups lie between them.
 
 ```text
-keyspace id (u32):   [ group r (16 bits) | keyspace within group (16 bits) ]
-
-group 0   ids 0x0000_0000 .. 0x0000_FFFF   sys = 0         the meta group: no keyspaces
-group 1   ids 0x0001_0000 .. 0x0001_FFFF   sys = 1 << 16,  keyspaces after it
-group r   ids  r << 16    .. (r+1) << 16   sys = r << 16
+0x0000_0000               the meta group's own: directory, tables
+0x0000_0001               group 1's own: applied index, sessions, its shards
+0x0000_0002               group 2's own
+0x0001_0000               shard 65,536, of group 1
+0x0001_0001               shard 65,537, of group 2
+0x0001_0002               shard 65,538, of group 1
 ```
 
-A `Db` on its own, as the core and single-group tests open it, is group 0
-with keyspaces from 1.
+- **A snapshot** copies them in this order. The group's list of shards comes
+  first, so the receiver knows which shards follow, refuses the data of any
+  other, and deletes what it had and the snapshot has not. It replaces all of them at once,
+  as one run (`Lsm::install_range`).
+- **How long old versions are kept** (`Lsm::hold`) is looked up by number:
+  a group's shards share its answer.
+- **The memtable** has a part for each number, so that groups never wait for
+  each other (E-0307).
+- **Expired records and old delete markers** are found shard by shard. A
+  definition in memory also holds a time before which none of its shard's
+  records expires, so that a group with many shards looks only into those that
+  may have the next one (§3.11).
+
+A `Db` on its own, as the core and single-group tests open it, is group 0,
+and numbers its keyspaces itself.
 
 A cluster's group count is fixed when it is created (`--groups`, default
 12, kept as `Config::groups` in the data directory's `GROUPS` file. It
@@ -443,7 +469,7 @@ the shared engine.
 #### Groups on a node: one log, one engine (`store.rs`, E-0082, E-0084)
 
 A `Store` drives one `Replica` per group. All of them write into one
-shared engine, each in its own span of keys, and into one shared log,
+shared engine, each under numbers of its own, and into one shared log,
 group `r` being number `r + 1` there.
 
 ```mermaid
@@ -453,7 +479,7 @@ flowchart TD
     R1["Replica: group 1"]
     RN["Replica: group n"]
   end
-  R0 -->|"Db::open_group:<br/>its own key span"| EN[("engine: one Lsm")]
+  R0 -->|"Db::open_group:<br/>its own keys and its shards"| EN[("engine: one Lsm")]
   R1 --> EN
   RN --> EN
   R0 -->|"RaftLog::group(r + 1)"| LG[("log: one LogStore")]
@@ -559,7 +585,7 @@ share one pacer, as they share the engine.
 #### The meta group (R-PART-6, E-0144)
 
 Group 0 holds the directory and no keyspaces (E-0250): every keyspace's
-definition, whose id names its group, and a version raised by each change (`zeta-core/src/db/meta.rs`).
+definition, which names its group, and a version raised by each change (`zeta-core/src/db/meta.rs`).
 Other groups keep a catalog: a copy of the definitions of their own
 keyspaces.
 
@@ -1095,7 +1121,7 @@ flowchart LR
 - `Db` raises the horizon to 30 s (`--history`) behind each commit it applies, but never
   past a snapshot a scan holds (`Lsm::pin`, E-0152). The horizon only
   grows, and the manifest (format 4) records it.
-- Group snapshots (format 3) carry each key's commit timestamp, and an
+- Group snapshots carry each key's commit timestamp, and an
   install writes keys at them; a key it deletes takes the timestamp of the
   version it hides (E-0125), or the snapshot's if that is lower: a replica of
   an ordered group may have run transactions that the snapshot does not have,
@@ -1915,7 +1941,10 @@ each deletion has a time of its own.
   stored records expires (`next_expiry_ms`). It is read from the index when
   the group opens or installs a snapshot, and lowered by each write that sets
   an earlier expiry. Scans start from it and so skip the tombstones of what
-  was deleted before.
+  was deleted before. Each keyspace has such a bound too (`first_expiry`), as
+  each has an index of its own. `visit_due` takes the earliest of all, and
+  looks only into the keyspaces whose bound says that they may have it. After a commit
+  that failed, the bounds of keyspaces are taken as unknown.
 - **Falling behind.** `zeta_group_expiry_lag_seconds` reports how long the
   earliest expired record has waited. No answer depends on it.
 - `Db::check_expiries` checks the index against the records; the
@@ -2113,7 +2142,7 @@ flowchart LR
   the same commit timestamp. The same keyspace name in each group, installed by a hand-made
   `InstallCatalog` (the groups are not numbered 0..n, so the directory's
   placement does not apply). Small logs, so lagging groups install
-  snapshots of their own span. Node clocks up to 250 ms apart. Each node
+  snapshots of their own. Node clocks up to 250 ms apart. Each node
   proposes a different change feed retention. Odd seeds keep idle groups
   advanced every 200 ms (E-0153, E-0154, E-0156).
 - Maintaining the store must never complete a log write, and a flush must

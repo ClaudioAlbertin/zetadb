@@ -97,11 +97,11 @@ impl Cluster {
             network: Box::new(|_| true),
         };
         let l = c.leader();
-        let sys = zeta_core::layout::system_ks(GROUP);
+        let id = zeta_core::layout::FIRST_SHARD;
         c.at(l).propose_install(&CatalogInstall {
             after: 0,
             version: 1,
-            defs: vec![KeyspaceDef::new(sys + 1, KS, &[], true)],
+            defs: vec![KeyspaceDef::new(id, GROUP, KS, &[], true)],
         });
         c.run(5);
         c

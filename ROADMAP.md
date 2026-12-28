@@ -191,7 +191,7 @@ Still to do:
   automatic splits by size and by load (R-PART-1..2). The plan is in
   `proposals/multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
-  each group has its own span of keys and state in the shared engine,
+  each group has its own keys and state in the shared engine,
   and a snapshot replaces one group alone (E-0081). Several logs
   now run on a node over the shared engine and log, under simulation
   (E-0082). The server runs a fixed set of groups, created with the

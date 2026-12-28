@@ -298,8 +298,11 @@ pub struct Lsm {
 /// scan keeps only the plain history window.
 pub const MAX_PINS: usize = 4096;
 
-/// The first bytes of a key, which say what group it is of.
-pub(crate) type Prefix = [u8; 2];
+/// The first bytes of a key: the number of a shard or a group.
+pub(crate) type Prefix = [u8; 4];
+
+/// The keys in `[lo, hi)`, to the end if `hi` is `None`.
+pub type Span<'a> = (&'a [u8], Option<&'a [u8]>);
 
 struct BlobFile {
     file: crate::vfs::VfsFile,
@@ -568,14 +571,12 @@ impl Lsm {
     }
 
     /// Of keys that start with `prefix`, keep also what reads need at the
-    /// timestamp set here or later, however far the horizon is past it. It may
+    /// timestamp `from` or later, however far the horizon is past it. It may
     /// go back only before anything is written that needs it.
-    pub(crate) fn hold(&self, prefix: Prefix) -> Arc<AtomicU64> {
+    pub(crate) fn hold(&self, prefix: Prefix, from: &Arc<AtomicU64>) {
         // Invariant: no code panics while holding this lock.
         let mut held = self.held.lock().expect("held lock poisoned");
-        let from = held.entry(prefix);
-        from.or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX)))
-            .clone()
+        held.insert(prefix, from.clone());
     }
 
     /// Those for a flush or compaction that begins now.
@@ -1469,9 +1470,9 @@ impl Lsm {
         }
     }
 
-    /// Start writing one run that will replace the keys of one span
+    /// Start writing one run that will replace the keys of some spans
     /// ([`Lsm::install_range`]). Unlike [`Lsm::run_sink`] it is never cut,
-    /// so the span's new state adds one run to level 0.
+    /// so their new state adds one run to level 0.
     pub fn range_sink(&self) -> RunSink {
         let mut sink = self.run_sink();
         sink.split = false;
@@ -1488,7 +1489,7 @@ impl Lsm {
     }
 
     /// Add a deletion to `sink` at commit timestamp `ts`, in order as
-    /// [`Lsm::sink_put`]: a key that the span no longer has
+    /// [`Lsm::sink_put`]: a key that a span no longer has
     /// ([`Lsm::install_range`]), or a version of one.
     pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8], ts: u64) -> Result<()> {
         self.sink_add(sink, key, ts, None)
@@ -1576,8 +1577,8 @@ impl Lsm {
     }
 
     /// Whether a memtable, active or frozen, holds a key (or a deletion)
-    /// in `[lo, hi)`, to the end if `hi` is `None`.
-    pub fn span_in_memtables(&self, lo: &[u8], hi: Option<&[u8]>) -> bool {
+    /// in the span.
+    pub fn span_in_memtables(&self, (lo, hi): Span<'_>) -> bool {
         let v = self.version();
         let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
         std::iter::once(&v.mem)
@@ -1588,27 +1589,30 @@ impl Lsm {
             })
     }
 
-    /// Replace the keys in `[lo, hi)` (to the end if `hi` is `None`) with
+    /// Replace the keys in these spans with
     /// what `sink` holds ([`Lsm::range_sink`]), durably and atomically:
-    /// puts for the span's new state, and deletes for every key it no
-    /// longer has. Keys outside the span are untouched. The new run goes on
-    /// top of level 0, so it hides everything older in the span, whatever its
+    /// puts for their new state, and deletes for every key they no
+    /// longer have. Keys outside them are untouched. The new run goes on
+    /// top of level 0, so it hides everything older of its keys, whatever its
     /// timestamps: reads and merges take a newer source's versions first. That is
     /// right only if nothing newer exists: no memtable may hold a key in
-    /// the span (freeze and flush first), and the caller writes nothing in
-    /// the span until this returns. If a memtable does hold one, this
+    /// a span (freeze and flush first), and the caller writes nothing in
+    /// them until this returns. If a memtable does hold one, this
     /// fails and changes nothing.
-    pub fn install_range(&self, lo: &[u8], hi: Option<&[u8]>, mut sink: RunSink) -> Result<()> {
+    pub fn install_range(&self, spans: &[Span<'_>], mut sink: RunSink) -> Result<()> {
         if let Some(w) = sink.open.take() {
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
         let new = std::mem::take(&mut sink.done);
-        let in_span = |k: &[u8]| k >= lo && hi.is_none_or(|h| k < h);
+        let in_span = |k: &[u8]| {
+            let mut all = spans.iter();
+            all.any(|(lo, hi)| k >= *lo && hi.is_none_or(|h| k < h))
+        };
         if new
             .iter()
             .any(|r| !in_span(r.first_key()) || !in_span(r.last_key()))
         {
-            return Err(Error::InvalidArgument("keys outside the span".into()));
+            return Err(Error::InvalidArgument("keys outside the spans".into()));
         }
         // Wait for merges and flushes in progress before taking the write
         // lock, so writers (other groups') never wait on them (T-029).
@@ -1624,9 +1628,9 @@ impl Lsm {
         // Held only to check the memtables and commit.
         let _w = self.write.lock().expect("write lock poisoned");
         let _s = self.swap.write().expect("swap lock poisoned");
-        if self.span_in_memtables(lo, hi) {
+        if spans.iter().any(|s| self.span_in_memtables(*s)) {
             return Err(Error::InvalidArgument(
-                "a memtable holds keys in the span; flush it first".into(),
+                "a memtable holds keys in a span; flush it first".into(),
             ));
         }
         // On failure, the sink's drop removes the new runs.

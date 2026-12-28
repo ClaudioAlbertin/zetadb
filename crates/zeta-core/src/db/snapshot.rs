@@ -11,62 +11,75 @@ use crate::lsm::ReadView;
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
 use super::placement::load_placement;
-use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, load_state, meta_u64_in};
+use super::{
+    APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, ids_in, load_state, meta_u64_in,
+};
 
 impl Db {
-    /// Scan this group's keys in `view` after `after`, in order, with each
+    /// Scan this group's keys in `view`, in order, with each
     /// version's commit timestamp.
-    pub(super) fn scan_span(
+    pub(super) fn scan_all(
         &self,
         view: &ReadView,
-        after: Option<&[u8]>,
-        f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
+        mut f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let (lo, hi) = self.span();
-        // `after` may come from a peer: never below the group.
-        let lo = match after {
-            Some(a) if a >= lo.as_slice() => Bound::Excluded(a),
-            _ => Bound::Included(lo.as_slice()),
-        };
-        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        view.scan_ts(lo, hi, false, f)
+        for id in ids_in(view, self.sys)? {
+            let (lo, hi) = layout::span(id);
+            view.scan_ts(Bound::Included(&lo), Bound::Excluded(&hi), false, &mut f)?;
+        }
+        Ok(())
     }
 
-    /// Append this group's entries in `view` after `after` to `out`:
+    /// Append this group's entries in `p` after `after` to `out`:
     /// every key with the newest version at or below the group's commit
     /// timestamp and, in an ordered group ([`Db::begin_order`]), those above
     /// it. Ends once there are `max_bytes`, if need be between two versions of
     /// a key. Returns the last entry and whether that was all.
-    fn copy_span(
+    fn copy_all(
         &self,
-        view: &ReadView,
+        p: &Pinned,
         after: Option<(&[u8], u64)>,
         max_bytes: usize,
         out: &mut Vec<u8>,
     ) -> Result<(Option<LastEntry>, bool)> {
-        let (lo, hi) = self.span();
-        // `after` may come from a peer: never outside the group.
-        let (lo, after) = match after {
-            Some((k, _)) if hi.as_deref().is_some_and(|h| k >= h) => return Ok((None, true)),
-            Some((k, ts)) if k >= lo.as_slice() => (Bound::Excluded(k), Some(ts)),
-            _ => (Bound::Included(lo.as_slice()), None),
-        };
-        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        let floor = meta_u64_in(view, self.sys, COMMIT_TS)?;
+        let floor = meta_u64_in(&p.view, self.sys, COMMIT_TS)?;
         let (from, mut last, mut done) = (out.len(), None::<LastEntry>, true);
-        view.scan_versions(lo, after, hi, floor, |k, ts, v| {
-            if out.len() > from && out.len() - from >= max_bytes {
-                done = false;
-                return Ok(false);
+        for id in p.ids.iter() {
+            let (lo, hi) = layout::span(*id);
+            // `after` may come from a peer: never outside the group.
+            let (lo, after) = match after {
+                Some((k, _)) if k >= &hi[..] => continue,
+                Some((k, ts)) if k >= &lo[..] => (Bound::Excluded(k), Some(ts)),
+                _ => (Bound::Included(&lo[..]), None),
+            };
+            let hi = Bound::Excluded(&hi[..]);
+            p.view.scan_versions(lo, after, hi, floor, |k, ts, v| {
+                if out.len() > from && out.len() - from >= max_bytes {
+                    done = false;
+                    return Ok(false);
+                }
+                push_pair(out, k, ts, v);
+                let (key, at) = last.get_or_insert_default();
+                key.clear();
+                key.extend_from_slice(k);
+                *at = ts;
+                Ok(true)
+            })?;
+            if !done {
+                break;
             }
-            push_pair(out, k, ts, v);
-            let (key, at) = last.get_or_insert_default();
-            key.clear();
-            key.extend_from_slice(k);
-            *at = ts;
-            Ok(true)
-        })?;
+        }
         Ok((last, done))
+    }
+
+    /// The group's state now.
+    fn pin(&self) -> Result<Pinned> {
+        let view = self.store.read();
+        Ok(Pinned {
+            index: view_applied(self.sys, &view)?,
+            ids: Arc::new(ids_in(&view, self.sys)?),
+            view,
+        })
     }
 
     /// Pin the state as of the last applied index for a snapshot that
@@ -77,15 +90,13 @@ impl Db {
     /// until [`Db::unpin_snapshot`].
     pub fn pin_snapshot(&self, min_index: u64) -> Result<u64> {
         let mut pinned = self.pinned.lock().expect("pinned lock poisoned");
-        if let Some((index, _)) = pinned.as_ref()
-            && *index >= min_index
+        if let Some(p) = pinned.as_ref()
+            && p.index >= min_index
         {
-            return Ok(*index);
+            return Ok(p.index);
         }
-        let view = self.store.read();
-        let index = view_applied(self.sys, &view)?;
-        *pinned = Some((index, view));
-        Ok(index)
+        let p = pinned.insert(self.pin()?);
+        Ok(p.index)
     }
 
     /// Release the pinned snapshot state, if any.
@@ -99,7 +110,7 @@ impl Db {
             .lock()
             .expect("pinned lock poisoned")
             .as_ref()
-            .map(|(i, _)| *i)
+            .map(|p| p.index)
     }
 
     /// The next chunk of the snapshot pinned at `index`: the entries after
@@ -111,22 +122,22 @@ impl Db {
         after: Option<(&[u8], u64)>,
         max_bytes: usize,
     ) -> Result<Option<SnapshotChunk>> {
-        let view = {
+        let pinned = {
             let pinned = self.pinned.lock().expect("pinned lock poisoned");
             match pinned.as_ref() {
-                Some((i, v)) if *i == index => v.clone(),
+                Some(p) if p.index == index => p.clone(),
                 _ => return Ok(None),
             }
         };
         let mut data = Vec::new();
-        let (last, done) = self.copy_span(&view, after, max_bytes, &mut data)?;
+        let (last, done) = self.copy_all(&pinned, after, max_bytes, &mut data)?;
         Ok(Some(SnapshotChunk { data, last, done }))
     }
 
     /// Start receiving a snapshot taken at log index `index` (term `term`).
     /// Its entries go straight into new runs as they arrive, so memory
     /// stays bounded and installing it is one cheap commit.
-    pub fn begin_snapshot_stage(&self, index: u64, term: u64) -> SnapshotStage {
+    pub fn begin_snapshot_stage(&self, index: u64, term: u64) -> Result<SnapshotStage> {
         // The installed state records where it came from; these replace the
         // sender's own values.
         let mut overrides = vec![
@@ -147,8 +158,13 @@ impl Db {
         let old = self.shared.then(|| self.store.read());
         let begun = self.shared.then(|| self.write_mark());
         drop(w);
-        SnapshotStage {
+        let ids = match &old {
+            Some(old) => ids_in(old, self.sys)?,
+            None => vec![self.sys],
+        };
+        Ok(SnapshotStage {
             index,
+            ids,
             // A shared engine keeps the other groups' keys: the snapshot
             // replaces only this group's, deleting those it no longer has.
             sink: if self.shared {
@@ -168,7 +184,7 @@ impl Db {
             last_ts: 0,
             bytes: 0,
             done: false,
-        }
+        })
     }
 
     /// Start deleting everything this group holds, with a shared engine:
@@ -177,10 +193,10 @@ impl Db {
     /// of them may lie below the deletions, which would hide it: the commit
     /// timestamp, and the index the group was at ([`Db::wiped_at`]).
     /// [`Db::wipe_step`] fills the stage.
-    pub fn begin_wipe(&self) -> SnapshotStage {
+    pub fn begin_wipe(&self) -> Result<SnapshotStage> {
         // Invariant: only groups of a shared engine leave a node.
         assert!(self.shared, "only a group of a shared engine is deleted");
-        let mut stage = self.begin_snapshot_stage(0, 0);
+        let mut stage = self.begin_snapshot_stage(0, 0)?;
         stage.ts = self.commit_ts();
         stage.commit_ts = stage.ts;
         for (name, v) in [(COMMIT_TS, stage.ts), (WIPED_AT, self.applied_index())] {
@@ -188,7 +204,7 @@ impl Db {
             stage.overrides.push((key, v.to_be_bytes().to_vec()));
         }
         stage.overrides.sort();
-        stage
+        Ok(stage)
     }
 
     /// The log index that the group was at when it was deleted from this node
@@ -204,7 +220,8 @@ impl Db {
     /// snapshot is.
     pub fn wipe_step(&self, stage: &mut SnapshotStage, keys: usize) -> Result<bool> {
         let own = stage.ts;
-        // The few keys before and between these go with them.
+        // The keys before and between these go with them: the list of the
+        // group's shards, which are small, and a few more.
         while !stage.overrides.is_empty() {
             let (k, v) = stage.take_override();
             self.stage_put(stage, Some(&k), own, Some(&v))?;
@@ -212,14 +229,12 @@ impl Db {
         let Some(old) = &stage.old else {
             return Err(Error::InvalidArgument("not a stage to delete".into()));
         };
-        let (_, hi) = self.span();
         let from = stage.sink.last().map(<[u8]>::to_vec);
         // Invariant: the overrides were written above.
         let from = from.expect("the stage holds its overrides");
-        let hi = hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
         let sink = &mut stage.sink;
         let mut left = keys;
-        old.scan_to_hide(Bound::Excluded(&from), hi, own, |k, ts| {
+        hide(old, &stage.ids, Some(&from), None, own, |k, ts| {
             if left == 0 {
                 return Ok(false);
             }
@@ -255,14 +270,6 @@ impl Db {
         if let Some(old) = &stage.old
             && (key.is_none() || from.as_deref() != key)
         {
-            let (lo, hi) = self.span();
-            let lo = from
-                .as_deref()
-                .map_or(Bound::Included(lo.as_slice()), Bound::Excluded);
-            let hi = match key {
-                Some(k) => Bound::Excluded(k),
-                None => hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            };
             // Unknown only for the few keys before it, which nobody reads as
             // of a time.
             let floor = match stage.commit_ts {
@@ -270,7 +277,7 @@ impl Db {
                 ts => ts,
             };
             let sink = &mut stage.sink;
-            old.scan_to_hide(lo, hi, floor, |ok, ots| {
+            hide(old, &stage.ids, from.as_deref(), key, floor, |ok, ots| {
                 self.store.sink_delete(sink, ok, ots)?;
                 Ok(true)
             })?;
@@ -296,18 +303,30 @@ impl Db {
             return Err(Error::InvalidArgument("the snapshot is complete".into()));
         }
         let mut prev = stage.after();
-        let (lo, hi) = self.span();
+        // They come before all that lies in them.
+        let mut shards = Vec::new();
         for_each_pair(data, |k, ts, _| {
             if prev.is_some_and(|(p, at)| p > k || p == k && at <= ts) {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
             }
-            if k < lo.as_slice() || hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
+            let id = layout::parse(k).map(|(id, _, _)| id);
+            let known = |id| stage.ids.binary_search(&id).is_ok();
+            if !id.is_some_and(|id| known(id) || shards.binary_search(&id).is_ok()) {
                 return Err(Error::Corruption("snapshot entry outside the group".into()));
+            }
+            if let Some(id) = layout::parse_shard_key(k).filter(|id| *id >= layout::FIRST_SHARD)
+                && shards.last() != Some(&id)
+            {
+                shards.push(id);
             }
             prev = Some((k, ts));
             Ok(())
         })?;
         let last_ts = prev.map_or(0, |(_, ts)| ts);
+        // What it had and what it gets: all of it is replaced.
+        stage.ids.append(&mut shards);
+        stage.ids.sort_unstable();
+        stage.ids.dedup();
         // Once checked, a write failure leaves the stage unusable: the
         // caller drops it and starts over.
         // The overrides are this replica's own, at the sender's timestamp for
@@ -368,8 +387,13 @@ impl Db {
                 "the group wrote while its snapshot arrived".into(),
             ));
         }
-        let (lo, hi) = self.span();
-        Ok(!self.store.span_in_memtables(&lo, hi.as_deref()))
+        Ok(!self.in_memtables(stage))
+    }
+
+    /// Whether a memtable holds keys that the stage replaces.
+    fn in_memtables(&self, stage: &SnapshotStage) -> bool {
+        let mut spans = stage.ids.iter().map(|id| layout::span(*id));
+        spans.any(|(lo, hi)| self.store.span_in_memtables((&lo, Some(&hi))))
     }
 
     /// Replace the database with a fully received snapshot, durably. With
@@ -390,15 +414,18 @@ impl Db {
                     "the group wrote while its snapshot arrived".into(),
                 ));
             }
-            let (lo, hi) = self.span();
-            // Holding the writer lock: nothing writes in the span meanwhile.
-            if self.store.span_in_memtables(&lo, hi.as_deref()) {
+            // Holding the writer lock: nothing writes there meanwhile.
+            if self.in_memtables(&stage) {
                 return Ok(Some(stage));
             }
             // Whatever it has is needed, until its state says from when on.
             self.needed_from
                 .store(0, std::sync::atomic::Ordering::Release);
-            self.store.install_range(&lo, hi.as_deref(), stage.sink)?;
+            stage.ids.iter().for_each(|id| self.hold(*id));
+            let spans: Vec<_> = stage.ids.iter().map(|id| layout::span(*id)).collect();
+            let spans = spans.iter().map(|(lo, hi)| (&lo[..], Some(&hi[..])));
+            self.store
+                .install_range(&spans.collect::<Vec<_>>(), stage.sink)?;
         } else {
             self.needed_from
                 .store(0, std::sync::atomic::Ordering::Release);
@@ -428,11 +455,10 @@ impl Db {
     /// index and the data. For tests and tools; replicas send snapshots in
     /// chunks.
     pub fn export_snapshot(&self) -> Result<(u64, Vec<u8>)> {
-        let view = self.store.read();
-        let applied = view_applied(self.sys, &view)?;
+        let now = self.pin()?;
         let mut out = vec![SNAPSHOT_FORMAT];
-        self.copy_span(&view, None, usize::MAX, &mut out)?;
-        Ok((applied, out))
+        self.copy_all(&now, None, usize::MAX, &mut out)?;
+        Ok((now.index, out))
     }
 
     /// Replace the whole database with an [`Db::export_snapshot`] taken at
@@ -441,7 +467,7 @@ impl Db {
         if data.first() != Some(&SNAPSHOT_FORMAT) {
             return Err(Error::Corruption("malformed snapshot".into()));
         }
-        let mut stage = self.begin_snapshot_stage(index, term);
+        let mut stage = self.begin_snapshot_stage(index, term)?;
         self.append_snapshot_chunk(&mut stage, &data[1..], true)?;
         match self.install_snapshot_stage(stage)? {
             None => Ok(()),
@@ -466,13 +492,56 @@ impl Db {
 }
 
 /// Format 2 gives each entry its commit timestamp (E-0125), format 3 a key
-/// more than one, and deletions.
-const SNAPSHOT_FORMAT: u8 = 3;
+/// more than one, and deletions, format 4 shards with numbers of their own.
+const SNAPSHOT_FORMAT: u8 = 4;
 
 const SNAPSHOT: &str = "snapshot";
 
 /// A snapshot entry's key and its version's timestamp.
 pub type LastEntry = (Vec<u8>, u64);
+
+/// The state of a group that a snapshot is made of.
+#[derive(Clone)]
+pub(super) struct Pinned {
+    /// Its applied index.
+    index: u64,
+    view: ReadView,
+    /// What its keys lie under ([`ids_in`]).
+    ids: Arc<Vec<u32>>,
+}
+
+/// [`ReadView::scan_to_hide`] of the keys after `from` and before `to` that lie
+/// under `ids`, which are in order.
+fn hide(
+    old: &ReadView,
+    ids: &[u32],
+    from: Option<&[u8]>,
+    to: Option<&[u8]>,
+    floor: u64,
+    mut f: impl FnMut(&[u8], u64) -> Result<bool>,
+) -> Result<()> {
+    let first = match from {
+        Some(k) => ids.partition_point(|id| layout::span(*id).1.as_slice() <= k),
+        None => 0,
+    };
+    let mut more = true;
+    for id in &ids[first..] {
+        let (lo, hi) = layout::span(*id);
+        if !more || to.is_some_and(|to| to <= &lo[..]) {
+            break;
+        }
+        let lo = match from {
+            Some(k) if k >= &lo[..] => Bound::Excluded(k),
+            _ => Bound::Included(&lo[..]),
+        };
+        let hi = Bound::Excluded(to.map_or(&hi[..], |to| to.min(&hi[..])));
+        old.scan_to_hide(lo, hi, floor, |k, ts| {
+            more = f(k, ts)?;
+            Ok(more)
+        })?;
+    }
+    Ok(())
+}
 
 /// Part of a snapshot ([`Db::snapshot_chunk`]): entries in key order,
 /// encoded as `u32` length and key, commit timestamp, then `u32` length and
@@ -490,6 +559,9 @@ pub struct SnapshotChunk {
 /// it is installed, it removes what it wrote.
 pub struct SnapshotStage {
     index: u64,
+    /// The numbers whose keys it replaces, in order: the group's own, those of
+    /// the shards it had, and those of the shards in the snapshot so far.
+    ids: Vec<u32>,
     sink: crate::lsm::RunSink,
     /// With a shared engine, this group's state when the stage began: its
     /// keys that the snapshot lacks are deleted.

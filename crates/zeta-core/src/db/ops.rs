@@ -263,7 +263,7 @@ pub(super) fn apply(
             if let Some(c) = &feed {
                 note_change(w, ks.id, &pk_enc, c, true)?;
             }
-            move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
+            move_expiry(w, ks, &pk_enc, old_expiry, new_expiry, n)?;
             n.version += n.step;
             w.insert(
                 &rkey,
@@ -288,7 +288,7 @@ pub(super) fn apply(
                 if let Some(c) = &feed {
                     note_change(w, ks.id, &pk_enc, c, true)?;
                 }
-                move_expiry(w, ks.id, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
+                move_expiry(w, ks, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
                 w.insert(&rkey, &cur.encode())?;
             }
             return Ok(WriteOutcome::Written {
@@ -328,7 +328,7 @@ pub(super) fn apply(
     if let Some(c) = &feed {
         note_change(w, ks.id, &pk_enc, c, true)?;
     }
-    move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
+    move_expiry(w, ks, &pk_enc, old_expiry, new_expiry, n)?;
     n.version += n.step;
     w.insert(
         &rkey,
@@ -357,7 +357,7 @@ pub(super) fn delete_record(
 ) -> Result<()> {
     let rkey = layout::record_key(ks.id, pk_enc);
     update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
-    move_expiry(w, ks.id, pk_enc, current.expires_at_ms, None, n)?;
+    move_expiry(w, ks, pk_enc, current.expires_at_ms, None, n)?;
     if let Some(ts) = feed {
         if current_ts.is_none_or(|t| t == ts) && w.get_found(&rkey)?.is_none() {
             // Created by this write and gone again: nothing changed, so
@@ -374,7 +374,7 @@ pub(super) fn delete_record(
 /// Move the record's entry in the index of expiries (R-API-9).
 fn move_expiry(
     w: &mut WriteView,
-    ks: u32,
+    ks: &KeyspaceDef,
     pk_enc: &[u8],
     old: Option<u64>,
     new: Option<u64>,
@@ -384,11 +384,12 @@ fn move_expiry(
         return Ok(());
     }
     if let Some(t) = old {
-        w.remove(&layout::expiry_key(ks, t, pk_enc))?;
+        w.remove(&layout::expiry_key(ks.id, t, pk_enc))?;
     }
     if let Some(t) = new {
-        w.insert(&layout::expiry_key(ks, t, pk_enc), &[])?;
+        w.insert(&layout::expiry_key(ks.id, t, pk_enc), &[])?;
         n.next_expiry_ms = n.next_expiry_ms.min(t);
+        ks.first_expiry.note(t);
     }
     Ok(())
 }

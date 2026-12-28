@@ -542,6 +542,21 @@ impl WriteView {
             .map(|(k, w)| (k, w.value.as_ref()))
     }
 
+    /// The shards it has written to so far.
+    pub fn shards(&self) -> impl Iterator<Item = u32> + '_ {
+        let from = |id: u32| {
+            let from = (
+                std::ops::Bound::Included(&id.to_be_bytes()[..]),
+                std::ops::Bound::Unbounded,
+            );
+            let (k, _) = self.writes.range::<[u8], _>(from).next()?;
+            k.first_chunk().map(|id| u32::from_be_bytes(*id))
+        };
+        std::iter::successors(from(crate::layout::FIRST_SHARD), move |id| {
+            from(id.checked_add(1)?)
+        })
+    }
+
     /// The state this write started from, without its own writes.
     pub fn base(&self) -> &ReadView {
         &self.base

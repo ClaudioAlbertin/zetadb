@@ -288,7 +288,7 @@ impl Model {
     pub fn create_keyspace(&mut self, name: &str, indexes: &[IndexDef]) -> Result<()> {
         check_name(name)?;
         let sizes = indexes.iter().map(|d| d.name.len());
-        check_key_set("indexes per keyspace", indexes.len(), sizes)?;
+        check_indexes(indexes.len(), sizes)?;
         for (i, d) in indexes.iter().enumerate() {
             check_name(&d.name)?;
             if indexes[..i].iter().any(|o| o.name == d.name) {
@@ -327,7 +327,7 @@ impl Model {
         }
         let sizes = ks.indexes.iter().map(|d| d.name.len());
         let sizes = sizes.chain([index.name.len()]);
-        check_key_set("indexes per keyspace", ks.indexes.len() + 1, sizes)?;
+        check_indexes(ks.indexes.len() + 1, sizes)?;
         ks.indexes.push(index.clone());
         Ok(())
     }

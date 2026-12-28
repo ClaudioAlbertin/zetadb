@@ -16,11 +16,11 @@ use std::sync::atomic::Ordering;
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::{MAX_SCAN_BYTES, check_key_set};
+use crate::limits::{MAX_SCAN_BYTES, check_indexes};
 use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
-use super::{Db, WriterState, meta_u64_in, record_applied, validate_name};
+use super::{Db, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
 
 /// In the meta group: the directory's version, raised by every change.
 const DIRECTORY_VERSION: &str = "directory_version";
@@ -53,7 +53,7 @@ pub struct Directory {
 impl Directory {
     /// The group holding keyspace `name`.
     pub fn locate(&self, name: &str) -> Result<u32> {
-        Ok(layout::group_of(self.keyspaces.get(name)?.id))
+        Ok(self.keyspaces.get(name)?.group)
     }
 }
 
@@ -122,8 +122,8 @@ impl Db {
 
     /// In the meta group: define keyspace `name`, as the command at log
     /// index `at` (R-PART-6). It goes to whichever of the `groups` groups
-    /// holds the fewest keyspaces, lowest first, with the next id of that
-    /// group's block, and never to the meta group, unless there is no other:
+    /// holds the fewest keyspaces, lowest first, as a shard with the next
+    /// number of all, and never to the meta group, unless there is no other:
     /// no cluster has fewer than two, but a database on its own is one
     /// group. Idempotent for the same definition; another one with
     /// the name is `AlreadyExists`. Returns the definition.
@@ -152,16 +152,16 @@ impl Db {
         // Fewest keyspaces first, so that they spread over the groups.
         let mut count = vec![0u32; groups as usize];
         for d in dir.keyspaces.by_name.values() {
-            if let Some(c) = count.get_mut(layout::group_of(d.id) as usize) {
+            if let Some(c) = count.get_mut(d.group as usize) {
                 *c += 1;
             }
         }
-        // A group whose block of ids is used up takes no more.
-        let (_, id) = (u32::from(groups > 1)..groups)
-            .filter_map(|r| Some((r, next_id(&dir.keyspaces, r).ok()?)))
-            .min_by_key(|(r, _)| (count[*r as usize], *r))
-            .ok_or(Error::LimitExceeded("keyspaces per group"))?;
-        let def = KeyspaceDef::new(id, name, indexes, changes);
+        let group = (u32::from(groups > 1)..groups)
+            .min_by_key(|r| (count[*r as usize], *r))
+            // Invariant: at least one, checked above.
+            .expect("a group");
+        let id = dir.keyspaces.next_id()?;
+        let def = KeyspaceDef::new(id, group, name, indexes, changes);
         self.commit_definition(&mut w, &dir, def, at)
     }
 
@@ -197,7 +197,10 @@ impl Db {
     ) -> Result<KeyspaceDef> {
         let ts = w.next_ts();
         let version = dir.version + 1;
-        let own = layout::group_of(def.id) == layout::META_GROUP;
+        let own = def.group == layout::META_GROUP;
+        if own {
+            self.hold(def.id);
+        }
         self.store.make_room()?;
         self.commit(ts, |tx| {
             tx.insert(&layout::directory_key(&def.name), &def.encode())?;
@@ -206,7 +209,7 @@ impl Db {
                 &version.to_be_bytes(),
             )?;
             if own {
-                tx.insert(&layout::catalog_key(self.sys, &def.name), &def.encode())?;
+                put_shard(tx, self.sys, &def)?;
             }
             tx.insert(
                 &layout::meta_key(self.sys, CATALOG_VERSION),
@@ -249,13 +252,12 @@ impl Db {
         if dir.version <= have {
             return Ok(None);
         }
-        let group = layout::group_of(self.sys);
         let cat = self.catalog();
         let mut defs: Vec<KeyspaceDef> = dir
             .keyspaces
             .by_name
             .values()
-            .filter(|d| layout::group_of(d.id) == group)
+            .filter(|d| d.group == self.sys)
             .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
             .map(|d| (**d).clone())
             .collect();
@@ -287,12 +289,11 @@ impl Db {
     /// before another install applied, it may hold older definitions.
     /// Each definition must be of a keyspace of this group.
     pub fn install_catalog_at(&self, i: &CatalogInstall, at: Option<u64>) -> Result<()> {
-        let group = layout::group_of(self.sys);
         for d in &i.defs {
-            if layout::group_of(d.id) != group || d.id == self.sys {
+            if d.group != self.sys || d.id < layout::FIRST_SHARD {
                 return Err(Error::InvalidArgument(format!(
-                    "keyspace {} (id {}) is not of group {group}",
-                    d.name, d.id
+                    "keyspace {} (id {}) is not of group {}",
+                    d.name, d.id, self.sys
                 )));
             }
         }
@@ -321,11 +322,14 @@ impl Db {
             .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
             .collect();
         let version = self.catalog_version().max(i.version);
+        for d in &defs {
+            self.hold(d.id);
+        }
         self.store.make_room()?;
         self.commit(ts, |tx| {
             if apply {
                 for d in &defs {
-                    tx.insert(&layout::catalog_key(self.sys, &d.name), &d.encode())?;
+                    put_shard(tx, self.sys, d)?;
                 }
                 tx.insert(
                     &layout::meta_key(self.sys, CATALOG_VERSION),
@@ -361,27 +365,11 @@ fn older(held: &KeyspaceDef, new: &KeyspaceDef) -> bool {
     held.indexes.len() < new.indexes.len()
 }
 
-/// The next free id in group `group`'s block.
-fn next_id(keyspaces: &Catalog, group: u32) -> Result<u32> {
-    let sys = layout::system_ks(group);
-    let max = keyspaces
-        .by_name
-        .values()
-        .map(|k| k.id)
-        .filter(|id| layout::group_of(*id) == group)
-        .max()
-        .unwrap_or(sys);
-    match max.checked_add(1) {
-        Some(id) if layout::group_of(id) == group => Ok(id),
-        _ => Err(Error::LimitExceeded("keyspaces per group")),
-    }
-}
-
 /// A keyspace's name and indexes are within the limits.
 pub(super) fn validate_keyspace(name: &str, indexes: &[IndexDef]) -> Result<()> {
     validate_name(name)?;
     let sizes = indexes.iter().map(|d| d.name.len());
-    check_key_set("indexes per keyspace", indexes.len(), sizes)?;
+    check_indexes(indexes.len(), sizes)?;
     let mut names = std::collections::HashSet::new();
     for d in indexes {
         validate_name(&d.name)?;

@@ -134,14 +134,14 @@ impl Db {
             written.push(r.lane);
             next = next.min(r.next_expiry_ms);
             expired += r.expired;
-            for (minute, by) in r.markers {
-                *markers.entry(minute).or_default() += by;
+            for (of, by) in r.markers {
+                *markers.entry(of).or_default() += by;
             }
         }
         self.count_commit();
         self.store.commit_lanes(written);
         if markers.values().any(|by| *by != 0) {
-            self.commit(settled, |w| store_markers(w, self.sys, markers))?;
+            self.commit(settled, |w| store_markers(w, markers))?;
         }
         g.next_expiry_ms = next;
         self.count_expired(expired);
@@ -165,7 +165,14 @@ impl Batch {
                 assert_eq!(t.ts, j.ts, "tried where it is done");
                 w.write_ts(Some(j.ts));
                 w.adopt(&t.writes);
-                n.next_expiry_ms = n.next_expiry_ms.min(t.next_expiry_ms);
+                if t.next_expiry_ms != u64::MAX {
+                    n.next_expiry_ms = n.next_expiry_ms.min(t.next_expiry_ms);
+                    // Somebody may have looked since it was tried.
+                    for op in &(*j.txn).as_ref().ops {
+                        let ks = cat.get(op.keyspace())?;
+                        ks.first_expiry.note(t.next_expiry_ms);
+                    }
+                }
                 did.push((i, Did::Done));
                 continue;
             }
@@ -221,7 +228,7 @@ impl Batch {
         // As of the last of them, whichever that is: one before it may have
         // changed markers above its own.
         w.read_as_of(lane.iter().map(|i| jobs[*i].ts).max().unwrap_or(settled));
-        count_markers(&w, self.sys, &mut markers)?;
+        count_markers(&w, &mut markers)?;
         Ok(Ran {
             lane: self.store.end_lane(w, &past),
             did,

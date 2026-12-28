@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use zeta_core::model::Model;
+use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 
@@ -593,4 +594,103 @@ fn expiry_goes_on_after_a_restart_and_a_snapshot() {
     assert_eq!(l.db.next_expiry_ms(), START_MS + 200);
     l.advance(200);
     assert_eq!(l.live(), 1);
+}
+
+/// Also when they are in several keyspaces.
+// spec: R-API-9, R-LAT-3
+#[test]
+fn an_entry_deletes_the_earliest_of_all_keyspaces() {
+    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
+    let names = ["a", "b", "c", "d"];
+    for ks in names {
+        db.create_keyspace(ks, &[]).unwrap();
+    }
+    // In no order, each keyspace with some at the same time as others.
+    let puts: Vec<BatchOp> = (0..400u64)
+        .map(|i| {
+            BatchOp::Write(WriteOp::Put {
+                keyspace: names[i as usize % 3].into(),
+                pk: tuple![i],
+                value: vec![1],
+                keys: None,
+                cond: None,
+                ttl_ms: Some(100 + i * 77 % 200),
+            })
+        })
+        .collect();
+    db.stamp_next(hlc::from_millis(START_MS));
+    db.apply_batch_from_at(&puts, &[], Some(1)).unwrap();
+    // The fourth keyspace has none, and one entry writes nothing that expires.
+    let op = BatchOp::Write(put(1, None));
+    let mut left = 400;
+    for at in 2.. {
+        db.stamp_next(hlc::from_millis(START_MS + 1000));
+        db.apply_batch_from_at(std::slice::from_ref(&op), &[], Some(at))
+            .unwrap();
+        let now = db.check_expiries().unwrap();
+        // Two expire at each time.
+        let gone = 400 - now as u64;
+        assert!(now < left, "entry {at} deleted none");
+        left = now;
+        if now == 0 {
+            assert!(at > 5, "all at once");
+            break;
+        }
+        assert_eq!(db.next_expiry_ms(), START_MS + 100 + gone / 2);
+    }
+}
+
+/// Which expired records of several keyspaces an entry deletes depends only on
+/// what is stored: a replica that was opened just now knows less of when they
+/// expire, and must delete the same.
+// spec: R-API-9, R-PART-1
+#[test]
+fn replicas_delete_the_same_whatever_they_know() {
+    for seed in seeds(4) {
+        let mut rng = SimRng::new(seed);
+        let disks = [SimVfs::new(), SimVfs::new()];
+        let open = |disk: &SimVfs| {
+            Db::open(Arc::new(disk.clone()), "state", DbOptions::default()).unwrap()
+        };
+        let mut dbs = disks.each_ref().map(open);
+        for db in &dbs {
+            for ks in ["a", "b", "c"] {
+                db.create_keyspace(ks, &[]).unwrap();
+            }
+        }
+        let (mut ms, mut left) = (0, 0);
+        for at in 1..100 {
+            ms += rng.range(0, 30);
+            let ops: Vec<BatchOp> = (0..rng.range(0, 60))
+                .map(|_| {
+                    BatchOp::Write(WriteOp::Put {
+                        keyspace: (*rng.choose(&["a", "b", "c"])).into(),
+                        pk: tuple![rng.range(0, 300)],
+                        value: vec![1],
+                        keys: None,
+                        cond: None,
+                        ttl_ms: rng.chance(4, 5).then(|| rng.range(1, 200)),
+                    })
+                })
+                .collect();
+            for db in &dbs {
+                db.stamp_next(hlc::from_millis(START_MS + ms));
+                match ops.is_empty() {
+                    true => db.advance_at(Some(at)).unwrap(),
+                    false => drop(db.apply_batch_from_at(&ops, &[], Some(at)).unwrap()),
+                }
+                left = left.max(db.check_expiries().unwrap());
+                db.check_changes().unwrap();
+            }
+            let [one, two] = dbs.each_ref().map(|db| db.export_snapshot().unwrap());
+            assert!(one == two, "seed {seed}: they differ after entry {at}");
+            if rng.chance(1, 5) {
+                dbs[1].checkpoint().unwrap();
+                while dbs[1].background_work().unwrap() {}
+                dbs[1] = open(&disks[1]);
+                assert_eq!(dbs[1].applied_index(), at);
+            }
+        }
+        assert!(left > 100, "seed {seed}: at most {left} at once");
+    }
 }

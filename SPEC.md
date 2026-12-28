@@ -224,8 +224,8 @@ value size.
 | Max length of a name | 65,535 bytes: catalogs store the length in two bytes |
 | Max value size | 1 MiB *(tbd)*, a setting (R-K8S-4) up to 1000 MiB, which is what a protobuf message allows (E-0219) |
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
-| Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
-| Max keyspaces per group | 65,535 *(tbd)*: each group owns a block of keyspace ids (E-0081) |
+| Max indexes per keyspace | 65,519, the ids there are for them; their names together at most 256 MiB |
+| Max keyspaces | about 4 billion, the numbers there are for shards (R-PART-1) |
 | Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
@@ -1039,9 +1039,11 @@ The system tolerates, with no data loss:
 ### 6.2 Partitioning [DECIDED: partitioned, no single leader; details PROPOSED]
 
 - **R-PART-1** Every record and index entry lives in **one ordered keyspace**
-  (`keyspace_id | index_id | key…`). This keyspace is divided into contiguous
+  (`shard | index_id | key…`). This keyspace is divided into contiguous
   **shards**. Each shard belongs to a **group**, which replicates its shards
-  independently of the other groups. Until R-PART-2 exists, a shard is a whole
+  independently of the other groups. A shard's number is its own and says
+  nothing about its group, and all that is stored for the shard lies under it
+  (E-0319). Until R-PART-2 exists, a shard is a whole
   keyspace and stays in its group (R-PART-5). A secondary index is
   therefore **global**: its entries are spread across shards by index key, not
   kept next to their records.
@@ -1099,9 +1101,9 @@ The system tolerates, with no data loss:
 - **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
   **The meta group** (step M3 of `proposals/multi-raft.md`, E-0144,
   E-0250). Group 0 is the meta group. It holds the **directory**: every
-  keyspace's definition (its id, indexes and change-feed setting) and so
-  the group it lives in. It never holds a keyspace itself. There is one
-  meta group, and it never splits.
+  keyspace's definition, which is its id (its shard's number), its indexes,
+  its change-feed setting and the group that owns it. It never holds a
+  keyspace itself. There is one meta group, and it never splits.
   - **Members** (E-0259). Every node has a replica of the meta group. Up to
     five of them vote, or as many as the replication factor if that is more;
     the others are learners. A lower factor takes no vote away. One of those becomes a voter when there are too
@@ -1109,8 +1111,8 @@ The system tolerates, with no data loss:
     only make each majority larger. A removal can leave an even number.
   - **Schema changes** go to the meta group, and nowhere else. Creating
     a keyspace places it in the group that holds the fewest keyspaces,
-    the lowest-numbered on a tie, and gives it the next id of that
-    group's block.
+    the lowest-numbered on a tie, and gives it the next number,
+    which no other ever gets.
   - **Installing.** Every other group installs the definitions of its own
     keyspaces from the directory, as a command in its own log, so that
     its replicas apply writes against the same definitions in the same

@@ -9452,3 +9452,21 @@ Affects: R-PART-1, R-PART-2, R-REPL-2 and the words of most others; replaces the
 with its indexes, for now. "Range" keeps only its ordinary meaning, as in a range of keys, which the old use was easy to confuse with. "Lane" was considered for the log.
 
 What is called a range in the entries above is a group here: `--ranges` is `--groups`, and the metrics `zeta_range_*` are `zeta_group_*`.
+
+## E-0319 · 2026-12-28 · Decision · A shard has a number of its own, and all that is its lies under it
+
+Affects: R-PART-1, R-PART-5, R-PART-6, R-CDC-1, R-CDC-5, R-API-9; replaces the blocks of keyspace ids of E-0081. Step 2 of
+`proposals/shards-and-groups.md`, but for the sessions, which still belong to the group. On the branch of the experiment only.
+
+A keyspace's id contained its group, and so did every stored key. Its change feed, delete markers and expiries lay among those of the group's
+other keyspaces. Nothing could have changed its group without being written again. Now the meta group numbers shards one after the other, the definition
+names the group, and what a shard has lies in one stretch.
+
+- **The definition is what says who owns a shard,** in the directory and with the data. A list of the group's shards stands first in what is the group's own,
+  so that whoever receives a snapshot knows what else belongs to it.
+- **One index of expiries for each shard instead of one for the group.** To delete the earliest of all first, a group would have to look into each shard
+  whenever something expires. So each shard has a bound in memory, and only those that may have the next one are looked into. The first version took one
+  shard after the other. A review saw that the group's resolved timestamp then stops before the first record of a shard that has not had its turn, and that every shard
+  behind cost a look on each entry. Replicas may know different bounds, but what they delete goes only by what is stored. A transaction that was tried before a
+  look and carried out after it has to lower the bound once more.
+- **Indexes lose 16 of their 65,535 ids,** which stand for what else a shard has. A second number in each key would have cost every key two bytes.

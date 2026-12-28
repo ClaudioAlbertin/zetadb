@@ -49,7 +49,7 @@ impl Db {
             let key = layout::meta_key(self.sys, PURGE_BEHIND);
             w.insert(&key, &u64::from(left).to_be_bytes())?;
         }
-        crate::feed::note_markers(w, self.sys)?;
+        crate::feed::note_markers(w)?;
         Ok(left)
     }
 
@@ -67,11 +67,12 @@ impl Db {
         }
         // Counted from what was written, as one operation may write any
         // number of records.
-        let changes = layout::prefix(self.sys, layout::CHANGES_INDEX);
-        let added = w
-            .writes_under(&changes)
-            .filter(|(_, v)| v.is_some())
-            .count();
+        let added = |ks| {
+            let changes = layout::change_prefix(ks);
+            let all = w.writes_under(&changes);
+            all.filter(|(_, v)| v.is_some()).count()
+        };
+        let added: usize = w.shards().map(added).sum();
         let least = if due { PURGE_VISITS.max(least) } else { least };
         let visits = least.max(2 * added);
         let retention = match self
@@ -83,30 +84,26 @@ impl Db {
         };
         let old = crate::hlc::millis(ts).saturating_sub(retention);
         let cutoff = crate::hlc::from_millis(old).min(self.commit_ts_in(w.base())?);
-        Ok(!crate::feed::purge_markers(
-            w, self.sys, cat, cutoff, visits,
-        )?)
+        Ok(!crate::feed::purge_markers(w, cat, cutoff, visits)?)
     }
 
     /// About how many bytes this group's delete markers take, by the minute
     /// of their commit timestamps (R-CDC-5), oldest first. At most one
     /// entry for each minute of the retention.
     pub fn marker_sizes(&self) -> Result<Vec<(u64, u64)>> {
-        let prefix = layout::prefix(self.sys, layout::MARKER_SIZE_INDEX);
-        let (lo, hi) = layout::prefix_range(&prefix);
-        let mut out = Vec::new();
-        self.store.read().scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |k, v| {
+        let mut sizes = std::collections::BTreeMap::<u64, u64>::new();
+        let view = self.store.read();
+        for ks in self.catalog().by_name.values().filter(|d| d.changes) {
+            let prefix = layout::prefix(ks.id, layout::MARKER_SIZE_INDEX);
+            let (lo, hi) = layout::prefix_range(&prefix);
+            view.scan(super::as_ref(&lo), super::as_ref(&hi), false, |k, v| {
                 let minute = k[prefix.len()..].try_into().map(u64::from_be_bytes);
                 let minute = minute.map_err(|_| Error::Corruption("bad minute".into()))?;
-                out.push((minute, crate::feed::marker_bytes(v)?));
+                *sizes.entry(minute).or_default() += crate::feed::marker_bytes(v)?;
                 Ok(true)
-            },
-        )?;
-        Ok(out)
+            })?;
+        }
+        Ok(sizes.into_iter().collect())
     }
 
     /// Check the change feeds against the records, reading the whole group
@@ -126,33 +123,28 @@ impl Db {
         type Entries = BTreeMap<(u32, Vec<u8>), Vec<(u64, u8)>>;
         let mut entries = Entries::new();
         let mut markers = BTreeMap::new();
-        let changes = layout::prefix(self.sys, layout::CHANGES_INDEX);
-        let deleted = layout::prefix(self.sys, layout::DELETED_INDEX);
         let mut err = None;
-        self.scan_span(&view, None, |k, ts, v| {
-            let rest = |p: &[u8]| k.strip_prefix(p).filter(|r| r.len() >= 4);
+        self.scan_all(&view, |k, ts, v| {
+            let Some((ks, index, rest)) = layout::parse(k) else {
+                err = Some(format!("bad key {k:02x?}"));
+                return Ok(false);
+            };
             if let Some((ks, pk)) = layout::parse_record_key(k) {
                 records.insert((ks, pk.to_vec()), ts);
-            } else if let Some(r) = rest(&changes) {
-                let ks = u32::from_be_bytes(r[..4].try_into().expect("4 bytes"));
-                match (r.get(4..12), v) {
+            } else if ks >= layout::FIRST_SHARD && index == layout::CHANGES_INDEX {
+                match (rest.split_first_chunk(), v) {
                     // An entry is committed at the timestamp it names, so
                     // a read at any timestamp sees it with its record.
-                    (Some(t), [kind])
-                        if u64::from_be_bytes(t.try_into().expect("8 bytes")) == ts =>
-                    {
-                        entries
-                            .entry((ks, r[12..].to_vec()))
-                            .or_default()
-                            .push((ts, *kind))
-                    }
+                    (Some((t, pk)), [kind]) if u64::from_be_bytes(*t) == ts => entries
+                        .entry((ks, pk.to_vec()))
+                        .or_default()
+                        .push((ts, *kind)),
                     _ => err = Some(format!("bad entry {k:02x?} at {ts}")),
                 }
-            } else if let Some(r) = rest(&deleted) {
-                let ks = u32::from_be_bytes(r[..4].try_into().expect("4 bytes"));
+            } else if ks >= layout::FIRST_SHARD && index == layout::DELETED_INDEX {
                 match <[u8; 8]>::try_from(v).map(u64::from_be_bytes) {
                     Ok(t) if t == ts => {
-                        markers.insert((ks, r[4..].to_vec()), t);
+                        markers.insert((ks, rest.to_vec()), t);
                     }
                     _ => err = Some(format!("bad marker {k:02x?} at {ts}")),
                 }

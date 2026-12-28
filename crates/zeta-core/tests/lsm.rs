@@ -1313,7 +1313,7 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
     let mut sink = lsm.range_sink();
     lsm.sink_put(&mut sink, b"z1", 0, b"v").unwrap();
     let installer = lsm.clone();
-    let install = std::thread::spawn(move || installer.install_range(b"z", None, sink));
+    let install = std::thread::spawn(move || installer.install_range(&[(b"z", None)], sink));
     std::thread::sleep(Duration::from_millis(100));
     let (tx, rx) = mpsc::channel();
     let writer = lsm.clone();
@@ -2001,7 +2001,7 @@ fn a_commit_is_not_seen_without_the_state_it_followed() {
             let mut sink = lsm.range_sink();
             lsm.sink_put(&mut sink, &state, n, &n.to_be_bytes())
                 .unwrap();
-            lsm.install_range(&state, Some(&end), sink).unwrap();
+            lsm.install_range(&[(&state, Some(&end))], sink).unwrap();
             lsm.write_disjoint(n, |w| w.insert(&after, &n.to_be_bytes()))
                 .unwrap();
             lsm.freeze(n);

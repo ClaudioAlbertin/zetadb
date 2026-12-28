@@ -341,13 +341,12 @@ pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
 }
 
 /// Remove, within this commit, delete markers at or below `cutoff` from
-/// the feeds of group `sys`'s keyspaces, visiting at most `budget` feed
+/// the feeds of a group's keyspaces, visiting at most `budget` feed
 /// entries (R-CDC-5). Each keyspace goes on from where its last purge
 /// stopped, so live records' entries are passed once. Whether that was all
 /// there is to purge.
 pub(crate) fn purge_markers(
     w: &mut WriteView,
-    sys: u32,
     cat: &crate::catalog::Catalog,
     cutoff: u64,
     mut budget: usize,
@@ -355,11 +354,10 @@ pub(crate) fn purge_markers(
     if cutoff == 0 {
         return Ok(true);
     }
-    let group = layout::group_of(sys);
     let mut ids: Vec<u32> = cat
         .by_name
         .values()
-        .filter(|d| d.changes && layout::group_of(d.id) == group)
+        .filter(|d| d.changes)
         .map(|d| d.id)
         .collect();
     ids.sort_unstable();
@@ -452,19 +450,21 @@ pub(crate) fn marker_minute(marker: &[u8]) -> Result<u64> {
 
 pub const MINUTE_MS: u64 = 60_000;
 
-/// How much more or less delete markers take, by the minute.
-pub(crate) type MarkerSizes = std::collections::BTreeMap<u64, i64>;
+/// How much more or less delete markers take, by keyspace and minute.
+pub(crate) type MarkerSizes = std::collections::BTreeMap<(u32, u64), i64>;
 
 /// Add what the delete markers written so far take, and what those removed
 /// took.
-pub(crate) fn count_markers(w: &WriteView, sys: u32, change: &mut MarkerSizes) -> Result<()> {
-    for (k, new) in w.writes_under(&layout::prefix(sys, layout::DELETED_INDEX)) {
-        let size = marker_size(k) as i64;
-        if let Some(old) = w.base().get(k)? {
-            *change.entry(marker_minute(&old)?).or_default() -= size;
-        }
-        if let Some(new) = new {
-            *change.entry(marker_minute(new)?).or_default() += size;
+pub(crate) fn count_markers(w: &WriteView, change: &mut MarkerSizes) -> Result<()> {
+    for ks in w.shards() {
+        for (k, new) in w.writes_under(&layout::prefix(ks, layout::DELETED_INDEX)) {
+            let size = marker_size(k) as i64;
+            if let Some(old) = w.base().get(k)? {
+                *change.entry((ks, marker_minute(&old)?)).or_default() -= size;
+            }
+            if let Some(new) = new {
+                *change.entry((ks, marker_minute(new)?)).or_default() += size;
+            }
         }
     }
     Ok(())
@@ -472,18 +472,18 @@ pub(crate) fn count_markers(w: &WriteView, sys: u32, change: &mut MarkerSizes) -
 
 /// At the end of a commit: note how much the delete markers it added and
 /// removed take (R-CDC-5).
-pub(crate) fn note_markers(w: &mut WriteView, sys: u32) -> Result<()> {
+pub(crate) fn note_markers(w: &mut WriteView) -> Result<()> {
     let mut change = MarkerSizes::new();
-    count_markers(w, sys, &mut change)?;
-    store_markers(w, sys, change)
+    count_markers(w, &mut change)?;
+    store_markers(w, change)
 }
 
-pub(crate) fn store_markers(w: &mut WriteView, sys: u32, change: MarkerSizes) -> Result<()> {
-    for (minute, by) in change {
+pub(crate) fn store_markers(w: &mut WriteView, change: MarkerSizes) -> Result<()> {
+    for ((ks, minute), by) in change {
         if by == 0 {
             continue;
         }
-        let key = layout::marker_size_key(sys, minute);
+        let key = layout::marker_size_key(ks, minute);
         let had = w.base().get(&key)?.map_or(Ok(0), |v| marker_bytes(&v))?;
         // Every marker was counted when it was added, unless by a version
         // before this was: a size to go by must not stop the replica.
@@ -507,8 +507,8 @@ pub(crate) fn marker_bytes(v: &[u8]) -> Result<u64> {
 fn prefix_end(p: &[u8]) -> Vec<u8> {
     match layout::prefix_range(p).1 {
         Bound::Excluded(e) => e,
-        // Invariant: a change prefix starts with a system keyspace id
-        // below the last, so it has a successor.
+        // Invariant: a shard's number is below the last, so it has a
+        // successor.
         _ => unreachable!("a change prefix has a successor"),
     }
 }

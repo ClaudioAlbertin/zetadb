@@ -12,7 +12,7 @@ use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
 
-use super::expiry::{expired, first_expiry};
+use super::expiry::{expired, first_of};
 use super::ops::encode_key;
 use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
 
@@ -380,7 +380,12 @@ impl At<'_> {
     /// When the first of the records there are at this timestamp expires;
     /// `u64::MAX` if none does.
     pub fn first_expiry_ms(&self) -> Result<u64> {
-        first_expiry(&self.view, self.db.sys, crate::hlc::millis(self.ts) + 1)
+        let from = crate::hlc::millis(self.ts) + 1;
+        let mut first = u64::MAX;
+        for ks in self.db.catalog().by_name.values() {
+            first = first.min(first_of(&self.view, ks.id, from)?);
+        }
+        Ok(first)
     }
 
     /// [`Db::get_many_ts`] at this timestamp.

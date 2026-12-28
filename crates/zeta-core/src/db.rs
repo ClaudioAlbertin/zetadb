@@ -57,11 +57,11 @@ pub struct Db {
     shared: bool,
     /// Whether the node holds a replica of the group ([`Db::set_held`]).
     held: std::sync::atomic::AtomicBool,
-    /// The system keyspace of the group this database holds
-    /// (`layout::system_ks`); its keyspaces take the ids after it.
+    /// The group this database holds, and the number that what is its own lies
+    /// under (`layout::system_ks`). Its shards have numbers of their own.
     sys: u32,
-    /// The state pinned for a snapshot being sent, and its applied index.
-    pinned: Mutex<Option<(u64, ReadView)>>,
+    /// The state pinned for a snapshot being sent.
+    pinned: Mutex<Option<snapshot::Pinned>>,
     /// The memtable is frozen (so later made durable) only at applied
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
@@ -210,9 +210,8 @@ impl Db {
         let nodes = load_nodes(sys, &store)?;
         let placement = load_placement(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
-        let needed_from = store.hold(layout::group_prefix(group));
-        needed_from.store(state.needs(), std::sync::atomic::Ordering::Release);
-        Ok(Db {
+        let needed_from = Arc::new(std::sync::atomic::AtomicU64::new(state.needs()));
+        let db = Db {
             needed_from,
             store,
             shared,
@@ -230,7 +229,18 @@ impl Db {
             writer: Mutex::new(state),
             expired: std::sync::atomic::AtomicU64::new(0),
             commits: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        db.hold(sys);
+        for d in db.catalog().by_name.values() {
+            db.hold(d.id);
+        }
+        Ok(db)
+    }
+
+    /// Let the engine keep the history that this group needs of what lies
+    /// under `id`, before anything is written there.
+    fn hold(&self, id: u32) {
+        self.store.hold(id.to_be_bytes(), &self.needed_from);
     }
 
     /// Run `f` as one atomic engine commit. A group sharing the engine
@@ -240,39 +250,55 @@ impl Db {
     /// the one thread applying it.
     fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         self.count_commit();
-        if self.shared {
+        let r = if self.shared {
             self.store.write_disjoint(ts, f)
         } else {
             self.store.write_at(ts, f)
+        };
+        if r.is_err() {
+            // It may have been to delete expired records, which are still there.
+            for ks in self.catalog().by_name.values() {
+                ks.first_expiry.set(0);
+            }
         }
+        r
     }
 
     fn count_commit(&self) {
         self.commits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
 
-    /// This group's keys in the engine: `[lo, hi)`, or to the end.
-    fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        layout::group_span(layout::group_of(self.sys))
-    }
+/// The numbers that group `sys`'s keys lie under in `view`, in order: its own,
+/// and those of its shards.
+fn ids_in(view: &ReadView, sys: u32) -> Result<Vec<u32>> {
+    let mut ids = vec![sys];
+    let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SHARDS_INDEX));
+    view.scan(as_ref(&lo), as_ref(&hi), false, |k, _| {
+        let id = layout::parse_shard_key(k);
+        ids.push(id.ok_or_else(|| Error::Corruption("bad shard entry".into()))?);
+        Ok(true)
+    })?;
+    Ok(ids)
+}
+
+/// Write the definition of a shard that group `sys` owns.
+fn put_shard(w: &mut WriteView, sys: u32, def: &KeyspaceDef) -> Result<()> {
+    w.insert(&layout::shard_key(sys, def.id), &[])?;
+    w.insert(&layout::definition_key(def.id), &def.encode())
 }
 
 fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
     {
         let view = store.read();
         let mut catalog = Catalog::default();
-        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::CATALOG_INDEX));
-        view.scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |_, v| {
-                let def = KeyspaceDef::decode(v)?;
-                catalog.by_name.insert(def.name.clone(), Arc::new(def));
-                Ok(true)
-            },
-        )?;
+        for id in ids_in(&view, sys)?.into_iter().skip(1) {
+            let def = view.get(&layout::definition_key(id))?;
+            let def = def.ok_or_else(|| Error::Corruption(format!("shard {id} is not defined")))?;
+            let def = KeyspaceDef::decode(&def)?;
+            catalog.by_name.insert(def.name.clone(), Arc::new(def));
+        }
         let meta_u64 = |name: &str| meta_u64_in(&view, sys, name);
         let mut sessions = Sessions::default();
         sessions.clock = meta_u64(SESSION_CLOCK)?;
@@ -294,7 +320,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
         let state = WriterState {
             sessions,
             last_version: meta_u64(LAST_VERSION)?,
-            next_expiry_ms: expiry::first_expiry(&view, sys, 0)?,
+            next_expiry_ms: expiry::first_expiry(&view, &catalog)?,
             purge_behind: meta_u64(PURGE_BEHIND)? != 0,
             applied: meta_u64(APPLIED_INDEX)?,
             commit_ts: meta_u64(COMMIT_TS)?,
@@ -464,10 +490,17 @@ impl Db {
                 Err(Error::AlreadyExists(name.to_string()))
             };
         }
-        let def = KeyspaceDef::new(cat.next_keyspace_id(self.sys)?, name, indexes, changes);
+        // Other groups may do the same without knowing of this one, in tests of
+        // an engine they share. So each has numbers of its own to give, which
+        // lie between those of the others, as in a cluster.
+        let last = cat.by_name.values().map(|d| d.id).max();
+        let id = last.unwrap_or(self.sys).checked_add(layout::FIRST_SHARD);
+        let id = id.ok_or(Error::LimitExceeded("keyspaces"))?;
+        let def = KeyspaceDef::new(id, self.sys, name, indexes, changes);
+        self.hold(id);
         self.store.make_room()?;
         self.commit(ts, |tx| {
-            tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
+            put_shard(tx, self.sys, &def)?;
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
@@ -494,7 +527,7 @@ impl Db {
         };
         self.store.make_room()?;
         self.commit(ts, |tx| {
-            tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
+            put_shard(tx, self.sys, &def)?;
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);

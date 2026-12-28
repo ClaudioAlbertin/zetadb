@@ -136,7 +136,7 @@ impl Db {
         let mut left = guard.purge_behind;
         let results = self.commit(ts, |w| {
             if !ops.is_empty() {
-                expire(w, self.sys, &cat, ts, budget(ops), &mut batch.n)?;
+                expire(w, &cat, ts, budget(ops), &mut batch.n)?;
             }
             let mut results = Vec::with_capacity(ops.len());
             for (i, op) in ops.iter().enumerate() {
@@ -201,7 +201,7 @@ impl Db {
         let mut n = guard.counters();
         let mut left = false;
         self.commit(ts, |w| {
-            expire(w, self.sys, &cat, ts, EXPIRE_WHEN_IDLE, &mut n)?;
+            expire(w, &cat, ts, EXPIRE_WHEN_IDLE, &mut n)?;
             let least = 2 * EXPIRE_WHEN_IDLE;
             left = self.tend_markers(w, &cat, (prev, ts), least, guard.purge_behind)?;
             record_applied(self.sys, w, at, ts)

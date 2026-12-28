@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
-use crate::limits::check_key_set;
+use crate::limits::check_indexes;
 use crate::types::IndexDef;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,7 +18,10 @@ pub struct IndexMeta {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyspaceDef {
+    /// The number of its shard, which no other ever gets.
     pub id: u32,
+    /// The group that owns it.
+    pub group: u32,
     pub name: String,
     pub indexes: Vec<IndexMeta>,
     /// Whether the keyspace keeps a change feed (R-CDC-5).
@@ -25,12 +29,58 @@ pub struct KeyspaceDef {
     /// The indexes' positions in the order of their names, to find one by:
     /// there can be tens of thousands.
     by_name: Vec<u16>,
+    /// What the replica knows of when its records expire.
+    pub(crate) first_expiry: FirstExpiry,
 }
 
+/// No record of a keyspace expires before this, in milliseconds since the
+/// Unix epoch (R-API-9); some may expire later than it says. It is not part of
+/// the definition: replicas may differ in it.
+#[derive(Debug, Default)]
+pub(crate) struct FirstExpiry(AtomicU64);
+
+impl FirstExpiry {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Under the writer lock, by whoever looked.
+    pub fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::Relaxed);
+    }
+
+    /// A record that expires then was written, or may be.
+    pub fn note(&self, ms: u64) {
+        if ms < self.get() {
+            self.0.fetch_min(ms, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Clone for FirstExpiry {
+    fn clone(&self) -> Self {
+        FirstExpiry(AtomicU64::new(self.get()))
+    }
+}
+
+impl PartialEq for FirstExpiry {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FirstExpiry {}
+
 impl KeyspaceDef {
-    pub fn new(id: u32, name: &str, indexes: &[IndexDef], changes: bool) -> KeyspaceDef {
+    pub fn new(
+        id: u32,
+        group: u32,
+        name: &str,
+        indexes: &[IndexDef],
+        changes: bool,
+    ) -> KeyspaceDef {
         Self::from_parts(
-            id,
+            (id, group),
             name.to_string(),
             // Invariant: no more than ids (`validate_keyspace`).
             (1..=u16::MAX)
@@ -45,7 +95,12 @@ impl KeyspaceDef {
         )
     }
 
-    fn from_parts(id: u32, name: String, indexes: Vec<IndexMeta>, changes: bool) -> KeyspaceDef {
+    fn from_parts(
+        (id, group): (u32, u32),
+        name: String,
+        indexes: Vec<IndexMeta>,
+        changes: bool,
+    ) -> KeyspaceDef {
         // Invariant: no more than ids, so positions fit too.
         let mut by_name: Vec<u16> = (0..=u16::MAX).take(indexes.len()).collect();
         by_name.sort_unstable_by(|a, b| {
@@ -55,10 +110,12 @@ impl KeyspaceDef {
         });
         KeyspaceDef {
             id,
+            group,
             name,
             indexes,
             changes,
             by_name,
+            first_expiry: FirstExpiry::default(),
         }
     }
 
@@ -93,7 +150,7 @@ impl KeyspaceDef {
         }
         let sizes = self.indexes.iter().map(|i| i.name.len());
         let sizes = sizes.chain([index.name.len()]);
-        check_key_set("indexes per keyspace", self.indexes.len() + 1, sizes)?;
+        check_indexes(self.indexes.len() + 1, sizes)?;
         let mut def = self.clone();
         let (Ok(at) | Err(at)) = at;
         // Invariant: fewer than there are ids, checked above.
@@ -126,8 +183,9 @@ impl KeyspaceDef {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        v.push(2u8); // format version
+        v.push(3u8); // format version
         v.extend_from_slice(&self.id.to_be_bytes());
+        v.extend_from_slice(&self.group.to_be_bytes());
         put_str(&mut v, &self.name);
         v.extend_from_slice(&(self.indexes.len() as u16).to_be_bytes());
         for i in &self.indexes {
@@ -141,14 +199,14 @@ impl KeyspaceDef {
 
     pub fn decode(b: &[u8]) -> Result<KeyspaceDef> {
         let mut r = Reader { b, pos: 0 };
-        // Format 2 adds the change feed flag; format 1 kept every feed off.
-        let format = r.u8()?;
-        if format != 1 && format != 2 {
+        // Format 3 names the group, which the id did before.
+        if r.u8()? != 3 {
             return Err(Error::Corruption(
                 "unknown keyspace definition format".into(),
             ));
         }
         let id = r.u32()?;
+        let group = r.u32()?;
         let name = r.str()?;
         let n = r.u16()?;
         let mut indexes = Vec::with_capacity(n as usize);
@@ -158,8 +216,8 @@ impl KeyspaceDef {
             let name = r.str()?;
             indexes.push(IndexMeta { id, name, unique });
         }
-        let changes = format == 2 && r.u8()? != 0;
-        Ok(Self::from_parts(id, name, indexes, changes))
+        let changes = r.u8()? != 0;
+        Ok(Self::from_parts((id, group), name, indexes, changes))
     }
 }
 
@@ -175,14 +233,9 @@ mod def_tests {
                 name: "by_x".into(),
                 unique: true,
             };
-            let def = KeyspaceDef::new(7, "k", &[index], changes);
+            let def = KeyspaceDef::new(70_000, 7, "k", &[index], changes);
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
         }
-        // Format 1, written before the flag existed, reads as off.
-        let mut v1 = KeyspaceDef::new(7, "k", &[], true).encode();
-        v1[0] = 1;
-        v1.pop();
-        assert!(!KeyspaceDef::decode(&v1).unwrap().changes);
     }
 }
 
@@ -253,13 +306,14 @@ impl Catalog {
             .ok_or_else(|| Error::KeyspaceNotFound(name.to_string()))
     }
 
-    /// The id for a new keyspace in the group whose system keyspace is
-    /// `sys`: the ids after `sys`, within the group's block.
-    pub fn next_keyspace_id(&self, sys: u32) -> Result<u32> {
-        let max = self.by_name.values().map(|k| k.id).max().unwrap_or(sys);
-        match max.checked_add(1) {
-            Some(id) if crate::layout::group_of(id) == crate::layout::group_of(sys) => Ok(id),
-            _ => Err(Error::LimitExceeded("keyspaces per group")),
+    /// The number for a new shard: after all there are. None is ever removed,
+    /// so none is given out again.
+    pub(crate) fn next_id(&self) -> Result<u32> {
+        let ids = self.by_name.values().map(|k| k.id + 1);
+        match ids.fold(crate::layout::FIRST_SHARD, u32::max) {
+            // The last has no number after it ([`crate::layout::span`]).
+            u32::MAX => Err(Error::LimitExceeded("keyspaces")),
+            id => Ok(id),
         }
     }
 }

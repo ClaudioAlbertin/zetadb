@@ -224,7 +224,7 @@ name: `email` = `ada@example.com`, `status` = `open`. Such a name, with its
 keys, is an index: another sorted order over the same records. The name says
 what the keys are, and keeps apart keys that look alike but mean different
 things. A keyspace can have any number of indexes, up
-to the format's 65,535, and each adds to the cost of a write.
+to the format's 65,519, and each adds to the cost of a write.
 
 - A unique index allows each key once in the whole keyspace, such as an
   email address. A write that would give a second record the same key
@@ -1149,7 +1149,7 @@ nothing is ever truncated.
 | Key size, primary or index, once encoded | 1 KiB each; the operator can set it, up to 65,535 bytes ([`--max-key-size`](cluster.md)) |
 | Value size, written or compared | 1 MiB; the operator can set it, up to 1000 MiB ([`--max-value-size`](cluster.md)) |
 | One write, or one transaction with everything in it | 10 MiB (`request size`); if values may be over 4 MiB, twice their maximum size and 2 MiB |
-| Indexes per keyspace | 65,535 |
+| Indexes per keyspace | 65,519 |
 | Index keys per record, all indexes together | 65,535, and 256 MiB, each counted with its index's name and the primary key |
 | Conditions and operations in a transaction | as many as fit in a request; it may write 512 MiB besides the values it carries, and read 2 GiB |
 | Keyspace and index names | 65,535 bytes |
