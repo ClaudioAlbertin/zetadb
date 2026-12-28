@@ -866,7 +866,8 @@ version.
     dated. If more than 0.1% of the requests fail in a round,
     the result does not count.
   - **A minute per measurement**, so that every database also does the work it
-    puts off, such as checkpoints and compaction. Zeta alone may take less.
+    puts off, such as checkpoints and compaction. Zeta alone may take less, but
+    at least 20 s, so that a run with writes includes compaction (E-0332).
   - **In Docker**, the servers and the load generator, with the same limits on
     CPU and memory for each database. A native run is never compared with one
     in Docker.
