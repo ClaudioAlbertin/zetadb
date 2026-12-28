@@ -348,8 +348,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     and reused only to retry that same request, unchanged.
   - **Remembered replies.** The replicated state keeps the reply to each
     of the last 1,024 sequence numbers of a session, in slot `seq mod
-    1024`, written in the same commit as the request's effects if one group
-    has them all. A request
+    1024`. It becomes durable together with the request's effects if one group
+    has them all, so that a crash keeps both or neither. A request
     whose reply is remembered is not executed again; the remembered reply
     is returned, whatever the retry contains, except that a write numbered
     like a remembered transaction, or the reverse, is refused as an invalid

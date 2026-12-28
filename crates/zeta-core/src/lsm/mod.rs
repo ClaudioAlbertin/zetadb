@@ -128,6 +128,22 @@ fn se(e: impl std::fmt::Display) -> Error {
 /// ([`Lsm::freeze_until`]).
 pub type Hold = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
+/// Entries that belong to a frozen memtable and are added to it only by its
+/// flush, so that no writer waits for that. Whoever has them finds them there
+/// until then.
+pub trait Late: Send + Sync {
+    /// Their commit timestamp: that of no entry of theirs in the memtable is
+    /// higher.
+    fn ts(&self) -> u64;
+    /// Pass each to `add`, as key and value.
+    fn each(&self, add: &mut dyn FnMut(&[u8], &[u8]));
+    /// Whoever reads the engine from now on finds them.
+    fn done(&self);
+}
+
+/// Most late entries added under one hold of the memtable's locks.
+const LATE_AT_ONCE: usize = 64;
+
 /// A frozen memtable, the state at `tag`.
 #[derive(Clone)]
 struct Frozen {
@@ -135,6 +151,33 @@ struct Frozen {
     tag: u64,
     /// What its flush waits for before it installs, if anything.
     hold: Option<Hold>,
+    /// What it still lacks.
+    late: Arc<Mutex<Vec<Arc<dyn Late>>>>,
+}
+
+impl Frozen {
+    /// Add what the memtable still lacks, once: others wait until it is there.
+    fn add_late(&self, seq: &AtomicU64) {
+        let mut all = self.late.lock().expect("late lock poisoned");
+        for late in all.drain(..) {
+            let (mut chunk, mut some) = (memtable::Chunk::default(), memtable::Pending::new());
+            late.each(&mut |k, v| {
+                let w = view::Written {
+                    value: Some(chunk.copy(v)),
+                    ts: None,
+                };
+                some.insert(memtable::Key::new(chunk.copy(k)), w);
+                if some.len() == LATE_AT_ONCE {
+                    let some = std::mem::take(&mut some);
+                    self.mem.apply(seq, late.ts(), some, &mut chunk);
+                }
+            });
+            if !some.is_empty() {
+                self.mem.apply(seq, late.ts(), some, &mut chunk);
+            }
+            late.done();
+        }
+    }
 }
 
 /// Everything a reader needs, as of one moment.
@@ -535,7 +578,8 @@ impl Lsm {
     /// A consistent snapshot of the latest committed state.
     pub fn read(&self) -> ReadView {
         // The version first, then the sequence number: everything the
-        // version holds in runs and frozen memtables was committed before.
+        // version holds in runs and frozen memtables was committed before,
+        // but for late entries, which their owner has until they are there.
         // Both before the version can be replaced: a commit that followed
         // the installation of a run must not be seen without that run.
         let current = self.current.read().expect("version lock poisoned");
@@ -802,26 +846,47 @@ impl Lsm {
     /// background work. Call between writes, never during one: `tag` must
     /// describe every write so far.
     pub fn freeze(&self, tag: u64) {
-        self.freeze_held(tag, None);
+        self.freeze_held(tag, None, Vec::new());
     }
 
     /// As [`Lsm::freeze`], but the memtable becomes durable only once
     /// `hold` has returned: its flush calls that before it installs. So the
     /// caller may freeze writes that must not be durable yet, and the wait
     /// falls to background work. A writer that has to make room may flush
-    /// too, so `hold` must return without that writer's help.
-    pub fn freeze_until(&self, tag: u64, hold: Hold) {
-        self.freeze_held(tag, Some(hold));
+    /// too, so `hold` must return without that writer's help. `late` belongs
+    /// to the memtable too, which must not be empty.
+    pub fn freeze_until(&self, tag: u64, hold: Hold, late: Vec<Arc<dyn Late>>) {
+        self.freeze_held(tag, Some(hold), late);
     }
 
-    fn freeze_held(&self, tag: u64, hold: Option<Hold>) {
+    /// Add to the frozen memtables what they still lack.
+    pub fn add_late(&self) {
+        self.add_late_until(None);
+    }
+
+    /// The same up to one of them. The oldest first, also while another flush
+    /// is at an older one: who looks for a late entry looks at the newest first,
+    /// and would take an older one for the latest if a newer one was gone.
+    fn add_late_until(&self, last: Option<&Arc<Memtable>>) {
+        for f in self.version().frozen.iter().rev() {
+            f.add_late(&self.seq);
+            if last.is_some_and(|m| Arc::ptr_eq(m, &f.mem)) {
+                break;
+            }
+        }
+    }
+
+    fn freeze_held(&self, tag: u64, hold: Option<Hold>, late: Vec<Arc<dyn Late>>) {
         let _w = self.write.lock().expect("write lock poisoned");
         let _s = self.swap.write().expect("swap lock poisoned");
         if self.version().mem.is_empty() {
+            assert!(late.is_empty(), "late entries of an empty memtable");
             return;
         }
+        let late = Arc::new(Mutex::new(late));
         self.update(|v| {
             let mut frozen = vec![Frozen {
+                late: late.clone(),
                 mem: v.mem.clone(),
                 tag,
                 hold: hold.clone(),
@@ -1165,7 +1230,7 @@ impl Lsm {
     /// level 0. Returns false if there was none, or [`MAX_FLUSHES`] are in
     /// progress already.
     fn flush_one(&self) -> Result<bool> {
-        let Frozen { mem, tag, hold } = {
+        let next = {
             let mut st = self.flushing.lock().expect("flush lock poisoned");
             self.check_failed()?;
             if st.len() >= MAX_FLUSHES {
@@ -1185,11 +1250,13 @@ impl Lsm {
             st.push(next.mem.clone());
             next
         };
+        let Frozen { mem, tag, hold, .. } = next;
         // Release the claim however this ends, and wake those waiting.
         let _claim = Unclaim {
             lsm: self,
             mem: &mem,
         };
+        self.add_late_until(Some(&mem));
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.

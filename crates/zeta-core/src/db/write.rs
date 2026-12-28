@@ -224,6 +224,10 @@ impl Db {
         let evict = full.then(|| sessions.oldest()).flatten();
         let ts = guard.next_ts();
         self.store.make_room()?;
+        if evict.is_some() {
+            // Its replies are looked for in the engine.
+            self.store.add_late();
+        }
         self.commit(ts, |w| {
             if let Some(old) = evict {
                 w.remove(&layout::session_key(shard, old))?;
@@ -253,6 +257,11 @@ impl Db {
             sessions.remove(old);
         }
         sessions.touch(id, clock);
+        // Else storing what was in memory of it would set that back.
+        guard.unstored.use_stored(shard, id);
+        if let Some(old) = evict {
+            guard.unstored.remove(shard, old);
+        }
         self.committed(&mut guard, at, ts);
         Ok(true)
     }

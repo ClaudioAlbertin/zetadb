@@ -16,9 +16,9 @@ use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
-use crate::lsm::{ReadView, WriteView};
+use crate::lsm::{Late, ReadView};
 use crate::record::StoredRecord;
-use crate::session::{self, Admission, Remembered};
+use crate::session::{self, Admission, Aside, Remembered};
 use crate::tuple::Tuple;
 use crate::types::{Origin, Target, Txn, TxnOutcome};
 
@@ -249,7 +249,10 @@ impl Db {
     /// The highest number that has a reply of the requests of a session of a
     /// shard.
     pub fn newest_reply(&self, shard: u32, session: u128) -> Result<Option<u64>> {
-        let mut newest = None;
+        // Held, so that none moves to the engine in between.
+        let g = self.lock_writer();
+        let aside = g.aside.iter().map(|a| a.get().newest(shard, session));
+        let mut newest = aside.max().flatten();
         let ends = [0, u16::MAX].map(|slot| layout::reply_key(shard, session, slot));
         let [lo, hi] = [&ends[0][..], &ends[1][..]].map(Bound::Included);
         self.store.read().scan(lo, hi, false, |_, v| {
@@ -257,27 +260,34 @@ impl Db {
             newest = newest.max(Some(seq));
             Ok(true)
         })?;
-        Ok(newest)
+        Ok(newest.max(g.unstored.newest(shard, session)))
     }
 
     /// What a request sent in a session gets instead of being run (R-API-6),
     /// if it is not to be run.
     pub fn replied(&self, o: Origin) -> Result<Option<Result<TxnOutcome>>> {
-        let known = self.lock_writer().knows(&o);
-        let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
-        let view = self.store.read();
-        Ok(
-            match view.get_with(&key, |slot| session::admit(known, o, slot))?? {
-                Admission::Execute => None,
-                Admission::Answer(Remembered::Txn(r)) => Some(r),
-                Admission::Answer(_) => Some(Err(super::write::reused())),
-                Admission::Refuse(e) => Some(Err(e)),
-            },
-        )
+        let g = self.lock_writer();
+        let known = g.knows(&o);
+        let kept = g.reply(o, |_, reply| session::admit(known, o, Some(reply)));
+        let admission = match kept {
+            Some(admission) => admission,
+            None => {
+                let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
+                let view = self.store.read();
+                view.get_with(&key, |slot| session::admit(known, o, slot))?
+            }
+        };
+        Ok(match admission? {
+            Admission::Execute => None,
+            Admission::Answer(Remembered::Txn(r)) => Some(r),
+            Admission::Answer(_) => Some(Err(super::write::reused())),
+            Admission::Refuse(e) => Some(Err(e)),
+        })
     }
 
-    /// These requests of sessions are in the log now, in this order.
-    pub fn touch_sessions(&self, sent: &[Origin]) -> Result<()> {
+    /// These requests of sessions are in the log now, in this order. Returns about
+    /// how many bytes only memory has of the sessions.
+    pub fn touch_sessions(&self, sent: &[Origin]) -> usize {
         let mut g = self.lock_writer();
         let mut known = Vec::with_capacity(sent.len());
         for o in sent {
@@ -286,35 +296,85 @@ impl Db {
                 known.push((o.shard, o.session, std::cmp::Reverse(s.tick())));
             }
         }
-        if known.is_empty() {
-            return Ok(());
-        }
         // Only the last of each session counts.
         known.sort_unstable();
         known.dedup_by_key(|(shard, session, _)| (*shard, *session));
-        for (shard, session, clock) in &known {
-            if let Some(s) = g.sessions.get_mut(shard) {
-                s.touch(*session, clock.0);
+        for (shard, session, clock) in known {
+            if let Some(s) = g.sessions.get_mut(&shard) {
+                s.touch(session, clock.0);
+                g.unstored.used(shard, session, clock.0);
             }
+        }
+        g.unstored.bytes()
+    }
+
+    /// Store all that only memory has of the sessions, as the engine must have it
+    /// before the state goes elsewhere. It never waits for the disk.
+    pub fn store_sessions(&self) -> Result<()> {
+        self.store_sessions_of(&mut self.lock_writer())
+    }
+
+    pub(super) fn store_sessions_of(&self, g: &mut WriterState) -> Result<()> {
+        if g.aside.iter().any(|a| !a.get().is_empty()) {
+            self.store.add_late();
+        }
+        g.aside.clear();
+        let all = std::mem::take(&mut g.unstored);
+        if all.is_empty() {
+            return Ok(());
         }
         // The group ends if this fails, and with it what it has in memory.
         self.commit(g.commit_ts, |w| {
-            for (shard, session, clock) in &known {
-                let key = layout::session_key(*shard, *session);
-                w.insert(&key, &session::encode_header(clock.0))?;
-            }
-            Ok(())
+            let mut stored = Ok(());
+            all.each(&mut |k, v| {
+                if stored.is_ok() {
+                    stored = w.insert(k, v);
+                }
+            });
+            stored
         })
+    }
+
+    /// The same for a memtable that is about to freeze: its flush stores it, and
+    /// until then it is looked up here.
+    pub fn set_sessions_aside(&self) -> Option<Arc<dyn Late>> {
+        let mut g = self.lock_writer();
+        g.aside.retain(|a| !a.get().is_empty());
+        if g.unstored.is_empty() {
+            return None;
+        }
+        let all = std::mem::take(&mut g.unstored);
+        let all = Arc::new(Aside::new(g.commit_ts, all));
+        g.aside.push(all.clone());
+        Some(all)
     }
 
     /// Keep the reply to a request for its retries, unless the slot has that
     /// of a later one: requests of a session may finish in any order.
     pub fn remember(&self, o: Origin, outcome: &TxnOutcome) -> Result<()> {
-        let g = self.lock_writer();
-        if !g.knows(&o) {
-            return Ok(());
+        let mut g = self.lock_writer();
+        match reply_to(o, outcome) {
+            Some(reply) if g.knows(&o) => self.keep_reply(&mut g, o.into(), reply),
+            _ => Ok(()),
         }
-        self.commit(g.commit_ts, |w| remember_in(w, o.into(), outcome))
+    }
+
+    /// Keep a reply in memory, unless its slot has that of a later request.
+    pub(super) fn keep_reply(&self, g: &mut WriterState, keep: Keep, reply: Vec<u8>) -> Result<()> {
+        let o = keep.origin;
+        let has = match g.reply(o, |seq, _| seq) {
+            Some(seq) => Some(seq),
+            None if keep.newest => None,
+            None => {
+                let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
+                let view = self.store.read();
+                view.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?
+            }
+        };
+        if has.is_none_or(|seq| seq <= o.seq) {
+            g.unstored.put(o, reply);
+        }
+        Ok(())
     }
 }
 
@@ -338,27 +398,19 @@ fn holder(
     pk.map(|pk| Tuple::decode(&pk)).transpose()
 }
 
-/// One that named a keyspace the group did not have came to nothing, and is
-/// not kept: the group may have it by the time the request comes again
-/// (R-PART-6).
-pub(super) fn remember_in(w: &mut WriteView, keep: Keep, outcome: &TxnOutcome) -> Result<()> {
-    let o = keep.origin;
+/// The reply to keep for the retries of a request. One that named a keyspace the
+/// group did not have came to nothing, and has none: the group may have it by the
+/// time the request comes again (R-PART-6).
+pub(super) fn reply_to(o: Origin, outcome: &TxnOutcome) -> Option<Vec<u8>> {
     if let TxnOutcome::Aborted(failed) = outcome
         && failed
             .iter()
             .any(|(_, e)| matches!(e, Error::KeyspaceNotFound(_)))
     {
-        return Ok(());
-    }
-    let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
-    if !keep.newest {
-        let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
-        if has.is_some_and(|seq| seq > o.seq) {
-            return Ok(());
-        }
+        return None;
     }
     let reply = Remembered::Txn(Ok(outcome.clone()));
-    w.insert(&key, &session::encode_reply(o.seq, &reply))
+    Some(session::encode_reply(o.seq, &reply))
 }
 
 pub(super) fn stored(view: &ReadView, ks: &Arc<KeyspaceDef>, pk_enc: &[u8]) -> Result<Option<Due>> {

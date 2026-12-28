@@ -56,6 +56,10 @@ impl Node {
     }
 
     fn put(&self, g: usize, ts: u64, pk: u64, ttl_ms: Option<u64>, seq: Option<u64>) {
+        self.put_in(g, ts, pk, ttl_ms, seq.map(origin));
+    }
+
+    fn put_in(&self, g: usize, ts: u64, pk: u64, ttl_ms: Option<u64>, o: Option<Origin>) {
         let op = WriteOp::Put {
             keyspace: KS.into(),
             pk: tuple![pk],
@@ -75,7 +79,7 @@ impl Node {
             }),
             keys: [].into(),
             unheld: false,
-            todo: Todo::Run(seq.map(|seq| origin(seq).into())),
+            todo: Todo::Run(o.map(Into::into)),
         };
         let did = self.db(g).run_batch(vec![job]).unwrap();
         assert!(matches!(did[..], [Did::Ran(TxnOutcome::Committed(_))]));
@@ -91,8 +95,18 @@ impl Node {
         Ok(r.map(|r| u64::from_be_bytes(r.value[..].try_into().unwrap())))
     }
 
+    /// As the owner of the engine does it.
+    fn freeze(&self) {
+        if self.store.active_bytes() == 0 {
+            self.dbs.iter().for_each(|db| db.store_sessions().unwrap());
+        }
+        let late = self.dbs.iter().filter_map(Db::set_sessions_aside);
+        let late = late.collect();
+        self.store.freeze_until(0, Arc::new(|| Ok(())), late);
+    }
+
     fn flush(&self) {
-        self.store.freeze(0);
+        self.freeze();
         while self.store.background_work().unwrap() {}
     }
 
@@ -343,4 +357,154 @@ fn the_directory_follows_a_shard_and_keeps_its_indexes() {
     install(&a);
     assert_eq!(a.catalog_version(), meta.directory().version);
     assert_eq!(a.catalog().get(KS).unwrap().indexes.len(), 2);
+}
+
+// spec: R-API-6, R-REPL-3
+#[test]
+fn a_snapshot_has_the_replies_that_only_memory_had() {
+    let (from, n) = (Node::new(), Node::new());
+    from.put(1, at(160), 2, None, Some(2));
+    from.settle(1, 170, 5);
+    n.copy(1, &from).unwrap();
+    for seq in [1, 2] {
+        let reply = n.db(1).replied(origin(seq)).unwrap();
+        assert!(matches!(reply, Some(Ok(_))), "{seq}: {reply:?}");
+    }
+}
+
+/// A group that lost a shard needs a snapshot, and others need not wait for it
+/// any more. So it may write to none of its shards from then on.
+// spec: R-API-6, R-PART-8, R-REPL-3
+#[test]
+fn a_group_that_lost_a_shard_leaves_the_others_alone() {
+    let later = origin(1 + limits::SESSION_WINDOW);
+    let all = moved();
+    all.put_in(2, at(330), 1, None, Some(later));
+    all.settle(2, 340, 5);
+    let n = Node::new();
+    assert_eq!(n.db(1).take_at(ID + 1, 1, Some(5)).unwrap(), Taken::Lost);
+    n.copy(2, &all).unwrap();
+    n.db(1).store_sessions().unwrap();
+    let reply = n.db(2).replied(later).unwrap();
+    assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
+}
+
+/// Not even if its replies are still to be stored by a flush.
+// spec: R-API-6
+#[test]
+fn nothing_is_left_of_a_session_that_is_forgotten() {
+    let n = Node::new();
+    n.db(1).touch_sessions(&[origin(1)]);
+    n.freeze();
+    let max = limits::MAX_SESSIONS as u128;
+    for id in 0..max {
+        n.db(1).register_session_at(ID, 100 + id, None).unwrap();
+    }
+    assert!(!n.db(1).knows_session(origin(1)));
+    let n = n.reopen();
+    assert_eq!(n.db(1).sessions(), max as usize);
+    assert!(!n.db(1).knows_session(origin(1)));
+    n.db(1).register_session_at(ID, 9, None).unwrap();
+    assert!(n.db(1).replied(origin(1)).unwrap().is_none());
+}
+
+/// A session that is registered again counts as used then, also once a flush
+/// has stored what was in memory of it: replicas forget the same one.
+// spec: R-API-6
+#[test]
+fn a_session_registered_again_was_used_then() {
+    let n = Node::new();
+    n.db(1).touch_sessions(&[origin(1)]);
+    n.db(1).register_session_at(ID, 9, Some(5)).unwrap();
+    let clock = n.db(1).session_clock();
+    let n = n.reopen();
+    assert_eq!(n.db(1).session_clock(), clock);
+}
+
+/// What is in memory of sessions is counted, and storing it leaves none.
+#[test]
+fn what_sessions_have_in_memory_is_counted() {
+    let n = Node::new();
+    let one = n.db(1).touch_sessions(&[]);
+    n.put(1, at(200), 2, None, Some(2));
+    let two = n.db(1).touch_sessions(&[]);
+    assert!(one > 0 && two > one, "{one} {two}");
+    // The same slot again.
+    n.put(1, at(210), 2, None, Some(2 + limits::SESSION_WINDOW));
+    let again = n.db(1).touch_sessions(&[]);
+    assert!(again.abs_diff(two) < 8, "{two} {again}");
+    n.db(1).store_sessions().unwrap();
+    assert_eq!(n.db(1).touch_sessions(&[]), 0);
+}
+
+/// The latest reply in each slot is there for a retry, whatever of them is in
+/// the engine and whatever is still in memory, and whichever group has the
+/// shard.
+// spec: R-API-6, R-PART-8
+#[test]
+fn the_latest_replies_are_there_wherever_they_are_stored() {
+    use std::collections::BTreeMap;
+    use zeta_core::limits::SESSION_WINDOW;
+    for seed in 0..60 {
+        let mut rng = rng::SimRng::new(seed);
+        let mut n = Node::new();
+        for id in 10..14 {
+            n.db(1).register_session_at(ID, id, Some(5)).unwrap();
+        }
+        // By session and slot, the number of the request and its version.
+        let mut kept: BTreeMap<(u128, u64), (u64, u64)> = BTreeMap::new();
+        let (mut now, mut index, mut g, mut term) = (200, 10, 1, 0);
+        for _ in 0..300 {
+            now += 1;
+            index += 1;
+            let o = Origin {
+                shard: ID,
+                session: rng.range(10, 14).into(),
+                seq: rng.range(0, 6) * SESSION_WINDOW + rng.range(1, 6),
+            };
+            let slot = (o.session, o.seq % SESSION_WINDOW);
+            let retry = n.db(g).replied(o).unwrap();
+            match kept.get(&slot).copied() {
+                Some((seq, _)) if seq > o.seq => {
+                    assert!(matches!(retry, Some(Err(Error::Unavailable(_)))));
+                }
+                Some((seq, version)) if seq == o.seq => {
+                    let Some(Ok(TxnOutcome::Committed(done))) = retry else {
+                        panic!("seed {seed}: {retry:?}");
+                    };
+                    assert_eq!(done[0], WriteOutcome::Written { version }, "seed {seed}");
+                }
+                _ => assert!(retry.is_none(), "seed {seed}: {retry:?}"),
+            }
+            // It may finish after a later one took its slot.
+            if kept.get(&slot).is_none_or(|(seq, _)| *seq != o.seq) {
+                n.put_in(g, at(now), rng.range(0, 9), None, Some(o));
+                let of = kept.entry(slot).or_insert((o.seq, at(now)));
+                *of = (*of).max((o.seq, at(now)));
+            }
+            n.db(g).touch_sessions(&[o]);
+            if rng.chance(1, 3) {
+                // The memtable freezes, and is flushed some time later.
+                n.freeze();
+            }
+            if rng.chance(1, 4) {
+                n.store.background_work().unwrap();
+            }
+            n.settle(g, now, index);
+            if rng.chance(1, 25) {
+                n = n.reopen();
+            }
+            if rng.chance(1, 40) {
+                let to = 1 + g % 3;
+                term += 1;
+                index += 1;
+                assert!(n.db(g).give_at(ID, to as u32, term, Some(index)).unwrap());
+                n.settle(to, now, index);
+                let took = n.db(to).take_at(ID, term, Some(index + 1)).unwrap();
+                assert!(matches!(took, Taken::Done), "seed {seed}");
+                (g, index) = (to, index + 1);
+            }
+        }
+        assert_eq!(n.db(g).sessions(), 5);
+    }
 }

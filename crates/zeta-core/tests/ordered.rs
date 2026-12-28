@@ -468,7 +468,7 @@ fn the_session_used_least_recently_is_forgotten() {
     // The second is used after the first was used again.
     let touch = |ids: Vec<u128>| {
         let all: Vec<Origin> = ids.into_iter().map(|id| origin(id, 0)).collect();
-        db.touch_sessions(&all).unwrap();
+        db.touch_sessions(&all);
     };
     touch(vec![0, 1, 0, max + 7]);
     touch((3..max).collect());
@@ -484,6 +484,9 @@ fn the_session_used_least_recently_is_forgotten() {
         assert_eq!(db.sessions(), max as usize);
         assert!(gone(id), "{id}");
     }
+    // Nothing is left of them to store.
+    db.store_sessions().unwrap();
+    assert_eq!(db.sessions(), max as usize);
     assert!(!gone(3));
 }
 

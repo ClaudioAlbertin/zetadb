@@ -2312,10 +2312,27 @@ impl Replica {
     }
 
     /// Store what the ordered group keeps in memory, so that the engine has all
-    /// of its state: before the memtable freezes, and before a snapshot is
-    /// taken or replaces it.
+    /// of its state: before a snapshot is taken or replaces it.
     pub fn store_order(&mut self) -> io::Result<()> {
+        match &mut self.order {
+            Some(o) => {
+                o.store_rows()?;
+                self.db.store_sessions().map_err(io_err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The same before the memtable freezes, but for the sessions, of which
+    /// there can be too much to wait for ([`Replica::set_aside`]).
+    pub fn store_rows(&mut self) -> io::Result<()> {
         self.order.as_mut().map_or(Ok(()), Ordered::store_rows)
+    }
+
+    /// The rest, which the frozen memtable's flush is to store.
+    pub fn set_aside(&mut self) -> Option<Arc<dyn zeta_core::lsm::Late>> {
+        self.order.as_ref()?;
+        self.db.set_sessions_aside()
     }
 
     /// Pin the snapshot that Raft asked for, if it has yet to be.

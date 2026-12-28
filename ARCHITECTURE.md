@@ -691,7 +691,8 @@ Sharing one engine and one log has consequences the `Store` handles:
   again anyway. The replica stores it before a freeze, before it pins a
   snapshot for a follower, and before it pauses to receive one. Of more than
   2048 transactions it stores the oldest at once, so that a freeze never has
-  many left to store.
+  many left to store. The sessions and their replies stay in memory too, but
+  the flush stores them (§3.8).
 - **One flush for every group.** One log flush job covers every group's
   appends.
 - **Snapshots.** A group receiving a snapshot stops applying until it is
@@ -1212,8 +1213,9 @@ flowchart LR
 
 - **The result does not depend on how a batch is divided,** nor on what is
   in it: replicas have different batches and may have different numbers of
-  cores. Transactions that touch the same record, unique key or session
-  slot run one after another on one core.
+  cores. Transactions that touch the same record or unique key run one
+  after another on one core. Replies are put in their slots once all have
+  run, in order.
 - **Which unique keys a transaction replaces is known only once its records
   are read.** If one of those is touched by something already in the batch,
   it waits for the next one. If nobody holds the unique keys that it names, it is
@@ -1858,12 +1860,32 @@ flowchart TD
   K -->|"yes"| SL{"what does slot<br/>seq mod 1024 hold?"}
   SL -->|"the same seq"| REM["return the remembered reply,<br/>do not run"]
   SL -->|"a newer seq"| UN["Unavailable"]
-  SL -->|"an older seq or nothing"| RUN["run it, and write its reply to the slot<br/>in the same engine write as its effects"]
+  SL -->|"an older seq or nothing"| RUN["run it, and put its reply in the slot"]
 ```
 
-Because the reply and the effects are one engine write, a crash keeps
-both or neither. A storage failure is not remembered: it stops the
-replica rather than answering.
+**Where replies are.** The latest ones, and when each session was last used, are
+in memory (`session::Unstored`), where a newer reply takes the slot of an older
+one. Until they are stored the log has the requests, and a replica that starts
+again runs those after the last flush, which gives it their replies as well. So a
+crash keeps both the effects of a request and its reply, or neither. Each reply is
+stored once at most (E-0331):
+
+- **When the memtable freezes,** each group sets what it has aside
+  (`session::Aside`), which takes no time, as every group waits during a
+  freeze. It belongs to the frozen memtable, and the flush adds it there before
+  it writes the run (`lsm::Late`). A retry is looked up in memory first, then in
+  what is set aside, the newest first, then in the engine.
+- **Before the state goes elsewhere** all is stored at once
+  (`Db::store_sessions`): before a snapshot is pinned or begins to arrive, before
+  a shard is given away, and when the group finds that it lost one. The same goes
+  for a group with more than 32 MiB of them, which only requests that write next
+  to nothing reach before the memtable is full.
+
+Two flushes may run at once. Each first adds what is aside for older memtables:
+the lookup goes from new to old, so an older reply must not outlive a newer one in
+memory, or a retry of the newer request would run again.
+
+A storage failure is not remembered: it stops the replica rather than answering.
 
 **Across groups** (E-0320). The reply is not known where the session is until every
 group has answered, so it cannot be written with the effects:
@@ -1874,7 +1896,7 @@ group has answered, so it cannot be written with the effects:
   their part can happen.
 - Once all are there, it puts the reply together (`coord::merge`) and logs it as
   `Entry::Reply`, in place of the outcome alone. Every replica that applies the
-  entry writes the reply to the slot (`Db::remember`). Until then the reply is
+  entry puts the reply in the slot (`Db::remember`). Until then the reply is
   part of what a replica remembers of the transaction, also in snapshots, and a
   new leader logs what is missing.
 - A **copy under another id** that comes meanwhile does not run. One within a
@@ -2225,6 +2247,7 @@ refuses or delays work instead of running out of memory.
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-group transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |
+| Replies to retries, and sessions used, with something yet to be stored (`MAX_UNSTORED`) | 32 MiB per group on each node | all are stored |
 | Transactions waiting in an ordered group (`Limits::waiting`) | 4096 per group | `Overloaded`; of a transaction across groups, a refusal in the log |
 | Transactions remembered by an ordered group (`Limits::remembered`) | 1,048,576 per group, 10 s after they began and until all groups have the outcome | `Overloaded` |
 | Transactions that a group hears of from others before its own part comes (`Limits::early`) | 4096 per group | forgotten, and asked for again |
@@ -2263,7 +2286,7 @@ flowchart LR
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
 | Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, shards moved between the groups, also on other nodes, groups that begin and are emptied, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
-| Shards in the engine | `zeta-core/tests/shards.rs` | a shard passes from one group of a node to another, whose replicas are not equally far, with crashes between the steps |
+| Shards in the engine | `zeta-core/tests/shards.rs` | a shard passes from one group of a node to another, whose replicas are not equally far, with crashes between the steps; the replies to retries wherever they are, in memory, set aside or stored |
 | Replicas that leave and return | `zeta-replica/tests/moves.rs` | a node deletes a replica, crashes halfway, and takes up another one of the same group |
 | Planning placements | `zeta-replica/src/placement/tests.rs` | which replicas and shards are to move next, for random clusters |
 | Group simulation | `zeta-replica/tests/groups_sim.rs` | see below |

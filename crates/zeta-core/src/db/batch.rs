@@ -12,16 +12,14 @@ use crate::feed::{MarkerSizes, count_markers, store_markers};
 use crate::hlc;
 use crate::layout;
 use crate::lsm::{Lane, Lsm, WriteView, Writes};
-use crate::map::Map;
 use crate::record::StoredRecord;
-use crate::session::slot;
 use crate::types::{Origin, Target, Txn, TxnOutcome, WriteOp};
 use crate::workers::{Workers, each};
 
 use super::Db;
 use super::expiry::expired;
 use super::ops::{Counters, delete_record, encode_key, txn_in};
-use super::order::remember_in;
+use super::order::reply_to;
 
 /// The most that what a core tries would write and is kept until it is decided
 /// may take. Whatever is beyond that is worked out again.
@@ -95,6 +93,8 @@ impl Tried {
 struct Ran {
     lane: Lane,
     did: Vec<(usize, Did)>,
+    /// The replies to keep, by job.
+    replies: Vec<(usize, Keep, Vec<u8>)>,
     next_expiry_ms: u64,
     expired: u64,
     markers: MarkerSizes,
@@ -146,8 +146,10 @@ impl Db {
         let mut written = Vec::with_capacity(ran.len());
         let (mut next, mut expired) = (g.next_expiry_ms, 0);
         let mut markers = MarkerSizes::new();
+        let mut replies = Vec::new();
         for r in ran {
             let r = r?;
+            replies.extend(r.replies);
             for (i, d) in r.did {
                 did[i] = Some(d);
             }
@@ -164,6 +166,10 @@ impl Db {
             self.commit(settled, |w| store_markers(w, markers))?;
         }
         g.next_expiry_ms = next;
+        replies.sort_unstable_by_key(|(i, ..)| *i);
+        for (_, keep, reply) in replies {
+            self.keep_reply(&mut g, keep, reply)?;
+        }
         self.count_expired(expired);
         // Invariant: each is in one lane.
         Ok(did.into_iter().map(|d| d.expect("it ran")).collect())
@@ -176,6 +182,7 @@ impl Batch {
         let mut n = self.n;
         let mut w = self.store.lane();
         let mut did = Vec::with_capacity(lane.len());
+        let mut replies = Vec::new();
         let (mut past, mut tried_bytes) = (BTreeSet::new(), 0);
         n.step = 0;
         for &i in lane {
@@ -240,8 +247,8 @@ impl Batch {
                 continue;
             };
             if let Some(keep) = keep {
-                w.write_ts(Some(settled));
-                remember_in(&mut w, keep, &outcome)?;
+                let reply = reply_to(keep.origin, &outcome);
+                replies.extend(reply.map(|r| (i, keep, r)));
             }
             did.push((i, Did::Ran(outcome)));
         }
@@ -253,6 +260,7 @@ impl Batch {
         Ok(Ran {
             lane: self.store.end_lane(w, &past),
             did,
+            replies,
             next_expiry_ms: n.next_expiry_ms,
             expired: n.expired,
             markers,
@@ -323,8 +331,8 @@ fn delete_expired(
     Ok(())
 }
 
-/// Divide the jobs among the cores there are: those that have a key in common,
-/// or the slot of a session's reply, go to one, in their order.
+/// Divide the jobs among the cores there are: those that have a key in common
+/// go to one, in their order.
 fn lanes(jobs: &[Job], workers: &dyn Workers) -> Vec<Vec<usize>> {
     let width = workers.width().min(jobs.len() / workers.least().max(1));
     if width < 2 {
@@ -351,14 +359,6 @@ fn lanes(jobs: &[Job], workers: &dyn Workers) -> Vec<Vec<usize>> {
     for two in keys.windows(2) {
         if two[0].0 == two[1].0 {
             join(two[0].1, two[1].1);
-        }
-    }
-    let mut replies = Map::default();
-    for (i, j) in jobs.iter().enumerate() {
-        if let Todo::Run(Some(Keep { origin: o, .. })) = j.todo
-            && let Some(before) = replies.insert((o.shard, o.session, slot(o.seq)), i)
-        {
-            join(before, i);
         }
     }
     let mut size = vec![0usize; jobs.len()];
@@ -445,14 +445,9 @@ mod tests {
                 }
             }
             assert!(at.iter().all(Option::is_some), "seed {seed}: none left out");
-            let slot_of = |j: &Job| match j.todo {
-                Todo::Run(keep) => keep.map(|k| slot(k.origin.seq)),
-                _ => None,
-            };
             for i in 0..jobs.len() {
                 for k in 0..i {
-                    let common = keys[i].iter().any(|x| keys[k].contains(x))
-                        || slot_of(&jobs[i]).is_some_and(|s| slot_of(&jobs[k]) == Some(s));
+                    let common = keys[i].iter().any(|x| keys[k].contains(x));
                     assert!(!common || at[i] == at[k], "seed {seed}: {k} and {i}");
                 }
             }

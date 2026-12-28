@@ -248,6 +248,8 @@ impl Db {
             self.committed(&mut g, at, ts);
             return Ok(true);
         }
+        // Its next group finds in the engine all that belongs to it.
+        self.store_sessions_of(&mut g)?;
         next.by_name.remove(&def.name);
         let keyspace = def.name.clone();
         let given = Given { to, term, keyspace };
@@ -297,6 +299,9 @@ impl Db {
             Claim::Mine => {}
             Claim::Wait => return Ok(Taken::Wait),
             Claim::Free | Claim::Newer => {
+                // From here on others may take its shards, which it must not
+                // write to any more.
+                self.store_sessions_of(&mut g)?;
                 changing.lose(self.sys);
                 return Ok(Taken::Lost);
             }

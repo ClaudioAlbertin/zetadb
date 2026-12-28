@@ -78,6 +78,7 @@ impl Db {
 
     /// The group's state now.
     fn pin(&self) -> Result<Pinned> {
+        self.store_sessions()?;
         let view = self.store.read();
         Ok(Pinned {
             index: view_applied(self.sys, &view)?,
@@ -157,6 +158,8 @@ impl Db {
             (layout::meta_key(self.sys, HISTORY_FLOOR), Vec::new()),
         ];
         overrides.sort();
+        // Else a flush would add it to what the snapshot replaces.
+        self.store_sessions()?;
         // Nothing is written between the two.
         let w = self.lock_writer();
         let old = self.shared.then(|| self.store.read());

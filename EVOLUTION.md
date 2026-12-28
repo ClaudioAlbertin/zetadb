@@ -9938,3 +9938,31 @@ Inserts, updates and mixed work with single writes are still 12 to 14 % behind, 
 Point reads were feared to become slower, as a key is no longer in one piece. In runs of 3 s they did not: W1 at 384 against 352 k/s with 20,000 records and 333 against 328 with 1,000,000, both within the noise.
 
 **Runs of 3 s mislead.** Level 0 is merged every 6 to 15 s under this load. While that goes on, the server uses all of its 2 CPUs and Docker stops it for up to 280 ms in half a second. Whether a run of 3 s contains a merge depends on how much was written before it, which any change to what is written shifts. A change that wrote less looked worse in every such run, at 25 ms p99 against 15, and three explanations for that in the code were wrong. The p99 of writes in E-0328 and E-0329 comes from runs of 3 s and says little for the same reason. A comparison of writes needs runs that cover several merges.
+
+## E-0331 · 2026-12-28 · Decision · Keep the replies to retries in memory until the memtable is flushed
+
+**Context.** The reply to each write was stored with its effects (E-0075): one more key per write, although the next write in the same slot of the session makes it useless. The log has the request anyway, so what is needed after a crash can be made again from it, as long as the log goes back that far. It is trimmed once a memtable is flushed, so that is when replies have to be stored.
+
+**Decision.** The latest replies, and when each session was last used, are in memory. When a memtable freezes, each group sets its own aside, and the flush adds them to that memtable before writing it. Before state goes elsewhere (a snapshot, a shard given away) all are stored at once. Protocol, clients, the 1,024 replies per session and what a retry gets stay as they were.
+
+**Rejected.**
+
+- **Storing all of them at the freeze,** which every group waits for: a pause that grows with the number of groups.
+- **Storing them in steps before the freeze:** the same throughput and p99, with pacing code that the flush makes unnecessary.
+- **Keeping no replies on disk:** a replica that starts again, or one that gets a snapshot, would run an old retry twice.
+
+**Results.** In Docker on the SSD, one node with one group, 2 CPUs and 2 GiB, 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, runs in turn, no errors. Both builds have the block layout of E-0330. Each cell is k/s, p50, p99:
+
+| Load | Records | Runs | Replies stored with each write | Replies in memory |
+|---|---|---|---|---|
+| W2 | 1,000,000 | median of 3 × 20 s | 110.8, 8.2, 33 ms | 113.3, 8.0, 31 ms |
+| W3 | 1,000,000 | median of 3 × 20 s | 117.3, 8.0, 30 ms | 107.1, 8.6, 31 ms |
+| W3 | 1,000,000 | median of 4 × 60 s | 95.9, 8.3, 50 ms | 97.0, 8.6, 49 ms |
+| W5 | 20,000 | mean of 2 × 20 s | 109.9, 8.4, 27 ms | 112.4, 8.2, 26 ms |
+| W7 | 20,000 | mean of 2 × 20 s | 93.8, 9.6, 41 ms | 95.2, 9.3, 41 ms |
+
+**Two errors that a review found,** neither of which a test had shown. Two flushes that overlap could take a newer reply out of memory while an older one of the same slot was still there, so that a retry of the newer request would have run again. And a session registered again got back its older time of use when it was stored, so that replicas could have forgotten different sessions. Each has a test now. The random test of replies runs its flushes one after another and cannot see the first.
+
+**Memory.** Up to 32 MiB of replies per group are in memory, besides those set aside for a flush. With more than 64 sessions the slots are not used again before the memtable is full, so each reply is stored as before, only later.
+
+All of the results above are within the noise. The 9 % that W3 lost in runs of 20 s was gone in runs of 60 s. What did change is the work in the background: in one run of 19 s with updates, merges handled 536 MB instead of 1,049. An insert took about 11 % less CPU in an earlier comparison, against the build before both changes. Throughput does not follow, so something other than merges and CPU per insert limits it in this setup. What that is, is not known (issue #67).

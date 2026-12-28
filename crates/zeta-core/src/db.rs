@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::layout::PREFIX_LEN;
 use crate::limits::MAX_NAME_BYTES;
 use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
-use crate::session::Sessions;
+use crate::session::{Aside, Sessions, Unstored};
 use crate::types::{IndexDef, Origin};
 use crate::vfs::Vfs;
 use crate::{layout, session};
@@ -97,6 +97,11 @@ struct WriterState {
     /// The client sessions of each shard (R-API-6), indexed from their
     /// headers.
     sessions: BTreeMap<u32, Sessions>,
+    /// What of them is not in the engine yet ([`Db::store_sessions`]).
+    unstored: Unstored,
+    /// What belongs to memtables that are frozen and is stored by their
+    /// flushes, the newest last.
+    aside: Vec<Arc<Aside>>,
     /// The last version assigned.
     last_version: u64,
     /// As in [`Counters`] (R-API-9).
@@ -119,6 +124,20 @@ impl WriterState {
     fn knows(&self, o: &Origin) -> bool {
         let sessions = self.sessions.get(&o.shard);
         sessions.is_some_and(|s| s.contains(o.session))
+    }
+
+    /// `f` of the number and the reply in the slot of `o`, if the engine may
+    /// not have it yet.
+    fn reply<R>(&self, o: Origin, f: impl FnOnce(u64, &[u8]) -> R) -> Option<R> {
+        if let Some((seq, reply)) = self.unstored.get(o) {
+            return Some(f(*seq, reply));
+        }
+        for a in self.aside.iter().rev() {
+            if let Some((seq, reply)) = a.get().get(o) {
+                return Some(f(*seq, reply));
+            }
+        }
+        None
     }
 
     /// For [`Db::needed_from`].
@@ -361,6 +380,8 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState, bool)> {
         }
         let state = WriterState {
             sessions,
+            unstored: Unstored::default(),
+            aside: Vec::new(),
             last_version: meta_u64(LAST_VERSION)?,
             next_expiry_ms: expiry::first_expiry(&view, &catalog)?,
             purge_behind: meta_u64(PURGE_BEHIND)? != 0,
@@ -438,7 +459,8 @@ impl Db {
                 "a shared engine is checkpointed by its owner".into(),
             ));
         }
-        let w = self.lock_writer();
+        let mut w = self.lock_writer();
+        self.store_sessions_of(&mut w)?;
         // While an earlier freeze still waits for its flush, another would
         // only add a small memtable: let the flush finish.
         if self.store.frozen() == 0 && w.applied <= self.freeze_limit() {
@@ -464,6 +486,8 @@ impl Db {
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()
+            // Else [`Db::checkpoint`] does it, which can fail.
+            && w.unstored.is_empty()
         {
             self.store.freeze(i);
         }

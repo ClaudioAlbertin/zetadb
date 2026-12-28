@@ -495,6 +495,7 @@ fn a_held_memtable_is_not_durable_before_its_hold_returns() {
                 false => Err(Error::Storage("not yet".into())),
             }
         }),
+        Vec::new(),
     );
     assert!(lsm.background_work().is_err());
     assert_eq!((lsm.durable_tag(), lsm.frozen()), (1, 1));
@@ -2009,4 +2010,60 @@ fn a_commit_is_not_seen_without_the_state_it_followed() {
         }
         done.store(true, Ordering::SeqCst);
     });
+}
+
+/// Flushes that overlap add the late entries of an older memtable before those
+/// of a newer one: whoever has them looks for the newest first, and has to find
+/// it in one of the two places.
+// spec: R-API-6
+#[test]
+fn late_entries_are_added_oldest_first() {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+    use zeta_core::lsm::Late;
+    struct Entry {
+        n: u64,
+        begun: Sender<u64>,
+        go: Option<Mutex<Receiver<()>>>,
+        done: Arc<Mutex<Vec<u64>>>,
+    }
+    impl Late for Entry {
+        fn ts(&self) -> u64 {
+            self.n
+        }
+        fn each(&self, add: &mut dyn FnMut(&[u8], &[u8])) {
+            self.begun.send(self.n).unwrap();
+            if let Some(go) = &self.go {
+                go.lock().unwrap().recv().unwrap();
+            }
+            add(b"late", &self.n.to_be_bytes());
+        }
+        fn done(&self) {
+            self.done.lock().unwrap().push(self.n);
+        }
+    }
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", LsmOptions::default()).unwrap();
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let (begun, begins) = channel();
+    let (go, wait) = channel();
+    let mut wait = Some(Mutex::new(wait));
+    for n in 1..=2 {
+        lsm.write(|w| w.insert(b"a", b"1")).unwrap();
+        let (begun, done, go) = (begun.clone(), done.clone(), wait.take());
+        let late = Entry { n, begun, go, done };
+        lsm.freeze_until(n, Arc::new(|| Ok(())), vec![Arc::new(late)]);
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| lsm.background_work().unwrap());
+        assert_eq!(begins.recv().unwrap(), 1);
+        // The first flush is at it. The second must wait for it.
+        s.spawn(|| lsm.background_work().unwrap());
+        let early = begins.recv_timeout(Duration::from_millis(200));
+        go.send(()).unwrap();
+        assert!(early.is_err(), "the newer one was added first");
+    });
+    assert_eq!(*done.lock().unwrap(), [1, 2]);
+    let late = lsm.read().get(b"late").unwrap();
+    assert_eq!(late, Some(2u64.to_be_bytes().to_vec()));
 }

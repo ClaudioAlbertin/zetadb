@@ -23,6 +23,12 @@ use super::{
     Name, Names, Place, Queue, Ran, Reads, Sent, ShardMessage, State, To, Todo, Waiting,
 };
 
+/// How many bytes of replies and of when sessions were used to keep that are not
+/// in the engine yet. All are stored at more, which takes a while, so it is
+/// well above what comes before the memtable is full and its flush stores
+/// them: only requests that write next to nothing get there.
+const MAX_UNSTORED: usize = 32 << 20;
+
 /// How many sessions to know the latest request of.
 const MAX_NEWEST: usize = 1 << 16;
 
@@ -388,7 +394,9 @@ impl Ordered {
     pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
         let state = &mut self.group.queue.state;
         let sent = super::take_all(&mut state.sent);
-        state.or(state.db.touch_sessions(&sent), ());
+        if self.db.touch_sessions(&sent) > MAX_UNSTORED {
+            self.db.store_sessions().map_err(io_err)?;
+        }
         if let Some(e) = self.group.queue.state.failed.get() {
             return Err(io_err(e));
         }
@@ -407,7 +415,7 @@ impl Ordered {
     }
 
     /// Store what the group knows of its transactions, so that the engine has
-    /// all of its state.
+    /// all of its state but for the sessions ([`Db::store_sessions`]).
     pub fn store_rows(&mut self) -> io::Result<()> {
         let rows = self.group.queue.take_rows(usize::MAX);
         self.db.keep_order(&rows).map_err(io_err)

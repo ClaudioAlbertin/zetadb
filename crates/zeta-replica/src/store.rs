@@ -339,7 +339,13 @@ impl Store {
         let mut replicas: Vec<(u32, Guard<'_>)> =
             self.groups.iter().map(|(r, m)| (r, lock(m))).collect();
         for (_, x) in &mut replicas {
-            x.store_order()?;
+            x.store_rows()?;
+        }
+        if self.engine.active_bytes() == 0 {
+            // No flush will come of this that could store the rest.
+            for (_, x) in &mut replicas {
+                x.store_order()?;
+            }
         }
         // The index the group's state records, not the replica's applied
         // count: an empty entry (a new leader's) moves the latter only, and
@@ -376,7 +382,9 @@ impl Store {
         };
         freezes.tag = freezes.tag.max(self.engine.durable_tag()) + 1;
         let tag = freezes.tag;
-        self.engine.freeze_until(tag, Arc::new(logged));
+        let late = replicas.iter_mut().filter_map(|(_, x)| x.set_aside());
+        let late = late.collect();
+        self.engine.freeze_until(tag, Arc::new(logged), late);
         // Invariant: the memtable was not empty, so this froze it; else the
         // tag would never become durable and logs never compact again.
         assert_eq!(
