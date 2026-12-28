@@ -43,6 +43,8 @@ pub(crate) struct Owner {
     catalog: RwLock<Arc<Catalog>>,
     /// How many catalogs it had.
     catalogs: AtomicU64,
+    /// The shards in the place of which it is about to put those of a snapshot.
+    reserved: Mutex<Vec<u32>>,
 }
 
 impl Owner {
@@ -52,6 +54,7 @@ impl Owner {
             whole: AtomicBool::new(whole),
             catalog: RwLock::new(Arc::new(catalog)),
             catalogs: AtomicU64::new(0),
+            reserved: Mutex::default(),
         }
     }
 
@@ -79,6 +82,19 @@ impl Owner {
 
     pub(super) fn catalogs(&self) -> u64 {
         self.catalogs.load(Ordering::Acquire)
+    }
+}
+
+/// Shards that a group is about to replace by those of a snapshot
+/// ([`Db::reserve_install`]). While this exists no other group takes one of them
+/// over, or replaces it.
+pub(super) struct Reserved(Arc<Owner>);
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        // Invariant: no code panics while holding this lock.
+        let mut ids = self.0.reserved.lock().expect("reserved lock poisoned");
+        ids.clear();
     }
 }
 
@@ -123,14 +139,35 @@ pub enum Claim {
     Mine,
     /// Nothing that anybody needs.
     Free,
-    /// Another group's, which has yet to give it.
+    /// Another group's, which has yet to give it, or is about to replace it.
     Wait,
     /// Another's, or the group's own, since a later term.
     Newer,
 }
 
 impl Changing<'_> {
+    /// Keep the others from `ids` until what this returns is dropped.
+    pub(super) fn reserve(&self, o: &Arc<Owner>, ids: impl Iterator<Item = u32>) -> Reserved {
+        let mut all = o.reserved.lock().expect("reserved lock poisoned");
+        // Invariant: a replica installs one snapshot at a time.
+        assert!(all.is_empty(), "a group reserves shards twice");
+        all.extend(ids);
+        drop(all);
+        Reserved(o.clone())
+    }
+
+    /// Whether a group other than `group` is about to replace shard `id`.
+    pub(super) fn reserved(&self, group: u32, id: u32) -> bool {
+        self.iter().any(|(g, o)| {
+            let ids = o.reserved.lock().expect("reserved lock poisoned");
+            *g != group && ids.contains(&id)
+        })
+    }
+
     pub(super) fn claim(&self, view: &ReadView, group: u32, id: u32, term: u32) -> Result<Claim> {
+        if self.reserved(group, id) {
+            return Ok(Claim::Wait);
+        }
         let Some((g, t)) = owner_in(view, id)? else {
             return Ok(Claim::Free);
         };
@@ -371,7 +408,7 @@ impl Db {
         let owners = self.store.owners.lock();
         let view = self.store.read();
         for (id, term) in super::shards_in(&view, self.sys)? {
-            if owner_in(&view, id)? != Some((self.sys, term)) {
+            if owner_in(&view, id)? != Some((self.sys, term)) || owners.reserved(self.sys, id) {
                 return Ok(false);
             }
         }

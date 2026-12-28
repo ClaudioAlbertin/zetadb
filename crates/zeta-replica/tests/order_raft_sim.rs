@@ -235,6 +235,8 @@ struct Sim {
     limits: Limits,
     /// The node that nobody hears, until when.
     cut: Option<(usize, u64)>,
+    /// The node and group whose thread is held up, until when.
+    busy: Option<(usize, u32, u64)>,
     calm: bool,
     /// When an index may be created.
     late_at: u64,
@@ -347,6 +349,7 @@ impl Sim {
             mover,
             limits,
             cut: None,
+            busy: None,
             calm: true,
             late_at,
             logs: vec![BTreeMap::new(); ALL as usize],
@@ -496,6 +499,7 @@ impl Sim {
             }
             self.mover = Some(m);
         }
+        self.busy.take_if(|(n, _, _)| *n == node);
         let n = &mut self.nodes[node];
         n.store = None;
         n.writer.crash(&mut self.rng);
@@ -542,7 +546,16 @@ impl Sim {
         self.cut.is_some_and(|(n, _)| n == node)
     }
 
+    /// Whether the thread of the node's group is held up.
+    fn busy(&self, node: usize, g: u32) -> bool {
+        let here = |(n, group, _)| (n, group) == (node, g);
+        self.busy.is_some_and(here)
+    }
+
     fn ready(&mut self, node: usize, g: u32) {
+        if self.busy(node, g) {
+            return;
+        }
         let cut = self.cut(node);
         let Some(mut r) = self.replica(node, g) else {
             return;
@@ -622,6 +635,9 @@ impl Sim {
         if self.cut.is_some_and(|(_, until)| until <= self.now) {
             self.cut = None;
         }
+        if let Some((node, g, _)) = self.busy.take_if(|(_, _, until)| *until <= self.now) {
+            self.ready(node, g);
+        }
         while let Some(e) = self.events.first_entry() {
             if e.key().0 > self.now {
                 break;
@@ -647,7 +663,8 @@ impl Sim {
                 self.find_groups(i);
             }
             for g in 0..ALL {
-                if let Some(mut r) = self.replica(i, g).filter(|_| tick) {
+                let runs = tick && !self.busy(i, g);
+                if let Some(mut r) = self.replica(i, g).filter(|_| runs) {
                     r.tick();
                 }
                 self.ready(i, g);
@@ -825,6 +842,9 @@ impl Sim {
                 if self.cut(to) || self.cut(from) {
                     return;
                 }
+                if self.busy(to, g) {
+                    return self.after(1, Event::Raft(from, g, m, clock));
+                }
                 let Some(mut r) = self.replica(to, g) else {
                     return;
                 };
@@ -837,11 +857,22 @@ impl Sim {
                 if self.cut(to) || self.cut(from) {
                     return;
                 }
+                if self.busy(to, g) {
+                    return self.after(1, Event::Peer(from, g, m));
+                }
                 let Some(mut r) = self.replica(to, g) else {
                     return;
                 };
+                let chunk = m.kind.as_ref();
+                let whole = matches!(chunk, Some(ipb::peer_message::Kind::Chunk(c)) if c.done);
                 r.step_peer(m);
                 drop(r);
+                if whole && self.busy.is_none() && self.rng.chance(1, 3) {
+                    // The groups of a node run on several threads. This one's is
+                    // slow to install the snapshot, and the others go on.
+                    self.stat("slow installs");
+                    self.busy = Some((to, g, self.now + 1 + self.rng.below(100) as u64));
+                }
                 self.ready(to, g);
             }
             Event::Carried(c) => {
@@ -861,6 +892,9 @@ impl Sim {
                 };
                 if self.cut(to) {
                     return;
+                }
+                if self.busy(to, g) {
+                    return self.after(1, Event::Order(g, m));
                 }
                 let Some(mut r) = self.replica(to, g) else {
                     return;
@@ -2136,6 +2170,7 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("cuts", 50),
             ("transfers", 50),
             ("installs", 10),
+            ("slow installs", 50),
             ("named an index too early", 20),
             ("named a late index", 20),
             ("failed before a late index", 5),

@@ -698,7 +698,10 @@ Sharing one engine and one log has consequences the `Store` handles:
 - **Snapshots.** A group receiving a snapshot stops applying until it is
   installed; the install is refused if the group wrote meanwhile
   (E-0081). Once fetched, the snapshot waits until the store has flushed
-  the group's keys, then goes to Raft. Entries committed during the pause
+  the group's keys, then goes to Raft. From the check that it can be
+  installed until it is, its shards are reserved (`Db::reserve_install`): no
+  other group of the node takes one over, puts one of its own snapshot there or
+  goes on with one. Entries committed during the pause
   are applied afterwards from the log, unless the snapshot covers them.
 
 In the server, the replica threads' inputs carry their group. Each group
@@ -2439,7 +2442,7 @@ request cannot affect is skipped.
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]` runs `SETUPS` (the four of
   R-PERF-5 by default, or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
-  (default 3), in which the targets take turns. A target that fails is
+  (default 2) of 20 s for each workload, in which the targets take turns. A target that fails is
   reported at the end, and the others still run. `RATE` offers Zeta a fixed
   rate instead, and `VARIANTS=1` adds Postgres's other ways of placing an order. Each database's setup is
   a file in `scripts/bench/targets/`. `ZETA_BIN` names directories of prebuilt
@@ -2447,7 +2450,7 @@ request cannot affect is skipped.
   round by round (local runs only). Each `zeta-bench` result names its build,
   in the field `build`: the directory of the binaries and the start of
   `zeta-server`'s SHA-256. `scripts/test-perf.sh` has the tiers: `quick` and
-  `full` for Zeta alone, and `comparison`. `scripts/bench/test.sh`, in the
+  `full` for Zeta alone, and `comparison`, in the typical and busy setup. `scripts/bench/test.sh`, in the
   quick tier, checks which loads and binaries run with a stand-in for
   Docker, and with one for SSH that a remote run places every container and
   file on the right server.

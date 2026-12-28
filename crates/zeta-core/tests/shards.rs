@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use zeta_core::catalog::KeyspaceDef;
+use zeta_core::db::SnapshotStage;
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
@@ -301,6 +302,69 @@ fn a_snapshot_is_dropped_if_a_shard_changes_hands_meanwhile() {
     drop(s);
     n.copy(1, &all).unwrap();
     assert_eq!(n.get(2, 320, 1).unwrap(), Some(at(310)));
+}
+
+/// The snapshot of group 1 from `all`, complete but not installed.
+fn arrived(n: &Node, all: &Node) -> SnapshotStage {
+    n.flush();
+    let index = all.db(1).pin_snapshot(u64::MAX).unwrap();
+    let mut s = n.db(1).begin_snapshot_stage(index, 1).unwrap();
+    let c = all.db(1).snapshot_chunk(index, None, usize::MAX).unwrap();
+    let c = c.unwrap();
+    n.db(1)
+        .append_snapshot_chunk(&mut s, &c.data, c.done)
+        .unwrap();
+    s
+}
+
+/// Between the last check and the install, the log is written, and the other
+/// groups of the node go on.
+// spec: R-PART-8, R-VER-6
+#[test]
+fn no_shard_changes_hands_once_a_snapshot_is_to_be_installed() {
+    let (all, n) = (moved(), Node::new());
+    n.db(1).give_up();
+    let mut s = arrived(&n, &all);
+    assert!(n.db(1).reserve_install(&mut s).unwrap());
+    // Group 2's own snapshot, which has the shard, has to wait.
+    assert_eq!(n.copy(2, &all), Err(Claim::Wait));
+    assert_eq!(n.db(2).claim(ID, 1).unwrap(), Claim::Wait);
+    assert!(n.db(1).install_snapshot_stage(s).unwrap().is_none());
+    assert!(n.db(1).whole());
+    n.copy(2, &all).unwrap();
+    assert_eq!(n.get(2, 320, 1).unwrap(), Some(at(310)));
+    n.check(1);
+    n.check(2);
+
+    // One that is dropped keeps nobody waiting.
+    let n = Node::new();
+    n.db(1).give_up();
+    let mut s = arrived(&n, &all);
+    assert!(n.db(1).reserve_install(&mut s).unwrap());
+    drop(s);
+    n.copy(2, &all).unwrap();
+}
+
+/// A replica whose shard another one is about to replace does not go on with it.
+// spec: R-PART-8, R-VER-6
+#[test]
+fn a_replica_does_not_go_on_with_a_shard_about_to_be_replaced() {
+    // The shard went to group 2 and back to 1, but here only 2 has it so far,
+    // and waits for a snapshot too.
+    let (all, n) = (moved(), moved());
+    all.db(2).give_at(ID, 1, 2, Some(5)).unwrap();
+    all.settle(1, 400, 6);
+    assert_eq!(all.db(1).take_at(ID, 2, Some(7)).unwrap(), Taken::Done);
+    n.db(2).give_up();
+    let mut s = arrived(&n, &all);
+    assert!(n.db(1).reserve_install(&mut s).unwrap());
+    assert!(!n.db(2).go_on().unwrap());
+    assert!(!n.db(2).whole());
+    assert!(n.db(1).install_snapshot_stage(s).unwrap().is_none());
+    assert_eq!(n.get(1, 400, 1).unwrap(), Some(at(310)));
+    n.copy(2, &all).unwrap();
+    n.check(1);
+    n.check(2);
 }
 
 // spec: R-PART-8

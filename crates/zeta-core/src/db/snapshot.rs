@@ -13,7 +13,7 @@ use crate::lsm::ReadView;
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
 use super::placement::load_placement;
-use super::shard::{Changing, Claim, owned_in, owner_in};
+use super::shard::{Changing, Claim, Reserved, owned_in, owner_in};
 use super::{
     APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, ids_in, load_state, meta_u64_in,
     shard_entry,
@@ -179,6 +179,7 @@ impl Db {
             gets: BTreeMap::new(),
             gave: BTreeMap::new(),
             blocked: None,
+            reserved: None,
             // A shared engine keeps the other groups' keys: the snapshot
             // replaces only this group's, deleting those it no longer has.
             sink: if self.shared {
@@ -434,7 +435,7 @@ impl Db {
         }
         // What the stage hides was worked out from what was there when it began.
         for (id, had) in &stage.had {
-            if owner_in(&view, *id)? != *had {
+            if owner_in(&view, *id)? != *had || changing.reserved(self.sys, *id) {
                 return Ok(Some(Claim::Wait));
             }
         }
@@ -450,12 +451,33 @@ impl Db {
             return Ok(true);
         }
         let _w = self.lock_writer();
+        self.installable(&self.store.owners.lock(), stage)
+    }
+
+    /// [`Db::can_install`], and if so, no shard of `stage` changes hands until it
+    /// is installed or dropped: the install cannot fail for that any more. In
+    /// between, Raft takes the snapshot on and the log is written, while the
+    /// other groups of the node go on.
+    pub fn reserve_install(&self, stage: &mut SnapshotStage) -> Result<bool> {
+        if !self.shared || stage.reserved.is_some() {
+            return Ok(true);
+        }
+        let _w = self.lock_writer();
+        let changing = self.store.owners.lock();
+        let can = self.installable(&changing, stage)?;
+        if can {
+            stage.reserved = Some(changing.reserve(&self.own, stage.had.keys().copied()));
+        }
+        Ok(can)
+    }
+
+    fn installable(&self, changing: &Changing<'_>, stage: &SnapshotStage) -> Result<bool> {
         if stage.begun != Some(self.write_mark()) {
             return Err(Error::InvalidArgument(
                 "the group wrote while its snapshot arrived".into(),
             ));
         }
-        if self.blocks(&self.store.owners.lock(), stage)?.is_some() {
+        if self.blocks(changing, stage)?.is_some() {
             return Err(changed_hands());
         }
         Ok(!self.in_memtables(stage))
@@ -473,7 +495,10 @@ impl Db {
     /// keys were worked out from its state then): otherwise this fails. If
     /// a memtable still holds keys of the group, nothing is installed and
     /// the stage comes back: flush the engine, then try again.
-    pub fn install_snapshot_stage(&self, stage: SnapshotStage) -> Result<Option<SnapshotStage>> {
+    pub fn install_snapshot_stage(
+        &self,
+        mut stage: SnapshotStage,
+    ) -> Result<Option<SnapshotStage>> {
         if !stage.done {
             return Err(Error::InvalidArgument("the snapshot is incomplete".into()));
         }
@@ -481,7 +506,9 @@ impl Db {
         let mut w = self.lock_writer();
         let mut changing = self.store.owners.lock();
         if self.shared {
-            if self.blocks(&changing, &stage)?.is_some() {
+            // With its shards reserved, that was decided then. A replica that began
+            // since, and now would be waited for, goes on from a snapshot.
+            if stage.reserved.is_none() && self.blocks(&changing, &stage)?.is_some() {
                 return Err(changed_hands());
             }
             if stage.begun != Some(self.write_mark()) {
@@ -525,6 +552,7 @@ impl Db {
             .store(state.needs(), std::sync::atomic::Ordering::Release);
         *w = state;
         changing.whole(self.sys);
+        stage.reserved = None;
         Ok(None)
     }
 
@@ -651,6 +679,8 @@ pub struct SnapshotStage {
     /// Those that the group gave away before it, and which time that was.
     gave: BTreeMap<u32, u32>,
     blocked: Option<Claim>,
+    /// Once it is about to be installed ([`Db::reserve_install`]).
+    reserved: Option<Reserved>,
     sink: crate::lsm::RunSink,
     /// With a shared engine, this group's state when the stage began: its
     /// keys that the snapshot lacks are deleted.

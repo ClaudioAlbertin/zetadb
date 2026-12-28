@@ -1004,7 +1004,7 @@ impl Replica {
                 .db
                 .wipe_step(&mut stage, self.tuning.wipe_keys)
                 .map_err(io_err)?;
-        self.wiping = match done.then(|| self.db.can_install(&stage)) {
+        self.wiping = match done.then(|| self.db.reserve_install(&mut stage)) {
             Some(Ok(true)) => self.db.install_snapshot_stage(stage).map_err(io_err)?,
             // A shard of it is another group's by now: begin again.
             Some(Err(Error::InvalidArgument(_))) => None,
@@ -1711,8 +1711,10 @@ impl Replica {
         if self.fetched.is_some() {
             return; // Raft has one already; this waits for the next.
         }
-        let Some(f) = &self.installing else { return };
-        match self.db.can_install(&f.stage) {
+        let Some(f) = &mut self.installing else {
+            return;
+        };
+        match self.db.reserve_install(&mut f.stage) {
             Ok(false) => {}
             Ok(true) => {
                 let f = self.installing.take().expect("checked above");
