@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
+use foldhash::fast::FixedState;
 use zeta_core::catalog::Catalog;
 use zeta_core::coord::Share;
 use zeta_core::limits::SESSION_WINDOW;
@@ -59,7 +60,7 @@ pub struct Engine {
     /// The latest request of a session, by shard and id, that has a reply, or a
     /// later number. Whatever comes after it has not run. Filled in as sessions
     /// are asked about.
-    newest: RefCell<HashMap<(u32, u128), u64>>,
+    newest: RefCell<HashMap<(u32, u128), u64, FixedState>>,
     /// Whether the next session not in there may be looked up. That reads
     /// all its replies, so a new leader, which knows none, does one with
     /// each run and not all at once (R-LAT-3).

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use foldhash::fast::FixedState;
 use tokio::sync::{SemaphorePermit, oneshot};
 use zeta_core::coord::{self, Share};
 use zeta_core::{Error, Origin, Tuple, TxnOutcome};
@@ -57,7 +58,7 @@ fn id_of(m: &Message) -> Option<Id> {
 
 const SHARDS: usize = 64;
 
-type Shard = Mutex<HashMap<u64, Arc<Waiting>>>;
+type Shard = Mutex<HashMap<u64, Arc<Waiting>, FixedState>>;
 
 /// A request that waits for its groups.
 struct Waiting {
@@ -406,7 +407,7 @@ pub(crate) async fn run(
     };
     let start = Instant::now();
     let turn = Turn::new(deadline);
-    let r = attempts(ctx, groups, parts, origin, &turn, place).await;
+    let r = attempts(ctx, groups, parts, origin, &turn, place, start).await;
     let end = Instant::now();
     // Running it is no stage of its own: the groups do that while they wait
     // for each other.
@@ -425,6 +426,7 @@ async fn attempts(
     origin: Option<Origin>,
     turn: &Arc<Turn>,
     mut place: Option<SemaphorePermit<'_>>,
+    start: Instant,
 ) -> Result<(TxnOutcome, u64), Error> {
     let deadline = turn.deadline();
     let shares: Arc<[Share]> = parts.iter().map(|p| p.share.clone()).collect();
@@ -485,8 +487,12 @@ async fn attempts(
                 continue 'attempt;
             }
         }
+        let sent_at = match first {
+            true => start,
+            false => Instant::now(),
+        };
         first = false;
-        let mut again = Instant::now() + AGAIN;
+        let mut again = sent_at + AGAIN;
         let leaders = || groups.iter().map(|g| ctx.leader(*g)).collect::<Vec<_>>();
         let mut asked = leaders();
         let mut said = loop {

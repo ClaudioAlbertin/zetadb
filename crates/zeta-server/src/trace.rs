@@ -423,14 +423,24 @@ tokio::task_local! {
     static TIMELINE: Timeline;
 }
 
-/// Run a request, or a part of one that runs beside others, with a timeline
-/// of its own, and count its stages.
+/// Run a part of a request that runs beside others, with a timeline of its
+/// own, and count its stages.
 pub(crate) async fn follow<T>(
     metrics: &Metrics,
     trace: Trace,
     f: impl Future<Output = T>,
 ) -> (T, Finished) {
-    let start = Instant::now();
+    follow_from(Instant::now(), metrics, trace, f).await
+}
+
+/// The same of a whole request, which began at `start`. This holds `f` more
+/// than once, so a large one is pinned elsewhere.
+pub(crate) async fn follow_from<T>(
+    start: Instant,
+    metrics: &Metrics,
+    trace: Trace,
+    f: impl Future<Output = T>,
+) -> (T, Finished) {
     let timeline = Timeline {
         trace: Cell::new(trace),
         spent: Cell::default(),

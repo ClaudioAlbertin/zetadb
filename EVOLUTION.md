@@ -9838,3 +9838,34 @@ Affects: R-PART-2; confirms E-0321 to E-0323.
 **Left open.** Automatic sharding may be looked at later, so nothing may rule it out. The report already works out what each move would change, and a move is a series of steps in the logs that does not depend on who asked for it, so an automatic mode would only add the decision.
 
 With this, the owner approved the order of transactions in place of locks (R-TXN-6, R-TXN-7) and groups with movable shards (R-PART-1, R-PART-5, R-PART-8, R-REPL-2) for the main version. Entries from E-0307 on that say "on the branch of the experiment only" were written before that.
+
+## E-0328 · 2026-12-28 · Discovery · Half of what a small request cost was moving its own task about
+
+Affects: R-PERF-1, R-EXEC-2.
+
+**Context.** Another trial design, with a separate server for transactions, inserted 70 % faster than this one on one node. Profiles of both under W2 showed why: it spends 10.6 µs of CPU on each insert where this server spent 21.4, and with 2 CPUs that decides. Most of the difference was in the network tasks, 11.5 µs against 3.5, and it was there with locks too. How transactions are ordered had little to do with it.
+
+**Causes and fixes:**
+
+- **The task of a request took 23 KB,** as it has room for the largest kind of request and was held three times over. The runtime moves a task several times, so every small read or write copied all of that. It is now 7 KB and in a box, and rare kinds of request have a box of their own.
+- **Answers left almost one by one.** A log entry answers many requests at once, but the task that writes to the connection ran after the first of them. It now lets the others go first.
+- **The clock was read again** for the deadline, the trace and the first attempt. They share one reading.
+- **Keyspaces were looked up with the slow hash** of the standard library, several times for each write. They use the fast one that the replica already did.
+
+In Docker on the SSD, 2 CPUs and 2 GiB for each node and 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of three runs of 3 s in turn, no errors. Each cell is k/s, p50, p99:
+
+| Load | Nodes | Groups | Before | After |
+|---|---|---|---|---|
+| W1 | 1 | 1 | 246.2, 2.4, 17 ms | 364.3, 2.3, 10 ms (+48 %) |
+| W2 | 1 | 1 | 97.5, 9.3, 34 ms | 116.7, 8.3, 20 ms (+20 %) |
+| W3 | 1 | 1 | 109.5, 8.5, 32 ms | 133.4, 7.4, 14 ms (+22 %) |
+| W5 | 1 | 1 | 90.9, 10.5, 27 ms | 116.2, 8.0, 26 ms (+28 %) |
+| W7 | 1 | 1 | 76.9, 13.0, 38 ms | 85.7, 11.7, 25 ms (+11 %) |
+| W8 | 1 | 1 | 37.8, 25.3, 62 ms | 43.0, 23.1, 51 ms (+14 %) |
+| W2 | 3 | 1 | 82.0, 11.6, 28 ms | 87.3, 10.1, 34 ms (+6 %) |
+| W7 | 3 | 1 | 64.5, 15.0, 40 ms | 71.4, 13.3, 29 ms (+11 %) |
+| W7 | 3 | 3 | 37.2, 21.1, 68 ms | 39.4, 21.4, 61 ms (+6 %) |
+
+**Dead end.** The log is written in about 7,000 small pieces a second, and the other design writes 2,800 larger ones. To hold entries back while the disk is busy made that 1,500, but did not make inserts faster (101 to 108 k/s against 115, single runs of 4 s), so it was not kept.
+
+**What is left.** An insert now costs about 7 µs in the network tasks and 7 on the replica thread, of which about 4 are the storage engine's work. The other design has no task for each request: the connection hands a write straight to the one thread that takes them all, which puts the answer straight into the connection's queue. It also has no traces, stage times, write pacing or lease check for reads, so part of its lead is work that this server has to do.

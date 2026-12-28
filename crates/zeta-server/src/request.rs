@@ -22,8 +22,7 @@ use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redire
 use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
 
-/// Execute one request; `op` is set to its operation's index in
-/// [`metrics::OPS`] once it is decoded.
+/// Execute one request, which came at `began`.
 ///
 /// `raw` is the frame `req` came in: a request run again is decoded from
 /// it once more, rather than cloned up front for a retry that is rare.
@@ -31,18 +30,17 @@ pub(crate) async fn execute(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     raw: Bytes,
-    op_kind: &mut usize,
+    began: Instant,
 ) -> Result<pb::Response, Error> {
     let no_forward = req.no_forward;
     let decode = move || match decode_node_frame(raw.clone()) {
         Some(Body::Request(r)) => Ok(r),
         _ => Err(Error::InvalidArgument("undecodable request".into())),
     };
-    *op_kind = metrics::op_index(req.op.as_ref());
     if req.timeout_ms == 0 {
         return Err(Error::InvalidArgument("a request needs a timeout".into()));
     }
-    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms as u64);
+    let deadline = began + Duration::from_millis(req.timeout_ms as u64);
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
@@ -79,15 +77,17 @@ async fn run_waiting(
     if let Some(k) = req.op.as_ref().and_then(wire::request_keyspace)
         && ctx.locate(k).is_none()
     {
-        match find(ctx, k, deadline).await? {
+        match Box::pin(find(ctx, k, deadline)).await? {
             Place::Nowhere => return Err(Error::KeyspaceNotFound(k.to_string())),
             Place::At(leader) if no_forward => {
                 return Err(Error::NotLeader {
                     leader: Some(leader),
                 });
             }
-            Place::At(leader) => return ctx.forwarder.forward(&leader, req, deadline).await,
-            Place::Here => wait_located(ctx, k, deadline).await?,
+            Place::At(leader) => {
+                return Box::pin(ctx.forwarder.forward(&leader, req, deadline)).await;
+            }
+            Place::Here => Box::pin(wait_located(ctx, k, deadline)).await?,
         }
     }
     // The node that runs a transaction, leader or not, sends each part to
@@ -97,8 +97,10 @@ async fn run_waiting(
         && (no_forward || ctx.leader_addr(group_of(&req)).is_none())
     {
         for k in wire::txn_keyspaces(t) {
-            if ctx.locate(k).is_none() && !matches!(find(ctx, k, deadline).await?, Place::Nowhere) {
-                wait_located(ctx, k, deadline).await?;
+            if ctx.locate(k).is_none()
+                && !matches!(Box::pin(find(ctx, k, deadline)).await?, Place::Nowhere)
+            {
+                Box::pin(wait_located(ctx, k, deadline)).await?;
             }
         }
     }
@@ -285,7 +287,7 @@ pub(crate) async fn run(
     {
         let group = wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k));
         if let Some(addr) = ctx.leader_addr(group) {
-            return ctx.forwarder.forward(&addr, req, deadline).await;
+            return Box::pin(ctx.forwarder.forward(&addr, req, deadline)).await;
         }
     }
     // Only the meta group's leader knows which nodes are live.
@@ -341,12 +343,12 @@ pub(crate) async fn run(
         deadline,
     };
     let served = match op {
-        Op::Topology(t) => topology(ctx, t, deadline).await,
+        Op::Topology(t) => Box::pin(topology(ctx, t, deadline)).await,
         Op::Get(g) => call.get(g).await,
         Op::GetBy(g) => call.get_by(g).await,
         Op::GetMany(g) => call.get_many(g).await,
         Op::Scan(s) => call.scan(s).await,
-        Op::Changes(c) => call.changes(c).await,
+        Op::Changes(c) => Box::pin(call.changes(c)).await,
         Op::Txn(t) => call.txn(t, origin).await,
         Op::Batch(w) => {
             let results = batch(ctx, w.ops, no_forward, deadline).await?;
@@ -359,9 +361,9 @@ pub(crate) async fn run(
             let results = pb::BatchResponse { results };
             Ok(response(ts, pb::response::Result::Batch(results)))
         }
-        Op::DeleteRange(d) => call.delete_range(d).await,
-        Op::CreateKeyspace(c) => call.create_keyspace(c).await,
-        Op::CreateIndex(c) => call.create_index(c).await,
+        Op::DeleteRange(d) => Box::pin(call.delete_range(d)).await,
+        Op::CreateKeyspace(c) => Box::pin(call.create_keyspace(c)).await,
+        Op::CreateIndex(c) => Box::pin(call.create_index(c)).await,
         Op::RegisterSession(r) => {
             let session = wire::session_from_pb(&r.session)?;
             let missing = || Error::KeyspaceNotFound(r.keyspace.clone());
@@ -369,8 +371,8 @@ pub(crate) async fn run(
             call.ask(|tx| Input::RegisterSession(group, shard, session, tx))
                 .await
         }
-        Op::Nodes(n) => call.nodes(n).await,
-        Op::Shards(s) => call.shards(s).await,
+        Op::Nodes(n) => Box::pin(call.nodes(n)).await,
+        Op::Shards(s) => Box::pin(call.shards(s)).await,
         write => {
             let bytes = write.encoded_len() + WRITE_COST;
             let op = wire::write_op_from_pb(write)?;
@@ -469,7 +471,7 @@ impl Call<'_> {
                     order::read_ts(self.ctx, self.group, records, exact, self.deadline).await?;
                 self.db.as_of(ts)?
             }
-            Fresh::Elsewhere => return self.redirect().await,
+            Fresh::Elsewhere => return Box::pin(self.redirect()).await,
         };
         Ok(respond(trace::time(Stage::Read, || at(snapshot))?))
     }

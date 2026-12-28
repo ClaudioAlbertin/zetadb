@@ -2,9 +2,10 @@
 //! task on the serving side.
 
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc as smpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message as _;
@@ -398,6 +399,9 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
         while let Some((id, resp)) = resp_rx.recv().await {
+            // A log entry answers many requests at once: let the others that
+            // it woke add theirs, so that one write takes them all.
+            tokio::task::yield_now().await;
             wire::response_frame(&mut buf, id, resp);
             // Coalesce whatever else is ready into the same write.
             while buf.len() < (256 << 10) {
@@ -534,15 +538,18 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         };
         let ctx = ctx.clone();
         let resp_tx = resp_tx.clone();
-        tokio::spawn(async move {
+        let began = Instant::now();
+        // In a box, as the runtime moves a task's future several times, and
+        // this one has room for every kind of request.
+        tokio::spawn(Box::pin(async move {
             let _working = working;
-            let mut op = metrics::INVALID;
+            let op = metrics::op_index(req.op.as_ref());
             let (id, trace) = (
                 req.id,
                 Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
             );
-            let run = execute(&ctx, req, raw.clone(), &mut op);
-            let (r, done) = trace::follow(&ctx.metrics, trace, run).await;
+            let run = pin!(execute(&ctx, req, raw.clone(), began));
+            let (r, done) = trace::follow_from(began, &ctx.metrics, trace, run).await;
             let mut resp = r.unwrap_or_else(|e| error_response(&e));
             let code = match &resp.result {
                 Some(pb::response::Result::Error(e)) => Some(e.code),
@@ -559,7 +566,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             if let (Link::Clients, Some(e)) = (link, &ctx.exporter) {
                 e.offer(&ctx, from, op, &raw, code, &done);
             }
-        });
+        }));
     }
     drop(resp_tx);
     let _ = writer.await;
