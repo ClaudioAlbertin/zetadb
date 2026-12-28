@@ -1,8 +1,9 @@
 //! Reads: from the latest state, and at a timestamp (R-STOR-4).
 
 use std::ops::Bound;
+use std::sync::Arc;
 
-use crate::catalog::{IndexMeta, KeyspaceDef};
+use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
@@ -66,9 +67,9 @@ impl Db {
     /// [`Db::get`], with the commit timestamp of the state read
     /// (R-CONS-4).
     pub fn get_ts(&self, keyspace: &str, pk: &Tuple) -> Result<(Option<Record>, u64)> {
-        let view = self.store.read();
+        let (cat, view) = self.state();
         let ts = self.latest_ts(&view)?;
-        Ok((self.get_in(&view, ts, keyspace, pk)?, ts))
+        Ok((self.get_in(&cat, &view, ts, keyspace, pk)?, ts))
     }
 
     /// Many records of one keyspace, all from one state, with its commit
@@ -81,9 +82,9 @@ impl Db {
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<(Vec<Option<Record>>, u64)> {
-        let view = self.store.read();
+        let (cat, view) = self.state();
         let ts = self.latest_ts(&view)?;
-        let r = self.get_many_in(&view, ts, keyspace, pks, max_bytes)?;
+        let r = self.get_many_in(&cat, &view, ts, keyspace, pks, max_bytes)?;
         Ok((r, ts))
     }
 
@@ -95,9 +96,9 @@ impl Db {
         index: &str,
         key: &Tuple,
     ) -> Result<(Option<Record>, u64)> {
-        let view = self.store.read();
+        let (cat, view) = self.state();
         let ts = self.latest_ts(&view)?;
-        Ok((self.get_by_in(&view, ts, keyspace, index, key)?, ts))
+        Ok((self.get_by_in(&cat, &view, ts, keyspace, index, key)?, ts))
     }
 
     /// A page of a scan. Every page reads the state of the first one
@@ -106,14 +107,14 @@ impl Db {
     pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
         match req.cursor.as_deref() {
             None => {
-                let view = self.store.read();
+                let (cat, view) = self.state();
                 let ts = self.latest_ts(&view)?;
-                self.scan_in(&view, ts, None, req)
+                self.scan_in(&cat, &view, ts, None, req)
             }
             Some(c) => {
                 let (ts, key) = split_cursor(c)?;
                 let at = self.at(ts)?;
-                self.scan_in(&at.view, ts, Some(key), req)
+                self.scan_in(&at.cat, &at.view, ts, Some(key), req)
             }
         }
     }
@@ -126,7 +127,7 @@ impl Db {
     /// The catalog is the current one: a keyspace or index created after
     /// `ts` reads as empty there.
     pub fn at(&self, ts: u64) -> Result<At<'_>> {
-        let now = self.store.read();
+        let (cat, now) = self.state();
         if self.holds_nothing(&now)? {
             return Err(Error::NotResolved { resolved: 0 });
         }
@@ -137,11 +138,32 @@ impl Db {
         if ts < self.floor_in(&now)? {
             return Err(Error::SnapshotExpired);
         }
-        Ok(self.at_view(now.at(ts), ts))
+        Ok(self.at_view(cat, now.at(ts), ts))
     }
 
-    pub(super) fn at_view(&self, view: ReadView, ts: u64) -> At<'_> {
-        At { db: self, view, ts }
+    pub(super) fn at_view(&self, cat: Arc<Catalog>, view: ReadView, ts: u64) -> At<'_> {
+        At {
+            db: self,
+            cat,
+            view,
+            ts,
+        }
+    }
+
+    /// The latest state and the catalog that goes with it. If the catalog has a
+    /// shard, the state has all of it up to the group's commit timestamp there:
+    /// the group had taken it over, and had not gone on after giving it away
+    /// (R-PART-8). So the catalog comes first, and must still be the same after.
+    pub(super) fn state(&self) -> (Arc<Catalog>, ReadView) {
+        loop {
+            // Seldom changes, so this ends soon.
+            let n = self.own.catalogs();
+            let cat = self.catalog();
+            let view = self.store.read();
+            if self.own.catalogs() == n {
+                return (cat, view);
+            }
+        }
     }
 
     /// The group's resolved timestamp (R-TXN-10): no change will ever
@@ -164,11 +186,11 @@ impl Db {
     /// database answers no read, whatever is left in it: every node has a
     /// `Db` for every group, and other threads read it at any time.
     pub fn set_held(&self, held: bool) {
-        self.held.store(held, std::sync::atomic::Ordering::Release);
+        self.own.set_held(held);
     }
 
     pub fn held(&self) -> bool {
-        self.held.load(std::sync::atomic::Ordering::Acquire)
+        self.own.held()
     }
 
     /// Whether the node holds no replica of the group, or one that has
@@ -176,7 +198,7 @@ impl Db {
     /// are not. The flag is looked at after the view was taken, so whatever
     /// is deleted or taken up around a read, one of the two says so.
     pub(super) fn holds_nothing(&self, view: &ReadView) -> Result<bool> {
-        Ok(!self.held() || self.shared && meta_u64_in(view, self.sys, APPLIED_INDEX)? == 0)
+        Ok(!self.own.live() || self.shared && meta_u64_in(view, self.sys, APPLIED_INDEX)? == 0)
     }
 
     /// The commit timestamp of the latest state, `view`, to read it.
@@ -211,12 +233,12 @@ impl Db {
     /// for the reads below.
     pub(super) fn get_in(
         &self,
+        cat: &Catalog,
         view: &ReadView,
         ts: u64,
         keyspace: &str,
         pk: &Tuple,
     ) -> Result<Option<Record>> {
-        let cat = self.catalog();
         let r = read_record(view, cat.get(keyspace)?, &encode_key(pk)?)?;
         Ok(r.filter(|r| !expired(r.expires_at_ms, ts)))
     }
@@ -225,13 +247,13 @@ impl Db {
     /// (R-API-8).
     fn get_many_in(
         &self,
+        cat: &Catalog,
         view: &ReadView,
         ts: u64,
         keyspace: &str,
         pks: &[Tuple],
         max_bytes: usize,
     ) -> Result<Vec<Option<Record>>> {
-        let cat = self.catalog();
         let mut out = Vec::with_capacity(pks.len().min(1 << 10));
         let mut bytes = 0;
         for pk in pks {
@@ -247,13 +269,13 @@ impl Db {
 
     fn get_by_in(
         &self,
+        cat: &Catalog,
         view: &ReadView,
         ts: u64,
         keyspace: &str,
         index: &str,
         key: &Tuple,
     ) -> Result<Option<Record>> {
-        let cat = self.catalog();
         let ks = cat.get(keyspace)?;
         let idx = ks.index(index)?;
         if !idx.unique {
@@ -283,12 +305,12 @@ impl Db {
     /// it may be short, or empty, and still have a cursor (R-API-9).
     pub(super) fn scan_in(
         &self,
+        cat: &Catalog,
         view: &ReadView,
         ts: u64,
         cursor: Option<&[u8]>,
         req: &ScanRequest,
     ) -> Result<ScanPage> {
-        let cat = self.catalog();
         let ks = cat.get(&req.keyspace)?;
         let idx: Option<&IndexMeta> = req.index.as_deref().map(|i| ks.index(i)).transpose()?;
         if req.limit == 0 {
@@ -363,6 +385,7 @@ impl Db {
 /// The group's state at one commit timestamp ([`Db::at`]).
 pub struct At<'a> {
     db: &'a Db,
+    pub(crate) cat: Arc<Catalog>,
     pub(crate) view: ReadView,
     ts: u64,
 }
@@ -374,7 +397,7 @@ impl At<'_> {
     }
 
     pub fn get(&self, keyspace: &str, pk: &Tuple) -> Result<Option<Record>> {
-        self.db.get_in(&self.view, self.ts, keyspace, pk)
+        self.db.get_in(&self.cat, &self.view, self.ts, keyspace, pk)
     }
 
     /// When the first of the records there are at this timestamp expires;
@@ -382,7 +405,7 @@ impl At<'_> {
     pub fn first_expiry_ms(&self) -> Result<u64> {
         let from = crate::hlc::millis(self.ts) + 1;
         let mut first = u64::MAX;
-        for ks in self.db.catalog().by_name.values() {
+        for ks in self.cat.by_name.values() {
             first = first.min(first_of(&self.view, ks.id, from)?);
         }
         Ok(first)
@@ -396,12 +419,13 @@ impl At<'_> {
         max_bytes: usize,
     ) -> Result<Vec<Option<Record>>> {
         self.db
-            .get_many_in(&self.view, self.ts, keyspace, pks, max_bytes)
+            .get_many_in(&self.cat, &self.view, self.ts, keyspace, pks, max_bytes)
     }
 
     /// Exact lookup on a unique index.
     pub fn get_by(&self, keyspace: &str, index: &str, key: &Tuple) -> Result<Option<Record>> {
-        self.db.get_by_in(&self.view, self.ts, keyspace, index, key)
+        self.db
+            .get_by_in(&self.cat, &self.view, self.ts, keyspace, index, key)
     }
 
     /// A page of a scan at this timestamp; a cursor must come from a
@@ -418,7 +442,7 @@ impl At<'_> {
                 }
             },
         };
-        self.db.scan_in(&self.view, self.ts, key, req)
+        self.db.scan_in(&self.cat, &self.view, self.ts, key, req)
     }
 }
 

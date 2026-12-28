@@ -6,9 +6,10 @@
 //!
 //! - **A group's own things** lie under its number, which is below
 //!   [`FIRST_SHARD`]: how far it has applied its log, its time, the
-//!   transactions that wait, client sessions, and which shards it owns.
+//!   transactions that wait, and which shards it owns.
 //! - **All that belongs to a shard** lies under the shard's number and nowhere
-//!   else, and does not say which group owns it, but for the definition. A
+//!   else, client sessions included. Only its definition says which group owns
+//!   it. So it changes hands without being copied ([`crate::db::shard`]). A
 //!   shard is a keyspace, and the number its id.
 //!
 //! So a group's state is its own stretch of keys and one for each of its
@@ -60,8 +61,8 @@ pub fn parse(key: &[u8]) -> Option<(u32, u16, &[u8])> {
     Some((u32::from_be_bytes(*id), u16::from_be_bytes(*index), rest))
 }
 
-/// The shards that a group owns, under its own number: shard (u32 BE) →
-/// nothing. It sorts before all else of the group, so whoever reads a snapshot
+/// The shards that a group owns, under its own number: shard (u32 BE) → the
+/// term of its definition (u32 BE). It sorts before all else of the group, so whoever reads a snapshot
 /// knows them first.
 pub const SHARDS_INDEX: u16 = 0;
 pub const META_INDEX: u16 = 1;
@@ -80,6 +81,9 @@ pub const PLACEMENT_INDEX: u16 = 15;
 /// ([`crate::db::Db::begin_order`]), in its system keyspace: the caller's key
 /// and row.
 pub const ORDER_INDEX: u16 = 16;
+/// The shards that a group gave to another, under its own number: shard (u32
+/// BE) → [`crate::catalog::Given`]. It goes once the group has the shard again.
+pub const GIVEN_INDEX: u16 = 17;
 /// The group that holds the directory and the catalog of every keyspace
 /// (R-PART-6). In a cluster it holds no keyspace itself (E-0250).
 pub const META_GROUP: u32 = 0;
@@ -113,6 +117,9 @@ pub const SESSION_INDEX: u16 = FIRST_OTHER + 6;
 /// Remembered replies: `id · slot` (u16, big-endian) → sequence number
 /// and reply.
 pub const REPLY_INDEX: u16 = FIRST_OTHER + 7;
+/// Of a shard that changed hands: this replica has no history of it below this
+/// timestamp (u64 BE).
+pub const HISTORY_INDEX: u16 = FIRST_OTHER + 8;
 pub const CHANGE_LIVE: u8 = 0;
 pub const CHANGE_DELETED: u8 = 1;
 
@@ -203,6 +210,25 @@ pub fn parse_shard_key(key: &[u8]) -> Option<u32> {
     let (sys, index, rest) = parse(key)?;
     let own = sys < FIRST_SHARD && index == SHARDS_INDEX;
     own.then(|| rest.try_into().ok().map(u32::from_be_bytes))?
+}
+
+/// That group `sys` gave shard `id` away.
+pub fn given_key(sys: u32, id: u32) -> Vec<u8> {
+    let mut k = prefix(sys, GIVEN_INDEX);
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// The shard that [`given_key`] is about, whichever group gave it.
+pub fn parse_given_key(key: &[u8]) -> Option<u32> {
+    let (_, index, rest) = parse(key)?;
+    let id = rest.try_into().ok().filter(|_| index == GIVEN_INDEX)?;
+    Some(u32::from_be_bytes(id))
+}
+
+/// From when on this replica has the history of shard `id`.
+pub fn history_key(id: u32) -> Vec<u8> {
+    prefix(id, HISTORY_INDEX)
 }
 
 /// Where the definition of shard `id` is.

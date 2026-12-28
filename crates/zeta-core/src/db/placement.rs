@@ -251,6 +251,7 @@ impl Db {
         let held = self.placement();
         let nodes = self.nodes();
         let founds = held.version == 0;
+        let busy = self.directory().busy();
         if change.after != held.version && (founds || !change.groups.is_empty()) {
             return Err(Error::InvalidArgument(
                 "placement: planned against another version".into(),
@@ -267,6 +268,11 @@ impl Db {
         }
         for (group, place) in &change.groups {
             let was = held.groups.get(group);
+            if busy.contains(group) && *place != Place::Done {
+                return Err(Error::InvalidArgument(format!(
+                    "placement: a shard moves to or from group {group}"
+                )));
+            }
             let placed = match (place, was) {
                 _ if *group == layout::META_GROUP => None,
                 (Place::On(on), None) if held.version == 0 => {

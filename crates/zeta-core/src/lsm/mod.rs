@@ -228,6 +228,8 @@ struct Claims {
 }
 
 pub struct Lsm {
+    /// Which group has which shard ([`crate::db::shard`]).
+    pub(crate) owners: crate::db::shard::Owners,
     vfs: Arc<dyn Vfs>,
     prefix: String,
     opts: LsmOptions,
@@ -462,6 +464,7 @@ impl Lsm {
         vfs.sync_dir().map_err(se)?;
         let mem = Arc::new(Memtable::sized(opts.memtable_bytes));
         let lsm = Lsm {
+            owners: Default::default(),
             vfs,
             prefix: prefix.to_string(),
             opts,

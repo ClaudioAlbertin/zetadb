@@ -10,6 +10,7 @@
 //! version its catalog matches; a group behind it installs what changed
 //! ([`Db::catalog_behind`]).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -54,6 +55,24 @@ impl Directory {
     /// The group holding keyspace `name`.
     pub fn locate(&self, name: &str) -> Result<u32> {
         Ok(self.keyspaces.get(name)?.group)
+    }
+
+    /// The shards that are on their way to another group, in the order of their
+    /// numbers, and to which.
+    pub fn moving(&self) -> Vec<(&Arc<KeyspaceDef>, u32)> {
+        let all = self.keyspaces.by_name.values();
+        let mut all: Vec<_> = all.filter_map(|d| Some((d, d.moving?))).collect();
+        all.sort_unstable_by_key(|(d, _)| d.id);
+        all
+    }
+
+    /// The groups that give or get one. Their replicas stay where they are
+    /// meanwhile: what is in the shard is only on those nodes.
+    pub fn busy(&self) -> BTreeSet<u32> {
+        self.moving()
+            .into_iter()
+            .flat_map(|(d, to)| [d.group, to])
+            .collect()
     }
 }
 
@@ -185,6 +204,82 @@ impl Db {
         self.commit_definition(&mut w, &dir, def, at)
     }
 
+    /// In the meta group: keyspace `name` is to move to group `to`, as the
+    /// command at log index `at`. Both groups must have their replicas on the
+    /// same nodes. [`Db::move_shard_at`] says what came of it.
+    pub fn send_shard_at(&self, name: &str, to: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        let def = dir.keyspaces.get(name)?;
+        if def.moving == Some(to) || def.moving.is_none() && def.group == to {
+            return Ok(());
+        }
+        let bad = |what: String| Err(Error::InvalidArgument(what));
+        if let Some(other) = def.moving {
+            return bad(format!("{name} is on its way to group {other}"));
+        }
+        if to == layout::META_GROUP || def.group == layout::META_GROUP {
+            return bad("the meta group neither gives nor gets data".into());
+        }
+        let table = self.placement();
+        let on = |g: u32| {
+            let p = table.groups.get(&g).filter(|p| p.done == p.version)?;
+            Some(p.replicas.iter().map(|r| r.node).collect::<BTreeSet<_>>())
+        };
+        match (on(def.group), on(to)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => {
+                return bad(format!(
+                    "groups {} and {to} are not on the same nodes",
+                    def.group
+                ));
+            }
+            _ => {
+                let why = "a group's replicas are moving, or it has none yet";
+                return Err(Error::Unavailable(why.into()));
+            }
+        }
+        let mut def = (**def).clone();
+        def.moving = Some(to);
+        self.commit_definition(&mut w, &dir, def, at).map(drop)
+    }
+
+    /// In the meta group: record that `group` took over shard `id`, which was
+    /// given for the `term`th time, as the command at log index `at`. It does
+    /// nothing if the directory knows of that, or of a later time.
+    pub fn move_shard_at(&self, id: u32, group: u32, term: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        match dir.keyspaces.by_id(id).filter(|d| d.term < term) {
+            Some(d) => {
+                let def = d.owned_by(group, term);
+                self.commit_definition(&mut w, &dir, def, at).map(drop)
+            }
+            None => {
+                let ts = w.next_ts();
+                self.store.make_room()?;
+                self.commit(ts, |tx| record_applied(self.sys, tx, at, ts))?;
+                self.committed(&mut w, at, ts);
+                Ok(())
+            }
+        }
+    }
+
+    /// The shards of this group of which directory `dir` does not know yet that
+    /// they came here ([`Db::move_shard_at`]).
+    pub fn unheard_moves(&self, dir: &Directory) -> Vec<Arc<KeyspaceDef>> {
+        let cat = self.catalog();
+        let known = |d: &KeyspaceDef| dir.keyspaces.by_name.get(&d.name).map(|d| d.term);
+        let all = cat.by_name.values();
+        // One that the directory does not have is newer than this copy of it.
+        let new = all.filter(|d| d.term > 0 && known(d).is_some_and(|t| t < d.term));
+        let mut new: Vec<_> = new.cloned().collect();
+        new.sort_unstable_by_key(|d| d.id);
+        new
+    }
+
     /// Record `def` in the directory, raising its version. The meta group's
     /// own catalog always matches the directory: a keyspace of the meta
     /// group is installed in the same commit.
@@ -258,10 +353,22 @@ impl Db {
             .by_name
             .values()
             .filter(|d| d.group == self.sys)
-            .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
+            .filter(|d| installs(&cat, d))
             .map(|d| (**d).clone())
             .collect();
         defs.sort_by_key(|d| d.id);
+        // A shard that this group is about to take over may lack an index that
+        // it has in the directory by now: it is installed after that.
+        let comes = |d: &KeyspaceDef| {
+            d.group == self.sys
+                && d.term > 0
+                && !cat.by_name.contains_key(&d.name)
+                && cat.given.get(&d.id).is_none_or(|g| g.term < d.term)
+        };
+        let comes = dir.keyspaces.by_name.values().any(|d| comes(d));
+        if comes && defs.is_empty() {
+            return Ok(None);
+        }
         let mut bytes = 0;
         let fit = defs.iter().take(MAX_INSTALL).take_while(|d| {
             let room = bytes < MAX_SCAN_BYTES;
@@ -269,7 +376,7 @@ impl Db {
             room
         });
         let fit = fit.count();
-        let version = if defs.len() > fit {
+        let version = if comes || defs.len() > fit {
             defs.truncate(fit);
             have
         } else {
@@ -299,8 +406,8 @@ impl Db {
         }
         let mut w = self.lock_writer();
         let ts = w.next_ts();
-        let installs = self.catalog_installs();
-        let apply = i.after == installs;
+        let before = self.catalog_installs();
+        let apply = i.after == before;
         let cat = self.catalog();
         if apply {
             for d in &i.defs {
@@ -316,11 +423,13 @@ impl Db {
         }
         // Never a definition older than the one held: an install computed
         // from a directory replica that lags could carry one.
-        let defs: Vec<&KeyspaceDef> = i
-            .defs
-            .iter()
-            .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
-            .collect();
+        let defs = i.defs.iter().filter(|d| installs(&cat, d));
+        // The directory may yet have to hear when the shard last changed hands.
+        let own = |d: &KeyspaceDef| match cat.by_name.get(&d.name) {
+            Some(c) => d.owned_by(self.sys, c.term),
+            None => d.owned_by(self.sys, 0),
+        };
+        let defs: Vec<KeyspaceDef> = defs.map(own).collect();
         let version = self.catalog_version().max(i.version);
         for d in &defs {
             self.hold(d.id);
@@ -337,7 +446,7 @@ impl Db {
                 )?;
                 tx.insert(
                     &layout::meta_key(self.sys, CATALOG_INSTALLS),
-                    &(installs + 1).to_be_bytes(),
+                    &(before + 1).to_be_bytes(),
                 )?;
             }
             record_applied(self.sys, tx, at, ts)
@@ -347,25 +456,30 @@ impl Db {
             return Ok(());
         }
         self.catalog_version.store(version, Ordering::Release);
-        self.catalog_installs.store(installs + 1, Ordering::Release);
+        self.catalog_installs.store(before + 1, Ordering::Release);
         for d in &defs {
             w.sessions.entry(d.id).or_default();
         }
         if !defs.is_empty() {
             let mut next = (*cat).clone();
             for d in defs {
-                next.by_name.insert(d.name.clone(), Arc::new(d.clone()));
+                next.by_name.insert(d.name.clone(), Arc::new(d));
             }
-            *self.catalog.write().expect("catalog lock poisoned") = Arc::new(next);
+            self.own.set_catalog(next);
         }
         Ok(())
     }
 }
 
-/// Whether definition `held` is older than `new` of the same keyspace. A
-/// keyspace's definition only ever gains indexes.
-fn older(held: &KeyspaceDef, new: &KeyspaceDef) -> bool {
-    held.indexes.len() < new.indexes.len()
+/// Whether a group with catalog `cat` installs `new` from the directory, which
+/// says that the group owns it. A keyspace's definition only ever gains
+/// indexes. A shard that changed hands comes from the group that had it, with
+/// all that is in it, and never from here ([`super::shard`]).
+fn installs(cat: &Catalog, new: &KeyspaceDef) -> bool {
+    match cat.by_name.get(&new.name) {
+        Some(held) => held.indexes.len() < new.indexes.len(),
+        None => new.term == 0 && !cat.given.contains_key(&new.id),
+    }
 }
 
 /// A keyspace's name and indexes are within the limits.

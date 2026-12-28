@@ -1,9 +1,11 @@
 //! Snapshots of a group (R-REPL-3): sending one in chunks, and receiving
 //! one into runs of its own until it is installed.
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::catalog::Given;
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::lsm::ReadView;
@@ -11,8 +13,10 @@ use crate::lsm::ReadView;
 use super::meta::{load_catalog_version, load_directory};
 use super::nodes::load_nodes;
 use super::placement::load_placement;
+use super::shard::{Changing, Claim, owned_in, owner_in};
 use super::{
     APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, WIPED_AT, ids_in, load_state, meta_u64_in,
+    shard_entry,
 };
 
 impl Db {
@@ -158,13 +162,20 @@ impl Db {
         let old = self.shared.then(|| self.store.read());
         let begun = self.shared.then(|| self.write_mark());
         drop(w);
-        let ids = match &old {
-            Some(old) => ids_in(old, self.sys)?,
-            None => vec![self.sys],
+        // By their definitions: another group may have one that this one, being
+        // behind, still counts as its own.
+        let had = match &old {
+            Some(old) => owned_in(old, self.sys)?,
+            None => Vec::new(),
         };
+        let had = had.into_iter().map(|(id, t)| (id, Some((self.sys, t))));
         Ok(SnapshotStage {
             index,
-            ids,
+            ids: vec![self.sys],
+            had: had.collect(),
+            gets: BTreeMap::new(),
+            gave: BTreeMap::new(),
+            blocked: None,
             // A shared engine keeps the other groups' keys: the snapshot
             // replaces only this group's, deleting those it no longer has.
             sink: if self.shared {
@@ -199,6 +210,8 @@ impl Db {
         let mut stage = self.begin_snapshot_stage(0, 0)?;
         stage.ts = self.commit_ts();
         stage.commit_ts = stage.ts;
+        // Also what it has yet to take over.
+        stage.ids.extend(stage.had.keys());
         for (name, v) in [(COMMIT_TS, stage.ts), (WIPED_AT, self.applied_index())] {
             let key = layout::meta_key(self.sys, name);
             stage.overrides.push((key, v.to_be_bytes().to_vec()));
@@ -292,7 +305,9 @@ impl Db {
     /// Append the next chunk of a snapshot to `stage`; `last` says the
     /// snapshot ends with it. Malformed entries, or versions not strictly
     /// after those already received, are refused as corruption before anything
-    /// is written.
+    /// is written. If what is here of a shard cannot be replaced, nothing is
+    /// either, and [`SnapshotStage::blocked`] says so: the caller drops the
+    /// stage and starts over, later or with a newer snapshot.
     pub fn append_snapshot_chunk(
         &self,
         stage: &mut SnapshotStage,
@@ -304,27 +319,59 @@ impl Db {
         }
         let mut prev = stage.after();
         // They come before all that lies in them.
-        let mut shards = Vec::new();
-        for_each_pair(data, |k, ts, _| {
+        let (mut shards, mut gave) = (Vec::new(), Vec::new());
+        for_each_pair(data, |k, ts, v| {
             if prev.is_some_and(|(p, at)| p > k || p == k && at <= ts) {
                 return Err(Error::Corruption("snapshot entries out of order".into()));
             }
             let id = layout::parse(k).map(|(id, _, _)| id);
             let known = |id| stage.ids.binary_search(&id).is_ok();
-            if !id.is_some_and(|id| known(id) || shards.binary_search(&id).is_ok()) {
+            let listed = |id| shards.binary_search_by_key(&id, |(id, _)| *id).is_ok();
+            if !id.is_some_and(|id| known(id) || listed(id)) {
                 return Err(Error::Corruption("snapshot entry outside the group".into()));
             }
-            if let Some(id) = layout::parse_shard_key(k).filter(|id| *id >= layout::FIRST_SHARD)
-                && shards.last() != Some(&id)
+            if let Some(v) = v
+                && layout::parse_shard_key(k).is_some()
+                && prev.is_none_or(|(p, _)| p != k)
             {
-                shards.push(id);
+                let shard = shard_entry(k, v);
+                let bad = || Error::Corruption("bad shard entry in a snapshot".into());
+                shards.push(shard.ok_or_else(bad)?);
+            }
+            if let Some(v) = v
+                && let Some(id) = layout::parse_given_key(k).filter(|_| id == Some(self.sys))
+                && prev.is_none_or(|(p, _)| p != k)
+            {
+                gave.push((id, Given::decode(v)?.term));
             }
             prev = Some((k, ts));
             Ok(())
         })?;
         let last_ts = prev.map_or(0, |(_, ts)| ts);
-        // What it had and what it gets: all of it is replaced.
-        stage.ids.append(&mut shards);
+        // What it gets is replaced, and what it had and gave since is deleted. The
+        // rest was given to it after the snapshot: it stays, to be taken over.
+        // All this is known before the first key that lies in a shard.
+        stage.gets.extend(shards);
+        stage.gave.extend(gave);
+        stage.ids.truncate(1);
+        stage.ids.extend(stage.gets.keys());
+        let gone = stage.had.iter().filter(|(id, had)| {
+            let since = had.filter(|(g, _)| *g == self.sys).map(|(_, term)| term);
+            since.is_some_and(|t| t == 0 || stage.gave.get(id).is_some_and(|g| *g > t))
+        });
+        stage.ids.extend(gone.map(|(id, _)| *id));
+        if let Some(old) = &stage.old {
+            for id in stage.gets.keys() {
+                if !stage.had.contains_key(id) {
+                    stage.had.insert(*id, owner_in(old, *id)?);
+                }
+            }
+            let changing = self.store.owners.lock();
+            stage.blocked = self.blocks(&changing, stage)?;
+            if stage.blocked.is_some() {
+                return Ok(());
+            }
+        }
         stage.ids.sort_unstable();
         stage.ids.dedup();
         // Once checked, a write failure leaves the stage unusable: the
@@ -373,10 +420,28 @@ impl Db {
         Ok(())
     }
 
+    /// Why what is here of the shards of `stage` cannot be replaced by it.
+    fn blocks(&self, changing: &Changing<'_>, stage: &SnapshotStage) -> Result<Option<Claim>> {
+        let view = self.store.read();
+        for (id, term) in &stage.gets {
+            match changing.claim(&view, self.sys, *id, *term)? {
+                Claim::Mine | Claim::Free => {}
+                blocked => return Ok(Some(blocked)),
+            }
+        }
+        // What the stage hides was worked out from what was there when it began.
+        for (id, had) in &stage.had {
+            if owner_in(&view, *id)? != *had {
+                return Ok(Some(Claim::Wait));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether a fully received `stage` can be installed now: always with
     /// an engine of its own; with a shared one, once no memtable holds keys
-    /// of the group. An error if the group wrote since the stage began, as
-    /// it then never can be.
+    /// of the group. An error if the group wrote since the stage began, or one
+    /// of its shards changed hands, as it then never can be.
     pub fn can_install(&self, stage: &SnapshotStage) -> Result<bool> {
         if !self.shared {
             return Ok(true);
@@ -386,6 +451,9 @@ impl Db {
             return Err(Error::InvalidArgument(
                 "the group wrote while its snapshot arrived".into(),
             ));
+        }
+        if self.blocks(&self.store.owners.lock(), stage)?.is_some() {
+            return Err(changed_hands());
         }
         Ok(!self.in_memtables(stage))
     }
@@ -408,7 +476,11 @@ impl Db {
         }
         let index = stage.index;
         let mut w = self.lock_writer();
+        let mut changing = self.store.owners.lock();
         if self.shared {
+            if self.blocks(&changing, &stage)?.is_some() {
+                return Err(changed_hands());
+            }
             if stage.begun != Some(self.write_mark()) {
                 return Err(Error::InvalidArgument(
                     "the group wrote while its snapshot arrived".into(),
@@ -431,9 +503,10 @@ impl Db {
                 .store(0, std::sync::atomic::Ordering::Release);
             self.store.install_sink(index, stage.sink)?;
         }
-        let (catalog, state) = load_state(self.sys, &self.store)?;
+        let (catalog, state, whole) = load_state(self.sys, &self.store)?;
         assert_eq!(state.applied, index, "snapshot install records its index");
-        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(catalog);
+        assert!(whole, "a snapshot holds the shards it lists");
+        self.own.set_catalog(catalog);
         *self.directory.write().expect("directory lock poisoned") =
             Arc::new(load_directory(self.sys, &self.store)?);
         *self.nodes.write().expect("nodes lock poisoned") =
@@ -448,6 +521,7 @@ impl Db {
         self.needed_from
             .store(state.needs(), std::sync::atomic::Ordering::Release);
         *w = state;
+        changing.whole(self.sys);
         Ok(None)
     }
 
@@ -489,6 +563,10 @@ impl Db {
             None => None,
         })
     }
+}
+
+fn changed_hands() -> Error {
+    Error::InvalidArgument("a shard changed hands while a snapshot arrived".into())
 }
 
 /// Format 2 gives each entry its commit timestamp (E-0125), format 3 a key
@@ -559,9 +637,17 @@ pub struct SnapshotChunk {
 /// it is installed, it removes what it wrote.
 pub struct SnapshotStage {
     index: u64,
-    /// The numbers whose keys it replaces, in order: the group's own, those of
-    /// the shards it had, and those of the shards in the snapshot so far.
+    /// The numbers whose keys it replaces, in order: the group's own, and those
+    /// of shards.
     ids: Vec<u32>,
+    /// With a shared engine, which group had each of these shards when the
+    /// stage began, and since which term.
+    had: BTreeMap<u32, Option<(u32, u32)>>,
+    /// The shards in the snapshot so far, with their terms.
+    gets: BTreeMap<u32, u32>,
+    /// Those that the group gave away before it, and which time that was.
+    gave: BTreeMap<u32, u32>,
+    blocked: Option<Claim>,
     sink: crate::lsm::RunSink,
     /// With a shared engine, this group's state when the stage began: its
     /// keys that the snapshot lacks are deleted.
@@ -591,6 +677,13 @@ impl SnapshotStage {
             v = self.commit_ts.to_be_bytes().to_vec();
         }
         (k, v)
+    }
+
+    /// Why the stage came to nothing: another group's replica here has yet to
+    /// give a shard ([`Claim::Wait`]), or the snapshot is from before this
+    /// group gave one that has moved on ([`Claim::Newer`]).
+    pub fn blocked(&self) -> Option<Claim> {
+        self.blocked
     }
 
     /// The log index the snapshot was taken at.

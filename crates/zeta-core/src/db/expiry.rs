@@ -18,6 +18,8 @@ use crate::lsm::{ReadView, WriteView};
 use crate::record::StoredRecord;
 use crate::types::BatchOp;
 
+use super::order::{Due, stored};
+
 use super::Db;
 use super::ops::{Counters, delete_record};
 
@@ -205,6 +207,30 @@ pub(super) fn first_of(view: &ReadView, ks: u32, from_ms: u64) -> Result<u64> {
         Ok(false)
     })?;
     Ok(first)
+}
+
+/// Up to `most` of a keyspace's records that expired from `from_ms` to `now`,
+/// but no more than a scan may read, the earliest first.
+pub(super) fn dues_of(
+    view: &ReadView,
+    ks: &Arc<KeyspaceDef>,
+    from_ms: u64,
+    now: u64,
+    most: usize,
+) -> Result<Vec<Due>> {
+    let (mut due, mut read) = (Vec::new(), 0);
+    let lo = layout::expiry_from(ks.id, from_ms);
+    scan_expiries(view, ks.id, Bound::Included(&lo), |t, pk_enc| {
+        if t > now || due.len() == most || read >= MAX_SCAN_BYTES {
+            return Ok(false);
+        }
+        let d = stored(view, ks, pk_enc)?;
+        let d = d.ok_or_else(|| Error::Corruption("expiry: no such record".into()))?;
+        read += pk_enc.len() + d.len;
+        due.push(d);
+        Ok(true)
+    })?;
+    Ok(due)
 }
 
 /// When the first of all the group's records to expire does.

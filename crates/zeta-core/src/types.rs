@@ -255,6 +255,12 @@ impl AsRef<Txn> for Txn {
 }
 
 impl Txn {
+    /// The keyspaces it names, some perhaps more than once.
+    pub fn keyspaces(&self) -> impl Iterator<Item = &str> {
+        let conditions = self.conditions.iter().map(|c| c.keyspace.as_str());
+        conditions.chain(self.ops.iter().map(WriteOp::keyspace))
+    }
+
     /// About how long the values in it are, to write or to compare.
     pub fn values_len(&self) -> usize {
         let ops = self.ops.iter().map(WriteOp::longest_value);

@@ -1,6 +1,6 @@
 //! Keyspace and index definitions (SPEC R-DATA-1, R-DATA-7).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +22,10 @@ pub struct KeyspaceDef {
     pub id: u32,
     /// The group that owns it.
     pub group: u32,
+    /// How many times it was given from one group to another.
+    pub term: u32,
+    /// In the directory: the group that it is on its way to, if any.
+    pub moving: Option<u32>,
     pub name: String,
     pub indexes: Vec<IndexMeta>,
     /// Whether the keyspace keeps a change feed (R-CDC-5).
@@ -80,7 +84,7 @@ impl KeyspaceDef {
         changes: bool,
     ) -> KeyspaceDef {
         Self::from_parts(
-            (id, group),
+            (id, group, 0, None),
             name.to_string(),
             // Invariant: no more than ids (`validate_keyspace`).
             (1..=u16::MAX)
@@ -96,7 +100,7 @@ impl KeyspaceDef {
     }
 
     fn from_parts(
-        (id, group): (u32, u32),
+        (id, group, term, moving): (u32, u32, u32, Option<u32>),
         name: String,
         indexes: Vec<IndexMeta>,
         changes: bool,
@@ -111,11 +115,26 @@ impl KeyspaceDef {
         KeyspaceDef {
             id,
             group,
+            term,
+            moving,
             name,
             indexes,
             changes,
             by_name,
             first_expiry: FirstExpiry::default(),
+        }
+    }
+
+    /// The same, owned by `group` since the shard was given for the `term`th
+    /// time.
+    pub(crate) fn owned_by(&self, group: u32, term: u32) -> KeyspaceDef {
+        KeyspaceDef {
+            group,
+            term,
+            moving: None,
+            // Its owner has yet to look.
+            first_expiry: FirstExpiry::default(),
+            ..self.clone()
         }
     }
 
@@ -183,9 +202,13 @@ impl KeyspaceDef {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        v.push(3u8); // format version
+        v.push(4u8); // format version
         v.extend_from_slice(&self.id.to_be_bytes());
         v.extend_from_slice(&self.group.to_be_bytes());
+        v.extend_from_slice(&self.term.to_be_bytes());
+        // No shard moves to the meta group.
+        let moving = self.moving.unwrap_or(crate::layout::META_GROUP);
+        v.extend_from_slice(&moving.to_be_bytes());
         put_str(&mut v, &self.name);
         v.extend_from_slice(&(self.indexes.len() as u16).to_be_bytes());
         for i in &self.indexes {
@@ -199,14 +222,15 @@ impl KeyspaceDef {
 
     pub fn decode(b: &[u8]) -> Result<KeyspaceDef> {
         let mut r = Reader { b, pos: 0 };
-        // Format 3 names the group, which the id did before.
-        if r.u8()? != 3 {
+        if r.u8()? != 4 {
             return Err(Error::Corruption(
                 "unknown keyspace definition format".into(),
             ));
         }
         let id = r.u32()?;
         let group = r.u32()?;
+        let term = r.u32()?;
+        let moving = Some(r.u32()?).filter(|g| *g != crate::layout::META_GROUP);
         let name = r.str()?;
         let n = r.u16()?;
         let mut indexes = Vec::with_capacity(n as usize);
@@ -217,7 +241,12 @@ impl KeyspaceDef {
             indexes.push(IndexMeta { id, name, unique });
         }
         let changes = r.u8()? != 0;
-        Ok(Self::from_parts((id, group), name, indexes, changes))
+        Ok(Self::from_parts(
+            (id, group, term, moving),
+            name,
+            indexes,
+            changes,
+        ))
     }
 }
 
@@ -234,6 +263,10 @@ mod def_tests {
                 unique: true,
             };
             let def = KeyspaceDef::new(70_000, 7, "k", &[index], changes);
+            assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
+            let mut def = def.owned_by(8, 3);
+            assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
+            def.moving = Some(9);
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
         }
     }
@@ -292,6 +325,35 @@ impl<'a> Reader<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     pub by_name: HashMap<String, Arc<KeyspaceDef>>,
+    /// The shards that the group had once and gave to another, by id.
+    pub given: BTreeMap<u32, Given>,
+}
+
+/// To whom a shard was given, and which time that was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given {
+    pub to: u32,
+    pub term: u32,
+    /// The keyspace that it holds.
+    pub keyspace: String,
+}
+
+impl Given {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let who = u64::from(self.to) << 32 | u64::from(self.term);
+        [&who.to_be_bytes(), self.keyspace.as_bytes()].concat()
+    }
+
+    pub(crate) fn decode(b: &[u8]) -> Result<Given> {
+        let bad = || Error::Corruption("bad entry of a shard given away".into());
+        let (who, name) = b.split_first_chunk().ok_or_else(bad)?;
+        let who = u64::from_be_bytes(*who);
+        Ok(Given {
+            to: (who >> 32) as u32,
+            term: who as u32,
+            keyspace: String::from_utf8(name.to_vec()).map_err(|_| bad())?,
+        })
+    }
 }
 
 impl Catalog {

@@ -25,6 +25,7 @@ pub mod types;
 pub mod vfs;
 pub mod workers;
 
+pub use db::shard::{Claim, Taken};
 pub use db::{At, CatalogInstall, Db, DbOptions, Directory, NodeChange, NodeInfo};
 pub use db::{Did, Job, OrderRow, Todo, Tried};
 pub use db::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};

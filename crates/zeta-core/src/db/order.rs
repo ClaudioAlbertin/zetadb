@@ -27,14 +27,14 @@ use super::ops::delete_record;
 use super::{At, Db, ORDERED, WriterState, record_applied};
 
 /// An expired record that is still stored.
-struct Due {
+pub(super) struct Due {
     ks: Arc<KeyspaceDef>,
     pk_enc: Vec<u8>,
     /// The commit timestamp of its version.
     at: u64,
     /// How large it is as stored.
-    len: usize,
-    record: StoredRecord,
+    pub len: usize,
+    pub record: StoredRecord,
 }
 
 impl Due {
@@ -94,14 +94,13 @@ impl Db {
 
     /// Delete expired records, each at the moment it expired: nothing before
     /// that can still concern it.
-    fn delete_due(&self, g: &mut WriterState, due: &[Due]) -> Result<()> {
+    pub(super) fn delete_due(&self, g: &mut WriterState, due: &[Due]) -> Result<()> {
         let Some(last) = due.iter().map(Due::expiry).max() else {
             return Ok(());
         };
         let mut n = g.counters();
         let settled = g.commit_ts;
-        assert!(due.iter().all(|d| d.expiry() > settled), "expired unseen");
-        self.commit(last, |w| {
+        self.commit(last.max(settled), |w| {
             for d in due {
                 w.write_ts(Some(d.expiry()));
                 let feed = d.ks.changes.then_some(d.expiry());
@@ -163,6 +162,8 @@ impl Db {
                     Ok(true)
                 },
             )?;
+            let settled = g.commit_ts;
+            assert!(due.iter().all(|d| d.expiry() > settled), "expired unseen");
             self.delete_due(&mut g, &due)?;
             g.next_expiry_ms = next;
         }
@@ -211,14 +212,14 @@ impl Db {
     /// The state at `ts`, which may be above the commit timestamp. The caller
     /// knows that all the transactions on what it reads have run up to there.
     pub fn as_of(&self, ts: u64) -> Result<At<'_>> {
-        let view = self.store.read();
+        let (cat, view) = self.state();
         if self.holds_nothing(&view)? {
             return Err(Error::NotLeader { leader: None });
         }
         if ts < self.floor_in(&view)? {
             return Err(Error::SnapshotExpired);
         }
-        Ok(self.at_view(view.at(ts), ts))
+        Ok(self.at_view(cat, view.at(ts), ts))
     }
 
     /// Whether the session that `o` was sent in is known.
@@ -312,7 +313,7 @@ pub(super) fn remember_in(w: &mut WriteView, o: Origin, outcome: &TxnOutcome) ->
     w.insert(&key, &session::encode_reply(o.seq, &reply))
 }
 
-fn stored(view: &ReadView, ks: &Arc<KeyspaceDef>, pk_enc: &[u8]) -> Result<Option<Due>> {
+pub(super) fn stored(view: &ReadView, ks: &Arc<KeyspaceDef>, pk_enc: &[u8]) -> Result<Option<Due>> {
     let found = view.get_ts_with(&layout::record_key(ks.id, pk_enc), |b| {
         b.map(|(at, b)| StoredRecord::decode(b).map(|record| (at, b.len(), record)))
     })?;

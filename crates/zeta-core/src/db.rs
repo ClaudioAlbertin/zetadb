@@ -33,6 +33,7 @@ mod ops;
 mod order;
 mod placement;
 mod read;
+pub mod shard;
 mod snapshot;
 mod write;
 pub use batch::{Did, Job, Todo, Tried};
@@ -56,8 +57,6 @@ pub struct Db {
     /// engine's owner decides when memtables freeze, and a snapshot
     /// replaces only this group's keys.
     shared: bool,
-    /// Whether the node holds a replica of the group ([`Db::set_held`]).
-    held: std::sync::atomic::AtomicBool,
     /// The group this database holds, and the number that what is its own lies
     /// under (`layout::system_ks`). Its shards have numbers of their own.
     sys: u32,
@@ -66,7 +65,8 @@ pub struct Db {
     /// The memtable is frozen (so later made durable) only at applied
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
-    catalog: RwLock<Arc<Catalog>>,
+    /// What it owns, for the other groups of the engine to see.
+    own: Arc<shard::Owner>,
     /// The meta group's directory: empty in every other group.
     directory: RwLock<Arc<Directory>>,
     /// The meta group's table of nodes: empty in every other group.
@@ -212,7 +212,11 @@ impl Db {
     /// The database of group `group`, as `store` holds it.
     fn load(store: Arc<Lsm>, group: u32, shared: bool) -> Result<Db> {
         let sys = layout::system_ks(group);
-        let (catalog, state) = load_state(sys, &store)?;
+        let (catalog, state, whole) = load_state(sys, &store)?;
+        let own = Arc::new(shard::Owner::new(catalog, whole));
+        if shared {
+            store.owners.join(group, &own);
+        }
         let directory = load_directory(sys, &store)?;
         let nodes = load_nodes(sys, &store)?;
         let placement = load_placement(sys, &store)?;
@@ -222,11 +226,10 @@ impl Db {
             needed_from,
             store,
             shared,
-            held: std::sync::atomic::AtomicBool::new(true),
             sys,
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
-            catalog: RwLock::new(Arc::new(catalog)),
+            own,
             directory: RwLock::new(Arc::new(directory)),
             nodes: RwLock::new(Arc::new(nodes)),
             placement: RwLock::new(Arc::new(placement)),
@@ -280,19 +283,33 @@ impl Db {
 /// The numbers that group `sys`'s keys lie under in `view`, in order: its own,
 /// and those of its shards.
 fn ids_in(view: &ReadView, sys: u32) -> Result<Vec<u32>> {
-    let mut ids = vec![sys];
+    let shards = shards_in(view, sys)?;
+    let ids = shards.into_iter().map(|(id, _)| id);
+    Ok(std::iter::once(sys).chain(ids).collect())
+}
+
+/// The shards that group `sys` says it owns, each with its term.
+fn shards_in(view: &ReadView, sys: u32) -> Result<Vec<(u32, u32)>> {
+    let mut shards = Vec::new();
     let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SHARDS_INDEX));
-    view.scan(as_ref(&lo), as_ref(&hi), false, |k, _| {
-        let id = layout::parse_shard_key(k);
-        ids.push(id.ok_or_else(|| Error::Corruption("bad shard entry".into()))?);
+    view.scan(as_ref(&lo), as_ref(&hi), false, |k, v| {
+        let shard = shard_entry(k, v);
+        shards.push(shard.ok_or_else(|| Error::Corruption("bad shard entry".into()))?);
         Ok(true)
     })?;
-    Ok(ids)
+    Ok(shards)
+}
+
+/// The shard that an entry of a group's list of them names, and its term;
+/// `None` for any other entry.
+fn shard_entry(k: &[u8], v: &[u8]) -> Option<(u32, u32)> {
+    let id = layout::parse_shard_key(k).filter(|id| *id >= layout::FIRST_SHARD)?;
+    Some((id, u32::from_be_bytes(v.try_into().ok()?)))
 }
 
 /// Write the definition of a shard that group `sys` owns.
 fn put_shard(w: &mut WriteView, sys: u32, def: &KeyspaceDef) -> Result<()> {
-    w.insert(&layout::shard_key(sys, def.id), &[])?;
+    w.insert(&layout::shard_key(sys, def.id), &def.term.to_be_bytes())?;
     w.insert(&layout::definition_key(def.id), &def.encode())
 }
 
@@ -317,15 +334,24 @@ fn sessions_in(view: &ReadView, shard: u32) -> Result<Sessions> {
     Ok(sessions)
 }
 
-fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
+/// The state of group `sys`, and whether it is all there: not if another group
+/// took over a shard that this one, being behind, still counts as its own
+/// ([`shard`]).
+fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState, bool)> {
     {
         let view = store.read();
-        let mut catalog = Catalog::default();
-        for id in ids_in(&view, sys)?.into_iter().skip(1) {
-            let def = view.get(&layout::definition_key(id))?;
-            let def = def.ok_or_else(|| Error::Corruption(format!("shard {id} is not defined")))?;
-            let def = KeyspaceDef::decode(&def)?;
-            catalog.by_name.insert(def.name.clone(), Arc::new(def));
+        let mut catalog = Catalog {
+            given: shard::given_in(&view, sys)?,
+            ..Catalog::default()
+        };
+        let mut whole = true;
+        for (id, term) in shards_in(&view, sys)? {
+            match shard::definition(&view, id)? {
+                Some(def) if (def.group, def.term) == (sys, term) => {
+                    catalog.by_name.insert(def.name.clone(), Arc::new(def));
+                }
+                _ => whole = false,
+            }
         }
         let meta_u64 = |name: &str| meta_u64_in(&view, sys, name);
         let mut sessions = BTreeMap::new();
@@ -342,7 +368,7 @@ fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
             stamp: 0,
             ordered: meta_u64(ORDERED)? != 0,
         };
-        Ok((catalog, state))
+        Ok((catalog, state, whole))
     }
 }
 
@@ -469,7 +495,7 @@ impl Db {
     }
 
     pub fn catalog(&self) -> Arc<Catalog> {
-        self.catalog.read().expect("catalog lock poisoned").clone()
+        self.own.catalog()
     }
 
     fn lock_writer(&self) -> std::sync::MutexGuard<'_, WriterState> {
@@ -554,7 +580,7 @@ impl Db {
         w.sessions.entry(def.id).or_default();
         let mut cat = (*old).clone();
         cat.by_name.insert(def.name.clone(), Arc::new(def));
-        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(cat);
+        self.own.set_catalog(cat);
     }
 }
 
