@@ -15,7 +15,7 @@
 #                                       replication   W2, W7, three nodes
 #   scripts/test-perf.sh full         before merging: Zeta alone, one node
 #                                     and three, every setup and workload;
-#                                     about 45 minutes
+#                                     about 75 minutes
 #   scripts/test-perf.sh comparison [TARGET...]
 #                                     on request: Zeta and every database it
 #                                     is compared with (R-PERF-1), every
@@ -42,7 +42,9 @@ usage() {
 }
 
 case "${1:-}" in
-  quick | full) export DURATION=${DURATION:-10} ;;
+  # Long enough for writes to include merges of the storage engine, which come
+  # every 6 to 15 s. With less, chance decides whether a run has one (E-0332).
+  quick | full) export DURATION=${DURATION:-20} ;;
 esac
 case "${1:-}" in
   quick)

@@ -117,6 +117,21 @@ only() { # pattern list
   echo "$2" | tr ',' '\n' | grep -E "$1" | paste -sd, - || true
 }
 
+# A CPU limit (2, 1.5) as whole cores, rounded up, for programs that are
+# told how many to use.
+cores() { # cpus
+  awk -v c="$1" 'BEGIN { n = int(c); if (n < c) n++; if (n < 1) n = 1; print n }'
+}
+
+# A memory limit (2g, 7168m) in MiB.
+mebibytes() { # memory
+  case $1 in
+    *g | *G) awk -v m="${1%[gG]}" 'BEGIN { printf "%d", m * 1024 }' ;;
+    *m | *M) echo "${1%[mM]}" ;;
+    *) echo "MEM is in g or m, not $1" >&2; exit 2 ;;
+  esac
+}
+
 cleanup() {
   local c v
   c=$(docker ps -aq --filter "label=$TAG")
@@ -187,7 +202,8 @@ run_variant() {
   [ -z "$w" ] || client "$target" "$label" "$w" --no-load "$@"
 }
 
-# The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags.
+# The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags. A
+# target may add `docker run` options for it in CLIENT_ENV.
 client() {
   local target=$1 label=$2 w=$3
   local mode=()
@@ -198,7 +214,7 @@ client() {
   # --init, as zeta-bench would ignore an interrupt as process 1.
   docker run --rm --init --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta $IMG \
+    -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"

@@ -25,16 +25,9 @@ SCYLLA_IMG=scylladb/scylla:2026.1
 # Three quarters of MEM (2g, 7168m, 1.5g) in MiB, for ScyllaDB's own
 # allocator.
 scylla_mem() {
-  case $MEM in
-    *g | *G) awk -v m="${MEM%[gG]}" 'BEGIN { printf "%d", m * 1024 * 3 / 4 }' ;;
-    *m | *M) awk -v m="${MEM%[mM]}" 'BEGIN { printf "%d", m * 3 / 4 }' ;;
-    *) echo "MEM is in g or m, not $MEM" >&2; exit 2 ;;
-  esac
-}
-
-# CPUS (2, 1.5) as whole cores for --smp: rounded up, at least 1.
-scylla_smp() {
-  awk -v c="$CPUS" 'BEGIN { n = int(c); if (n < c) n++; if (n < 1) n = 1; print n }'
+  local m
+  m=$(mebibytes "$MEM")
+  echo $((m * 3 / 4))
 }
 
 # Nodes that report themselves up and normal: scylla_up NODE COUNT.
@@ -49,7 +42,7 @@ start_scylla() { # names...
   for n in "$@"; do
     i=$((i + 1))
     node "$n" -v "$(vol "$n-data")":/var/lib/scylla $SCYLLA_IMG \
-      --smp "$(scylla_smp)" --memory "$(scylla_mem)M" --reserve-memory 256M --overprovisioned 1 --developer-mode 1 \
+      --smp "$(cores "$CPUS")" --memory "$(scylla_mem)M" --reserve-memory 256M --overprovisioned 1 --developer-mode 1 \
       --endpoint-snitch GossipingPropertyFileSnitch --dc dc1 --rack "rack$i" \
       --seeds "$seed" --commitlog-sync batch \
       --read-request-timeout-in-ms 60000 --write-request-timeout-in-ms 60000 \

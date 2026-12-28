@@ -253,6 +253,10 @@ done
 on load "cat.*/client/fdb.cluster"
 on load "--target fdb .*--url /client/fdb.cluster"
 [ "$(cat "$tmp/fdb.cluster")" = fdb-address ] || fail "the load generator lacks FoundationDB's address"
+# It runs one process per core, and its client as many network threads as the
+# load generator has cores.
+on one "docker run .* --name zeta-fdb .*seq 4500 \$((4500 + 2 - 1))"
+on load "CLIENT_THREADS_PER_VERSION=4 .*--target fdb "
 # Each of the five targets has a row for each of the four servers.
 python3 - "$tmp"/repo/bench-results/*.servers.ndjson <<'EOF' || fail "the servers' rows are wrong"
 import json, sys

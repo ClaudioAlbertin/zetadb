@@ -9966,3 +9966,18 @@ Point reads were feared to become slower, as a key is no longer in one piece. In
 **Memory.** Up to 32 MiB of replies per group are in memory, besides those set aside for a flush. With more than 64 sessions the slots are not used again before the memtable is full, so each reply is stored as before, only later.
 
 All of the results above are within the noise. The 9 % that W3 lost in runs of 20 s was gone in runs of 60 s. What did change is the work in the background: in one run of 19 s with updates, merges handled 536 MB instead of 1,049. An insert took about 11 % less CPU in an earlier comparison, against the build before both changes. Throughput does not follow, so something other than merges and CPU per insert limits it in this setup. What that is, is not known (issue #67).
+
+## E-0332 · 2026-12-28 · Insight · Writes need at least 20 s per run
+
+`scripts/test-perf.sh quick` and `full` measured each workload for 10 s. Level 0 of the storage engine is merged every 6 to 15 s under a load of writes, and while that goes on a node limited to 2 CPUs uses both, and Docker stops it for up to 280 ms in half a second. In a short run it is chance whether that happens, and a change that alters what is written shifts it.
+
+It misled us with runs of 3 s: a change that wrote less looked worse in each of them, and three explanations for that in the code were wrong. In Docker on the SSD, one node with 2 CPUs, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 1,000,000 records, runs in turn, medians:
+
+| Load, length and number of runs | Before | With the change |
+|---|---|---|
+| Inserts (W2), 5 × 3 s | 129.3 k/s, p99 15 ms | 129.9 k/s, p99 26 ms |
+| Inserts (W2), 3 × 20 s | 106.9 k/s, p99 28 ms | 113.3 k/s, p99 31 ms |
+| Updates (W3), 5 × 3 s | 138.9 k/s, p99 14 ms | 135.9 k/s, p99 25 ms |
+| Updates (W3), 3 × 20 s | 96.6 k/s, p99 41 ms | 107.1 k/s, p99 31 ms |
+
+20 s are enough to see an effect of that size, but not a small one: another change that seemed to cost updates 9 % in three runs of 20 s made no difference in four of 60 s. So the two tiers now take 20 s, and a difference below 10 % has to be confirmed with 60.
