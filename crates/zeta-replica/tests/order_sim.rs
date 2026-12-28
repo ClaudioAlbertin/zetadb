@@ -1023,6 +1023,11 @@ fn a_record_lives_as_long_as_asked_in_an_idle_group() {
     assert!(hlc::millis(ts) >= now, "it reads at {ts}");
     let at = placed(commit(&mut g, now));
     assert!(at >= now, "{at}, at {now}");
+    // Nor when the log takes longer than what it reserves lasts.
+    let now = idle(&mut g);
+    g.receive(now, part(now, Some(100)));
+    let at = placed(commit(&mut g, now + 10 * Limits::default().reserve_ms));
+    assert!(at >= now, "{at}, at {now}");
 }
 
 /// Who sent a part that a leader has not logged when it hands over learns that

@@ -3,7 +3,7 @@
 //! common run one after another, the rest on several cores, and all are
 //! written in one commit.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::catalog::Catalog;
@@ -12,6 +12,7 @@ use crate::feed::{MarkerSizes, count_markers, store_markers};
 use crate::hlc;
 use crate::layout;
 use crate::lsm::{Lane, Lsm, WriteView, Writes};
+use crate::map::Map;
 use crate::record::StoredRecord;
 use crate::session::slot;
 use crate::types::{Origin, Target, Txn, TxnOutcome, WriteOp};
@@ -32,6 +33,9 @@ pub struct Job {
     pub txn: Arc<dyn AsRef<Txn> + Send + Sync>,
     /// Two that must run in this order have one of these in common.
     pub keys: Arc<[u64]>,
+    /// Whoever sends it saw that nobody holds the unique keys it names just
+    /// before `ts`, and none of the jobs before it here is about them.
+    pub unheld: bool,
     pub todo: Todo,
 }
 
@@ -202,6 +206,7 @@ impl Batch {
                 version: j.ts,
                 next_expiry_ms: u64::MAX,
                 met_expired: false,
+                unheld: j.unheld,
                 ..n
             };
             let outcome = txn_in(&mut w, cat, (*j.txn).as_ref(), &mut own, j.ts)?;
@@ -348,7 +353,7 @@ fn lanes(jobs: &[Job], workers: &dyn Workers) -> Vec<Vec<usize>> {
             join(two[0].1, two[1].1);
         }
     }
-    let mut replies = HashMap::new();
+    let mut replies = Map::default();
     for (i, j) in jobs.iter().enumerate() {
         if let Todo::Run(Some(Keep { origin: o, .. })) = j.todo
             && let Some(before) = replies.insert((o.shard, o.session, slot(o.seq)), i)
@@ -416,6 +421,7 @@ mod tests {
                     ts: 1,
                     txn: txn.clone(),
                     keys: keys[..].into(),
+                    unheld: false,
                     todo: Todo::Run(rng.chance(1, 9).then(|| {
                         let seq = rng.range(0, 500);
                         let (shard, session) = (1, 1);

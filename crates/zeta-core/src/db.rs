@@ -149,6 +149,7 @@ impl WriterState {
             next_expiry_ms: self.next_expiry_ms,
             expired: 0,
             met_expired: false,
+            unheld: false,
         }
     }
 

@@ -14,23 +14,22 @@
 //! both. It does no I/O: messages and entries go in and come out, and the
 //! caller says what time it is (R-EXEC-3).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::BuildHasherDefault;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use foldhash::fast::FixedState;
 use prost::Message as _;
 use zeta_core::coord::{self, Share};
 use zeta_core::hlc;
+use zeta_core::map::Map;
 use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 
 mod line;
 mod reads;
 mod store;
 pub use line::key;
-use line::{Line, Same, keys};
+use line::{Line, keys};
 use reads::Busy;
 pub use reads::Reads;
 pub use store::Engine;
@@ -81,9 +80,6 @@ pub struct Name {
 
 pub type Names = BTreeSet<Name>;
 
-/// Only looked up. What goes over all of one must not depend on the order.
-type Map<K, V> = HashMap<K, V, FixedState>;
-
 /// What a part names.
 #[derive(Clone)]
 struct Named {
@@ -91,13 +87,24 @@ struct Named {
     keys: Arc<[u64]>,
     /// Whether unique keys are among it.
     unique: bool,
+    /// Whether all of it exists. That stays so until it is run: nothing goes
+    /// that an open part names. So nothing makes it unfit ([`State::unfit`]).
+    exists: bool,
 }
 
 impl Named {
     fn of(state: &impl State, part: &Txn) -> Named {
-        let (keys, unique) = state.keys(part);
-        let keys = keys.into();
-        Named { keys, unique }
+        let Keys {
+            all,
+            unique,
+            exists,
+        } = state.keys(part);
+        let keys = all.into();
+        Named {
+            keys,
+            unique,
+            exists,
+        }
     }
 }
 
@@ -176,6 +183,16 @@ impl Body {
     }
 }
 
+impl Body {
+    /// One that came encoded like this.
+    pub fn with(txn: Txn, encoded: Bytes) -> Body {
+        Body {
+            txn,
+            encoded: encoded.into(),
+        }
+    }
+}
+
 impl From<Txn> for Body {
     fn from(txn: Txn) -> Self {
         Body {
@@ -232,6 +249,8 @@ pub struct Job {
     /// What stands for all it depends on or changes. Two with one in common
     /// must run in their order.
     pub keys: Arc<[u64]>,
+    /// See [`Turn::Now`].
+    pub unheld: bool,
     pub todo: Todo,
     id: Id,
     /// Dropped once it has run.
@@ -260,12 +279,18 @@ struct Batch {
     jobs: Vec<Job>,
     bytes: usize,
     /// What the jobs are about, and which is the last of them.
-    about: HashMap<u64, Place, BuildHasherDefault<Same>>,
+    about: Map<u64, Place>,
 }
 
 impl Batch {
     fn full(&self) -> bool {
         self.jobs.len() >= MAX_BATCH || self.bytes >= MAX_BATCH_BYTES
+    }
+
+    /// Make room for `n` jobs, most of them about one or two records.
+    fn expect(&mut self, n: usize) {
+        self.jobs.reserve(n);
+        self.about.reserve(2 * n);
     }
 
     fn about(&self, keys: &[u64]) -> bool {
@@ -291,8 +316,9 @@ impl Batch {
 
 /// Whether the turn of a part has come.
 enum Turn {
-    /// It has, and it is about these ([`Job::keys`]).
-    Now(Arc<[u64]>),
+    /// It has, and it is about these ([`Job::keys`]). Also whether it names
+    /// unique keys that nobody holds, which it then need not look up again.
+    Now(Arc<[u64]>, bool),
     /// As soon as the jobs so far have run.
     Next,
     /// Another one on the same records is before it.
@@ -313,15 +339,28 @@ struct Answered {
 /// Why a part did not work out, as in `TxnOutcome::Aborted`.
 pub type Failed = Vec<(TxnPart, Error)>;
 
+/// See [`State::keys`].
+pub struct Keys {
+    pub all: Vec<u64>,
+    /// Whether any is a unique key.
+    pub unique: bool,
+    /// Whether the keyspaces and indexes are known to exist.
+    pub exists: bool,
+}
+
 /// A group's records, with their history.
 pub trait State {
     /// The records and unique keys `part` names. All that it depends on or
     /// changes is among them, but for what [`State::found`] says.
     fn names(&self, part: &Txn) -> Names;
-    /// The [`key`] of each of them, and whether any is a unique key.
-    fn keys(&self, part: &Txn) -> (Vec<u64>, bool) {
+    /// The [`key`] of each of them.
+    fn keys(&self, part: &Txn) -> Keys {
         let names = self.names(part);
-        (keys(&names), names.iter().any(|n| n.index.is_some()))
+        Keys {
+            all: keys(&names),
+            unique: names.iter().any(|n| n.index.is_some()),
+            exists: false,
+        }
     }
     /// The records that hold the unique keys among `names` as of `place`,
     /// also those that have expired but were not deleted yet. A part depends
@@ -636,11 +675,12 @@ impl Waiting {
     }
 
     /// Run it, if it is alone.
-    fn run(self, place: Place, keys: Arc<[u64]>) -> Job {
+    fn run(self, place: Place, keys: Arc<[u64]>, unheld: bool) -> Job {
         Job {
             place,
             part: self.part,
             keys,
+            unheld,
             todo: Todo::Run(self.origin.map(|o| o.origin)),
             id: self.id,
             _busy: self.busy,
@@ -831,7 +871,10 @@ impl<S: State> Queue<S> {
                     assert_eq!(groups[0], self.group, "the first has the session");
                     self.state.sent(o.origin);
                 }
-                let unfit = self.state.unfit(part);
+                let unfit = match named.exists {
+                    true => None,
+                    false => self.state.unfit(part),
+                };
                 let mut part = part.clone();
                 if let Some(unfit) = &unfit {
                     part = Arc::new(before_unfit(&part, unfit).into());
@@ -853,9 +896,9 @@ impl<S: State> Queue<S> {
                 // Only what has to wait is entered where others look for it.
                 if w.alone()
                     && !self.now.full()
-                    && let Turn::Now(keys) = self.turn(*place, &w, None, &self.now)
+                    && let Turn::Now(keys, unheld) = self.turn(*place, &w, None, &self.now)
                 {
-                    self.now.push(w.run(*place, keys));
+                    self.now.push(w.run(*place, keys, unheld));
                 } else {
                     self.enter(*place, w);
                 }
@@ -1066,8 +1109,8 @@ impl<S: State> Queue<S> {
                 }
                 continue;
             }
-            let keys = match self.turn(p, w, unlogged, &now) {
-                Turn::Now(keys) => keys,
+            let (keys, unheld) = match self.turn(p, w, unlogged, &now) {
+                Turn::Now(keys, unheld) => (keys, unheld),
                 Turn::Next => {
                     self.look.insert(p);
                     break;
@@ -1082,7 +1125,7 @@ impl<S: State> Queue<S> {
             if w.alone() {
                 // Its outcome follows, and those behind it may run with it.
                 let w = self.leave(p);
-                now.push(w.run(p, keys));
+                now.push(w.run(p, keys, unheld));
                 continue;
             }
             // Invariant: as above.
@@ -1092,6 +1135,7 @@ impl<S: State> Queue<S> {
                 place: p,
                 part: w.part.clone(),
                 keys,
+                unheld,
                 todo: Todo::Try,
                 id: w.id,
                 _busy: Busy::default(),
@@ -1107,7 +1151,7 @@ impl<S: State> Queue<S> {
             return Turn::Behind;
         }
         if !w.named.unique {
-            return Turn::Now(keys.clone());
+            return Turn::Now(keys.clone(), false);
         }
         // Which record has a unique key may be up to a job on either.
         if now.about(keys) {
@@ -1117,9 +1161,10 @@ impl<S: State> Queue<S> {
         // record, and so not have been held back. A logged outcome says that the
         // leader has waited for it.
         let mut found = self.state.found_by(p, &w.part);
+        let unheld = found.is_empty();
         found.retain(|k| !keys.contains(k));
         if found.is_empty() {
-            return Turn::Now(keys.clone());
+            return Turn::Now(keys.clone(), unheld);
         }
         let settled = self.closed >= p.ts
             || w.decided == Some(true)
@@ -1130,7 +1175,7 @@ impl<S: State> Queue<S> {
         if now.about(&found) {
             return Turn::Next;
         }
-        Turn::Now(keys.iter().chain(&found).copied().collect())
+        Turn::Now(keys.iter().chain(&found).copied().collect(), false)
     }
 
     fn run(&mut self, jobs: Vec<Job>, answered: &mut Answered) {
@@ -1180,6 +1225,7 @@ impl<S: State> Queue<S> {
             place: p,
             part: w.part.clone(),
             keys: w.named.keys.clone(),
+            unheld: false,
             todo: Todo::Do,
             id: w.id,
             _busy: std::mem::take(&mut w.busy),
@@ -1235,6 +1281,12 @@ impl<S: State> Queue<S> {
     }
 }
 
+/// Take what is there, and make room for as many again.
+pub(crate) fn take_all<T>(all: &mut Vec<T>) -> Vec<T> {
+    let room = Vec::with_capacity(all.len());
+    std::mem::replace(all, room)
+}
+
 /// What a part that ran at `place` lets its group say.
 fn answer(place: Place, ran: Ran) -> Answer {
     match ran {
@@ -1278,6 +1330,8 @@ struct Held {
     origin: Option<Sent>,
     /// It gets a time once the log has reserved up to here.
     until: Option<u64>,
+    /// The time it gets is not below this.
+    from: u64,
 }
 
 /// A point in the log that is yet to come: from there on every replica knows
@@ -1493,7 +1547,7 @@ impl<S: State> Group<S> {
 
     /// What to send, since the last call.
     pub fn take_messages(&mut self) -> Vec<(To, Message)> {
-        std::mem::take(&mut self.messages)
+        take_all(&mut self.messages)
     }
 
     /// What to log, in this order, since the last call.
@@ -1504,7 +1558,7 @@ impl<S: State> Group<S> {
         if !l.entries.is_empty() {
             l.close();
         }
-        std::mem::take(&mut l.entries)
+        take_all(&mut l.entries)
     }
 
     /// Close the order at least this often while there is nothing to log, if
@@ -1520,6 +1574,7 @@ impl<S: State> Group<S> {
 
     /// Entries of the log are committed, the next ones after the last call.
     pub fn committed(&mut self, now_ms: u64, entries: &[Entry]) {
+        self.queue.now.expect(entries.len());
         for e in entries {
             let mine = match (&mut self.leader, e) {
                 (Some(l), Entry::Part { id, .. } | Entry::Refused(id)) => l.logged(id),
@@ -1601,16 +1656,17 @@ impl<S: State> Group<S> {
             l.reserved_line.any_before(keys, p) || l.logging_line.any_before(keys, p)
         };
         let answered = self.queue.advance(Some(&unlogged));
+        self.messages.reserve(answered.alone.len());
         for (id, answer) in answered.alone {
-            self.reply(
-                id,
-                match &answer {
+            let again = self.again(id);
+            if !again.is_empty() {
+                let outcome = match &answer {
                     Answer::Yes { outcomes, .. } => Some(TxnOutcome::Committed(outcomes.clone())),
                     Answer::No { failed, .. } => Some(TxnOutcome::Aborted(failed.clone())),
                     Answer::Never => None,
-                }
-                .as_ref(),
-            );
+                };
+                self.reply_to(again, outcome.as_ref());
+            }
             let from = self.queue.group;
             self.send(To::Client, Message::Answer { id, from, answer });
         }
@@ -1651,11 +1707,22 @@ impl<S: State> Group<S> {
     /// Tell the later copies of a session's request, if this is one, its reply,
     /// or that it did not happen and there is none.
     fn reply(&mut self, id: Id, outcome: Option<&TxnOutcome>) {
-        let Some(l) = &mut self.leader else { return };
+        let again = self.again(id);
+        self.reply_to(again, outcome);
+    }
+
+    /// The later copies of it that wait for its reply. They do no more.
+    fn again(&mut self, id: Id) -> Vec<Id> {
+        let Some(l) = &mut self.leader else {
+            return Vec::new();
+        };
         let origin = l.sent_as.remove(&id);
         let sent = origin.and_then(|o| l.sent.remove(&o));
-        let same = sent.map_or(Vec::new(), |(_, again)| again);
-        for id in same {
+        sent.map_or(Vec::new(), |(_, again)| again)
+    }
+
+    fn reply_to(&mut self, again: Vec<Id>, outcome: Option<&TxnOutcome>) {
+        for id in again {
             let m = match outcome {
                 Some(o) => Message::Replied {
                     id,
@@ -1690,6 +1757,7 @@ impl<S: State> Group<S> {
                     part,
                     origin,
                     until: None,
+                    from: 0,
                 },
             ),
             Message::Time {
@@ -1933,7 +2001,10 @@ impl<S: State> Group<S> {
             };
             let any = h.part.ops.iter().any(lives) || !self.may_be_behind(now_ms);
             let now = hlc::from_millis(now_ms);
-            h.until = Some(if any { self.reserve_up_to(now) } else { 0 });
+            (h.until, h.from) = match any {
+                true => (Some(self.reserve_up_to(now)), now),
+                false => (Some(0), 0),
+            };
         }
         let (l, q, _) = self.lead_parts();
         if h.until.is_some_and(|u| u > q.reserved) {
@@ -1943,7 +2014,7 @@ impl<S: State> Group<S> {
         let named = Named::of(&q.state, &h.part);
         // Before it has a time, so that no read overlooks it.
         let busy = Busy::new(&l.reads, &named);
-        let Some(ts) = l.tick(now_ms, q.reserved) else {
+        let Some(ts) = l.tick(now_ms, h.from, q.reserved) else {
             l.held.push(h);
             return;
         };
@@ -2508,11 +2579,11 @@ impl Leader {
         Some(mine)
     }
 
-    /// A new time, if there is one that the log lets this leader give out.
-    /// It may be behind the clock on the wall, if that is further than what is
-    /// reserved: in an idle group ([`Group::may_be_behind`]), or if the log is
-    /// slow.
-    fn tick(&mut self, now_ms: u64, reserved: u64) -> Option<u64> {
+    /// A new time from `from` on, if there is one that the log lets this leader
+    /// give out. It may be behind the clock on the wall, if that is further
+    /// than what is reserved: in an idle group ([`Group::may_be_behind`]), or
+    /// if the log is slow.
+    fn tick(&mut self, now_ms: u64, from: u64, reserved: u64) -> Option<u64> {
         // The group's first one at or after `from`.
         let own = u64::from(self.group) + 1;
         let first = |from: u64| {
@@ -2521,7 +2592,7 @@ impl Leader {
         };
         let now = first(hlc::from_millis(now_ms));
         self.reads.tick(|clock| {
-            let next = first(clock + 1);
+            let next = first(from.max(clock + 1));
             let next = if now <= reserved { next.max(now) } else { next };
             (next <= reserved).then_some(next)
         })

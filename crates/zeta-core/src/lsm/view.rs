@@ -1,13 +1,13 @@
 //! What readers and writers see of the engine: a fixed state to read, and
 //! the writes of a commit on top of one.
 
-use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::error::Result;
 use bytes::Bytes;
 
+use super::memtable::{Key, Pending, Probe, View};
 use super::merge::{LevelCursor, MemCursor, Merge, Source};
 use super::run::RunCursor;
 use super::{Frozen, Version, memtable, run};
@@ -258,18 +258,18 @@ pub struct Written {
 /// A write in progress: reads see its own writes.
 pub struct WriteView {
     pub(super) base: ReadView,
-    pub(super) writes: BTreeMap<Bytes, Written>,
+    pub(super) writes: Pending,
     /// Whether a key keeps a version for each timestamp it is written at
     /// ([`super::Lsm::lane`]). Those that `writes` no longer has are in
     /// `older`, a key's in the order of their timestamps.
     pub(super) each: bool,
-    pub(super) older: Vec<(Bytes, Written)>,
+    pub(super) older: Vec<(Key, Written)>,
     /// Where keys and values are copied; the memtable keeps them there.
     pub(super) chunk: memtable::Chunk,
     /// While a savepoint is open (`undoing`): each write's key with what
     /// `writes` held for it before (`None`: nothing), newest last. Kept
     /// between savepoints, so a batch of transactions allocates it once.
-    undo: Vec<(Bytes, Option<Written>)>,
+    undo: Vec<(Key, Option<Written>)>,
     undoing: bool,
     /// How many `older` had as the savepoint was opened.
     undo_older: usize,
@@ -327,7 +327,7 @@ impl WriteView {
     pub(super) fn new(base: ReadView, chunk: memtable::Chunk) -> WriteView {
         WriteView {
             base,
-            writes: BTreeMap::new(),
+            writes: Pending::new(),
             each: false,
             older: Vec::new(),
             chunk,
@@ -342,11 +342,28 @@ impl WriteView {
     /// Read the state as of timestamp `ts` from here on, besides this
     /// write's own.
     pub fn read_as_of(&mut self, ts: u64) {
-        self.base = self.base.at(ts);
+        self.base.ts = ts;
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with(key, |v| v.map(<[u8]>::to_vec))
+    }
+
+    /// What this write has for `key`.
+    fn own(&self, key: &[u8]) -> Option<&Written> {
+        self.writes.get(&Probe::new(key) as &dyn View)
+    }
+
+    fn writes_from(&self, key: &[u8]) -> impl Iterator<Item = (&Key, &Written)> {
+        let from = Probe::new(key);
+        let from = std::ops::Bound::Included(&from as &dyn View);
+        self.writes
+            .range::<dyn View, _>((from, std::ops::Bound::Unbounded))
+    }
+
+    /// Whether this write has something for `key`.
+    pub fn wrote(&self, key: &[u8]) -> bool {
+        self.own(key).is_some()
     }
 
     /// `f` of `key`'s value, this write's own included, read in place.
@@ -368,7 +385,7 @@ impl WriteView {
             self.work.set(work);
             f(v)
         };
-        match self.writes.get(key) {
+        match self.own(key) {
             Some(w) => Ok(f(w.value.as_deref().map(|v| (w.ts, v)))),
             None => self
                 .base
@@ -403,11 +420,11 @@ impl WriteView {
             value: v,
             ts: self.write_ts,
         };
-        self.set(k, Some(w));
+        self.set(Key::new(k), Some(w));
     }
 
     /// Let `writes` have this for `k`, or nothing.
-    fn set(&mut self, k: Bytes, w: Option<Written>) {
+    fn set(&mut self, k: Key, w: Option<Written>) {
         let ts = w.as_ref().map(|w| w.ts);
         let before = match w {
             Some(w) => self.writes.insert(k.clone(), w),
@@ -464,11 +481,11 @@ impl WriteView {
     /// that none before the savepoint had.
     pub fn take_back(&mut self, sp: Savepoint) -> Writes {
         // Not what it wrote and then reverted.
-        let own = |k: &Bytes| self.writes.get(k).filter(|w| w.ts == self.write_ts);
-        let keys: std::collections::BTreeSet<&Bytes> = self.undo.iter().map(|(k, _)| k).collect();
+        let own = |k: &Key| self.writes.get(k).filter(|w| w.ts == self.write_ts);
+        let keys: std::collections::BTreeSet<&Key> = self.undo.iter().map(|(k, _)| k).collect();
         let keys = keys.into_iter();
         let writes: Vec<_> = keys
-            .filter_map(|k| Some((k.clone(), own(k)?.value.clone())))
+            .filter_map(|k| Some((k.bytes.clone(), own(k)?.value.clone())))
             .collect();
         let writes = Writes::of(&writes);
         self.rollback(sp);
@@ -493,9 +510,9 @@ impl WriteView {
         if !self.each {
             return None;
         }
-        match self.undo.iter().find(|(k, _)| k == key) {
+        match self.undo.iter().find(|(k, _)| k.bytes == key) {
             Some((_, before)) if self.undoing => before.as_ref(),
-            _ => self.writes.get(key),
+            _ => self.own(key),
         }
     }
 
@@ -511,7 +528,7 @@ impl WriteView {
     /// shows through again. A rollback undoes it like a write.
     pub fn revert(&mut self, key: &[u8]) {
         let found = self.found(key).cloned();
-        let Some((k, _)) = self.writes.get_key_value(key) else {
+        let Some((k, _)) = self.writes.get_key_value(&Probe::new(key) as &dyn View) else {
             return;
         };
         let k = k.clone();
@@ -521,7 +538,7 @@ impl WriteView {
         self.each = each;
         let since = &self.older[self.undo_older.min(self.older.len())..];
         if self.undoing
-            && let Some(i) = since.iter().rposition(|(k, _)| k == key)
+            && let Some(i) = since.iter().rposition(|(k, _)| k.bytes == key)
         {
             self.older.remove(self.undo_older + i);
         }
@@ -532,25 +549,16 @@ impl WriteView {
         &'a self,
         prefix: &'a [u8],
     ) -> impl Iterator<Item = (&'a Bytes, Option<&'a Bytes>)> {
-        let from = (
-            std::ops::Bound::Included(prefix),
-            std::ops::Bound::Unbounded,
-        );
-        self.writes
-            .range::<[u8], _>(from)
+        self.writes_from(prefix)
+            .map(|(k, w)| (&k.bytes, w.value.as_ref()))
             .take_while(move |(k, _)| k.starts_with(prefix))
-            .map(|(k, w)| (k, w.value.as_ref()))
     }
 
     /// The shards it has written to so far.
     pub fn shards(&self) -> impl Iterator<Item = u32> + '_ {
         let from = |id: u32| {
-            let from = (
-                std::ops::Bound::Included(&id.to_be_bytes()[..]),
-                std::ops::Bound::Unbounded,
-            );
-            let (k, _) = self.writes.range::<[u8], _>(from).next()?;
-            k.first_chunk().map(|id| u32::from_be_bytes(*id))
+            let (k, _) = self.writes_from(&id.to_be_bytes()).next()?;
+            k.bytes.first_chunk().map(|id| u32::from_be_bytes(*id))
         };
         std::iter::successors(from(crate::layout::FIRST_SHARD), move |id| {
             from(id.checked_add(1)?)

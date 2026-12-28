@@ -2,7 +2,7 @@
 //! groups that run them (`zeta_replica::order`, R-TXN-6). It sends each group
 //! its part, waits for all of their answers, and puts them together.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
@@ -10,17 +10,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use foldhash::fast::FixedState;
 use tokio::sync::{SemaphorePermit, oneshot};
 use zeta_core::coord::{self, Share};
+use zeta_core::map::Map;
 use zeta_core::{Error, Origin, Tuple, TxnOutcome};
 use zeta_replica::intake;
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, Sent, key};
 
 use crate::ctx::Ctx;
+use crate::direct::InHand;
 use crate::metrics::Refused;
 use crate::net::PeerMsg;
 use crate::queue::{Input, Turn, answer_all, submit};
+use crate::request::Prepared;
 use crate::trace::{self, Stage};
 
 /// A tick is 100 ms here, so outcomes are logged ten times a second.
@@ -58,10 +60,80 @@ fn id_of(m: &Message) -> Option<Id> {
 
 const SHARDS: usize = 64;
 
-type Shard = Mutex<HashMap<u64, Arc<Waiting>, FixedState>>;
+type Shard = Mutex<Map<u64, Waiter>>;
+
+/// Who waits for what the groups say.
+enum Waiter {
+    Task(Arc<Waiting>),
+    /// Nobody: a connection has it ([`crate::direct`]).
+    Connection(Box<InHand>),
+}
+
+impl Waiter {
+    /// Have a task take over from the connection, and tell it this.
+    fn give_to_task(&mut self, tell: impl FnOnce(&Waiting)) -> Option<Wake> {
+        let waiting = Arc::new(Waiting::new(1));
+        tell(&waiting);
+        match std::mem::replace(self, Waiter::Task(waiting.clone())) {
+            Waiter::Connection(w) => Some(Wake::Told(w, waiting)),
+            task => {
+                *self = task;
+                None
+            }
+        }
+    }
+}
+
+/// What is left to do for a request that was told something. It may take a
+/// while, so not while others wait.
+enum Wake {
+    Task(Waker),
+    Answer(Box<InHand>, Message),
+    Told(Box<InHand>, Arc<Waiting>),
+}
+
+impl Wake {
+    fn wake(self) {
+        match self {
+            Wake::Task(w) => w.wake(),
+            Wake::Answer(w, m) => w.answer(m),
+            Wake::Told(w, waiting) => w.told(waiting),
+        }
+    }
+}
+
+/// What a transaction of a single group came to, and its commit timestamp, if
+/// the group has said so.
+fn decided(m: Answer) -> Option<(TxnOutcome, u64)> {
+    match m {
+        Answer::Yes { place, outcomes } => Some((TxnOutcome::Committed(outcomes), place.ts)),
+        Answer::No { failed, .. } => Some((TxnOutcome::Aborted(failed), 0)),
+        Answer::Never => None,
+    }
+}
+
+/// Whether nothing is left to do for one of a single group after this.
+fn is_last(m: &Message) -> bool {
+    match m {
+        Message::Answer { answer, .. } => !matches!(answer, Answer::Never),
+        Message::Replied { .. } | Message::Overloaded { .. } => true,
+        _ => false,
+    }
+}
+
+/// What a message that [is the last](is_last) says.
+pub(crate) fn outcome(ctx: &Ctx, m: Message) -> Result<(TxnOutcome, u64), Error> {
+    let said = match m {
+        Message::Answer { answer, .. } => decided(answer),
+        Message::Replied { reply, ts, .. } => return reply.map(|o| (o, ts)),
+        Message::Overloaded { .. } => return Err(ctx.gauges.refuse(Refused::Transactions, None)),
+        _ => None,
+    };
+    said.ok_or_else(intake::unknown_outcome)
+}
 
 /// A request that waits for its groups.
-struct Waiting {
+pub(crate) struct Waiting {
     /// How many there are.
     groups: usize,
     /// When it has something to do unless they have answered, in milliseconds
@@ -97,6 +169,14 @@ enum News {
 const MAX_OTHER: usize = 32;
 
 impl Waiting {
+    fn new(groups: usize) -> Waiting {
+        Waiting {
+            groups,
+            look_at: AtomicU64::new(u64::MAX),
+            told: Mutex::default(),
+        }
+    }
+
     fn told(&self) -> MutexGuard<'_, Told> {
         // Invariant: no code panics while holding this lock.
         self.told.lock().expect("told lock poisoned")
@@ -194,22 +274,29 @@ impl Clients {
 
     /// Hand each message to the request it is for, if that still waits.
     pub(crate) fn tell(&self, all: Vec<Message>) {
-        self.hand(all).for_each(Waker::wake);
+        self.hand(all).for_each(Wake::wake);
     }
 
     /// The same from a replica's thread. Every request has what is for it at
     /// once, so that [`Clients::stop`] right after it takes no answer away.
     pub(crate) fn tell_from_outside(&self, all: Vec<Message>) {
-        answer_all(self.hand(all).collect(), Waker::wake);
+        answer_all(self.hand(all).collect(), Wake::wake);
     }
 
     /// Returns those to wake.
-    fn hand(&self, all: Vec<Message>) -> impl Iterator<Item = Waker> {
+    fn hand(&self, all: Vec<Message>) -> impl Iterator<Item = Wake> {
         all.into_iter().filter_map(|m| {
             let nonce = id_of(&m)?.nonce;
             // Invariant: no code panics while holding this lock.
-            let shard = self.shard(nonce).lock().expect("order lock poisoned");
-            shard.get(&nonce)?.tell(m)
+            let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
+            match shard.get_mut(&nonce)? {
+                Waiter::Task(w) => w.tell(m).map(Wake::Task),
+                Waiter::Connection(_) if is_last(&m) => match shard.remove(&nonce) {
+                    Some(Waiter::Connection(w)) => Some(Wake::Answer(w, m)),
+                    _ => None,
+                },
+                w => w.give_to_task(|w| drop(w.tell(m))),
+            }
         })
     }
 
@@ -219,20 +306,63 @@ impl Clients {
         self.stopped.store(true, Ordering::SeqCst);
         for shard in &self.waiting {
             let mut shard = shard.lock().expect("order lock poisoned");
-            shard.drain().for_each(|(_, w)| w.stop());
+            shard.drain().for_each(|(_, w)| match w {
+                Waiter::Task(w) => w.stop(),
+                Waiter::Connection(w) => w.end(Err(intake::unknown_outcome())),
+            });
+        }
+    }
+
+    fn nonce(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) << NODE_BITS | self.node
+    }
+
+    pub(crate) fn id(&self, ctx: &Ctx) -> Id {
+        Id {
+            birth: ctx.hlc.now(),
+            nonce: self.nonce(),
+        }
+    }
+
+    fn insert(&self, nonce: u64, w: Waiter) {
+        // Invariant: no code panics while holding this lock.
+        let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
+        shard.insert(nonce, w);
+    }
+
+    /// Send one that no task waits for to its group, which this node leads.
+    pub(crate) fn send_direct(&self, ctx: &Ctx, w: Box<InHand>) {
+        let (id, order) = (w.id(), w.order());
+        let (group, turn) = (order.groups[0], order.turn.clone());
+        let part = order.part(0, id);
+        // Held until it is known whether it was sent: nobody gives it to a task
+        // before, its answer finds it, and `stop` comes either before or after.
+        // Invariant: no code panics while holding this lock.
+        let mut shard = self.shard(id.nonce).lock().expect("order lock poisoned");
+        let sent = match self.stopped.load(Ordering::SeqCst) {
+            true => Err(Error::NotLeader { leader: None }),
+            false => send(ctx, group, part, &turn),
+        };
+        match sent {
+            Ok(()) => {
+                shard.insert(id.nonce, Waiter::Connection(w));
+            }
+            Err(e) => {
+                drop(shard);
+                w.came_to(Err(e));
+            }
         }
     }
 
     fn register(&self, groups: usize) -> Registered<'_> {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let nonce = n << NODE_BITS | self.node;
-        let waiting = Arc::new(Waiting {
-            groups,
-            look_at: AtomicU64::new(u64::MAX),
-            told: Mutex::default(),
-        });
-        let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
-        shard.insert(nonce, waiting.clone());
+        let nonce = self.nonce();
+        let waiting = Arc::new(Waiting::new(groups));
+        self.insert(nonce, Waiter::Task(waiting.clone()));
+        self.registered(nonce, waiting)
+    }
+
+    /// The end of a task for one that was given to it.
+    pub(crate) fn registered(&self, nonce: u64, waiting: Arc<Waiting>) -> Registered<'_> {
         Registered {
             clients: self,
             nonce,
@@ -241,7 +371,15 @@ impl Clients {
     }
 }
 
-struct Registered<'a> {
+/// A request that was sent to its groups.
+pub(crate) struct Before<'a> {
+    pub(crate) me: Registered<'a>,
+    pub(crate) id: Id,
+    /// Who led each of them just before ([`Ctx::led_by`]).
+    pub(crate) by: Vec<(u64, u64)>,
+}
+
+pub(crate) struct Registered<'a> {
     clients: &'a Clients,
     nonce: u64,
     waiting: Arc<Waiting>,
@@ -274,18 +412,33 @@ impl Drop for Registered<'_> {
 pub(crate) async fn watch(ctx: Arc<Ctx>) {
     let leaders = || (0..ctx.dbs.count()).map(|r| ctx.leader(r)).collect();
     let mut before: Vec<u64> = leaders();
+    let mut late = Vec::new();
     loop {
         tokio::time::sleep(LOOK).await;
         let now: Vec<u64> = leaders();
         let moved = now != before;
         before = now;
-        let ms = ctx.order.start.elapsed().as_millis() as u64;
+        let at = Instant::now();
+        let ms = at.duration_since(ctx.order.start).as_millis() as u64;
         for shard in &ctx.order.waiting {
             // Invariant: no code panics while holding this lock.
-            let shard = shard.lock().expect("order lock poisoned");
-            let due = |w: &&Arc<Waiting>| moved || w.look_at.load(Ordering::Relaxed) <= ms;
-            shard.values().filter(due).for_each(|w| w.look());
+            let mut shard = shard.lock().expect("order lock poisoned");
+            for w in shard.values_mut() {
+                match w {
+                    Waiter::Task(w) => {
+                        if moved || w.look_at.load(Ordering::Relaxed) <= ms {
+                            w.look();
+                        }
+                    }
+                    Waiter::Connection(c) => {
+                        if moved || c.order().look_at() <= at {
+                            late.extend(w.give_to_task(Waiting::look));
+                        }
+                    }
+                }
+            }
         }
+        late.drain(..).for_each(Wake::wake);
     }
 }
 
@@ -386,62 +539,144 @@ async fn take_turn<'a>(
     }
 }
 
-/// Run a transaction of these parts, of `bytes`, and return its commit
-/// timestamp too.
+/// Run this, and return its commit timestamp too.
 pub(crate) async fn run(
     ctx: &Ctx,
-    parts: Vec<coord::Part>,
+    p: Prepared,
     origin: Option<Origin>,
-    bytes: usize,
     deadline: Instant,
 ) -> Result<(TxnOutcome, u64), Error> {
-    let groups: Vec<u32> = parts.iter().map(|p| p.group).collect();
-    let first = groups.iter().copied().find(|r| ctx.leads(*r));
-    let first = first.unwrap_or(groups[0]);
-    let _held = intake::admit(ctx, first, bytes, ctx.since_epoch(deadline)).await?;
+    let groups: Vec<u32> = p.parts.iter().map(|p| p.group).collect();
+    let first = first_led(ctx, &groups);
+    let _held = intake::admit(ctx, first, p.bytes, ctx.since_epoch(deadline)).await?;
     // With more at once, the groups have so many that they refuse some, which
     // costs as much as running them.
-    let place = match parts.len() {
+    let place = match groups.len() {
         1 => None,
         _ => Some(take_turn(ctx, &groups, deadline).await?),
     };
-    let start = Instant::now();
-    let turn = Turn::new(deadline);
-    let r = attempts(ctx, groups, parts, origin, &turn, place, start).await;
-    let end = Instant::now();
-    // Running it is no stage of its own: the groups do that while they wait
-    // for each other.
-    let taken = turn.taken().map_or(start, |t| t.clamp(start, end));
-    if ctx.leads(first) {
-        trace::spent(Stage::Queue, start, taken - start);
+    let order = Order::new(p, origin, deadline, Instant::now());
+    order.run(ctx, place, None).await
+}
+
+/// The first of these that this node leads, or else the first.
+fn first_led(ctx: &Ctx, groups: &[u32]) -> u32 {
+    let first = groups.iter().copied().find(|r| ctx.leads(*r));
+    first.unwrap_or(groups[0])
+}
+
+/// A transaction on its way to its groups.
+pub(crate) struct Order {
+    groups: Vec<u32>,
+    shares: Arc<[Share]>,
+    /// What each group gets.
+    bodies: Vec<Arc<Body>>,
+    origin: Option<Origin>,
+    turn: Arc<Turn>,
+    start: Instant,
+}
+
+impl Order {
+    pub(crate) fn new(
+        p: Prepared,
+        origin: Option<Origin>,
+        deadline: Instant,
+        start: Instant,
+    ) -> Order {
+        let Prepared {
+            parts, mut encoded, ..
+        } = p;
+        let bodies = |p: coord::Part| {
+            // Here, not on the group's thread.
+            Arc::new(match encoded.take() {
+                Some(encoded) => Body::with(p.txn, encoded),
+                None => {
+                    let body = Body::from(p.txn);
+                    body.encoded();
+                    body
+                }
+            })
+        };
+        Order {
+            groups: parts.iter().map(|p| p.group).collect(),
+            shares: parts.iter().map(|p| p.share.clone()).collect(),
+            bodies: parts.into_iter().map(bodies).collect(),
+            origin,
+            turn: Turn::new(deadline),
+            start,
+        }
     }
-    trace::spent(Stage::Commit, taken, end - taken);
-    r
+
+    /// It had to wait before it could be sent.
+    pub(crate) fn start_now(&mut self) {
+        self.start = Instant::now();
+    }
+
+    /// What its `i`th group gets.
+    fn part(&self, i: usize, id: Id) -> Message {
+        Message::Part {
+            id,
+            groups: self.groups.clone(),
+            part: self.bodies[i].clone(),
+            // The first one keeps the reply.
+            origin: self.origin.filter(|_| i == 0).map(|origin| Sent {
+                origin,
+                shares: self.shares.clone(),
+            }),
+        }
+    }
+
+    /// When to look after it if no answer has come to the first copy.
+    fn look_at(&self) -> Instant {
+        (self.start + AGAIN).min(self.turn.deadline())
+    }
+
+    /// Where it spent its time. Running it is no stage of its own: the groups
+    /// do that while they wait for each other.
+    pub(crate) fn stages(&self, end: Instant) -> [(Stage, Instant, Duration); 2] {
+        let (start, end) = (self.start, end.max(self.start));
+        let taken = self.turn.taken().map_or(start, |t| t.clamp(start, end));
+        [
+            (Stage::Queue, start, taken - start),
+            (Stage::Commit, taken, end - taken),
+        ]
+    }
+
+    /// Run it. `sent` is what waits for it if it was sent already, once, to the
+    /// one group it has, which this node led.
+    pub(crate) async fn run(
+        &self,
+        ctx: &Ctx,
+        place: Option<SemaphorePermit<'_>>,
+        sent: Option<Before<'_>>,
+    ) -> Result<(TxnOutcome, u64), Error> {
+        let r = attempts(ctx, self, place, sent).await;
+        for (stage, at, took) in self.stages(Instant::now()) {
+            // How long another node had it in its queue is not known here.
+            if !matches!(stage, Stage::Queue) || ctx.leads(first_led(ctx, &self.groups)) {
+                trace::spent(stage, at, took);
+            }
+        }
+        r
+    }
 }
 
 async fn attempts(
     ctx: &Ctx,
-    groups: Vec<u32>,
-    parts: Vec<coord::Part>,
-    origin: Option<Origin>,
-    turn: &Arc<Turn>,
+    order: &Order,
     mut place: Option<SemaphorePermit<'_>>,
-    start: Instant,
+    mut sent: Option<Before<'_>>,
 ) -> Result<(TxnOutcome, u64), Error> {
-    let deadline = turn.deadline();
-    let shares: Arc<[Share]> = parts.iter().map(|p| p.share.clone()).collect();
-    // The first one keeps the reply.
-    let sent = origin.map(|origin| Sent {
+    let Order {
+        groups,
+        shares,
+        bodies,
         origin,
-        shares: shares.clone(),
-    });
-    let bodies = parts.into_iter().map(|p| {
-        let body = Body::from(p.txn);
-        // Here, not on the group's thread.
-        body.encoded();
-        Arc::new(body)
-    });
-    let bodies: Vec<Arc<Body>> = bodies.collect();
+        turn,
+        start,
+    } = order;
+    let deadline = turn.deadline();
+    let leaders = || groups.iter().map(|g| ctx.led_by(*g)).collect::<Vec<_>>();
     let single = groups.len() == 1;
     let mut first = true;
     // Whether a copy that nobody has answered for may be in the log.
@@ -449,26 +684,26 @@ async fn attempts(
     let mut pause = MIN_PAUSE;
     'attempt: loop {
         if !single && place.is_none() {
-            place = Some(take_turn(ctx, &groups, deadline).await?);
+            place = Some(take_turn(ctx, groups, deadline).await?);
         }
-        let me = ctx.order.register(groups.len());
-        if ctx.order.stopped.load(Ordering::SeqCst) {
+        let before = sent.take();
+        let new = before.is_none();
+        let Before { me, id, by } = before.unwrap_or_else(|| {
+            let me = ctx.order.register(groups.len());
+            let birth = ctx.hlc.now();
+            let nonce = me.nonce;
+            let by = leaders();
+            let id = Id { birth, nonce };
+            Before { me, id, by }
+        });
+        if new && ctx.order.stopped.load(Ordering::SeqCst) {
             return Err(match first {
                 true => Error::NotLeader { leader: None },
                 false => intake::unknown_outcome(),
             });
         }
-        let id = Id {
-            birth: ctx.hlc.now(),
-            nonce: me.nonce,
-        };
-        let part = |i: usize| Message::Part {
-            id,
-            groups: groups.clone(),
-            part: bodies[i].clone(),
-            origin: sent.clone().filter(|_| i == 0),
-        };
-        for (i, g) in groups.iter().enumerate() {
+        let part = |i: usize| order.part(i, id);
+        for (i, g) in groups.iter().enumerate().filter(|_| new) {
             // One of several is sent again.
             if let Err(e) = send(ctx, *g, part(i), turn)
                 && single
@@ -488,13 +723,12 @@ async fn attempts(
             }
         }
         let sent_at = match first {
-            true => start,
+            true => *start,
             false => Instant::now(),
         };
         first = false;
         let mut again = sent_at + AGAIN;
-        let leaders = || groups.iter().map(|g| ctx.leader(*g)).collect::<Vec<_>>();
-        let mut asked = leaders();
+        let mut asked = by;
         let mut said = loop {
             me.look_at(again.min(deadline));
             match me.waiting.news().await {
@@ -514,7 +748,7 @@ async fn attempts(
                         // It may be in the log or not, and nobody will say.
                         return Err(intake::unknown_outcome());
                     }
-                    let moved = now != asked && !now.contains(&0);
+                    let moved = now != asked && now.iter().all(|(leader, _)| *leader != 0);
                     if !moved && Instant::now() < again {
                         continue;
                     }
@@ -581,7 +815,7 @@ async fn attempts(
                 return Err(Error::DeadlineExceeded);
             }
             // Or a shard went to another group: to be split anew.
-            for (group, body) in groups.iter().zip(&bodies) {
+            for (group, body) in groups.iter().zip(bodies) {
                 let there = |k: &&str| ctx.locate(k).is_some_and(|g| g != *group);
                 if let Some(k) = body.keyspaces().find(there) {
                     return Err(Error::KeyspaceNotFound(k.to_string()));
@@ -604,7 +838,7 @@ async fn attempts(
             let outcome = said.map_or_else(TxnOutcome::Aborted, TxnOutcome::Committed);
             return Ok((outcome, ts));
         }
-        return Ok((coord::merge(&*shares, said), ts));
+        return Ok((coord::merge(&**shares, said), ts));
     }
 }
 
@@ -657,6 +891,9 @@ pub(crate) async fn read_ts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
+    use std::collections::BTreeMap;
+    use tokio::io::AsyncWriteExt as _;
     use zeta_client::raw::Client;
     use zeta_core::{Txn, WriteOp, tuple};
 
@@ -839,19 +1076,17 @@ mod tests {
             conditions: vec![],
             ops: vec![delete("a"), delete("b")],
         };
-        let parts = coord::split(txn, |ks| if ks == "a" { 1 } else { 2 });
+        let p = Prepared {
+            parts: coord::split(txn, |ks| if ks == "a" { 1 } else { 2 }),
+            encoded: None,
+            bytes: 64,
+            txn: true,
+            longest_key: 0,
+            longest_value: 0,
+        };
         let waits = tokio::spawn({
             let ctx = ctx.clone();
-            async move {
-                run(
-                    &ctx,
-                    parts,
-                    None,
-                    64,
-                    Instant::now() + Duration::from_secs(2),
-                )
-                .await
-            }
+            async move { run(&ctx, p, None, Instant::now() + Duration::from_secs(2)).await }
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!waits.is_finished());
@@ -859,6 +1094,200 @@ mod tests {
         let r = waits.await.unwrap();
         assert!(matches!(r, Err(Error::DeadlineExceeded)), "{r:?}");
         drop(server);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Several requests on one connection, each sent once: a client would send
+    /// them again.
+    struct Raw(tokio::net::TcpStream);
+
+    impl Raw {
+        /// Add 1 to a counter in each of these requests.
+        async fn add(
+            &mut self,
+            ids: std::ops::Range<u64>,
+            session: Option<u128>,
+            timeout: Duration,
+        ) {
+            let mut buf = bytes::BytesMut::new();
+            for id in ids {
+                let op = WriteOp::Add {
+                    keyspace: "k".into(),
+                    pk: tuple![1u64],
+                    delta: 1,
+                    min: None,
+                    max: None,
+                    cond: None,
+                    ttl_ms: None,
+                };
+                let req = zeta_proto::pb::Request {
+                    timeout_ms: timeout.as_millis() as u32,
+                    origin: session.map(|s| zeta_proto::pb::Origin {
+                        session: zeta_proto::session_to_pb(s),
+                        seq: id,
+                    }),
+                    op: Some(zeta_proto::write_op_to_pb(&op)),
+                    ..Default::default()
+                };
+                zeta_proto::request_frame(&mut buf, id, true, req);
+            }
+            self.0.write_all(&buf).await.unwrap();
+        }
+
+        async fn register(&mut self, session: u128) {
+            use zeta_proto::pb::{RegisterSessionRequest, Request, request::Op};
+            let op = Op::RegisterSession(RegisterSessionRequest {
+                session: zeta_proto::session_to_pb(session),
+                keyspace: "k".into(),
+            });
+            let req = Request {
+                timeout_ms: 5_000,
+                op: Some(op),
+                ..Default::default()
+            };
+            let mut buf = bytes::BytesMut::new();
+            zeta_proto::request_frame(&mut buf, 0, true, req);
+            self.0.write_all(&buf).await.unwrap();
+            assert_eq!(self.answers(1).await[&0], None);
+        }
+
+        /// The errors that `n` answers have.
+        async fn answers(&mut self, n: usize) -> BTreeMap<u64, Option<Error>> {
+            use zeta_proto::pb::{Frame, frame::Body, response::Result as R};
+            let mut all = BTreeMap::new();
+            while all.len() < n {
+                let next = crate::net::read_frame(&mut self.0, |_| 1 << 20);
+                let next = tokio::time::timeout(Duration::from_secs(20), next).await;
+                let next = Frame::decode(next.expect("no answer").unwrap()).unwrap();
+                let Some(Body::Response(r)) = next.body else {
+                    panic!("not a response: {next:?}");
+                };
+                let e = match r.result {
+                    Some(R::Error(e)) => Some(zeta_proto::error_from_pb(e)),
+                    _ => None,
+                };
+                assert!(all.insert(r.id, e).is_none(), "answered twice");
+            }
+            all
+        }
+    }
+
+    /// How many requests tasks wait for, and how many connections hold.
+    fn waiting(ctx: &Ctx) -> (usize, usize) {
+        let (mut tasks, mut held) = (0, 0);
+        for shard in &ctx.order.waiting {
+            for w in shard.lock().unwrap().values() {
+                match w {
+                    Waiter::Task(_) => tasks += 1,
+                    Waiter::Connection(_) => held += 1,
+                }
+            }
+        }
+        (tasks, held)
+    }
+
+    async fn until(what: &str, is: impl Fn() -> bool) {
+        for _ in 0..2_000 {
+            if is() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{what}");
+    }
+
+    /// Writes that no task runs ([`crate::direct`]), of a group that loses its
+    /// quorum: a task takes over from the connection. Each is answered once, by
+    /// its deadline, and runs at most once, and nothing of it stays behind.
+    // spec: R-API-3, R-API-5, R-HA-3
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_takes_over_when_a_connections_writes_get_stuck() {
+        let dir = std::env::temp_dir().join(format!("zeta-direct-{}", std::process::id()));
+        let addrs = [(); 3]
+            .map(|()| std::net::SocketAddr::from(([127, 0, 0, 1], crate::ports::free_port())));
+        let start = |id: u64| {
+            tokio::spawn(crate::Server::start(crate::Config {
+                id,
+                listen: addrs[id as usize - 1],
+                peers: (1..).zip(addrs.map(|a| a.to_string())).collect(),
+                data: dir.join(id.to_string()),
+                // Long enough to send some before it stops leading.
+                tick: Duration::from_millis(100),
+                groups: 1,
+                ..crate::Config::default()
+            }))
+        };
+        let mut nodes = BTreeMap::new();
+        for (id, node) in [1, 2, 3].map(|id| (id, start(id))) {
+            nodes.insert(id, node.await.unwrap().unwrap());
+        }
+        let seeds = addrs.map(|a| a.to_string());
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        c.create_keyspace("k", &[]).await.unwrap();
+        c.put("k", tuple![2u64], [1]).await.unwrap();
+        // The group prefers this one, so it stays.
+        until("no settled leader", || {
+            nodes.values().all(|n| n.leader_of(1) == 2)
+        })
+        .await;
+        let leader = nodes.remove(&2).unwrap();
+        let ctx = leader.ctx.clone();
+        let mut raw = Raw(tokio::net::TcpStream::connect(leader.addr).await.unwrap());
+
+        let session = 7;
+        raw.register(session).await;
+        nodes.into_values().for_each(|n| n.kill());
+        // The others take a moment to end, and answer until then.
+        let long = Duration::from_secs(20);
+        let mut ran = 0;
+        loop {
+            raw.add(1000 + ran..1001 + ran, None, long).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if waiting(&ctx) != (0, 0) {
+                break;
+            }
+            assert!(raw.answers(1).await.values().all(Option::is_none));
+            ran += 1;
+        }
+
+        // The node ends: nobody knows what comes of these.
+        raw.add(0..7, None, long).await;
+        until("not sent", || {
+            let (tasks, held) = waiting(&ctx);
+            tasks + held == 8 && held >= 7
+        })
+        .await;
+        ctx.order.stop();
+        let unknown = raw.answers(8).await;
+        let is_unknown = |e: &Option<Error>| matches!(e, Some(Error::Unavailable(_)));
+        assert!(unknown.values().all(is_unknown), "{unknown:?}");
+        ctx.order.stopped.store(false, Ordering::SeqCst);
+
+        // There is a quorum again after the deadline of some.
+        let sent = Instant::now();
+        raw.add(10..18, None, Duration::from_millis(300)).await;
+        raw.add(20..28, None, long).await;
+        raw.add(30..38, Some(session), long).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let other = start(1).await.unwrap().unwrap();
+        let all = raw.answers(24).await;
+        // None waits for its deadline once its group is led again.
+        assert!(sent.elapsed() < long / 2, "{all:?}");
+        assert!(all.range(10..18).all(|(_, e)| e.is_some()), "{all:?}");
+        // The session tells what came of its writes.
+        assert!(all.range(30..38).all(|(_, e)| e.is_none()), "{all:?}");
+        let ran = ran + all.values().filter(|e| e.is_none()).count() as u64;
+        let unsure = 8 + all.values().filter(|e| e.is_some()).count() as u64;
+        let read = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
+        let count = zeta_core::decode_number(&read.value).unwrap() as u64;
+        assert!((ran..=ran + unsure).contains(&count), "{count}: {all:?}");
+
+        until("something stayed behind", || {
+            waiting(&ctx) == (0, 0) && ctx.requests.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        assert_eq!(ctx.admission.bytes(), 0);
+        drop((leader, other));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

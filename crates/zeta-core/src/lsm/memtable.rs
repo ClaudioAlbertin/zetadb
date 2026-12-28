@@ -12,7 +12,7 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering as Order;
 use std::collections::btree_map::Entry as MapEntry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -116,9 +116,10 @@ impl Versions {
 /// then by the whole key is the bytes' own order, and most comparisons in
 /// the tree end at the head, without reading the key's bytes, which live
 /// elsewhere in memory (E-0100).
-struct Key {
+#[derive(Clone)]
+pub(super) struct Key {
     head: u128,
-    bytes: Bytes,
+    pub(super) bytes: Bytes,
 }
 
 pub(super) fn head(b: &[u8]) -> u128 {
@@ -129,7 +130,7 @@ pub(super) fn head(b: &[u8]) -> u128 {
 }
 
 impl Key {
-    fn new(bytes: Bytes) -> Key {
+    pub(super) fn new(bytes: Bytes) -> Key {
         Key {
             head: head(&bytes),
             bytes,
@@ -139,7 +140,7 @@ impl Key {
 
 /// A key as the map compares it: a stored [`Key`], or a [`Probe`] made
 /// from a borrowed slice, so that lookups need no copy of the key.
-trait View {
+pub(super) trait View {
     fn parts(&self) -> (u128, &[u8]);
 }
 
@@ -149,13 +150,13 @@ impl View for Key {
     }
 }
 
-struct Probe<'a> {
+pub(super) struct Probe<'a> {
     head: u128,
     bytes: &'a [u8],
 }
 
 impl<'a> Probe<'a> {
-    fn new(bytes: &'a [u8]) -> Probe<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Probe<'a> {
         Probe {
             head: head(bytes),
             bytes,
@@ -229,6 +230,9 @@ pub(super) const TREES: usize = 4;
 
 type Tree = BTreeMap<Key, Versions>;
 
+/// What a writer has so far.
+pub(super) type Pending = BTreeMap<Key, Written>;
+
 /// The keys under one number ([`crate::layout`]), those of a shard or a
 /// group's own, in trees by their hash.
 #[derive(Default)]
@@ -286,7 +290,7 @@ impl<'a, I: Iterator<Item = (&'a Key, &'a Versions)>> Iterator for Merged<'a, I>
 /// A version to add, with its key's hash.
 struct Write {
     h: u64,
-    key: Bytes,
+    key: Key,
     ts: u64,
     value: Option<Bytes>,
 }
@@ -296,7 +300,7 @@ struct Write {
 pub struct Sorted {
     trees: [Vec<Write>; TREES],
     /// What readers have to see all of or nothing.
-    pub at_once: BTreeMap<Bytes, Written>,
+    pub(super) at_once: Pending,
     used: usize,
 }
 
@@ -305,24 +309,24 @@ impl Sorted {
     /// at one of the times in `past` are to be seen at once: somebody may be
     /// reading there. Not one of a key that was written before it here, at a
     /// time when nobody reads yet, nor from there on.
-    pub fn new(
-        writes: impl Iterator<Item = (Bytes, Written)>,
+    pub(super) fn new(
+        writes: impl Iterator<Item = (Key, Written)>,
         past: &BTreeSet<u64>,
         chunk: &mut Chunk,
     ) -> Sorted {
         let mut trees: [Vec<Write>; TREES] = Default::default();
         let mut at_once = BTreeMap::new();
-        let mut later = HashSet::new();
+        let mut later = crate::map::Set::default();
         for (key, w) in writes {
             if !past.is_empty() {
                 let gone = w.value.is_none() && w.ts.is_some_and(|ts| past.contains(&ts));
-                if gone && !later.contains(&key) && !at_once.contains_key(&key) {
+                if gone && !later.contains(&key.bytes) && !at_once.contains_key(&key) {
                     at_once.insert(key, w);
                     continue;
                 }
-                later.insert(key.clone());
+                later.insert(key.bytes.clone());
             }
-            let h = super::run::hash(&key);
+            let h = super::run::hash(&key.bytes);
             trees[tree_of(h)].push(Write {
                 h,
                 key,
@@ -468,19 +472,13 @@ impl Memtable {
     /// number once it holds its trees' locks and the filter has its keys, so
     /// a reader that sees the number finds all of the commit: it waits for
     /// the lock until everything is there.
-    pub fn apply(
-        &self,
-        last: &AtomicU64,
-        ts: u64,
-        writes: BTreeMap<Bytes, Written>,
-        chunk: &mut Chunk,
-    ) {
+    pub(super) fn apply(&self, last: &AtomicU64, ts: u64, writes: Pending, chunk: &mut Chunk) {
         let added = std::mem::take(&mut chunk.used) + writes.len() * OVERHEAD;
         let mut at = Vec::with_capacity(writes.len());
         for k in writes.keys() {
-            let h = super::run::hash(k);
+            let h = super::run::hash(&k.bytes);
             self.note(h);
-            at.push((part_of(k), tree_of(h)));
+            at.push((part_of(&k.bytes), tree_of(h)));
         }
         // All in one order, so that commits never wait in a circle.
         let mut trees = at.clone();
@@ -513,7 +511,7 @@ impl Memtable {
         for w in all.0.into_iter().flatten() {
             self.note(w.h);
             added += OVERHEAD;
-            let n = part_of(&w.key);
+            let n = part_of(&w.key.bytes);
             if locked.as_ref().is_none_or(|(m, _)| *m != n) {
                 // The one before goes first: a writer holds one at a time.
                 locked = None;
@@ -649,8 +647,8 @@ pub fn is_empty(lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> bool {
     }
 }
 
-fn add(map: &mut Tree, key: Bytes, v: Version) {
-    match map.entry(Key::new(key)) {
+fn add(map: &mut Tree, key: Key, v: Version) {
+    match map.entry(key) {
         MapEntry::Occupied(e) => e.into_mut().push(v),
         MapEntry::Vacant(e) => {
             e.insert(Versions::One(v));
@@ -715,7 +713,7 @@ mod tests {
                 value: Some(Bytes::from(k.clone())),
                 ts: None,
             };
-            let writes = ks.iter().map(|k| (Bytes::from(k.clone()), write(k)));
+            let writes = ks.iter().map(|k| (Key::new(k.clone().into()), write(k)));
             m.apply(&AtomicU64::new(0), 0, writes.collect(), &mut chunk);
             let mut want = ks.clone();
             want.sort();

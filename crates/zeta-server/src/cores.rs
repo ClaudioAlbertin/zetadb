@@ -82,7 +82,7 @@ impl Cores {
     /// machine that is too small for that.
     pub(crate) fn start() -> Option<Cores> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        (cores >= 4).then(|| Cores::of(cores / 2))
+        (cores >= 2).then(|| Cores::of(cores / 2))
     }
 
     fn of(threads: usize) -> Cores {

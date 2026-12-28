@@ -610,6 +610,26 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
     })
 }
 
+/// A write as a transaction of one operation, and a transaction as it is.
+pub fn into_txn(op: pb::request::Op) -> Result<pb::TxnRequest, Error> {
+    use pb::request::Op;
+    use pb::txn_op::Op as T;
+    let op = match op {
+        Op::Txn(t) => return Ok(t),
+        Op::Put(p) => T::Put(p),
+        Op::AddKeys(a) => T::AddKeys(a),
+        Op::RemoveKeys(r) => T::RemoveKeys(r),
+        Op::Delete(d) => T::Delete(d),
+        Op::Increment(a) => T::Increment(a),
+        Op::SetTtl(s) => T::SetTtl(s),
+        _ => return Err(bad("not a write")),
+    };
+    Ok(pb::TxnRequest {
+        conditions: Vec::new(),
+        ops: vec![pb::TxnOp { op: Some(op) }],
+    })
+}
+
 /// The keyspace of each condition of a transaction, then of each operation.
 pub fn txn_keyspaces(t: &pb::TxnRequest) -> impl Iterator<Item = &str> {
     use pb::txn_op::Op as T;

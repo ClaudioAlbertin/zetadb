@@ -14,7 +14,7 @@ use zeta_core::lsm::pace::{Debt, Pacer};
 use zeta_core::{Error, IndexDef};
 use zeta_proto::{ipb, pb};
 use zeta_replica::Reply;
-use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
+use zeta_replica::intake::{self, Admission, Limit, NotSent, Reserved, Shell};
 use zeta_replica::order::{Message, Names};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
@@ -35,7 +35,11 @@ const SMALL_REQUEST: usize = 64;
 
 /// A client request counted against the node's limit (`Ctx::requests`),
 /// released when the request ends, even by a panic.
-pub(crate) struct Working(Arc<Ctx>);
+pub(crate) struct Working {
+    ctx: Arc<Ctx>,
+    /// What it holds of the budget for the bytes of writes.
+    bytes: usize,
+}
 
 impl Working {
     pub(crate) fn take(ctx: &Arc<Ctx>) -> Option<Working> {
@@ -43,13 +47,32 @@ impl Working {
             ctx.requests.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        Some(Working(ctx.clone()))
+        let ctx = ctx.clone();
+        Some(Working { ctx, bytes: 0 })
+    }
+
+    pub(crate) fn ctx(&self) -> &Arc<Ctx> {
+        &self.ctx
+    }
+
+    /// Hold this until the request ends.
+    pub(crate) fn hold(&mut self, bytes: Reserved<'_>) {
+        self.bytes += bytes.keep();
+    }
+
+    /// Give back what it held of the budget, before it is admitted again.
+    pub(crate) fn let_go(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes > 0 {
+            self.ctx.admission.give_back(bytes);
+        }
     }
 }
 
 impl Drop for Working {
     fn drop(&mut self) {
-        self.0.requests.fetch_sub(1, Ordering::AcqRel);
+        self.ctx.requests.fetch_sub(1, Ordering::AcqRel);
+        self.let_go();
     }
 }
 

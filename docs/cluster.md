@@ -125,7 +125,7 @@ clusters; nodes may differ while you change them with a rolling restart:
 |---|---|---|
 | `--max-connections N` | 4096 | Client connections. A client keeps one to each node it talks to. A further one is told `Overloaded` and closed. Connections between nodes do not count. |
 | `--max-requests N` | 16384 | Client requests the node works on at once; further ones fail at once with `Overloaded`. Each takes about 300 bytes of memory per CPU core, reserved at the start. |
-| `--max-requests-per-connection N` | 1024 | Requests of one connection the node works on at once; it reads no more from the connection until one is answered. |
+| `--max-requests-per-connection N` | 1024 | Requests of one connection the node works on at once, with those whose answer waits to be sent; it reads no more from the connection until an answer goes out. |
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
 | `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
 | `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
@@ -319,7 +319,7 @@ allows.
 | `zeta_requests`, `zeta_max_requests` | Requests in hand, and `--max-requests`. |
 | `zeta_waiting_bytes`, `zeta_waiting_max_bytes` | Bytes of requests that wait for a replica thread or until storage keeps up, and `--max-waiting-size`. |
 | `zeta_feed_reads`, `zeta_feed_max_reads` | Pages of change feeds being read, and `--max-feed-reads`. |
-| `zeta_connection_waits_total` | Times a connection was not read further because it had `--max-requests-per-connection` requests in hand. Nothing is refused, but such a client waits: it needs more connections, or a higher limit. |
+| `zeta_connection_waits_total` | Times a connection was not read further because it had `--max-requests-per-connection` requests in hand or answers to be sent. Nothing is refused, but such a client waits: it needs more connections, a higher limit, or to read its answers faster. |
 
 | Reason | Means |
 |---|---|

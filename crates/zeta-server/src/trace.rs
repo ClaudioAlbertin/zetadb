@@ -324,6 +324,34 @@ pub(crate) struct Finished {
 }
 
 impl Finished {
+    /// One that no task ran, so that it has no timeline: it spent its time in
+    /// these stages.
+    pub(crate) fn of(
+        trace: Trace,
+        began: Instant,
+        ended: Instant,
+        stages: impl IntoIterator<Item = (Stage, Instant, Duration)>,
+    ) -> Finished {
+        let (mut spent, mut spans) = (Spent::default(), Spans::default());
+        for (stage, start, took) in stages {
+            spent.add(stage, took);
+            if trace.keep && !took.is_zero() {
+                spans.push(Span::new(STAGES[stage as usize], start, took));
+            }
+        }
+        Finished {
+            trace,
+            took: ended.saturating_duration_since(began),
+            spent,
+            path: spent,
+            there: None,
+            unanswered: None,
+            began,
+            ended,
+            spans,
+        }
+    }
+
     /// How long it took, but for waiting until the timestamp it asked for was
     /// resolved, here or where it was sent on to.
     fn busy(&self) -> Duration {

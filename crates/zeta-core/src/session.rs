@@ -84,6 +84,13 @@ impl Sessions {
         self.clock
     }
 
+    /// Another request came in a session: returns the clock as of then. Follow
+    /// it with [`Sessions::touch`].
+    pub fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
     pub fn contains(&self, id: u128) -> bool {
         self.last_used.contains_key(&id)
     }

@@ -1,7 +1,7 @@
 //! A replica thread: it owns the replicas of some of the node's groups,
 //! takes inputs from its queue, and routes what the replicas put out.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc as smpsc};
 use std::thread::{JoinHandle, Thread};
@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use zeta_core::db::Nodes;
 use zeta_core::lsm::pace::Debt;
 use zeta_core::lsm::{Lsm, Work};
+use zeta_core::map::Map;
 use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
 use zeta_proto::pb::{self, nodes_request::Action};
 use zeta_replica::intake::Admission;
@@ -80,7 +81,7 @@ struct Driver {
     /// When this node, leading a group, last heard from each member
     /// (R-REPL-4b). Raft's own flag of it is cleared every election
     /// timeout, so on its own it flickers.
-    heard: HashMap<u64, Instant>,
+    heard: Map<u64, Instant>,
     /// Since when this node leads the meta group, if it does.
     led_since: Instant,
     /// The change feed retention this node's leaders write into their
@@ -106,10 +107,10 @@ struct Driver {
     removing: Option<Token>,
     /// Each group's last install proposed: after how many installs, and
     /// when.
-    installs: HashMap<u32, (u64, Instant)>,
+    installs: Map<u32, (u64, Instant)>,
     single: bool,
     cfg: Config,
-    waiting: HashMap<Token, Waiter>,
+    waiting: Map<Token, Waiter>,
     next_token: Token,
     /// Messages for this thread's ordered groups, by group.
     orders: BTreeMap<u32, Vec<Message>>,
@@ -118,7 +119,7 @@ struct Driver {
     /// Those that may be given a timestamp now.
     permitted: Vec<AskedRead>,
     /// When it last proposed to begin to order a group.
-    begun: HashMap<u32, Instant>,
+    begun: Map<u32, Instant>,
     order_clients: Arc<crate::order::Clients>,
     limits: Limits,
     /// A group has entries that the next pass has to send.
@@ -485,7 +486,7 @@ impl Driver {
             book_seen: 0,
             next_reconcile: Instant::now(),
             cdc_retention: ctx.cdc_retention.clone(),
-            heard: HashMap::new(),
+            heard: Map::default(),
             led_since: Instant::now(),
             removed: ctx.removed.clone(),
             meta: ctx.dbs[layout::META_GROUP as usize].clone(),
@@ -494,14 +495,14 @@ impl Driver {
             placing: None,
             founding: ctx.founding.clone(),
             removing: None,
-            installs: HashMap::new(),
+            installs: Map::default(),
             single,
-            waiting: HashMap::new(),
+            waiting: Map::default(),
             next_token: 1,
             orders: BTreeMap::new(),
             order_reads: Vec::new(),
             permitted: Vec::new(),
-            begun: HashMap::new(),
+            begun: Map::default(),
             order_clients: ctx.order.clone(),
             unsent: false,
             thread,
@@ -1133,7 +1134,13 @@ impl Driver {
         for r in std::mem::take(&mut self.permitted) {
             self.order_read(r);
         }
-        for (group, all) in std::mem::take(&mut self.orders) {
+        for (group, all) in &mut self.orders {
+            if all.is_empty() {
+                continue;
+            }
+            // With room for as many again.
+            let room = Vec::with_capacity(all.len());
+            let (group, all) = (*group, std::mem::replace(all, room));
             let Some(mut x) = self.store.replica_mut(group) else {
                 continue;
             };

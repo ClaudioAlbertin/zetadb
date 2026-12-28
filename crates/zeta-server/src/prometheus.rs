@@ -293,8 +293,8 @@ fn limits(ctx: &Ctx, page: &mut Page) {
     );
     page.counter(
         "zeta_connection_waits_total",
-        "Times a connection had its most requests in hand (--max-requests-per-connection), \
-         and was not read further until one was answered.",
+        "Times a connection had its most requests in hand or answers to be sent \
+         (--max-requests-per-connection), and was not read further until one was sent.",
         g.conn_waits.load(Ordering::Relaxed),
     );
 }

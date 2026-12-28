@@ -8,9 +8,10 @@
 //! all of them counted.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
+use zeta_core::map::Map;
 
 use tokio::time::Instant;
 use zeta_proto::{self as wire, pb};
@@ -49,7 +50,7 @@ impl Rate {
 
 /// By the keyspaces that a request names, sorted. Those beyond [`MAX_SETS`] and
 /// [`MAX_NAMES`] are under none.
-type Counts = HashMap<Vec<String>, Rate>;
+type Counts = Map<Vec<String>, Rate>;
 
 /// What a request names, sorted, and whether it reads.
 pub(crate) struct Used {
@@ -70,8 +71,8 @@ impl Usage {
     pub fn new() -> Usage {
         Usage(Mutex::new(Periods {
             since: Instant::now(),
-            now: Counts::new(),
-            before: Counts::new(),
+            now: Counts::default(),
+            before: Counts::default(),
             before_took: Duration::ZERO,
         }))
     }
@@ -148,7 +149,7 @@ impl Periods {
         self.since += PERIOD;
         if took >= 2 * PERIOD {
             // Nothing since: that was long ago.
-            self.before = Counts::new();
+            self.before = Counts::default();
             self.since = at;
         }
     }

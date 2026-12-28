@@ -142,12 +142,12 @@ the snapshot is fresh enough (§3.4).
 
 | Part | What it does |
 |---|---|
-| network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. The task is boxed, and what is rare in it is boxed once more, so that it stays small: the runtime moves it several times. Another task writes the answers. It lets the other requests that a log entry woke go first, and then sends all that are ready at once. A node serves at most 4096 client connections. Both are settings. |
+| network tasks | A connection task reads frames. A write or transaction of one group that this node leads needs no task: the connection hands it to the replica thread, and the answer goes from there into the connection's queue (`direct.rs`, §3.3). Every other request gets a task. That is boxed, and what is rare in it is boxed once more, so that it stays small: the runtime moves it several times. A connection has at most 1024 requests whose answer has not been taken for sending yet. Another task writes the answers. It lets the others that a log entry woke go first, and then sends all that are ready at once. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
 | replica threads | One per core, but no more than 8, or than the groups that the node founded its cluster with if those are more. A group belongs to the thread its number modulo theirs says, also one that begins later. Each gathers what its groups have to log, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
-| apply threads | Half as many `zeta-apply` threads as cores, and none below four cores (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. |
+| apply threads | Half as many `zeta-apply` threads as cores, and none with a single core (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per group (§3.2). |
 | `Replica` | The raft-rs `RawNode` for one group, plus Zeta's read lease, proposal bookkeeping and apply. |
@@ -316,7 +316,8 @@ its periodic work. The rest:
   costs.
 - **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
   timeline in a task-local value, to which whatever runs it adds the time
-  spent waiting, so that no function passes it on. Parts that run side by side
+  spent waiting, so that no function passes it on. A write without a task has
+  none: its stages are worked out from its times when it ends. Parts that run side by side
   have their own, and the request keeps the slowest part's. A replica thread
   answers a write with the times it took it, found it committed and applied
   it. A node that sends a request on puts the trace id in `Request.trace`, and
@@ -746,7 +747,7 @@ to the engine. This is one write's life on the leader, within one group:
 ```mermaid
 sequenceDiagram
   participant C as client
-  participant N as request task
+  participant N as connection task
   participant T as replica thread
   participant W as log-writer thread
   participant F as followers
@@ -783,12 +784,22 @@ The numbered points below give the details.
 2. **Encoding off the thread.** Each part is encoded for the log on the
    tokio task that received it (`Body::encoded`). The leader runs its own
    parts as they were, without decoding them (E-0095).
+   **No task of its own.** The connection registers itself as the one that waits
+   for the answer, and the replica thread puts the answer into the connection's
+   queue, where the write has kept a place since it came (`direct.rs`). A task
+   takes over as soon as there is more to do: the pacer makes the write wait, the
+   group is about to begin or to get another leader, a shard moved, or there is
+   no answer after half a second. The task goes on with what was sent
+   (`order::attempts`, which also runs all other writes), so what to do then is
+   written once.
 3. **Logical commands.** A log entry holds the operations and their
    places, not their effects. Every replica runs those on the same record in
    the order of their places, and computes the same results (versions,
    condition failures).
 4. **Running.** `Db::run_batch` does all that have nothing to wait for in one
-   engine commit, on several cores if they are many (§3.5). The applied index is
+   engine commit, on several cores if they are many (§3.5). The leader takes
+   its own committed entries that follow each other as one, up to 256 of the
+   ordered group's (`RUN_TOGETHER`), so that there is enough for several cores. The applied index is
    recorded after them, so a crash in between runs them again from the log
    to the same result.
 5. **Asynchronous log writes** (E-0048). The replica thread hands each
@@ -1205,7 +1216,8 @@ flowchart LR
   slot run one after another on one core.
 - **Which unique keys a transaction replaces is known only once its records
   are read.** If one of those is touched by something already in the batch,
-  it waits for the next one.
+  it waits for the next one. If nobody holds the unique keys that it names, it is
+  told so and does not look them up again (`Job::unheld`).
 - **A key can get several versions in one commit,** one for each
   transaction that writes it. The trees are filled one by one, without a
   lock on all of them. That is safe because nobody reads at these timestamps
@@ -1390,7 +1402,7 @@ limit.
 
 - The leader asks a `Pacer` how long a write must wait, given the node's
   storage debt (frozen memtables, level-0 runs and, with `--ack memory`,
-  the log's lag behind its fsyncs), and the write waits on its own
+  the log's lag behind its fsyncs), and the write waits on a
   request task. It may wait at most half the time left before its
   deadline; otherwise it is answered `Overloaded` at once and reserves
   nothing. A transaction across groups is paced once, as one that the first of
@@ -2177,10 +2189,10 @@ refuses or delays work instead of running out of memory.
 | Resource | Bound | When exceeded |
 |---|---|---|
 | Key size, primary or index, for keys to store | 1 KiB encoded (`--max-key-size`, up to 65,535 bytes), checked like the value size | `LimitExceeded` |
-| Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Call::check_sizes`), never as the log is applied | `LimitExceeded` |
+| Value size | 1 MiB (`--max-value-size`, up to 1000 MiB), checked by the node that runs the request (`Prepared::too_large`), never as the log is applied | `LimitExceeded` |
 | Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the group goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record (in an ordered group, plus all of its versions that have not settled, E-0309) | connection closed |
-| Requests in flight per connection | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
+| Requests per connection whose answer is not on its way out | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |

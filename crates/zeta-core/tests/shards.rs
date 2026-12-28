@@ -74,6 +74,7 @@ impl Node {
                 ops: vec![op],
             }),
             keys: [].into(),
+            unheld: false,
             todo: Todo::Run(seq.map(|seq| origin(seq).into())),
         };
         let did = self.db(g).run_batch(vec![job]).unwrap();

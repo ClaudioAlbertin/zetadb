@@ -2,14 +2,14 @@
 //! encoded, what of it is stored, and its records in a [`Db`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-use foldhash::fast::FixedState;
 use zeta_core::catalog::Catalog;
 use zeta_core::coord::Share;
 use zeta_core::limits::SESSION_WINDOW;
+use zeta_core::map::Map;
 use zeta_core::{
     Db, Did, Error, Keep, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, hlc,
 };
@@ -19,8 +19,8 @@ use super::line::key;
 use prost::Message as _;
 
 use super::{
-    Answer, Body, Entry, Failed, Group, Id, Job, Known, Limits, Memory, Message, Moving, Name,
-    Names, Place, Queue, Ran, Reads, Sent, ShardMessage, State, To, Todo, Waiting,
+    Answer, Body, Entry, Failed, Group, Id, Job, Keys, Known, Limits, Memory, Message, Moving,
+    Name, Names, Place, Queue, Ran, Reads, Sent, ShardMessage, State, To, Todo, Waiting,
 };
 
 /// How many sessions to know the latest request of.
@@ -60,7 +60,7 @@ pub struct Engine {
     /// The latest request of a session, by shard and id, that has a reply, or a
     /// later number. Whatever comes after it has not run. Filled in as sessions
     /// are asked about.
-    newest: RefCell<HashMap<(u32, u128), u64, FixedState>>,
+    newest: RefCell<Map<(u32, u128), u64>>,
     /// Whether the next session not in there may be looked up. That reads
     /// all its replies, so a new leader, which knows none, does one with
     /// each run and not all at once (R-LAT-3).
@@ -132,32 +132,44 @@ impl State for Engine {
         names
     }
 
-    fn keys(&self, part: &Txn) -> (Vec<u64>, bool) {
+    fn keys(&self, part: &Txn) -> Keys {
         let cat = self.db.catalog();
-        let mut unique = false;
-        let mut keys = Vec::with_capacity(part.conditions.len() + 2 * part.ops.len());
+        let (mut unique, mut exists) = (false, true);
+        let mut all = Vec::with_capacity(part.conditions.len() + 2 * part.ops.len());
         for c in &part.conditions {
-            keys.push(match &c.target {
+            let ks = cat.get(&c.keyspace).ok();
+            exists &= ks.is_some();
+            all.push(match &c.target {
                 Target::Pk(pk) => key(&c.keyspace, None, pk),
                 Target::Unique { index, key: k } => {
                     unique = true;
+                    exists &= ks.is_some_and(|ks| ks.index(index).is_ok());
                     key(&c.keyspace, Some(index), k)
                 }
             });
         }
         for op in &part.ops {
             let keyspace = op.keyspace();
-            keys.push(key(keyspace, None, op.pk()));
+            let ks = cat.get(keyspace).ok();
+            exists &= ks.is_some();
+            all.push(key(keyspace, None, op.pk()));
             for k in op.index_keys() {
-                if may_be_unique(&cat, keyspace, &k.index) {
+                let index = ks.and_then(|ks| ks.index(&k.index).ok());
+                exists &= index.is_some();
+                // As in `may_be_unique`.
+                if index.is_none_or(|i| i.unique) {
                     unique = true;
-                    keys.push(key(keyspace, Some(&k.index), &k.key));
+                    all.push(key(keyspace, Some(&k.index), &k.key));
                 }
             }
         }
-        keys.sort_unstable();
-        keys.dedup();
-        (keys, unique)
+        all.sort_unstable();
+        all.dedup();
+        Keys {
+            all,
+            unique,
+            exists,
+        }
     }
 
     fn unfit(&self, part: &Txn) -> Option<Failed> {
@@ -253,6 +265,7 @@ impl State for Engine {
                 ts: j.place.ts,
                 txn: j.part.clone(),
                 keys: j.keys.clone(),
+                unheld: j.unheld,
                 todo,
             });
         }
@@ -374,7 +387,7 @@ impl Ordered {
     /// ([`Ordered::store_rows`]).
     pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
         let state = &mut self.group.queue.state;
-        let sent = std::mem::take(&mut state.sent);
+        let sent = super::take_all(&mut state.sent);
         state.or(state.db.touch_sessions(&sent), ());
         if let Some(e) = self.group.queue.state.failed.get() {
             return Err(io_err(e));
@@ -1019,6 +1032,7 @@ mod tests {
                 Job {
                     place: Place { ts, group: 0 },
                     keys: [key("k", None, &tuple![seq])].into(),
+                    unheld: false,
                     part: Arc::new(part.into()),
                     todo: Todo::Run(Some(origin(seq))),
                     id,

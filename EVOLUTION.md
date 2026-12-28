@@ -9869,3 +9869,53 @@ In Docker on the SSD, 2 CPUs and 2 GiB for each node and 4 CPUs for the load, 1,
 **Dead end.** The log is written in about 7,000 small pieces a second, and the other design writes 2,800 larger ones. To hold entries back while the disk is busy made that 1,500, but did not make inserts faster (101 to 108 k/s against 115, single runs of 4 s), so it was not kept.
 
 **What is left.** An insert now costs about 7 µs in the network tasks and 7 on the replica thread, of which about 4 are the storage engine's work. The other design has no task for each request: the connection hands a write straight to the one thread that takes them all, which puts the answer straight into the connection's queue. It also has no traces, stage times, write pacing or lease check for reads, so part of its lead is work that this server has to do.
+
+## E-0329 · 2026-12-28 · Experiment · A write needs no task of its own, and looks up and encodes nothing twice
+
+Affects: R-PERF-1, R-STOR-1, R-API-5, R-CONS-1. Continues E-0328, and reverses the result of E-0326 and, for the filter, of E-0170.
+
+**Context.** A write still cost about a quarter more CPU than in the other trial design. Nothing about that is due to how transactions are ordered, so the write path was read and profiled step by step.
+
+**What changed:**
+
+- **No task for a write or transaction of one group that the node leads.** The connection hands it to the replica thread, and the answer goes from there into the connection's queue. A task takes over as soon as there is more to do than that: a write that is held back, a shard that moved, a leader that changed, or no answer after 500 ms. By itself this halved the CPU of the network tasks and hardly raised throughput. It keeps its place because the next point builds on it.
+- **Committed entries run together.** A leader that finds several entries committed runs them as one batch, with one round of answers.
+- **Nothing twice.** An insert that was told that nobody has its unique keys does not look again, and a request is encoded once.
+- **The filter of a sorted file keeps all bits of a key in one cache line,** and hashes keys with XXH3 where it went byte by byte. This is format 3 of these files, and older ones are refused.
+- **One hash map for the whole server,** with a fast hash that is the same in every run. The standard library's slow one had turned up in profiles several times. The hash stored in files is the exception, as it has to stay the same for good: XXH3 is a published algorithm with a fixed output, and foldhash promises none.
+
+In Docker on the SSD, 2 CPUs and 2 GiB for each node and 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of three runs of 3 s in turn, no errors. Each cell is k/s, p50, p99:
+
+| Load | Nodes | Groups | Before (E-0328) | After |
+|---|---|---|---|---|
+| W1 | 1 | 1 | 355.8, 2.4, 10 ms | 366.3, 2.3, 9 ms (+3 %, within the noise) |
+| W2 | 1 | 1 | 113.3, 8.5, 20 ms | 142.8, 6.8, 15 ms (+26 %) |
+| W3 | 1 | 1 | 129.3, 7.6, 17 ms | 162.1, 6.0, 12 ms (+25 %) |
+| W5 | 1 | 1 | 102.5, 8.8, 26 ms | 117.3, 7.8, 26 ms (+15 %) |
+| W7 | 1 | 1 | 81.8, 12.4, 26 ms | 111.1, 8.7, 21 ms (+36 %) |
+| W8 | 1 | 1 | 41.5, 23.9, 49 ms | 49.1, 20.3, 46 ms (+18 %) |
+| W2 | 3 | 1 | 89.7, 10.7, 24 ms | 103.5, 9.1, 21 ms (+15 %) |
+| W7 | 3 | 1 | 69.4, 13.5, 34 ms | 84.4, 11.0, 25 ms (+22 %) |
+| W7 | 3 | 3 | 37.2, 20.7, 88 ms | 38.0, 20.0, 95 ms (+2 %, within the noise) |
+
+**Next to the other design,** each on one node with one group, in turns and otherwise the same way:
+
+| Load | This one | The other design | |
+|---|---|---|---|
+| W2 | 143.4, 6.7, 15 ms | 162.2, 5.9, 14 ms | -12 % |
+| W3 | 160.4, 6.1, 12 ms | 183.7, 5.3, 12 ms | -13 % |
+| W5 | 121.6, 7.6, 25 ms | 141.0, 5.4, 35 ms | -14 % |
+| W7 | 114.3, 8.6, 19 ms | 79.9, 12.6, 23 ms | +43 % |
+
+Inserts, updates and mixed work with single writes are still 12 to 14 % behind, transactions far ahead. Part of the rest is work that the other design leaves out: traces, stage times, write pacing, and moving shards. What remains is spread thinly over ordering, the engine, the network and memory allocation: about 1 µs for each write in the first and half of one in each other.
+
+**Old conclusions that no longer hold.** E-0170 and E-0326 tried the filter in one cache line, and E-0326 the skipped second lookup, and found nothing. Both are small against what a write cost then. Now the filter saves about 5 % of the CPU of an insert (14.1 to 13.4 µs, three runs each), though its throughput alone is still hard to tell from the noise. A dead end that was measured on a slower path is worth another look once the path is faster.
+
+**Dead ends.** Asking the filters for all keys of a batch before they are needed, so that memory is waited for once, saved nothing on top of the new filter (13.5 µs against 13.4). XXH3 in place of the byte-by-byte hash did not show either (13.2 against 13.5 on average, with single runs from 12.6 to 14.2). It stays because it is the simpler choice: a maintained crate in place of code of our own.
+
+**Two mistakes found on the way,** both older than this change:
+
+- A write without a session waited until its deadline if its leader lost the lead and got it back. Nobody can say what came of it, so it is now answered at once as unknown.
+- When the log took longer than the clock was reserved for, a write could get a time from before it arrived. A record that had expired meanwhile was then still there for it.
+
+**What is left.** Work across groups gains nothing from this: W7 on three groups is less than half as fast as on one (E-0320).

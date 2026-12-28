@@ -726,7 +726,7 @@ impl Lsm {
             .collect();
         mem.count(&all);
         // They come first, so a key's timestamps still only rise.
-        let mut at_once = BTreeMap::new();
+        let mut at_once = memtable::Pending::new();
         all.iter_mut().for_each(|s| at_once.append(&mut s.at_once));
         if !at_once.is_empty() {
             let mut counted = memtable::Chunk::default();
@@ -1452,7 +1452,7 @@ impl Lsm {
         let mut sink = self.run_sink();
         for (k, w) in &view.writes {
             if let Some(v) = &w.value {
-                self.sink_put(&mut sink, k, 0, v)?;
+                self.sink_put(&mut sink, &k.bytes, 0, v)?;
             }
         }
         self.install_sink(tag, sink)

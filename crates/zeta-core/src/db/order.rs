@@ -283,19 +283,25 @@ impl Db {
         for o in sent {
             let sessions = g.sessions.get_mut(&o.shard);
             if let Some(s) = sessions.filter(|s| s.contains(o.session)) {
-                let clock = s.clock() + 1;
-                s.touch(o.session, clock);
-                known.push((o, clock));
+                known.push((o.shard, o.session, std::cmp::Reverse(s.tick())));
             }
         }
         if known.is_empty() {
             return Ok(());
         }
+        // Only the last of each session counts.
+        known.sort_unstable();
+        known.dedup_by_key(|(shard, session, _)| (*shard, *session));
+        for (shard, session, clock) in &known {
+            if let Some(s) = g.sessions.get_mut(shard) {
+                s.touch(*session, clock.0);
+            }
+        }
         // The group ends if this fails, and with it what it has in memory.
         self.commit(g.commit_ts, |w| {
-            for (o, clock) in &known {
-                let key = layout::session_key(o.shard, o.session);
-                w.insert(&key, &session::encode_header(*clock))?;
+            for (shard, session, clock) in &known {
+                let key = layout::session_key(*shard, *session);
+                w.insert(&key, &session::encode_header(clock.0))?;
             }
             Ok(())
         })

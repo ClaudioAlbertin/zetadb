@@ -6,10 +6,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use prost::Message;
-use zeta_core::{
-    At, Db, Error, Origin, Record, ScanRequest, Txn, TxnOutcome, WriteOp, coord, layout,
-};
+use prost::Message as _;
+use zeta_core::{At, Db, Error, Origin, Record, ScanRequest, TxnOutcome, coord, layout};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
@@ -40,8 +38,116 @@ pub(crate) async fn execute(
     if req.timeout_ms == 0 {
         return Err(Error::InvalidArgument("a request needs a timeout".into()));
     }
-    let deadline = began + Duration::from_millis(req.timeout_ms as u64);
+    let deadline = deadline(began, &req);
     run_waiting(ctx, req, no_forward, deadline, decode).await
+}
+
+/// When a request that came at `began` is to be over.
+pub(crate) fn deadline(began: Instant, req: &pb::Request) -> Instant {
+    began + Duration::from_millis(req.timeout_ms as u64)
+}
+
+/// The session that a write was sent in. The first keyspace it names keeps it.
+pub(crate) fn origin_of(
+    ctx: &Ctx,
+    op: &pb::request::Op,
+    origin: Option<pb::Origin>,
+) -> Result<Option<Origin>, Error> {
+    let shard = || wire::request_keyspace(op).and_then(|k| ctx.shard(k));
+    let origin = origin.and_then(|o| Some((o, shard()?)));
+    let origin = origin.map(|(o, shard)| wire::sent_from_pb(&o, shard));
+    origin.transpose()
+}
+
+/// A write or a transaction as its groups get it.
+pub(crate) struct Prepared {
+    pub(crate) parts: Vec<coord::Part>,
+    /// The only one of them, encoded.
+    pub(crate) encoded: Option<Bytes>,
+    /// What it takes of the budget.
+    pub(crate) bytes: usize,
+    /// Whether it came as a transaction.
+    pub(crate) txn: bool,
+    pub(crate) longest_key: usize,
+    pub(crate) longest_value: usize,
+}
+
+/// Prepare one whose first keyspace is in `group`.
+pub(crate) fn prepare(ctx: &Ctx, group: u32, op: pb::request::Op) -> Result<Prepared, Error> {
+    let is_txn = matches!(op, pb::request::Op::Txn(_));
+    let t = wire::into_txn(op)?;
+    // What names a keyspace that is nowhere goes with the first part, whose
+    // group does not have it either: it says so in its turn.
+    let group_of = |k: &str| ctx.locate(k).unwrap_or(group);
+    let mut all = wire::txn_keyspaces(&t).map(group_of);
+    // What the log and other nodes get of it is what came.
+    let encoded: Option<Bytes> = match all.all(|g| g == group) {
+        true => Some(t.encode_to_vec().into()),
+        false => None,
+    };
+    drop(all);
+    let bytes = encoded.as_ref().map_or_else(|| t.encoded_len(), Bytes::len) + WRITE_COST;
+    let txn = wire::txn_from_pb(t)?;
+    if is_txn {
+        zeta_core::model::check_txn(&txn)?;
+    }
+    let compared = txn.conditions.iter().map(|c| c.cond.value_len());
+    let written = txn.ops.iter().map(|op| op.longest_value());
+    Ok(Prepared {
+        bytes,
+        txn: is_txn,
+        longest_value: compared.chain(written).max().unwrap_or(0),
+        longest_key: txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0),
+        parts: match encoded {
+            Some(_) => vec![coord::Part::whole(group, txn)],
+            None => coord::split(txn, group_of),
+        },
+        encoded,
+    })
+}
+
+impl Prepared {
+    /// What of it is over the operator's limits on keys to store and on values
+    /// (R-DATA-8). Checked here rather than as the log is applied: nodes may
+    /// differ in them while they are being changed. So only the node that runs
+    /// the request refuses it; another one names the leader, whose limit may be
+    /// higher.
+    pub(crate) fn too_large(&self, ctx: &Ctx) -> Option<&'static str> {
+        if self.longest_key > ctx.cfg.max_key_bytes {
+            Some("key size")
+        } else if self.longest_value > ctx.cfg.max_value_bytes {
+            Some("value size")
+        } else {
+            None
+        }
+    }
+}
+
+/// The answer to a write, or to a transaction.
+pub(crate) fn respond(outcome: TxnOutcome, ts: u64, txn: bool) -> Result<pb::Response, Error> {
+    use pb::response::Result as R;
+    if txn {
+        return Ok(response(ts, R::Txn(wire::txn_outcome_to_pb(outcome))));
+    }
+    match outcome {
+        TxnOutcome::Committed(mut o) => Ok(response(
+            ts,
+            R::Write(wire::write_outcome_to_pb(o.remove(0))),
+        )),
+        TxnOutcome::Aborted(mut failed) => Err(failed.remove(0).1),
+    }
+}
+
+/// The error of one that did not find a keyspace which there is: created, but
+/// its group had not installed it, or it was nowhere when the parts were made.
+/// It is to run again (R-PART-6).
+pub(crate) fn moved(ctx: &Ctx, outcome: &TxnOutcome) -> Option<Error> {
+    let TxnOutcome::Aborted(failed) = outcome else {
+        return None;
+    };
+    let mut errors = failed.iter().map(|(_, e)| e);
+    let there = |e: &&Error| matches!(e, Error::KeyspaceNotFound(k) if ctx.locate(k).is_some());
+    errors.find(there).cloned()
 }
 
 /// A response that refuses a request, about `keyspace` if any. One to be sent
@@ -328,11 +434,7 @@ pub(crate) async fn run(
         return Err(Error::KeyspaceNotFound(k.to_string()));
     }
     let used = crate::usage::Usage::sample(&op);
-    // The first keyspace it names keeps the session.
-    let shard = wire::request_keyspace(&op).and_then(|k| ctx.shard(k));
-    let origin = origin.zip(shard);
-    let origin = origin.map(|(o, shard)| wire::sent_from_pb(&o, shard));
-    let origin = origin.transpose()?;
+    let origin = origin_of(ctx, &op, origin)?;
     let call = Call {
         ctx,
         db: &ctx.dbs[group as usize],
@@ -349,7 +451,6 @@ pub(crate) async fn run(
         Op::GetMany(g) => call.get_many(g).await,
         Op::Scan(s) => call.scan(s).await,
         Op::Changes(c) => Box::pin(call.changes(c)).await,
-        Op::Txn(t) => call.txn(t, origin).await,
         Op::Batch(w) => {
             let results = batch(ctx, w.ops, no_forward, deadline).await?;
             // This node leads none of it, so none of it ran: say so once,
@@ -367,18 +468,13 @@ pub(crate) async fn run(
         Op::RegisterSession(r) => {
             let session = wire::session_from_pb(&r.session)?;
             let missing = || Error::KeyspaceNotFound(r.keyspace.clone());
-            let shard = shard.ok_or_else(missing)?;
+            let shard = ctx.shard(&r.keyspace).ok_or_else(missing)?;
             call.ask(|tx| Input::RegisterSession(group, shard, session, tx))
                 .await
         }
         Op::Nodes(n) => Box::pin(call.nodes(n)).await,
         Op::Shards(s) => Box::pin(call.shards(s)).await,
-        write => {
-            let bytes = write.encoded_len() + WRITE_COST;
-            let op = wire::write_op_from_pb(write)?;
-            call.check_sizes(op.longest_key(), op.longest_value(), call.leads())?;
-            call.write(op, origin, bytes).await
-        }
+        write => call.write(prepare(ctx, group, write)?, origin).await,
     };
     // A weaker read that this node had to pass on counts on both.
     if let Some(used) = used
@@ -409,27 +505,6 @@ struct Call<'a> {
 impl Call<'_> {
     fn leads(&self) -> bool {
         self.ctx.leads(self.group)
-    }
-
-    /// The operator's limits on keys to store and on values (R-DATA-8),
-    /// given the longest of each. Checked here rather than as the log is
-    /// applied: nodes may differ in them while they are being changed.
-    /// So only the node that `runs` the request refuses it; another one
-    /// names the leader, whose limit may be higher.
-    fn check_sizes(&self, key: usize, value: usize, runs: bool) -> Result<(), Error> {
-        let over = if key > self.ctx.cfg.max_key_bytes {
-            "key size"
-        } else if value > self.ctx.cfg.max_value_bytes {
-            "value size"
-        } else {
-            return Ok(());
-        };
-        if runs {
-            return Err(Error::LimitExceeded(over));
-        }
-        Err(Error::NotLeader {
-            leader: self.ctx.leader_addr(self.group),
-        })
     }
 
     /// Send the request on to its group's leader.
@@ -647,27 +722,6 @@ impl Call<'_> {
         Ok(response(ts, R::DeleteRange(deleted)))
     }
 
-    async fn txn(self, t: pb::TxnRequest, origin: Option<Origin>) -> Result<pb::Response, Error> {
-        let ctx = self.ctx;
-        let bytes = t.encoded_len() + WRITE_COST;
-        let txn = wire::txn_from_pb(t)?;
-        zeta_core::model::check_txn(&txn)?;
-        let compared = txn.conditions.iter().map(|c| c.cond.value_len());
-        let written = txn.ops.iter().map(|op| op.longest_value());
-        let value = compared.chain(written).max().unwrap_or(0);
-        let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
-        // What names a keyspace that is nowhere goes with the first part, whose
-        // group does not have it either: it says so in its turn.
-        let parts = coord::split(txn, |k| ctx.locate(k).unwrap_or(self.group));
-        // One across groups runs on any node, but a client that follows
-        // leaders is better served by the first one's.
-        let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
-        self.check_sizes(key, value, runs)?;
-        let (outcome, ts) = self.order(parts, origin, bytes).await?;
-        let outcome = wire::txn_outcome_to_pb(outcome);
-        Ok(response(ts, pb::response::Result::Txn(outcome)))
-    }
-
     async fn create_keyspace(self, c: pb::CreateKeyspaceRequest) -> Result<pb::Response, Error> {
         let name = c.name.clone();
         let indexes = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
@@ -843,56 +897,39 @@ impl Call<'_> {
         Ok(self.done())
     }
 
-    /// Run a write of `bytes`, and answer with its result.
-    async fn write(
-        self,
-        op: WriteOp,
-        origin: Option<Origin>,
-        bytes: usize,
-    ) -> Result<pb::Response, Error> {
-        let txn = Txn {
-            ops: vec![op],
-            ..Default::default()
-        };
-        let parts = vec![coord::Part::whole(self.group, txn)];
-        match self.order(parts, origin, bytes).await? {
-            (TxnOutcome::Committed(mut o), ts) => {
-                let o = wire::write_outcome_to_pb(o.remove(0));
-                Ok(response(ts, pb::response::Result::Write(o)))
-            }
-            (TxnOutcome::Aborted(mut failed), _) => Err(failed.remove(0).1),
+    /// Run a write or a transaction.
+    async fn write(self, p: Prepared, origin: Option<Origin>) -> Result<pb::Response, Error> {
+        // One across groups runs on any node, but a client that follows
+        // leaders is better served by the first one's.
+        let runs = self.leads() || (p.parts.len() > 1 && !self.no_forward);
+        if let Some(over) = p.too_large(self.ctx) {
+            return Err(match runs {
+                true => Error::LimitExceeded(over),
+                false => Error::NotLeader {
+                    leader: self.ctx.leader_addr(self.group),
+                },
+            });
         }
+        let txn = p.txn;
+        let (outcome, ts) = self.order(p, origin).await?;
+        respond(outcome, ts, txn)
     }
 
-    /// Run the parts of a transaction of `bytes`, and return its commit
-    /// timestamp too.
-    async fn order(
-        &self,
-        parts: Vec<coord::Part>,
-        origin: Option<Origin>,
-        bytes: usize,
-    ) -> Result<(TxnOutcome, u64), Error> {
+    /// Run it, and return its commit timestamp too.
+    async fn order(&self, p: Prepared, origin: Option<Origin>) -> Result<(TxnOutcome, u64), Error> {
         let ctx = self.ctx;
-        let here = matches!(&parts[..], [p] if p.group == self.group);
+        let here = matches!(&p.parts[..], [p] if p.group == self.group);
         if here && !self.leads() {
             // Before any of it is sent, so that whoever asked can go elsewhere.
             return Err(Error::NotLeader {
                 leader: ctx.leader_addr(self.group),
             });
         }
-        let (outcome, ts) = order::run(ctx, parts, origin, bytes, self.deadline).await?;
-        // Created, but its group had not installed it, or it was nowhere when
-        // the parts were made: again (R-PART-6).
-        if let TxnOutcome::Aborted(failed) = &outcome {
-            for (_, e) in failed {
-                if let Error::KeyspaceNotFound(k) = e
-                    && ctx.locate(k).is_some()
-                {
-                    return Err(e.clone());
-                }
-            }
+        let (outcome, ts) = order::run(ctx, p, origin, self.deadline).await?;
+        match moved(ctx, &outcome) {
+            Some(e) => Err(e),
+            None => Ok((outcome, ts)),
         }
-        Ok((outcome, ts))
     }
 
     fn done(&self) -> pb::Response {

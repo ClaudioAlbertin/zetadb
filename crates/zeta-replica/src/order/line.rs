@@ -1,11 +1,12 @@
 //! Who is in line for each record, in the order of places.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher as _, BuildHasherDefault, Hash as _, Hasher};
+use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 
 use foldhash::quality::FixedState;
 use zeta_core::Tuple;
+use zeta_core::map::Map;
 
 use super::{Names, Place};
 
@@ -26,30 +27,12 @@ pub fn key(keyspace: &str, index: Option<&str>, key: &Tuple) -> u64 {
     h.finish()
 }
 
-/// What it is given is a hash already.
-#[derive(Default)]
-pub(super) struct Same(u64);
-
-impl Hasher for Same {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("invariant: only a u64 is hashed");
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-}
-
 /// Transactions by the records they name. A transaction is at one place in
 /// all its lines.
 #[derive(Clone, Default)]
 pub(super) struct Line {
     /// Only looked up, never iterated over: that would have no fixed order.
-    lines: HashMap<u64, Places, BuildHasherDefault<Same>>,
+    lines: Map<u64, Places>,
 }
 
 /// Those in one line, in order. Most are alone in it.

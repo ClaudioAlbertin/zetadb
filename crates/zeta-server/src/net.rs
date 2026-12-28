@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc::{self, error::TrySendError};
 use zeta_core::Error;
 use zeta_core::hlc::Hlc;
 use zeta_core::limits::MAX_VALUE_BYTES;
@@ -26,8 +26,8 @@ use crate::logs::{Limiter, LinkLog};
 use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Turn, Working};
 use crate::request::execute;
-use crate::trace::Trace;
-use crate::{metrics, trace};
+use crate::trace::{Finished, Trace};
+use crate::{direct, metrics, trace};
 use zeta_replica::order::{MAX_GROUPS, Message, message_from_pb, message_to_pb};
 
 /// The longest deadline taken from another node: a day, so that no number is too
@@ -417,7 +417,6 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             wire::clear_buffer(&mut buf, 1 << 20);
         }
     });
-    let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
     // Whether this is a peer's connection: it said hello.
     let mut hello_ok = false;
     loop {
@@ -507,14 +506,17 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             // Anything else here breaks the protocol: drop the connection.
             _ => break,
         };
-        let permit = match inflight.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
+        // A place for its answer. So the connection has no more requests in
+        // hand, answers it has yet to send included.
+        let slot = match resp_tx.clone().try_reserve_owned() {
+            Ok(slot) => slot,
+            Err(TrySendError::Closed(_)) => break,
+            Err(TrySendError::Full(tx)) => {
                 ctx.gauges.conn_waits.fetch_add(1, Relaxed);
-                let Ok(p) = inflight.clone().acquire_owned().await else {
+                let Ok(slot) = tx.reserve_owned().await else {
                     break;
                 };
-                p
+                slot
             }
         };
         // Past the node's limit, refuse at once rather than queue behind
@@ -530,46 +532,108 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                 result: Some(pb::response::Result::Error(e)),
                 ..Default::default()
             };
-            if resp_tx.send((req.id, resp)).await.is_err() {
-                break;
-            }
-            drop(permit);
+            slot.send((req.id, resp));
             continue;
         };
-        let ctx = ctx.clone();
-        let resp_tx = resp_tx.clone();
-        let began = Instant::now();
-        // In a box, as the runtime moves a task's future several times, and
-        // this one has room for every kind of request.
-        tokio::spawn(Box::pin(async move {
-            let _working = working;
-            let op = metrics::op_index(req.op.as_ref());
-            let (id, trace) = (
-                req.id,
-                Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
-            );
-            let run = pin!(execute(&ctx, req, raw.clone(), began));
-            let (r, done) = trace::follow_from(began, &ctx.metrics, trace, run).await;
-            let mut resp = r.unwrap_or_else(|e| error_response(&e));
-            let code = match &resp.result {
-                Some(pb::response::Result::Error(e)) => Some(e.code),
-                _ => None,
-            };
-            ctx.metrics.record(op, done.took(), code);
-            if let Link::Nodes = link {
-                resp.timing = Some(done.timing(ctx.cfg.id));
-            }
-            let _ = resp_tx.send((id, resp)).await;
-            drop(permit);
-            trace::log_if_slow(&ctx, from, op, &raw, code, &done);
-            // Another node that sent it here exports it.
-            if let (Link::Clients, Some(e)) = (link, &ctx.exporter) {
-                e.offer(&ctx, from, op, &raw, code, &done);
-            }
-        }));
+        let asked = Asked {
+            op: metrics::op_index(req.op.as_ref()),
+            trace: Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
+            id: req.id,
+            began: Instant::now(),
+            raw,
+            from,
+            link,
+            slot,
+            working,
+        };
+        if let Some((asked, req)) = direct::start(asked, req) {
+            asked.run(req);
+        }
     }
     drop(resp_tx);
     let _ = writer.await;
+}
+
+/// A request in hand: where it came from, and where its answer goes.
+pub(crate) struct Asked {
+    pub(crate) began: Instant,
+    pub(crate) trace: Trace,
+    pub(crate) working: Working,
+    id: u64,
+    op: usize,
+    /// The frame it came in.
+    raw: Bytes,
+    from: SocketAddr,
+    link: Link,
+    slot: mpsc::OwnedPermit<(u64, pb::Response)>,
+}
+
+impl Asked {
+    pub(crate) fn ctx(&self) -> &Arc<Ctx> {
+        self.working.ctx()
+    }
+
+    /// Run it in a task of its own.
+    fn run(self, req: pb::Request) {
+        // In a box, as the runtime moves a task's future several times, and
+        // this one has room for every kind of request.
+        tokio::spawn(Box::pin(async move {
+            let ctx = self.ctx().clone();
+            let run = pin!(execute(&ctx, req, self.raw.clone(), self.began));
+            let (r, done) = trace::follow_from(self.began, &ctx.metrics, self.trace, run).await;
+            self.finish(r, &done);
+        }));
+    }
+
+    /// The same from the beginning, for one that did nothing yet.
+    pub(crate) fn again(mut self) {
+        self.working.let_go();
+        match self.decode() {
+            Some(req) => self.run(req),
+            None => {
+                let done = Finished::of(self.trace, self.began, Instant::now(), []);
+                self.finish(Err(undecodable()), &done);
+            }
+        }
+    }
+
+    /// Run it from the beginning, in the task at hand.
+    pub(crate) async fn execute(&mut self) -> Result<pb::Response, Error> {
+        self.working.let_go();
+        let req = self.decode().ok_or_else(undecodable)?;
+        execute(self.ctx(), req, self.raw.clone(), self.began).await
+    }
+
+    fn decode(&self) -> Option<pb::Request> {
+        match decode_node_frame(self.raw.clone()) {
+            Some(Body::Request(req)) => Some(req),
+            _ => None,
+        }
+    }
+
+    /// Answer it, and account for it.
+    pub(crate) fn finish(self, r: Result<pb::Response, Error>, done: &Finished) {
+        let ctx = self.working.ctx();
+        let mut resp = r.unwrap_or_else(|e| error_response(&e));
+        let code = match &resp.result {
+            Some(pb::response::Result::Error(e)) => Some(e.code),
+            _ => None,
+        };
+        ctx.metrics.record(self.op, done.took(), code);
+        if let Link::Nodes = self.link {
+            resp.timing = Some(done.timing(ctx.cfg.id));
+        }
+        self.slot.send((self.id, resp));
+        trace::log_if_slow(ctx, self.from, self.op, &self.raw, code, done);
+        // Another node that sent it here exports it.
+        if let (Link::Clients, Some(e)) = (self.link, &ctx.exporter) {
+            e.offer(ctx, self.from, self.op, &self.raw, code, done);
+        }
+    }
+}
+
+fn undecodable() -> Error {
+    Error::InvalidArgument("undecodable request".into())
 }
 
 #[cfg(test)]

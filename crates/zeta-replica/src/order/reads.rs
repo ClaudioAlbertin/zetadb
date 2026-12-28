@@ -187,6 +187,7 @@ mod tests {
         let named = Named {
             keys: keys(&names).into(),
             unique: false,
+            exists: false,
         };
         let reads = Arc::new(Reads::default());
         reads.reserve(u64::MAX);

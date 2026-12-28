@@ -13,7 +13,6 @@ zeta-proto.workspace = true
 zeta-replica.workspace = true
 prost.workspace = true
 bytes.workspace = true
-foldhash.workspace = true
 tokio.workspace = true
 socket2.workspace = true
 tikv-jemallocator.workspace = true

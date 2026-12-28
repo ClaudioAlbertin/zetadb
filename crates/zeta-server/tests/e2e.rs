@@ -3350,6 +3350,7 @@ async fn a_shard_is_moved_and_clients_find_it() {
         .collect();
     let cfg = |id| Config {
         groups: 3,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, &peers, &data)
     };
     let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
@@ -3435,7 +3436,33 @@ async fn a_shard_is_moved_and_clients_find_it() {
         }
         done.store(true, Ordering::Relaxed);
     };
-    let (moved, ()) = tokio::join!(moves, indexes);
+    // Every write is done once, wherever the shard is, and holds nothing of
+    // the budget once it is.
+    let writes = async {
+        let mut n = 1_000;
+        while !done.load(Ordering::Relaxed) {
+            n += 50;
+            let batch: Vec<_> = (n..n + 50).map(|k| put(b, k)).collect();
+            for r in old.batch(&batch).await {
+                r.unwrap();
+            }
+        }
+    };
+    let (moved, (), ()) = tokio::join!(moves, indexes, writes);
+    for n in nodes.values() {
+        for held in ["zeta_waiting_bytes", "zeta_requests"] {
+            let mut left = 1;
+            for _ in 0..500 {
+                let (_, page) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+                left = metric(&page, held);
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(left, 0, "{held}");
+        }
+    }
     assert!(moved > 10, "{moved} moves");
     c.move_shard(b, at(&before, &names[2])).await.unwrap();
 

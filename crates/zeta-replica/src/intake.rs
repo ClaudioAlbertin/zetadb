@@ -153,6 +153,11 @@ impl Admission {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    /// A write that held `bytes` of the budget is over ([`Reserved::keep`]).
+    pub fn give_back(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
     /// Hold `bytes` of the budget for a write still waiting in the pacer,
     /// whose body counts against memory before it is queued (T-023).
     fn reserve(&self, bytes: usize) -> bool {
@@ -190,9 +195,17 @@ impl<'a> Reserved<'a> {
     }
 }
 
+impl Reserved<'_> {
+    /// How many they are. Whoever asks gives them back with
+    /// [`Admission::give_back`].
+    pub fn keep(self) -> usize {
+        std::mem::ManuallyDrop::new(self).bytes
+    }
+}
+
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
-        self.admission.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.admission.give_back(self.bytes);
     }
 }
 
@@ -205,10 +218,26 @@ pub async fn admit<S: Shell>(
     bytes: usize,
     deadline: u64,
 ) -> Result<Reserved<'_>, Error> {
+    let (held, wait) = admit_after(s, s.now(), group, bytes, deadline)?;
+    if let Some(at) = wait {
+        s.wait_turn(at).await;
+    }
+    Ok(held)
+}
+
+/// The same for whoever cannot wait here, `now`: also returns until when to
+/// wait, if storage cannot take it yet.
+pub fn admit_after<S: Shell>(
+    s: &S,
+    now: u64,
+    group: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<(Reserved<'_>, Option<u64>), Error> {
     let held = Reserved::new(s.admission(), bytes);
     let held = held.ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    pace(s, group, bytes, deadline).await?;
-    Ok(held)
+    let wait = turn(s, now, group, bytes, deadline)?;
+    Ok((held, wait))
 }
 
 /// Queue a write of `bytes` for this node's replica of `group`, once storage
@@ -247,14 +276,27 @@ pub async fn enqueue<S: Unordered>(
 /// Only the leader paces: a follower forwards nothing and answers
 /// `NotLeader` without delay.
 async fn pace<S: Shell>(s: &S, group: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
+    if let Some(at) = turn(s, s.now(), group, bytes, deadline)? {
+        s.wait_turn(at).await;
+    }
+    Ok(())
+}
+
+/// Until when [`pace`] waits, if it has to.
+fn turn<S: Shell>(
+    s: &S,
+    now: u64,
+    group: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<Option<u64>, Error> {
     if !s.leads(group) {
-        return Ok(());
+        return Ok(None);
     }
     // A commit waits for a quorum, so writes go no faster than the slower
     // of this node's storage and the quorum's (T-022). The groups share
     // the node's engine, and so one pacer, fed one debt for the node.
     let debt = s.debt();
-    let now = s.now();
     let left = deadline.saturating_sub(now);
     match s.pacer().admit(now, bytes as u64, debt, left / 2) {
         // The hint: when the writes admitted so far will have gone.
@@ -266,11 +308,8 @@ async fn pace<S: Shell>(s: &S, group: u32, bytes: usize, deadline: u64) -> Resul
                 .clamp(1, u32::MAX as u64) as u32;
             Err(s.refuse(Limit::Pacing, Some(ms)))
         }
-        Some(0) => Ok(()),
-        Some(w) => {
-            s.wait_turn(now + w).await;
-            Ok(())
-        }
+        Some(0) => Ok(None),
+        Some(w) => Ok(Some(now + w)),
     }
 }
 

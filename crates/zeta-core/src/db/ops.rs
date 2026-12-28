@@ -33,6 +33,9 @@ pub(crate) struct Counters {
     pub expired: u64,
     /// Whether an operation came across an expired record and deleted it.
     pub met_expired: bool,
+    /// Nobody holds the unique keys that are claimed, but for what this commit
+    /// itself writes: no need to look.
+    pub unheld: bool,
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;
@@ -410,7 +413,11 @@ fn claim_unique_keys<'a>(
         if !idx.unique {
             continue;
         }
-        let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))? else {
+        let entry = layout::unique_entry_key(ks.id, *id, key);
+        if n.unheld && !w.wrote(&entry) {
+            continue;
+        }
+        let Some(owner) = w.get(&entry)? else {
             continue;
         };
         if owner == pk_enc {

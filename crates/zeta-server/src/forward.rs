@@ -6,7 +6,6 @@
 //! sent with `no_forward` set, so the leader answers it or redirects, but
 //! never forwards it again.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +15,7 @@ use prost::Message;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use zeta_core::Error;
+use zeta_core::map::Map;
 use zeta_proto::ipb::{self, node_frame::Body};
 use zeta_proto::{self as wire, MAX_MESSAGE_BYTES, pb};
 
@@ -23,7 +23,7 @@ use crate::metrics::{Gauges, Link, Refused};
 use crate::net::node_frame;
 use crate::trace;
 
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<pb::Response>>>>>;
+type Pending = Arc<Mutex<Option<Map<u64, oneshot::Sender<pb::Response>>>>>;
 
 /// Frames waiting to be written on one forwarding connection. A request
 /// that finds it full is shed as `Overloaded` (R-LAT-2); each is also
@@ -59,7 +59,7 @@ impl Conn {
             .await
             .map_err(|e| Error::Unavailable(format!("connecting to {addr}: {e}")))?;
         let (rd, mut wr) = stream.into_split();
-        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let pending: Pending = Arc::new(Mutex::new(Some(Map::default())));
         let (frames, mut rx) = mpsc::channel::<BytesMut>(QUEUE);
         let sent = gauges.clone();
         let writer = tokio::spawn(async move {
@@ -128,7 +128,7 @@ impl Conn {
 /// The node's forwarding connections, one per peer address.
 pub struct Forwarder {
     gauges: Arc<Gauges>,
-    conns: Mutex<HashMap<String, Conn>>,
+    conns: Mutex<Map<String, Conn>>,
 }
 
 impl Forwarder {

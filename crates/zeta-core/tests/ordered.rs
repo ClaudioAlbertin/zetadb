@@ -70,6 +70,7 @@ fn run_one(db: &Db, ts: u64, txn: &Txn, origin: Option<Origin>) -> TxnOutcome {
         ts,
         txn: Arc::new(txn.clone()),
         keys: [].into(),
+        unheld: false,
         todo: Todo::Run(origin.map(Into::into)),
     };
     match db.run_batch(vec![job]).unwrap().pop() {
@@ -588,6 +589,7 @@ fn a_run_counts_markers_whatever_comes_last() {
             ts: *ts,
             txn: Arc::new(txn.clone()),
             keys: [].into(),
+            unheld: false,
             todo: Todo::Run(None),
         });
         db.run_batch(jobs.collect()).unwrap();
@@ -632,6 +634,8 @@ fn running_together_is_running_one_by_one() {
         let mut from = ChangesFrom::Beginning;
         for round in 1..=12 {
             let mut all: Vec<(u64, Txn, Option<Origin>, Vec<u64>)> = Vec::new();
+            // Of which nobody had the unique keys they name.
+            let mut unheld = Vec::new();
             for _ in 0..rng.range(1, most) {
                 now += rng.range(1, 20);
                 let (mut keys, mut unique) = (Vec::new(), Vec::new());
@@ -670,8 +674,10 @@ fn running_together_is_running_one_by_one() {
                 // As `zeta_replica::order` does: who has a unique key may be up
                 // to an earlier one on it or on that record, so it waits for
                 // the next batch.
+                let mut free = true;
                 for u in &unique {
                     let found = b.holder_at(at(now), KS, "u", &tuple![*u]).unwrap();
+                    free &= found.is_none();
                     keys.extend(found.map(|pk| Tuple::first_u64(&pk.encode()).unwrap()));
                     keys.push(1_000 + u);
                 }
@@ -682,6 +688,7 @@ fn running_together_is_running_one_by_one() {
                 let seq = rng.range(0, 3 * SESSION_WINDOW);
                 let origin = rng.chance(3, 10).then_some(origin(9, seq));
                 all.push((at(now), txn, origin, keys));
+                unheld.push(free);
             }
             let mut seen = BTreeMap::new();
             for (i, (.., keys)) in all.iter().enumerate() {
@@ -700,6 +707,7 @@ fn running_together_is_running_one_by_one() {
                     ts: *ts,
                     txn: Arc::new(txn.clone()),
                     keys: keys[..].into(),
+                    unheld: unheld[i],
                     todo,
                 }
             };
@@ -865,6 +873,7 @@ fn a_read_sees_all_or_nothing_of_an_expired_record() {
             ts: at(400 + pk),
             txn: Arc::new(put(pk, None)),
             keys: [pk].into(),
+            unheld: false,
             todo: Todo::Run(None),
         });
         db.run_batch(jobs.collect()).unwrap();
@@ -884,6 +893,7 @@ fn a_record_tried_before_a_look_expires_all_the_same() {
         ts: at(200),
         txn: Arc::new(put(2, Some(100))),
         keys: [].into(),
+        unheld: false,
         todo,
     };
     let tried = match db.run_batch(vec![job(Todo::Try)]).unwrap().pop() {

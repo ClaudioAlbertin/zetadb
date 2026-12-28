@@ -72,9 +72,14 @@ impl Announced {
     /// The node that last announced itself as the group's leader, if
     /// lately; else 0.
     pub(crate) fn leader(&self, group: u32, now: Instant) -> u64 {
+        self.led_by(group, now).0
+    }
+
+    /// The same, and its term.
+    fn led_by(&self, group: u32, now: Instant) -> (u64, u64) {
         self.read(group, |led, at| {
             let lately = now.duration_since(at) < ANNOUNCED_FOR;
-            if lately { led.node } else { 0 }
+            if lately { (led.node, led.term) } else { (0, 0) }
         })
     }
 
@@ -104,6 +109,18 @@ impl Ctx {
     /// id of its own in each group.
     pub(crate) fn leads(&self, group: u32) -> bool {
         slot_of(self.leaders[group as usize].load(Ordering::Acquire)) == self.cfg.id
+    }
+
+    /// The node that leads `group`, and since which term, as far as this node
+    /// knows. A node that lost its lead and got it back has another term, and
+    /// tells nobody what came of what it had before.
+    pub(crate) fn led_by(&self, group: u32) -> (u64, u64) {
+        if self.leads(group) {
+            let status = &self.status[group as usize];
+            return (self.cfg.id, status.term.load(Ordering::Acquire));
+        }
+        // Not this node's own term: it may learn that later than the leader.
+        self.announced.led_by(group, Instant::now())
     }
 
     /// The node leading the group as far as this one knows, 0 if it does
@@ -223,6 +240,7 @@ mod tests {
         a.hear(led(1, 2, 5));
         a.hear(led(1, 3, 4));
         assert_eq!(a.leader(1, now()), 2);
+        assert_eq!(a.led_by(1, now()), (2, 5));
         a.hear(led(1, 3, 6));
         assert_eq!((a.leader(1, now()), a.installed_version(1)), (3, 6));
         assert_eq!((a.holders(1), a.holders(0)), (vec![3], vec![]));

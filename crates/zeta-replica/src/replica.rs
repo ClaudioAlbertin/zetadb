@@ -345,6 +345,10 @@ enum Waiting {
 /// of this node.
 pub type OrderAnswers = Arc<dyn Fn(Vec<order::Message>) -> Vec<order::Message> + Send + Sync>;
 
+/// A leader applies several of its entries for an ordered group in one go, until
+/// they hold so many.
+const RUN_TOGETHER: usize = 256;
+
 /// An entry this leader proposed for its ordered group.
 struct OurOrder {
     index: u64,
@@ -2751,8 +2755,9 @@ impl Replica {
         }
         let persisted = self.persisted();
         self.db.limit_freezes_to(persisted);
-        for e in entries {
-            let index = e.index;
+        let mut entries = entries.into_iter().peekable();
+        while let Some(mut e) = entries.next() {
+            let mut index = e.index;
             if index <= self.applied {
                 // Applied already, as soon as it was committed, before this
                 // node's own copy was durable.
@@ -2774,7 +2779,23 @@ impl Replica {
                 Some(p) if p.term == e.term => p.batch.take(),
                 _ => None,
             };
-            let results = if let Some(o) = self.our_order(index, e.term) {
+            let results = if let Some(mut o) = self.our_order(index, e.term) {
+                // Those that follow run together with it, so that there is
+                // enough for several cores. It is as if one entry held them all.
+                while o.entries.len() < RUN_TOGETHER
+                    && let Some(next) = entries.peek()
+                    && !self.pending.contains_key(&next.index)
+                    && let Some(more) = self.our_order(next.index, next.term)
+                {
+                    assert_eq!(more.index, index + 1, "entries are applied in order");
+                    o.entries.extend(more.entries);
+                    (o.ts, o.retention) = (more.ts, more.retention);
+                    self.applied_ahead += u64::from(more.index > persisted);
+                    self.note_applied(&e);
+                    // Invariant: it was just looked at.
+                    e = entries.next().expect("the next entry");
+                    index = e.index;
+                }
                 self.db.stamp_next(o.ts);
                 self.db.set_cdc_retention(o.retention);
                 let now = order::now_ms(&self.hlc);
@@ -2783,8 +2804,9 @@ impl Replica {
                 group.apply_ours(now, &o.entries, index)?;
                 // Those of the next entry need not wait for it.
                 if let Some(answer) = &self.order_answers {
-                    let mut answers = Vec::new();
-                    for (to, m) in group.take_messages() {
+                    let all = group.take_messages();
+                    let mut answers = Vec::with_capacity(all.len());
+                    for (to, m) in all {
                         match to {
                             order::To::Client => answers.push(m),
                             to => self.out.order.push((to, m)),
@@ -2831,22 +2853,26 @@ impl Replica {
                 Some(p) => self.fail(p.waiting, not_leader()),
                 None => {}
             }
-            if self.record_applied {
-                self.out.applied.push(AppliedEntry {
-                    index,
-                    term: e.term,
-                    // Configuration changes are Raft's own: reported empty.
-                    data: if e.get_entry_type() == EntryType::EntryNormal {
-                        e.data.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                });
-            }
+            self.note_applied(&e);
             self.applied = index;
-            self.applied_bytes += e.data.len() as u64;
         }
         Ok(())
+    }
+
+    fn note_applied(&mut self, e: &Entry) {
+        if self.record_applied {
+            self.out.applied.push(AppliedEntry {
+                index: e.index,
+                term: e.term,
+                // Configuration changes are Raft's own: reported empty.
+                data: if e.get_entry_type() == EntryType::EntryNormal {
+                    e.data.to_vec()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        self.applied_bytes += e.data.len() as u64;
     }
 
     /// Apply the configuration change at `index`, unless the configuration
