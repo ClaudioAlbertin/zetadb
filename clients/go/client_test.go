@@ -1098,8 +1098,8 @@ func TestTimestampAt(t *testing.T) {
 	for at, want := range map[time.Time]Timestamp{
 		{}:                      0,
 		time.UnixMilli(-1):      0,
-		time.UnixMilli(1 << 50): (1<<48 - 1) << 16,
-		now:                     1_700_000_000_123 << 16,
+		time.UnixMilli(1 << 50): (1<<44 - 1) << 20,
+		now:                     1_700_000_000_123 << 20,
 	} {
 		assert.Equal(t, want, TimestampAt(at), "%v", at)
 	}

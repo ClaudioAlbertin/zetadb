@@ -226,7 +226,7 @@ value size.
 | Max size of a request, such as a transaction with everything in it | 10 MiB *(tbd)* (R-WIRE-1), or if more, twice the max value size and 2 MiB |
 | Max indexes per keyspace | 65,535, the ids there are; their names together at most 256 MiB |
 | Max keyspaces per range | 65,535 *(tbd)*: each range owns a block of keyspace ids (E-0081) |
-| Max range ids in a cluster | 65,536 *(tbd)*, for the same reason; provisional until splits (E-0081) |
+| Max ranges that hold keyspaces | 1,022: the times they reserve say which range they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one range | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
 | Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
@@ -1427,7 +1427,7 @@ The system tolerates, with no data loss:
 - **R-TXN-10** [PROPOSED] **How commit timestamps are assigned**
   (`proposals/hlc-mvcc-cdc.md`, E-0123).
   - **Format.** A timestamp is 64 bits: wall-clock milliseconds in the high
-    48, a logical counter in the low 16.
+    44, a logical counter in the low 20.
   - **A transaction's** is its place in the order (R-TXN-6), the same on all
     replicas and in all ranges it concerns. No two transactions have the
     same.

@@ -9,8 +9,9 @@ use std::time::Duration;
 use zeta_core::limits::{
     DEFAULT_MAX_KEY_BYTES, DEFAULT_MAX_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
 };
-use zeta_core::{DbOptions, Error, layout};
+use zeta_core::{DbOptions, Error};
 use zeta_replica::membership::slot_of;
+use zeta_replica::order::MAX_GROUPS;
 use zeta_replica::{Ack, Tuning};
 
 use crate::export;
@@ -179,10 +180,10 @@ impl Config {
                 MAX_VALUE_BYTES >> 20
             )));
         }
-        if self.ranges == 0 || self.ranges >= layout::MAX_RANGES {
+        if self.ranges == 0 || self.ranges >= MAX_GROUPS {
             return Err(Error::InvalidArgument(format!(
                 "a cluster has 1 to {} ranges",
-                layout::MAX_RANGES - 1
+                MAX_GROUPS - 1
             )));
         }
         if let Some(c) = &self.trace_collector
@@ -379,10 +380,10 @@ mod tests {
         assert_eq!(with(&|_| ()), Ok(()));
         // The meta range comes on top (R-PART-5, R-PART-6).
         assert_eq!(Config::default().ranges, 12);
-        assert_eq!(with(&|c| c.ranges = layout::MAX_RANGES - 1), Ok(()));
+        assert_eq!(with(&|c| c.ranges = MAX_GROUPS - 1), Ok(()));
         let refused: [&dyn Fn(&mut Config); 9] = [
             &|c| c.ranges = 0,
-            &|c| c.ranges = layout::MAX_RANGES,
+            &|c| c.ranges = MAX_GROUPS,
             &|c| c.max_client_conns = 0,
             &|c| c.input_queue = 0,
             &|c| c.max_inflight_per_conn = 0,

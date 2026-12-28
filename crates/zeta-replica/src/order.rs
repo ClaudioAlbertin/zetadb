@@ -50,7 +50,7 @@ pub struct Place {
 /// The lowest bits of a time that a group reserves are its number plus one: no
 /// other group reserves the same, and none is the start of a millisecond, where
 /// the records that expire then are deleted.
-const GROUP_BITS: u32 = 6;
+const GROUP_BITS: u32 = 10;
 /// The most groups that can order transactions with each other.
 pub const MAX_GROUPS: u32 = (1 << GROUP_BITS) - 1;
 

@@ -143,7 +143,7 @@ message NodeFrame {
 message ReplicaMessage {
   // The range it is for. Small, so a varint.
   uint32 range = 1;
-  // The sender's HLC (R-TXN-7): 48-bit milliseconds << 16 | 16-bit
+  // The sender's HLC (R-TXN-7): 44-bit milliseconds << 20 | 20-bit
   // logical counter. Always large, so fixed width.
   fixed64 hlc = 2;
   oneof kind {
