@@ -22,14 +22,14 @@
 #                CONNECTIONS is over all the target's nodes; each keeps
 #                INFLIGHT requests out (zeta-bench --help says how each
 #                target handles more than one).
-#   ROUNDS       default 3: every setup and target runs once per round, so
+#   ROUNDS       default 2: every setup and target runs once per round, so
 #                that a drift of the machine meets all of them alike. The
 #                table shows the median and the range.
 #   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; also w7z. W7, W7z
 #                and W8 run only with values of 1 KiB.
-#   DURATION     measured seconds per workload and round (default 60: in
-#                less, a slow database may do none of the work it puts
-#                off, such as checkpoints, and look better than it is)
+#   DURATION     measured seconds per workload and round (default 20: in
+#                less, a database may do none of the work it puts off,
+#                such as checkpoints and merges, and look better than it is)
 #   WARMUP       unmeasured seconds before each (default 3)
 #   RECORDS      default 200000 at 1 KiB, and as many as keep the data
 #                near 200 MiB at other sizes

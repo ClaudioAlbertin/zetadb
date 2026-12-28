@@ -219,8 +219,8 @@ full *test* tiers.
 | When | Command |
 |---|---|
 | While working on a change that may affect performance | `scripts/test-perf.sh quick AREA`: a few workloads, Zeta alone, minutes |
-| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 75 minutes |
-| Only when the human asks | `scripts/test-perf.sh comparison`: with the other databases, hours |
+| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 50 minutes |
+| Only when the human asks | `scripts/test-perf.sh comparison`: with the other databases, about 3 hours |
 
 - **What may affect performance:** the path of a read, write or transaction;
   the storage engine; replication; the network and protocol; threads, queues
@@ -236,7 +236,8 @@ full *test* tiers.
   confirm it on the SSD.
 - **Long enough.** Never less than 20 s per run for writes, the default: the
   storage engine merges only every 6 to 15 s, and a run without a merge looks
-  better than it is. Confirm a difference below 10 % with `DURATION=60`.
+  better than it is. Each workload runs twice. If the two disagree, or for a
+  difference below 10 %, measure again with `ROUNDS=3 DURATION=60`.
 - **Say how it was measured,** wherever a number is written down: commit
   message, document, issue, pull request or report. That is the build, Docker or
   native, SSD or RAM disk, nodes with their CPUs and memory, requests at once,

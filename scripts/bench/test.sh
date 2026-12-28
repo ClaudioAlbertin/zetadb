@@ -46,7 +46,7 @@ if grep -q "cargo build" "$tmp/log"; then fail "built this checkout"; fi
 # The run says under which conditions it measured.
 for want in "build    $tmp/build zeta-server:e3b0c44298fc" "limits   2 CPUs and 2g " \
   "setup    busy: 32 connections, 64 requests in flight on each (2048 at once), values of 1024 bytes, 200000 records" \
-  "length   3 rounds of 60 s"; do
+  "length   2 rounds of 20 s"; do
   grep -qF -- "$want" "$tmp/out" || fail "does not say \"$want\": $(cat "$tmp/out")"
 done
 
@@ -74,7 +74,7 @@ $(loads)"
   : >"$tmp/log"
 }
 
-# By default the four setups, three rounds of each, W7 and W8 only at 1 KiB.
+# By default the four setups, two rounds of each, W7 and W8 only at 1 KiB.
 : >"$tmp/log"
 run || fail "failed: $(cat "$tmp/out")"
 one="build 32x1x1024 w1,w2,w3,w4,w5,w7,w8
@@ -82,7 +82,6 @@ build 32x64x1024 w1,w2,w3,w4,w5,w7,w8
 build 32x64x128 w1,w2,w3,w4,w5
 build 32x64x16384 w1,w2,w3,w4,w5"
 expect "the default run" "$one
-$one
 $one"
 
 # Two builds take turns, both driven by the second one's zeta-bench. A setup

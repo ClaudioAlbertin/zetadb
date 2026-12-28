@@ -2,7 +2,7 @@
 
 What Zeta does next to other databases and storage engines. Only results that still say something are here. Why things were measured, and what followed from it, is in [EVOLUTION.md](EVOLUTION.md).
 
-**There is no comparison with today's method yet** (R-PERF-5, E-0306, E-0332): four setups, three rounds, and a minute for each workload. It is to come (#62). The results below are older and were measured in other ways, so compare numbers only within a table.
+**There is no comparison with today's method yet** (R-PERF-5, E-0306, E-0332): two rounds of 20 s for each workload. It is to come (#62). The results below are older and were measured in other ways, so compare numbers only within a table.
 
 To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks what to run ("Benchmarks" in [CLAUDE.md](CLAUDE.md)). Raw rows go to `bench-results/`, which git ignores. Only those of the tables here are kept, added with `git add -f`, and a new table takes the place of the old one along with its rows. Older sections and rows are in the history of git, up to commit 4b0f66c.
 

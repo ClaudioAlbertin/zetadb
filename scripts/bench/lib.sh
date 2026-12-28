@@ -10,12 +10,12 @@ RATE=${RATE:-}
 if [ -n "$RATE" ]; then
   SETUPS=${SETUPS:-busy} ROUNDS=${ROUNDS:-1}
 else
-  SETUPS=${SETUPS:-typical,busy,small,large} ROUNDS=${ROUNDS:-3}
+  SETUPS=${SETUPS:-typical,busy,small,large} ROUNDS=${ROUNDS:-2}
 fi
 # What the caller set; use_setup derives the rest per setup.
 WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
 RECORDS_GIVEN=${RECORDS:-}
-DURATION=${DURATION:-60}
+DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-3}
 # Every database node gets the same limits; the load generator gets
 # CLIENT_CPUS. Remote runs (scripts/bench/do.sh) size them to the servers.

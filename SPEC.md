@@ -844,14 +844,15 @@ version.
     objects, and about as many for each. They are counted during the run and
     recorded with the result. A database whose client library decides the number
     itself is noted with the results.
-  - **Three rounds**, in which the databases take turns. Results give the
-    median and the range. Results of a database that has not changed may be
+  - **Two rounds**, in which the databases take turns. Results give the
+    median and the range. Where the two disagree, more are needed before anything
+    follows from them. Results of a database that has not changed may be
     kept and shown beside newer ones of Zeta from the same machine, if both are
     dated. If more than 0.1% of the requests fail in a round,
     the result does not count.
-  - **A minute per measurement**, so that every database also does the work it
-    puts off, such as checkpoints and compaction. Zeta alone may take less, but
-    at least 20 s, so that a run with writes includes compaction (E-0332).
+  - **At least 20 s per measurement**, so that every database also does work it
+    puts off, such as checkpoints and compaction (E-0332, E-0333). A comparison may leave
+    out the setups for small and large values, and says so.
   - **In Docker**, the servers and the load generator, with the same limits on
     CPU and memory for each database. A native run is never compared with one
     in Docker.

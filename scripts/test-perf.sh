@@ -15,16 +15,21 @@
 #                                       replication   W2, W7, three nodes
 #   scripts/test-perf.sh full         before merging: Zeta alone, one node
 #                                     and three, every setup and workload;
-#                                     about 75 minutes
+#                                     about 50 minutes
 #   scripts/test-perf.sh comparison [TARGET...]
 #                                     on request: Zeta and every database it
 #                                     is compared with (R-PERF-1), every
-#                                     setup and standard workload, a minute
-#                                     each; about 15 hours. The others do not
-#                                     change with Zeta, so afterwards run
+#                                     standard workload in the typical and
+#                                     busy setup; about 3 hours. The others do
+#                                     not change with Zeta, so afterwards run
 #                                     only `comparison zeta1 zeta3` on the
-#                                     same machine, about 2 3/4 hours, and
+#                                     same machine, about half an hour, and
 #                                     `zeta-bench report` on both files.
+#
+# Every tier measures each workload twice, for 20 s: long enough for writes to
+# include merges of the storage engine, which come every 6 to 15 s (E-0332). Two
+# rounds show whether they agree, no more: set ROUNDS and DURATION higher where
+# they do not, or for a small difference.
 #
 # With BASE=DIR, `quick` and `full` compare with the binaries of an earlier
 # build in DIR, a copy of target/linux/stripped, round by round.
@@ -42,11 +47,6 @@ usage() {
 }
 
 case "${1:-}" in
-  # Long enough for writes to include merges of the storage engine, which come
-  # every 6 to 15 s. With less, chance decides whether a run has one (E-0332).
-  quick | full) export DURATION=${DURATION:-20} ;;
-esac
-case "${1:-}" in
   quick)
     case "${2:-}" in
       reads) targets=(zeta1) workloads=w1,w4,w5 ;;
@@ -62,7 +62,10 @@ case "${1:-}" in
     targets=(zeta1 zeta3)
     export WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w7z,w8}
     ;;
-  comparison) targets=("${@:2}") ;;
+  comparison)
+    targets=("${@:2}")
+    export SETUPS=${SETUPS:-typical,busy}
+    ;;
   *) usage ;;
 esac
 if [ -n "$base" ]; then

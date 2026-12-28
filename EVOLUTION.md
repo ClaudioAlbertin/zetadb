@@ -1632,3 +1632,9 @@ Instead of storing a reply with each write (E-0075), the latest replies and sess
 ## E-0332 · 2026-12-28 · Insight · Writes need at least 20 s per run
 
 Write benchmarks run at least 20 s: level 0 merges every 6 to 15 s saturate a 2-CPU node, so short runs are chance (SSD updates, before vs change: 138.9 vs 135.9 k/s at 3 s, 96.6 vs 107.1 k/s at 20 s, and 3 s runs led to three wrong explanations). A difference below 10 % needs 60 s runs.
+
+## E-0333 · 2026-12-28 · Decision · Benchmarks measure each workload twice, for 20 s
+
+The comparison took 15 hours with four setups and three rounds of a minute (E-0306), so it was never run. The owner chose shorter runs: every tier now measures each workload in two rounds of 20 s, and the comparison leaves out the setups for small and large values unless asked for them (R-PERF-5). `full` keeps all four. By count that is about 3 hours for the comparison and 50 minutes for `full`, neither measured yet.
+
+The price: two rounds show whether they agree but have no real median, and a database that puts work off for longer than 20 s looks better than it is. Less than 20 s was not considered (E-0332). Where the rounds disagree, or for a difference below 10 %, three rounds of 60 s decide.
