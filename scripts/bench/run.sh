@@ -51,6 +51,8 @@
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is
 # printed at the end (zeta-bench report FILE does the same for any file).
+# The conditions of the run are printed above it, and kept in
+# bench-results/<time>.conditions.txt: quote them with the numbers.
 # The field `build` of a zeta-bench result holds the directory of the
 # binaries and the first 12 digits of zeta-server's SHA-256.
 #
@@ -116,7 +118,7 @@ for round in $(seq 1 "$ROUNDS"); do
     done
   done
 done
-summary
+summary "${targets[@]}"
 if [ ${#failed[@]} -gt 0 ]; then
   printf 'FAILED: %s\n' "${failed[@]}" >&2
   exit 1
