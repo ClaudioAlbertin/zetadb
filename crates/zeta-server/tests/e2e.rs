@@ -1112,7 +1112,7 @@ impl zeta_core::linearize::Model for Register {
 // spec: R-VER-3, R-HA-1, R-API-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_cluster_history_is_linearizable() {
-    real_cluster_history(1, 0, &["r"]).await;
+    real_cluster_history(1, 0, &["r"], false).await;
 }
 
 /// The same with four groups and keyspaces in three of them: each group
@@ -1123,7 +1123,41 @@ async fn a_real_cluster_history_is_linearizable() {
 async fn a_real_cluster_of_groups_history_is_linearizable() {
     let names = three_keyspaces_in_three_groups();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    real_cluster_history(3, 0, &names).await;
+    real_cluster_history(3, 0, &names, false).await;
+}
+
+/// The same while the keyspaces' shards move from group to group.
+// spec: R-VER-3, R-HA-1, R-API-6, R-PART-8
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_cluster_whose_shards_move_is_linearizable() {
+    let names = three_keyspaces_in_three_groups();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    real_cluster_history(3, 0, &names, true).await;
+}
+
+/// Move the shards of `names` between groups 1 to `groups`, one after the
+/// other, until `stop`. Returns how many arrived.
+fn keep_moving(
+    c: Client,
+    names: Vec<String>,
+    groups: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<u32> {
+    tokio::spawn(async move {
+        let (mut i, mut moved, mut longest) = (0, 0, Duration::ZERO);
+        while !stop.load(Ordering::Relaxed) {
+            i += 1;
+            let to = 1 + (i * 7 / 3) as u32 % groups;
+            let began = std::time::Instant::now();
+            if c.move_shard(&names[i % names.len()], to).await.is_ok() {
+                moved += 1;
+                longest = longest.max(began.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("{moved} of {i} moves done, the longest in {longest:?}");
+        moved
+    })
 }
 
 /// The same with two replica threads, each driving two of the groups, so
@@ -1134,7 +1168,7 @@ async fn a_real_cluster_of_groups_history_is_linearizable() {
 async fn groups_on_shared_replica_threads_stay_linearizable() {
     let names = three_keyspaces_in_three_groups();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    real_cluster_history(3, 2, &names).await;
+    real_cluster_history(3, 2, &names, false).await;
 }
 
 /// A register: its keyspace and key.
@@ -1178,7 +1212,7 @@ async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
     panic!("{ks} is not placed")
 }
 
-async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str]) {
+async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str], moves: bool) {
     use zeta_core::linearize::{Op, Verdict, check};
     const KEYS: u64 = 3;
     let data = temp_path();
@@ -1263,6 +1297,7 @@ async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str]) {
             h
         }));
     }
+    let mover = moves.then(|| keep_moving(admin, keyspaces.clone(), groups, stop.clone()));
     // Three failovers: kill a group's leader (each round another group),
     // and restart it once a new one leads, so that every round has a
     // quorum and writes in flight.
@@ -1279,6 +1314,9 @@ async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str]) {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::Relaxed);
+    if let Some(m) = mover {
+        assert!(m.await.unwrap() > 0, "no shard ever moved");
+    }
     let mut by_key: BTreeMap<RegKey, Vec<RegHistOp>> = BTreeMap::new();
     for t in tasks {
         for (k, op) in t.await.unwrap() {
@@ -3081,6 +3119,17 @@ async fn reads_in_every_mode() {
 // spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-CDC-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_holds_the_state_at_each_watermark() {
+    subscription(false).await;
+}
+
+/// The same while the shards move from group to group.
+// spec: R-CDC-1, R-CDC-3, R-PART-8, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_goes_on_while_shards_move() {
+    subscription(true).await;
+}
+
+async fn subscription(moves: bool) {
     use zeta_client::{Change, Event, SubscribeFrom};
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
@@ -3138,6 +3187,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
             }
         }));
     }
+    let mover = moves.then(|| keep_moving(c.clone(), names.clone(), 3, stop.clone()));
     let keyspaces: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     let subscribe = |from| {
         let sub = c.api().subscribe(keyspaces.iter().copied(), from);
@@ -3192,6 +3242,9 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    if let Some(m) = mover {
+        assert!(m.await.unwrap() > 3, "shards moved");
+    }
     for t in tasks {
         t.await.unwrap();
     }
@@ -3230,6 +3283,147 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
         );
         assert_eq!(decode_number(&r.value), Some(*v), "{ks} {pk:?}");
     }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// An operator moves a keyspace to another group, and every client finds it
+/// there, also one that learned where it was before.
+// spec: R-PART-8, R-WIRE-2, R-API-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_is_moved_and_clients_find_it() {
+    use zeta_client::raw::ReadMode;
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        groups: 3,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let names = three_keyspaces_in_three_groups();
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    let old = Client::connect_cluster(&seeds).await.unwrap();
+    let put = |ks: &str, k: u64| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![k],
+        value: k.to_be_bytes().to_vec(),
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        old.write(&put(ks, 0)).await.unwrap();
+    }
+    let ts = old.session_ts();
+    let at = |shards: &[zeta_client::Shard], ks: &str| {
+        shards.iter().find(|s| s.keyspace == ks).unwrap().group
+    };
+    let before = c.shards().await.unwrap();
+    assert_eq!(before.len(), 3);
+    let (a, b) = (&names[0], &names[1]);
+    let to = at(&before, b);
+    assert_ne!(at(&before, a), to);
+    c.move_shard(a, to).await.unwrap();
+    c.move_shard(a, to).await.unwrap(); // It is there.
+    let after = c.shards().await.unwrap();
+    assert_eq!(at(&after, a), to);
+    assert!(after.iter().all(|s| s.moving_to.is_none()));
+
+    // All kinds of requests of a client that has not heard of it.
+    assert!(old.get(a, &tuple![0u64]).await.unwrap().is_some());
+    let stale = old.with_read_mode(ReadMode::AsOf(ts));
+    assert!(stale.get(a, &tuple![0u64]).await.unwrap().is_some());
+    c.move_shard(a, at(&before, a)).await.unwrap();
+    let batch: Vec<_> = (1..=60).map(|k| put(&names[k as usize % 3], k)).collect();
+    assert!(old.batch(&batch).await.iter().all(Result::is_ok));
+    c.move_shard(b, at(&before, &names[2])).await.unwrap();
+    let txn = Txn {
+        conditions: vec![],
+        ops: names.iter().map(|ks| put(ks, 100)).collect(),
+    };
+    let r = old.txn(&txn).await.unwrap();
+    assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+    old.create_index(
+        b,
+        &IndexDef {
+            name: "i".into(),
+            unique: true,
+        },
+    )
+    .await
+    .unwrap();
+    let all = std::ops::Bound::Unbounded;
+    let deleted = old.delete_range(b, all.clone(), all).await.unwrap();
+    assert_eq!(deleted, 22);
+
+    // An index can be used once it is there, wherever the shard is by then.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let moves = async {
+        let mut n = 0;
+        while !done.load(Ordering::Relaxed) {
+            n += 1;
+            let to = at(&before, &names[n % 3]);
+            c.move_shard(b, to).await.unwrap();
+        }
+        n
+    };
+    let indexes = async {
+        for i in 0..40 {
+            let name = format!("i{i}");
+            let def = IndexDef {
+                name: name.clone(),
+                unique: true,
+            };
+            old.create_index(b, &def).await.unwrap();
+            let got = old.get_by(b, &name, &tuple![1u64]).await;
+            assert_eq!(got, Ok(None), "{name}");
+        }
+        done.store(true, Ordering::Relaxed);
+    };
+    let (moved, ()) = tokio::join!(moves, indexes);
+    assert!(moved > 10, "{moved} moves");
+    c.move_shard(b, at(&before, &names[2])).await.unwrap();
+
+    // What cannot be.
+    let bad = |r: Result<(), zeta_core::Error>| {
+        assert!(
+            matches!(r, Err(zeta_core::Error::InvalidArgument(_))),
+            "{r:?}"
+        );
+    };
+    bad(c.move_shard(a, 0).await);
+    bad(c.move_shard(a, 9).await);
+    let missing = c.move_shard("nowhere", 1).await;
+    assert!(matches!(
+        missing,
+        Err(zeta_core::Error::KeyspaceNotFound(_))
+    ));
+
+    // With a node down it stays where it is, and serves on.
+    let down = *nodes.keys().next().unwrap();
+    nodes.remove(&down).unwrap().kill();
+    group_leaders(&nodes, 4).await;
+    let from = at(&c.shards().await.unwrap(), a);
+    let to = 1 + from % 3;
+    let r = c
+        .with_timeout(Duration::from_secs(8))
+        .move_shard(a, to)
+        .await;
+    assert!(r.is_err(), "moved with a node down");
+    old.write(&put(a, 7)).await.unwrap();
+    // Once it is back, it can go.
+    nodes.insert(down, Server::start(cfg(down)).await.unwrap());
+    c.with_timeout(Duration::from_secs(20))
+        .move_shard(a, to)
+        .await
+        .unwrap();
+    assert_eq!(at(&c.shards().await.unwrap(), a), to);
+    assert!(old.get(a, &tuple![7u64]).await.unwrap().is_some());
     for (_, n) in nodes {
         n.kill();
     }

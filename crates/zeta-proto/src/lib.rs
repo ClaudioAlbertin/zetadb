@@ -602,7 +602,11 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
             return txn_keyspaces(t).next();
         }
         Op::RegisterSession(r) => &r.keyspace,
-        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Topology(_) | Op::Nodes(_) => return None,
+        Op::CreateKeyspace(_)
+        | Op::CreateIndex(_)
+        | Op::Topology(_)
+        | Op::Nodes(_)
+        | Op::Shards(_) => return None,
     })
 }
 
@@ -635,7 +639,9 @@ pub fn request_group(
 ) -> u32 {
     use pb::request::Op;
     match op {
-        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) => return META_GROUP,
+        Op::CreateKeyspace(_) | Op::CreateIndex(_) | Op::Nodes(_) | Op::Shards(_) => {
+            return META_GROUP;
+        }
         Op::Topology(_) => return 0,
         _ => {}
     }
@@ -986,6 +992,7 @@ pub fn error_to_pb(e: &Error) -> pb::Error {
         current_version,
         value,
         retry_after_ms,
+        group: None,
     }
 }
 

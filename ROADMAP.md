@@ -206,7 +206,11 @@ Still to do:
   (E-0256, E-0258), and replicas move as nodes come and go, and spread over
   zones (E-0263, E-0264). The factor can be changed at any time (E-0266), and a replica takes another's
   place in one step (E-0267).
-  Next: splits (M4).
+  A keyspace's data, its shard, can be moved to another group on the same nodes
+  while it is used, by command (E-0321, R-PART-8), on the branch of the experiment.
+  Next (`proposals/shards-and-groups.md`, §8): as many groups as nodes, a report of which
+  transactions cross groups, and groups that begin and end while a cluster
+  runs. Then splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - One order that all groups agree on before a transaction runs, instead of

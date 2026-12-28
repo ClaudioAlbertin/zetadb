@@ -117,18 +117,64 @@ func (c *Client) groupOf(ctx context.Context, deadline time.Time, keyspace strin
 		}
 		c.pause(ctx, retryPause)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, p := range t.GetPlacements() {
-		if p.Group != nil && int(*p.Group) < len(s.leaders) && p.GetKeyspace() == keyspace {
-			if len(s.placements) >= maxPlacements {
-				clear(s.placements)
-			}
-			s.placements[keyspace] = *p.Group
+		if p.Group != nil && p.GetKeyspace() == keyspace && s.place(keyspace, *p.Group) {
 			return *p.Group, nil
 		}
 	}
 	return metaGroup, nil
+}
+
+// place notes that keyspace is in group, as a node said, and reports whether
+// there is such a group.
+func (s *shared) place(keyspace string, group uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if int(group) >= len(s.leaders) {
+		return false
+	}
+	if len(s.placements) >= maxPlacements {
+		clear(s.placements)
+	}
+	s.placements[keyspace] = group
+	return true
+}
+
+// keyspacesOf returns the keyspace that decides where a request goes: the
+// first it names. Of a batch, that of each write.
+func keyspacesOf(req *pb.Request) []string {
+	switch op := req.Op.(type) {
+	case *pb.Request_Batch:
+		var all []string
+		for _, w := range op.Batch.GetOps() {
+			all = append(all, keyspacesOf(w)...)
+		}
+		return all
+	case *pb.Request_Txn:
+		if c := op.Txn.GetConditions(); len(c) > 0 {
+			return []string{c[0].GetKeyspace()}
+		}
+		if ops := op.Txn.GetOps(); len(ops) > 0 {
+			return named(ops[0])
+		}
+		return nil
+	}
+	return named(req)
+}
+
+// named returns the keyspace of the operation in m, if it has one.
+func named(m proto.Message) []string {
+	r := m.ProtoReflect()
+	op := r.WhichOneof(r.Descriptor().Oneofs().ByName("op"))
+	if op == nil {
+		return nil
+	}
+	of := r.Get(op).Message()
+	keyspace := of.Descriptor().Fields().ByName("keyspace")
+	if keyspace == nil {
+		return nil
+	}
+	return []string{of.Get(keyspace).String()}
 }
 
 // dial is a connection being opened, which any number of calls wait for.
@@ -447,11 +493,13 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, group uint32, to s
 	case *pb.Request_Nodes:
 		read = op.Nodes.GetAction() == pb.NodesRequest_LIST
 		retryAfterSend = read
+	case *pb.Request_Shards:
+		read, retryAfterSend = op.Shards.GetMove() == nil, true
 	case *pb.Request_Get, *pb.Request_GetBy, *pb.Request_GetMany, *pb.Request_Scan, *pb.Request_Changes:
 		read, retryAfterSend = true, true
 	// A batch's writes each carry an origin, a range delete's step only
-	// deletes what is there, and creating what exists already succeeds: safe
-	// to send again (R-API-4, R-API-8).
+	// deletes what is there, and creating what exists or moving what is there
+	// already succeeds: safe to send again (R-API-4, R-API-8).
 	case *pb.Request_RegisterSession, *pb.Request_Batch, *pb.Request_DeleteRange,
 		*pb.Request_CreateKeyspace, *pb.Request_CreateIndex:
 		retryAfterSend = true
@@ -505,6 +553,13 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, group uint32, to s
 		case errNotLeader:
 			if ce.err.Message != cn.addr {
 				to = ce.err.Message
+			}
+			if ce.group != nil && *ce.group != group {
+				// What it is about went there. All of a batch did.
+				group = *ce.group
+				for _, k := range keyspacesOf(req) {
+					s.place(k, group)
+				}
 			}
 			// The node is healthy; it just does not lead this group.
 			s.setLeader(group, to)

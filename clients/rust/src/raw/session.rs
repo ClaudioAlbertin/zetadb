@@ -147,7 +147,18 @@ impl Client {
             // origins, after a growing pause (R-LAT-4).
             let mut pause = FIRST_PAUSE;
             let mut expired = false;
+            // Whether some are for another group than the others, as a shard
+            // moved.
+            let mut moved = false;
             while !batch.is_empty() {
+                let mut next = Vec::new();
+                if moved {
+                    // What is in another group than the first goes next.
+                    let known = group;
+                    let at = |w: &BatchedWrite<'a>| self.placement(of(w.op)).unwrap_or(known);
+                    group = at(&batch[0]);
+                    (batch, next) = batch.into_iter().partition(|w| at(w) == group);
+                }
                 let op = pb::request::Op::Batch(pb::BatchRequest {
                     ops: batch.iter().map(|w| w.request.clone()).collect(),
                 });
@@ -173,7 +184,8 @@ impl Client {
                             };
                             out[w.op.0] = Some(Err(e));
                         }
-                        break;
+                        batch = next;
+                        continue;
                     }
                 };
                 let late = Instant::now() + pause >= deadline;
@@ -186,12 +198,14 @@ impl Client {
                                 Some(wire::write_outcome_from_pb(o).map_err(|_| unexpected()));
                             continue;
                         }
-                        Some(pb::response::Result::Error(e)) => wire::error_from_pb(e),
+                        Some(pb::response::Result::Error(e)) => e,
                         _ => {
                             out[w.op.0] = Some(Err(unexpected()));
                             continue;
                         }
                     };
+                    let its = e.group;
+                    let e = wire::error_from_pb(e);
                     out[w.op.0] = Some(Err(match e {
                         Error::SessionExpired => {
                             self.expire(&w.held);
@@ -209,7 +223,11 @@ impl Client {
                         {
                             w.maybe_executed |= matches!(e, Error::Unavailable(_));
                             if let Error::NotLeader { leader } = e {
-                                self.set_leader(group, leader);
+                                if let Some(its) = its {
+                                    moved |= its != group;
+                                    self.place(of(w.op), its);
+                                }
+                                self.set_leader(its.unwrap_or(group), leader);
                             }
                             again.push(w);
                             continue;
@@ -230,11 +248,12 @@ impl Client {
                         e => e,
                     }));
                 }
-                batch = again;
-                if !batch.is_empty() {
+                if !again.is_empty() {
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(MAX_PAUSE);
                 }
+                next.extend(again);
+                batch = next;
             }
             if expired {
                 // Invariant: a write that met the expired session is in

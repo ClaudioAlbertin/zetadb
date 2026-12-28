@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -46,10 +47,22 @@ pub(crate) async fn execute(
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
+/// A response that refuses a request, about `keyspace` if any. One to be sent
+/// elsewhere says to which group, as its shard may have moved.
+fn refusal(ctx: &Ctx, keyspace: Option<&str>, e: &Error) -> pb::Response {
+    let mut r = error_response(e);
+    if let Some(pb::response::Result::Error(p)) = &mut r.result
+        && matches!(e, Error::NotLeader { .. })
+    {
+        p.group = keyspace.and_then(|k| ctx.locate(k));
+    }
+    r
+}
+
 /// Run a request; one that its group cannot serve yet did nothing: run it
 /// again, from `again`, once it can. That is a read at a timestamp not
-/// resolved yet (R-CONS-5), and a request for a keyspace the group has not
-/// installed yet (R-PART-6).
+/// resolved yet (R-CONS-5), and a request for a keyspace that the group has not
+/// installed yet, or gave another group (R-PART-8).
 async fn run_waiting(
     ctx: &Arc<Ctx>,
     req: pb::Request,
@@ -78,12 +91,11 @@ async fn run_waiting(
             Place::Here => wait_located(ctx, k, deadline).await?,
         }
     }
-    let group = group_of(&req);
     // The node that runs a transaction, leader or not, sends each part to
     // its keyspace's group, so it has to know them all. One that is nowhere
     // fails its part.
     if let Some(pb::request::Op::Txn(t)) = &req.op
-        && (no_forward || ctx.leader_addr(group).is_none())
+        && (no_forward || ctx.leader_addr(group_of(&req)).is_none())
     {
         for k in wire::txn_keyspaces(t) {
             if ctx.locate(k).is_none() && !matches!(find(ctx, k, deadline).await?, Place::Nowhere) {
@@ -111,7 +123,8 @@ async fn run_waiting(
             Err(Error::KeyspaceNotFound(k)) if ctx.locate(&k).is_some() => {
                 // Created, but its group has not installed it yet: that
                 // group's leader is about to (R-PART-6). Or that leader's
-                // copy of the directory is behind this one.
+                // copy of the directory is behind this one. Or its shard went
+                // to another group, which this copy is about to say.
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(unavailable(format!(
@@ -121,13 +134,15 @@ async fn run_waiting(
                 let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
                 trace::wait(Stage::Install, pause).await;
             }
-            // A replica only knows that it does not lead.
-            Err(Error::NotLeader { leader: None }) => {
-                // The directory may have learned of the keyspace meanwhile.
-                let group = again().as_ref().map_or(group, group_of);
-                return Err(Error::NotLeader {
-                    leader: ctx.leader_addr(group),
-                });
+            Err(Error::NotLeader { mut leader }) => {
+                let req = again()?;
+                // A replica only knows that it does not lead. The directory may
+                // have learned of the keyspace meanwhile.
+                if leader.is_none() {
+                    leader = ctx.leader_addr(group_of(&req));
+                }
+                let of = req.op.as_ref().and_then(wire::request_keyspace);
+                return Ok(refusal(ctx, of, &Error::NotLeader { leader }));
             }
             r => return r,
         }
@@ -140,6 +155,9 @@ const MAX_RESOLVE_PAUSE: Duration = Duration::from_millis(8);
 /// How long a group's leader waits for an install it proposed before it
 /// proposes another.
 pub(crate) const INSTALL_RETRY: Duration = Duration::from_millis(500);
+
+/// The most shards in one answer.
+const MAX_SHARDS: usize = 1_000;
 
 /// Keyspaces one topology request may ask the groups of.
 const MAX_PLACEMENTS: usize = 64;
@@ -165,9 +183,12 @@ async fn wait_located(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Er
 /// definition of it that the directory holds now (R-PART-6). A schema change's reply waits
 /// for this, so that a request after it finds the change in place.
 async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
-    let dir = ctx.dbs[layout::META_GROUP as usize].directory();
     loop {
-        if ctx.installed(&dir, name) {
+        // Anew each time: a shard may move meanwhile. While it does, its next
+        // group is the one to look at.
+        let dir = ctx.dbs[layout::META_GROUP as usize].directory();
+        let moves = dir.keyspaces.get(name).is_ok_and(|d| d.moving.is_some());
+        if !moves && ctx.installed(&dir, name) {
             return Ok(());
         }
         let now = Instant::now();
@@ -266,8 +287,11 @@ pub(crate) async fn run(
         }
     }
     // Only the meta group's leader knows which nodes are live.
-    let lists =
-        matches!(&req.op, Some(Op::Nodes(n)) if n.action() == pb::nodes_request::Action::List);
+    let lists = match &req.op {
+        Some(Op::Nodes(n)) => n.action() == pb::nodes_request::Action::List,
+        Some(Op::Shards(s)) => s.r#move.is_none(),
+        _ => false,
+    };
     let original = (mode.is_some() || feed || lists).then(|| req.clone());
     let origin = req.origin;
     let op = req
@@ -343,6 +367,7 @@ pub(crate) async fn run(
                 .await
         }
         Op::Nodes(n) => call.nodes(n).await,
+        Op::Shards(s) => call.shards(s).await,
         write => {
             let bytes = write.encoded_len() + WRITE_COST;
             let op = wire::write_op_from_pb(write)?;
@@ -673,6 +698,65 @@ impl Call<'_> {
         ))
     }
 
+    /// Move a shard, or list them.
+    async fn shards(self, s: pb::ShardsRequest) -> Result<pb::Response, Error> {
+        let shards = match s.r#move {
+            Some(m) => {
+                let shard = self.move_shard(m.keyspace, m.group).await?;
+                pb::ShardsResponse {
+                    shards: vec![shard],
+                    more: false,
+                }
+            }
+            None if !self.leads() => return self.redirect().await,
+            None => {
+                read_permit(self.ctx, self.group, self.deadline).await?;
+                let dir = self.db.directory();
+                let names = &dir.keyspaces.by_name;
+                let mut all: Vec<_> = names.values().filter(|d| d.name > s.after).collect();
+                all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                pb::ShardsResponse {
+                    more: all.len() > MAX_SHARDS,
+                    shards: all
+                        .iter()
+                        .take(MAX_SHARDS)
+                        .map(|d| shard_to_pb(d))
+                        .collect(),
+                }
+            }
+        };
+        Ok(response(0, pb::response::Result::Shards(shards)))
+    }
+
+    /// Move the shard of `keyspace` to group `to`, and wait until it is there.
+    async fn move_shard(&self, keyspace: String, to: u32) -> Result<pb::Shard, Error> {
+        if to >= self.ctx.cfg.all_groups() {
+            return Err(Error::InvalidArgument(format!("there is no group {to}")));
+        }
+        let input = |tx| Input::SendShard(self.group, keyspace.clone(), to, tx);
+        ask(self.ctx, self.deadline, input).await?;
+        loop {
+            let dir = self.db.directory();
+            let def = dir.keyspaces.get(&keyspace)?;
+            if def.moving.is_none() {
+                return match def.group == to {
+                    true => Ok(shard_to_pb(def)),
+                    false => Err(unavailable(format!(
+                        "group {} keeps keyspace {keyspace}: is a node down?",
+                        def.group
+                    ))),
+                };
+            }
+            let now = Instant::now();
+            // Another node knows more once this one stops.
+            if now >= self.deadline || self.ctx.order.stopped.load(Ordering::SeqCst) {
+                return Err(unavailable(format!("{keyspace} is still on its way")));
+            }
+            let pause = tokio::time::sleep(INSTALL_PAUSE.min(self.deadline - now));
+            trace::wait(Stage::Install, pause).await;
+        }
+    }
+
     /// Have the replica thread do something, and answer with its result.
     async fn ask(self, input: impl FnOnce(ReplyTx) -> Input) -> Result<pb::Response, Error> {
         ask(self.ctx, self.deadline, input).await?;
@@ -738,6 +822,14 @@ impl Call<'_> {
         // was.
         let ts = self.db.applied_ts().unwrap_or(0);
         response(ts, pb::response::Result::Ok(pb::Empty {}))
+    }
+}
+
+fn shard_to_pb(d: &zeta_core::catalog::KeyspaceDef) -> pb::Shard {
+    pb::Shard {
+        keyspace: d.name.clone(),
+        group: d.group,
+        moving_to: d.moving,
     }
 }
 
@@ -867,16 +959,14 @@ async fn batch_inner(
 }
 
 /// The `NotLeader` that every write of a batch was answered with, if they
-/// all were and name the same leader.
+/// all were and name the same group and leader.
 fn all_redirected(results: &[pb::Response]) -> Option<Error> {
-    let error = |r: &pb::Response| match &r.result {
-        Some(pb::response::Result::Error(e)) => Some(wire::error_from_pb(e.clone())),
-        _ => None,
+    let first = &results.first()?.result;
+    let Some(pb::response::Result::Error(e)) = first else {
+        return None;
     };
-    let first = error(results.first()?)?;
-    let same = matches!(first, Error::NotLeader { .. })
-        && results.iter().all(|r| error(r).as_ref() == Some(&first));
-    same.then_some(first)
+    let same = e.code() == pb::ErrorCode::NotLeader && results.iter().all(|r| r.result == *first);
+    same.then(|| wire::error_from_pb(e.clone()))
 }
 
 /// The cluster's nodes as this node knows them (R-REPL-4b): those of the

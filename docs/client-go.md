@@ -20,7 +20,7 @@ each section links there. Every type and function is described in the
 - [Read modes](#read-modes)
 - [Change feeds](#change-feeds)
 - [Bulk operations](#bulk-operations)
-- [Managing nodes](#managing-nodes)
+- [Managing the cluster](#managing-the-cluster)
 - [Errors](#errors)
 - [Where it differs from the Rust client](#where-it-differs-from-the-rust-client)
 
@@ -447,10 +447,11 @@ several batches. A `GetMany` that takes longer
 than the history is kept fails with `ErrSnapshotExpired`. See
 [Bulk operations](client-rust.md#bulk-operations).
 
-## Managing nodes
+## Managing the cluster
 
 `db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes`, `EvacuateZone`,
-`ReplicationFactor` and `SetReplicationFactor`, which do what [Managing nodes](client-rust.md#managing-nodes) describes.
+`ReplicationFactor`, `SetReplicationFactor`, `Shards` and `MoveShard`, which do
+what [Managing the cluster](client-rust.md#managing-the-cluster) describes.
 
 ## Errors
 

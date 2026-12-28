@@ -1,10 +1,10 @@
-//! Managing the cluster's nodes.
+//! Managing the cluster's nodes, and which group has what.
 
 use crate::{Error, raw};
 
-pub use crate::raw::Node;
+pub use crate::raw::{Node, Shard};
 
-/// Manages the cluster's nodes: see [`Client::admin`](crate::Client::admin).
+/// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).
 #[derive(Clone)]
 pub struct Admin {
     pub(crate) raw: raw::Client,
@@ -48,5 +48,20 @@ impl Admin {
     /// [`Admin::nodes`] shows.
     pub async fn set_replication_factor(&self, replicas: u32) -> Result<(), Error> {
         Ok(self.raw.set_replication_factor(replicas).await?)
+    }
+
+    /// Every keyspace's shard, by name, and which group has it.
+    pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
+        Ok(self.raw.shards().await?)
+    }
+
+    /// Move a keyspace's shard to another group. Returns once it is there.
+    /// Requests for it wait meanwhile, usually for some milliseconds. Both
+    /// groups must have their replicas on the same nodes. While one of
+    /// them is down, the shard stays, and this tries until the deadline, then
+    /// fails with an unknown outcome: [`Admin::shards`] tells where the shard
+    /// is. It is safe to call again.
+    pub async fn move_shard(&self, keyspace: &str, group: u32) -> Result<(), Error> {
+        Ok(self.raw.move_shard(keyspace, group).await?)
     }
 }

@@ -166,7 +166,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ReadMode":              "session bounded_ms as_of",
 		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
-			"get_many batch delete_range set_ttl",
+			"get_many batch delete_range set_ttl shards",
 		"TopologyRequest":        "keyspaces",
 		"TopologyResponse":       "groups leaders placements max_request_bytes leads holders",
 		"Holders":                "slots",
@@ -174,6 +174,10 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"NodesRequest":           "action slots zone replication_factor",
 		"NodesResponse":          "nodes replication_factor",
 		"Node":                   "slot addr zone removed member live replicas",
+		"ShardsRequest":          "move after",
+		"MoveShard":              "keyspace group",
+		"ShardsResponse":         "shards more",
+		"Shard":                  "keyspace group moving_to",
 		"Origin":                 "session seq",
 		"RegisterSessionRequest": "session keyspace",
 		"Record":                 "pk value version keys expires_at_ms",
@@ -186,9 +190,9 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"DeleteRangeResponse":    "deleted next",
 		"ScanItem":               "key record",
 		"ScanResponse":           "items cursor",
-		"Error":                  "code message current_version value retry_after_ms",
+		"Error":                  "code message current_version value retry_after_ms group",
 		"Response": "ts id error ok write get scan txn topology changes nodes get_many " +
-			"batch delete_range timing",
+			"batch delete_range timing shards",
 		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us order_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
 		"Span":  "name start_us took_us group sent_to node within",

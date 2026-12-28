@@ -103,6 +103,8 @@ pub(super) struct CallError {
     /// Whether the server itself answered with the error, so the
     /// connection is healthy.
     pub(super) answered: bool,
+    /// The group that the request is for, if it was sent to another one.
+    pub(super) group: Option<u32>,
     pub(super) err: Error,
 }
 
@@ -194,6 +196,7 @@ impl Conn {
         let refused = |err| CallError {
             sent: false,
             answered: true,
+            group: None,
             err,
         };
         // Asking is not sending the request itself.
@@ -236,6 +239,7 @@ impl Conn {
         let not_sent = |e| CallError {
             sent: false,
             answered: false,
+            group: None,
             err: unavailable(e),
         };
         let req = pb::Request {
@@ -266,6 +270,7 @@ impl Conn {
         let sent = |err| CallError {
             sent: true,
             answered: false,
+            group: None,
             err,
         };
         // Allow a little slack beyond the server-side deadline for the trip back.
@@ -274,6 +279,7 @@ impl Conn {
                 Some(pb::response::Result::Error(e)) => Err(CallError {
                     sent: true,
                     answered: true,
+                    group: e.group,
                     err: wire::error_from_pb(e),
                 }),
                 Some(r) => Ok((r, resp.ts)),

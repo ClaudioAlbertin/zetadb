@@ -230,9 +230,10 @@ func (c *Client) groupAgain(ctx context.Context, keyspace string, pause *time.Du
 // batchedWrite is a write of a batch that has no answer yet.
 type batchedWrite struct {
 	// at is its place in the caller's list.
-	at  int
-	req *pb.Request
-	seq seqHeld
+	at       int
+	keyspace string
+	req      *pb.Request
+	seq      seqHeld
 	// maybeExecuted: an earlier send may have applied it.
 	maybeExecuted bool
 }
@@ -282,7 +283,30 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
 	pause := firstPause
-	for {
+	// Whether some are for another group than the others, as a shard moved.
+	moved := false
+	for len(batch) > 0 {
+		var next []*batchedWrite
+		if moved {
+			// What is in another group than the first goes next.
+			known := group
+			at := func(w *batchedWrite) uint32 {
+				if g, ok := c.shared.placement(w.keyspace); ok {
+					return g
+				}
+				return known
+			}
+			group = at(batch[0])
+			var now []*batchedWrite
+			for _, w := range batch {
+				if at(w) == group {
+					now = append(now, w)
+				} else {
+					next = append(next, w)
+				}
+			}
+			batch = now
+		}
 		reqs := make([]*pb.Request, len(batch))
 		for i, w := range batch {
 			reqs[i] = w.req
@@ -303,7 +327,8 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 					out[w.at].Err = c.unanswered(ctx)
 				}
 			}
-			return expired
+			batch = next
+			continue
 		}
 		late := time.Until(deadline) <= pause
 		var again []*batchedWrite
@@ -333,7 +358,13 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 						w.maybeExecuted = true
 					}
 					if e.kind == errNotLeader {
-						c.shared.setLeader(group, e.Message)
+						its := group
+						if g := results[i].GetError().Group; g != nil {
+							its = *g
+							moved = moved || its != group
+							c.shared.place(w.keyspace, its)
+						}
+						c.shared.setLeader(its, e.Message)
 					}
 					again = append(again, w)
 					continue
@@ -355,11 +386,11 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 			}
 			out[w.at] = &BatchResult{Err: final}
 		}
-		if len(again) == 0 {
-			return expired
+		if len(again) > 0 {
+			c.pause(ctx, pause)
+			pause = min(2*pause, maxPause)
 		}
-		batch = again
-		c.pause(ctx, pause)
-		pause = min(2*pause, maxPause)
+		batch = append(next, again...)
 	}
+	return expired
 }

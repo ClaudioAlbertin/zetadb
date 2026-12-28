@@ -91,9 +91,9 @@ type shared struct {
 	// leaders is each group's leader as last heard; empty: unknown. There
 	// is one entry per group of the cluster.
 	leaders []string
-	// placements is each keyspace's group, as a node reported it. A
-	// keyspace never moves until groups split, so an entry never goes
-	// stale. At most maxPlacements entries.
+	// placements is each keyspace's group, as a node reported it. One that
+	// moved since is noted once a node says so. At most maxPlacements
+	// entries.
 	placements map[string]uint32
 	// sessions holds the client session of each keyspace, once registered,
 	// and registering the registrations under way.
@@ -387,7 +387,7 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 		if g.group, ok = c.shared.placement(op.keyspace); !ok {
 			g.unknown = op.keyspace
 		}
-		groups[g] = append(groups[g], &batchedWrite{at: i, req: req})
+		groups[g] = append(groups[g], &batchedWrite{at: i, keyspace: op.keyspace, req: req})
 	}
 	var wg sync.WaitGroup
 	for _, writes := range groups {

@@ -6,7 +6,7 @@ import (
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
 
-// Admin manages the cluster's nodes: see [Client.Admin].
+// Admin manages the cluster's nodes and shards: see [Client.Admin].
 type Admin struct{ c *Client }
 
 // Admin returns the calls that manage the cluster rather than its data.
@@ -80,6 +80,55 @@ func (a Admin) SetReplicationFactor(ctx context.Context, replicas uint32) error 
 		Action:            pb.NodesRequest_REPLICATE,
 		ReplicationFactor: replicas,
 	})
+	return err
+}
+
+// Shard is a keyspace's shard: all that is in it.
+type Shard struct {
+	Keyspace string
+	// Group is the group that has it, or had it last if it is just changing
+	// hands.
+	Group uint32
+	// MovingTo is where it is to go, while it is on its way; else nil.
+	MovingTo *uint32
+}
+
+// Shards lists every keyspace's shard, by name, and which group has it.
+func (a Admin) Shards(ctx context.Context) ([]Shard, error) {
+	var out []Shard
+	req := &pb.ShardsRequest{}
+	for {
+		resp, err := a.c.toMeta(ctx, &pb.Request{Op: &pb.Request_Shards{Shards: req}})
+		if err != nil {
+			return nil, err
+		}
+		page := resp.GetShards()
+		if page == nil {
+			return nil, unexpectedResponse()
+		}
+		for _, s := range page.GetShards() {
+			out = append(out, Shard{Keyspace: s.GetKeyspace(), Group: s.GetGroup(), MovingTo: s.MovingTo})
+		}
+		if !page.GetMore() || len(page.GetShards()) == 0 {
+			return out, nil
+		}
+		req = &pb.ShardsRequest{After: out[len(out)-1].Keyspace}
+	}
+}
+
+// MoveShard moves a keyspace's shard to another group. It returns once it is
+// there. Requests for it wait meanwhile, usually for some milliseconds. Both
+// groups must have their replicas on the same nodes. While one of them
+// is down, the shard stays, and this tries until the deadline, then fails with
+// [ErrUnknownOutcome]: [Admin.Shards] tells where the shard is. It is safe to
+// call again.
+func (a Admin) MoveShard(ctx context.Context, keyspace string, group uint32) error {
+	resp, err := a.c.toMeta(ctx, &pb.Request{Op: &pb.Request_Shards{Shards: &pb.ShardsRequest{
+		Move: &pb.MoveShard{Keyspace: keyspace, Group: group},
+	}}})
+	if err == nil && resp.GetShards() == nil {
+		err = unexpectedAnswer()
+	}
 	return err
 }
 

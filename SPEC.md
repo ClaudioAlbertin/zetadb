@@ -694,6 +694,9 @@ keeps the guarantee of R-CONS-1.
     each change and once a second (E-0256). About a keyspace it does not
     know, it asks the meta group's leader where that is, and forwards the
     request there.
+  - `NOT_LEADER` also names the group that the request is for. A keyspace
+    may have moved since the client learned where it is (R-PART-8); the client
+    then goes on with that group. In a batch, this concerns single writes.
   - A node also tells clients which nodes hold each group, as the leaders
     announce it (E-0258). A client sends what any replica may serve (reads
     that need not be strong, change feeds) to a live one of those, in its
@@ -1051,8 +1054,8 @@ The system tolerates, with no data loss:
   **shards**. Each shard belongs to a **group**, which replicates its shards
   independently of the other groups. A shard's number is its own and says
   nothing about its group, and all that is stored for the shard lies under it
-  (E-0319). Until R-PART-2 exists, a shard is a whole
-  keyspace and stays in its group (R-PART-5). A secondary index is
+  (E-0319), so it can be given to another group (R-PART-8). Until R-PART-2
+  exists, a shard is a whole keyspace. A secondary index is
   therefore **global**: its entries are spread across shards by index key, not
   kept next to their records.
 - **R-PART-2** Shards **split and merge automatically**, by size and by load.
@@ -1081,7 +1084,8 @@ The system tolerates, with no data loss:
     zones yet: replicas then move to where R-HA-1's rule about zones holds
     (R-PART-7).
   - **Placement.** A keyspace lives wholly in one group, which the meta
-    group chooses when the keyspace is created (R-PART-6). Its records,
+    group chooses when the keyspace is created (R-PART-6), and which changes
+    only if an operator says so (R-PART-8). Its records,
     index entries and catalog entry are in that group, so a write never
     spans groups because of an index.
   - **Routing.** A request goes to the leader of its keyspace's group. A
@@ -1108,7 +1112,8 @@ The system tolerates, with no data loss:
   **The meta group** (step M3 of `proposals/multi-raft.md`, E-0144,
   E-0250). Group 0 is the meta group. It holds the **directory**: every
   keyspace's definition, which is its id (its shard's number), its indexes,
-  its change-feed setting and the group that owns it. It never holds a
+  its change-feed setting, the group that owns it and, while it moves, the
+  one it goes to. It never holds a
   keyspace itself. There is one meta group, and it never splits.
   - **Members** (E-0259). Every node has a replica of the meta group. Up to
     five of them vote, or as many as the replication factor if that is more;
@@ -1171,6 +1176,29 @@ The system tolerates, with no data loss:
     node takes up one at a time, except for those it lost with its data and
     those that a move cannot go on without. Moves for balance wait until no
     group lacks a replica.
+
+- **R-PART-8** [PROPOSED] **Moving a shard** (E-0321,
+  `proposals/shards-and-groups.md`). An operator can move a keyspace's shard to
+  another group (`zeta shards move`). Nothing moves by itself because of how it
+  is used.
+  - **Between which groups.** Both must have their replicas on the same nodes,
+    so that no data is copied, and neither may be the meta group. Until the
+    move ends, their replicas stay where they are (R-PART-7). Several shards may
+    be on their way at once. A move to where the shard is does nothing.
+  - **Nothing changes for clients** but the time it takes. Every guarantee of
+    this document holds across a move: the order of transactions (R-TXN-6),
+    what a session remembers (R-API-6), change feeds and their cursors
+    (R-CDC-1), expiry (R-API-9) and reads in every mode (R-CONS-3), except that
+    history from before the move may be gone sooner, which is refused as
+    `SNAPSHOT_EXPIRED`.
+  - **Requests wait** while the shard changes hands, and then go to the group
+    that has it (R-WIRE-2). They do not wait for a node that is down: a group
+    that cannot give the shard within a few seconds keeps it. If that takes until
+    the operator's deadline, the outcome is reported as unknown.
+  - **One owner at a time.** At every point of the order of transactions, one
+    group has the shard. What it had before that point is complete before
+    the next group changes it, on every node, also one that lags, crashes, or
+    goes on from a snapshot.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 

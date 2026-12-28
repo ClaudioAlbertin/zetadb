@@ -73,6 +73,9 @@ type callError struct {
 	// healthy: nothing says the connection is broken, because the server
 	// answered, or because the caller gave up early.
 	healthy bool
+	// group is the one that the request is for, if the server says that it is
+	// not to be answered there.
+	group *uint32
 }
 
 func openConn(addr string) (*conn, error) {
@@ -315,7 +318,7 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	case nil:
 		return nil, &callError{err: unavailable("empty response"), sent: true}
 	case *pb.Response_Error:
-		return nil, &callError{err: errorFromPB(r.Error), sent: true, healthy: true}
+		return nil, &callError{err: errorFromPB(r.Error), sent: true, healthy: true, group: r.Error.Group}
 	}
 	return resp, nil
 }

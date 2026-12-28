@@ -85,7 +85,7 @@ pub(crate) struct Clients {
     waiting: Vec<Shard>,
     start: Instant,
     /// One of the node's threads has ended.
-    stopped: AtomicBool,
+    pub(crate) stopped: AtomicBool,
 }
 
 impl Clients {
@@ -517,6 +517,13 @@ async fn attempts(
             unsure = false;
             if Instant::now() + pause >= deadline {
                 return Err(Error::DeadlineExceeded);
+            }
+            // Or a shard went to another group: to be split anew.
+            for p in parts {
+                let there = |k: &&str| ctx.locate(k).is_some_and(|g| g != p.group);
+                if let Some(k) = p.txn.keyspaces().find(there) {
+                    return Err(Error::KeyspaceNotFound(k.to_string()));
+                }
             }
             ctx.gauges.cross_retries.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(pause).await;

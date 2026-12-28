@@ -99,6 +99,17 @@ pub enum ReadMode {
     AsOf(u64),
 }
 
+/// A keyspace's shard: all that is in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Shard {
+    pub keyspace: String,
+    /// The group that has it, or had it last if it is just changing hands.
+    pub group: u32,
+    /// Where it is to go, while it is on its way.
+    pub moving_to: Option<u32>,
+}
+
 struct Shared {
     seeds: Vec<String>,
     /// The latest timestamp any request of this client was served at
@@ -113,9 +124,8 @@ struct Shared {
     conns: Mutex<HashMap<String, Conn>>,
     /// Each group's leader, as last heard.
     leaders: Mutex<Vec<Option<String>>>,
-    /// Each keyspace's group, as a node reported it. A keyspace never
-    /// moves until groups split, so an entry never goes stale. At most
-    /// [`MAX_PLACEMENTS`] entries.
+    /// Each keyspace's group, as a node reported it. One that moved since is
+    /// noted once a node says so. At most [`MAX_PLACEMENTS`] entries.
     placements: Mutex<HashMap<String, u32>>,
     /// The client session for each keyspace it wrote to, once registered.
     sessions: Mutex<HashMap<Arc<str>, Session>>,
@@ -347,6 +357,49 @@ impl Client {
             ..Default::default()
         };
         self.nodes_request(req).await.map(drop)
+    }
+
+    /// Every keyspace's shard, by name, and which group has it (R-PART-8).
+    pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
+        let mut out: Vec<Shard> = Vec::new();
+        loop {
+            let after = out.last().map(|s| s.keyspace.clone()).unwrap_or_default();
+            let req = pb::ShardsRequest {
+                after,
+                ..Default::default()
+            };
+            let page = match self.call(pb::request::Op::Shards(req)).await? {
+                pb::response::Result::Shards(s) => s,
+                _ => return Err(unavailable("unexpected response type")),
+            };
+            let more = page.more && !page.shards.is_empty();
+            out.extend(page.shards.into_iter().map(|s| Shard {
+                keyspace: s.keyspace,
+                group: s.group,
+                moving_to: s.moving_to,
+            }));
+            if !more {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Move the shard of `keyspace` to `group` (R-PART-8). Returns once it is
+    /// there. Both groups must have their replicas on the same nodes. Tried
+    /// again until the timeout if the group that has the shard cannot give it.
+    /// It is safe to call again.
+    pub async fn move_shard(&self, keyspace: &str, group: u32) -> Result<(), Error> {
+        let req = pb::ShardsRequest {
+            r#move: Some(pb::MoveShard {
+                keyspace: keyspace.into(),
+                group,
+            }),
+            ..Default::default()
+        };
+        match self.call(pb::request::Op::Shards(req)).await? {
+            pb::response::Result::Shards(_) => Ok(()),
+            _ => Err(unexpected()),
+        }
     }
 
     async fn nodes_call(

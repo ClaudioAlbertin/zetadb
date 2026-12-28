@@ -97,7 +97,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--groups N` | 12 | How many groups keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the group holding the fewest. More groups let more nodes lead writes at once; at most 1,022. It cannot change after the cluster is created, until groups split by themselves (planned). |
+| `--groups N` | 12 | How many groups keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. More groups let more nodes lead writes at once; at most 1,022. It cannot change after the cluster is created, until groups split by themselves (planned). |
 | `--replication-factor N` | 3 | On how many nodes each group is kept, or on all of them if there are fewer. It counts when the cluster is created; after that, [`zeta replication N`](#routine-operations) changes it. With 3, any one node may be lost; with 5, any two. More nodes than that spread the groups between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
@@ -481,6 +481,26 @@ running, unready, until that is solved (T-068). `zeta` is in the image:
 `kubectl exec zeta-0 -- zeta nodes`. The image has no shell; for one,
 attach a debug container: `kubectl debug -it zeta-0 --image=busybox
 --target=zeta`.
+
+**Moving a keyspace to another group.** `zeta shards` lists which group has each
+keyspace, and `zeta shards move orders 2` moves one, while it is used and without
+copying its data. A transaction whose keyspaces are in one group costs about half of
+one that crosses groups, so keyspaces that are often used together do
+well in one; a busy one may do better in a group of its own, as each
+group has one leader. Zeta moves none by itself: what a transaction costs
+changes only when you decide so.
+
+- Both groups must have their replicas on the same nodes, as they always do when
+  there are no more nodes than the replication factor. Zeta refuses it otherwise.
+- Requests for the keyspace wait while it changes hands, usually for some
+  milliseconds. None fails because of it.
+- All nodes that hold the two groups have to be up. If one is down or far behind,
+  the keyspace stays where it is and in use, and the command goes on trying until its
+  time is up, then says that the outcome is unknown. A last try may still
+  succeed if the node comes back within seconds. `zeta shards` tells where the keyspace
+  is; run the command again if it has not moved.
+- Reads of old versions (`as_of`) may be refused with `SnapshotExpired` for times
+  before the move, sooner than the history window says.
 
 **Changing the replication factor.** `zeta replication` says on how many nodes
 each group is kept, and `zeta replication 5` changes it. The groups then get

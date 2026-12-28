@@ -31,7 +31,7 @@ rather than stopping cleanly, can lose the last writes. See `--ack` in [running 
 - [Retries, sessions and unknown outcomes](#retries-sessions-and-unknown-outcomes)
 - [Change feeds](#change-feeds)
 - [Bulk operations](#bulk-operations)
-- [Managing nodes](#managing-nodes)
+- [Managing the cluster](#managing-the-cluster)
 - [Errors](#errors)
 - [Limits](#limits)
 
@@ -1085,7 +1085,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
   atomic: a record written into the group while it runs may survive, and
   a reader may see part of the deletion.
 
-## Managing nodes
+## Managing the cluster
 
 `db.admin()` manages the cluster rather than its data:
 
@@ -1097,10 +1097,13 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `evacuate_zone(zone)` | Removes every node of a zone. |
 | `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
+| `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |
+| `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. When that helps, and what it needs, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with
-`UnknownOutcome`, and `nodes()` shows what happened. The `zeta` command
+`UnknownOutcome`, and `nodes()` shows what happened. A move of a shard is sent again
+until the deadline, since moving what is there already does nothing. The `zeta` command
 does the same from a shell; see [running a Zeta cluster](cluster.md).
 
 ## Errors

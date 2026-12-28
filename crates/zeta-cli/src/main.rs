@@ -2,7 +2,7 @@
 //! (R-REPL-4b, R-HA-5).
 
 use std::process::ExitCode;
-use zeta_client::{Client, Node};
+use zeta_client::{Client, Node, Shard};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -13,6 +13,9 @@ Commands:
   nodes admit SLOT...           let removed nodes back in, with empty data
   replication                   on how many nodes each group is kept
   replication N                 keep each group on N nodes from now on
+  shards                        which group has each keyspace
+  shards move KEYSPACE GROUP    move a keyspace to another group whose
+                                replicas are on the same nodes
   zone evacuate ZONE --surviving
   zone evacuate ZONE --to NEW-ZONE
                                 remove every node of a lost zone; the
@@ -30,6 +33,8 @@ enum Command {
     Evacuate(String),
     Replication,
     Replicate(u32),
+    Shards,
+    MoveShard(String, u32),
 }
 
 fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
@@ -60,6 +65,11 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
         ["nodes", "admit", s @ ..] => Command::Admit(slots(s)?),
         ["zone", "evacuate", zone, "--surviving"] | ["zone", "evacuate", zone, "--to", _] => {
             Command::Evacuate((*zone).into())
+        }
+        ["shards"] | ["shards", "list"] => Command::Shards,
+        ["shards", "move", keyspace, group] => {
+            let group = group.parse().map_err(|_| format!("not a group: {group}"))?;
+            Command::MoveShard((*keyspace).into(), group)
         }
         ["replication"] => Command::Replication,
         ["replication", n] => {
@@ -104,6 +114,14 @@ fn print(nodes: &[Node]) {
     }
 }
 
+fn print_shards(shards: &[Shard]) {
+    println!("{:>5}  KEYSPACE", "GROUP");
+    for s in shards {
+        let to = s.moving_to.map(|g| format!("  (on its way to {g})"));
+        println!("{:>5}  {}{}", s.group, s.keyspace, to.unwrap_or_default());
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -135,6 +153,8 @@ async fn main() -> ExitCode {
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
         Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
         Command::Replicate(n) => c.set_replication_factor(n).await,
+        Command::Shards => c.shards().await.map(|s| print_shards(&s)),
+        Command::MoveShard(k, g) => c.move_shard(&k, g).await,
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -172,6 +192,13 @@ mod tests {
             parse(&args("replication")).unwrap().1,
             Command::Replication
         ));
+        assert!(matches!(
+            parse(&args("shards move orders 2")).unwrap().1,
+            Command::MoveShard(k, 2) if k == "orders"
+        ));
+        assert!(matches!(parse(&args("shards")).unwrap().1, Command::Shards));
+        assert!(parse(&args("shards move orders")).is_err());
+        assert!(parse(&args("shards move orders x")).is_err());
         assert!(parse(&args("replication x")).is_err());
         assert!(parse(&args("zone evacuate b")).is_err());
         assert!(parse(&args("nodes remove")).is_err());

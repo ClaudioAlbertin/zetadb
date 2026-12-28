@@ -201,6 +201,8 @@ pub(crate) enum Input {
     RegisterSession(u32, u32, u128, ReplyTx),
     /// Change the meta group's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
+    /// Have the shard of a keyspace go to this other group.
+    SendShard(u32, String, u32, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
     /// For the ordered group.
     Order(u32, Vec<Message>),
@@ -219,7 +221,7 @@ pub(crate) enum Input {
     /// Stop at once, as in a crash.
     Kill,
     /// A wake-up ([`Wakers`]): log writes became durable, or there is a schema
-    /// change to install.
+    /// change to install, or a group gave another one a shard.
     Persisted,
 }
 
@@ -342,6 +344,7 @@ impl Input {
             | Input::CreateIndex(r, ..)
             | Input::RegisterSession(r, ..)
             | Input::Nodes(r, ..)
+            | Input::SendShard(r, ..)
             | Input::Read(r, _) => Some(*r),
             Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
         }
@@ -354,6 +357,7 @@ impl Input {
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
             | Input::Nodes(..)
+            | Input::SendShard(..)
             | Input::OrderRead(..)
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)

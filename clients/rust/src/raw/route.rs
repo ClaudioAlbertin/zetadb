@@ -80,6 +80,18 @@ impl Client {
             .copied()
     }
 
+    /// Note that `keyspace` is in `group`, as a node said.
+    pub(super) fn place(&self, keyspace: &str, group: u32) {
+        if group >= self.shared.groups.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut p = self.shared.placements.lock().expect("client lock");
+        if p.len() >= MAX_PLACEMENTS {
+            p.clear();
+        }
+        p.insert(keyspace.into(), group);
+    }
+
     /// Ask a node which group holds `keyspace`. If the node does not
     /// know, the request goes to the meta group, which knows it if any node
     /// does. A node that cannot be asked is an error, so that the request
@@ -100,14 +112,9 @@ impl Client {
             // A failed connection moves on to the next seed.
             tokio::time::sleep(RETRY_PAUSE).await;
         };
-        let groups = self.shared.groups.load(Ordering::Relaxed);
-        let mut p = self.shared.placements.lock().expect("client lock");
-        for pl in t.placements {
-            if let Some(r) = pl.group.filter(|r| *r < groups) {
-                if p.len() >= MAX_PLACEMENTS {
-                    p.clear();
-                }
-                p.insert(pl.keyspace, r);
+        for p in t.placements {
+            if let Some(g) = p.group {
+                self.place(&p.keyspace, g);
             }
         }
         Ok(())
@@ -391,7 +398,7 @@ impl Client {
     async fn send_to(
         &self,
         op: pb::request::Op,
-        group: u32,
+        mut group: u32,
         origin: Option<pb::Origin>,
         mode: Option<pb::ReadMode>,
         to: Option<String>,
@@ -402,11 +409,12 @@ impl Client {
         let read = match &op {
             Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) | Op::Changes(_) => true,
             Op::Nodes(n) => n.action == pb::nodes_request::Action::List as i32,
+            Op::Shards(s) => s.r#move.is_none(),
             _ => false,
         };
         // A batch's writes each carry an origin, a range delete's step only
-        // deletes what is there, and creating what exists already succeeds:
-        // safe to send again (R-API-4, R-API-8).
+        // deletes what is there, and creating what exists or moving what is
+        // there already succeeds: safe to send again (R-API-4, R-API-8).
         let retry_after_send = read
             || origin.is_some()
             || matches!(
@@ -416,6 +424,7 @@ impl Client {
                     | Op::DeleteRange(_)
                     | Op::CreateKeyspace(_)
                     | Op::CreateIndex(_)
+                    | Op::Shards(_)
             );
         // With room for what a request holds besides its operation.
         let size = op.encoded_len() + 128;
@@ -462,8 +471,21 @@ impl Client {
                 }
                 Err(CallError {
                     err: Error::NotLeader { leader },
+                    group: at,
                     ..
                 }) => {
+                    if let Some(at) = at.filter(|at| *at != group) {
+                        // What it is about went there. All of a batch did.
+                        let one = std::slice::from_ref(&op);
+                        let all: Vec<_> = match &op {
+                            Op::Batch(b) => b.ops.iter().filter_map(|r| r.op.as_ref()).collect(),
+                            _ => one.iter().collect(),
+                        };
+                        for k in all.into_iter().filter_map(wire::request_keyspace) {
+                            self.place(k, at);
+                        }
+                        group = at;
+                    }
                     hint = leader.filter(|l| *l != c.addr);
                     // The node is healthy; it just does not lead this group.
                     self.set_leader(group, hint.clone());
@@ -484,6 +506,7 @@ impl Client {
                     sent,
                     answered,
                     err: Error::Unavailable(m),
+                    ..
                 }) => {
                     if !answered {
                         self.forget(&c);
@@ -632,6 +655,81 @@ mod tests {
         assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
         c.set_leader(1, None);
         assert_eq!(leaders(&c), [seed, None]);
+    }
+
+    /// A keyspace that moved to another group is looked for there from then on,
+    /// and the leaders of both groups stay known. Of a batch, only the writes
+    /// to it go there.
+    // spec: R-PART-8, R-WIRE-2, R-API-8
+    #[tokio::test]
+    async fn a_keyspace_that_moved_is_found() {
+        use pb::request::Op;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let answer = |name: &'static str, asked: Arc<Mutex<Vec<String>>>, other: Option<String>| {
+            move |op: Op| {
+                let one = |op: &Op| match wire::request_keyspace(op).unwrap() {
+                    // They are in group 1, which the other node leads.
+                    k if k.starts_with("moved") && other.is_some() => {
+                        let mut r = not_leader(other.clone());
+                        if let pb::response::Result::Error(e) = &mut r {
+                            e.group = Some(1);
+                        }
+                        r
+                    }
+                    _ => written(),
+                };
+                match &op {
+                    Op::Batch(b) => {
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push(format!("{name} {}", b.ops.len()));
+                        let results = b.ops.iter().map(|r| pb::Response {
+                            result: Some(one(r.op.as_ref().unwrap())),
+                            ..Default::default()
+                        });
+                        pb::response::Result::Batch(pb::BatchResponse {
+                            results: results.collect(),
+                        })
+                    }
+                    op => {
+                        asked.lock().unwrap().push(name.to_string());
+                        one(op)
+                    }
+                }
+            }
+        };
+        let other = fake_server(answer("other", asked.clone(), None)).await;
+        let other = other.to_string();
+        let seed = fake_server(answer("seed", asked.clone(), Some(other.clone()))).await;
+        let c = Client::connect(seed).await.unwrap();
+        for ks in ["moved", "moved", "k"] {
+            c.put(ks, tuple![1], "").await.unwrap();
+        }
+        assert_eq!(*asked.lock().unwrap(), ["seed", "other", "other", "seed"]);
+        assert_eq!(c.placement("moved"), Some(1));
+        assert_eq!(leaders(&c), [Some(seed.to_string()), Some(other)]);
+
+        c.put("k", tuple![1], "").await.unwrap();
+        c.group(&wire::write_op_to_pb(&put("moved too")), c.deadline())
+            .await
+            .unwrap();
+        asked.lock().unwrap().clear();
+        let ops: Vec<_> = ["moved too", "k", "k"].map(put).into();
+        assert!(c.batch(&ops).await.iter().all(Result::is_ok));
+        assert_eq!(*asked.lock().unwrap(), ["seed 3", "other 1"]);
+        assert_eq!(c.placement("moved too"), Some(1));
+    }
+
+    fn put(ks: &str) -> zeta_core::WriteOp {
+        zeta_core::WriteOp::Put {
+            keyspace: ks.into(),
+            pk: tuple![1],
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }
     }
 
     /// A node that cannot be reached leads none of its groups any more; the

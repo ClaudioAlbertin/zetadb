@@ -7,6 +7,8 @@
 
 **Current state (2026-12-24): stages 3, 4 and 5 in progress.**
 
+- A keyspace can be moved from one group to another while it is used
+  (`zeta shards move`), without its data being copied (R-PART-8).
 - A cluster has one node or several, normally 3 or more, and a fixed number
   of groups. Each is a Raft group, on `--replication-factor`
   nodes (3 by default); all groups on a node share one log and one engine.
@@ -72,8 +74,8 @@
 | Term | Meaning |
 |---|---|
 | keyspace | A named table of records, each with a primary key and optional index keys. |
-| group | A replicated log with its leader: a Raft group. It holds the keyspaces that were placed in it. |
-| shard | Data that can move from one group to another: a keyspace with its indexes, for now. Planned ([shards-and-groups.md](proposals/shards-and-groups.md)); today a keyspace stays where it was created. |
+| group | A replicated log with its leader: a Raft group. It owns shards. |
+| shard | Data that can move from one group to another: a keyspace with its indexes, for now. |
 | replica | One node's copy of one group. A group has as many as the replication factor says, each on a node of its own; the meta group has one on every node. |
 | leader | The replica that Raft elected for a group. It proposes all of the group's writes. |
 | lease | A time window in which a leader knows no other replica can be elected, so it can serve strong reads on its own. |
@@ -169,6 +171,11 @@ flowchart TD
   SRV -->|"no, flag not set"| FWD["forward once to the leader last announced"]
   NL -->|"client retries"| LDR
 ```
+
+A keyspace may have moved since the client looked it up (R-PART-8).
+`NOT_LEADER` therefore also names the group, as the node's directory has it,
+and the client notes that and goes on there. Of a batch, only the writes
+to what moved are sent again.
 
 A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
 a leader hint per group, a session per keyspace it writes to, and its session
@@ -395,7 +402,7 @@ starts with a number of four bytes: that of a shard, or that of a group.
 | Record | `ks(u32) · 0u16 · enc(pk) · 0x02` | `StoredRecord`: format byte (1), version, key set, value. A record that expires has format byte 2 and its expiry after the version |
 | Unique index entry | `ks · idx_id(u16) · enc(key) · 0x02` | `enc(pk)` |
 | Non-unique index entry | `ks · idx_id · enc(key) · 0x02 · enc(pk)` | empty |
-| Definition | `ks · 0xFFF0` | `KeyspaceDef`: format byte (3), id, group, name, indexes, change feed flag. Outside the meta group, written only by `InstallCatalog` |
+| Definition | `ks · 0xFFF0` | `KeyspaceDef`: format byte (4), id, group, term, where it is moving to, name, indexes, change feed flag. Outside the meta group, written only by `InstallCatalog` |
 | Change feed entry (R-CDC-1) | `ks · 0xFFF1 · commit_ts(u64 BE) · enc(pk)` | kind: live (0) or deleted (1) |
 | Delete marker | `ks · 0xFFF2 · enc(pk)` | commit_ts (u64 BE); purged with its feed entry after the retention |
 | Marker purge (R-CDC-5) | `ks · 0xFFF3` | `E` (u64 BE), then the pk of the last entry visited at `E`, if any |
@@ -403,10 +410,12 @@ starts with a number of four bytes: that of a shard, or that of a group.
 | Expiry (R-API-9, §3.11) | `ks · 0xFFF5 · expiry ms(u64 BE) · enc(pk)` | empty |
 | Session (R-API-6, §3.8) | `ks · 0xFFF6 · id(u128 BE)` | the clock of the shard's sessions at its last use (u64 BE) |
 | Remembered reply | `ks · 0xFFF7 · id · slot(u16 BE)` | tuple: sequence number, reply kind, outcome or error |
+| History (R-PART-8) | `ks · 0xFFF8` | u64 BE: this replica has no history of the shard below this timestamp. Only once it changed hands |
 
 | Entry of a group | Key | Value |
 |---|---|---|
-| Shard it owns | `sys(u32) · 0u16 · ks(u32)` | empty |
+| Shard it owns | `sys(u32) · 0u16 · ks(u32)` | the term of its definition (u32 BE) |
+| Shard it gave away | `sys · 17u16 · ks(u32)` | the group that got it (u32 BE), in which term (u32 BE), and the keyspace's name |
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Directory (R-PART-6) | `0 · 11u16 · name`, meta group only | `KeyspaceDef`, which names the group that owns the keyspace |
 | Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), then the zone it reported (§3.6) |
@@ -426,8 +435,7 @@ Three details make this work:
 #### Groups own shards
 
 A shard's number says nothing about its group, so that a shard can change
-its group later without a stored key changing
-([proposals/shards-and-groups.md](proposals/shards-and-groups.md)). The meta
+its group without a stored key changing (see "Moving a shard" below). The meta
 group gives numbers out one after the other and never again. The definition of
 the shard names its group.
 
@@ -445,8 +453,8 @@ each shard (`layout::span`). Those of other groups lie between them.
 
 - **A snapshot** copies them in this order. The group's list of shards comes
   first, so the receiver knows which shards follow, refuses the data of any
-  other, and deletes what it had and the snapshot has not. It replaces all of them at once,
-  as one run (`Lsm::install_range`).
+  other, and deletes what it had and the snapshot has not, except a shard that the
+  group was given later. It replaces all of them at once, as one run (`Lsm::install_range`).
 - **How long old versions are kept** (`Lsm::hold`) is looked up by number:
   a group's shards share its answer.
 - **The memtable** has a part for each number, so that groups never wait for
@@ -458,6 +466,69 @@ each shard (`layout::span`). Those of other groups lie between them.
 
 A `Db` on its own, as the core and single-group tests open it, is group 0,
 and numbers its keyspaces itself.
+
+#### Moving a shard (R-PART-8, E-0321)
+
+Two groups on the same nodes share each node's engine, so the data is
+already there. What moves is who may touch it: `Db::give_at` and `Db::take_at`
+(`db/shard.rs`) rewrite the definition and the lists of the two groups. Who
+does what, and when, is in `replica/moves.rs`:
+
+```mermaid
+sequenceDiagram
+  participant O as operator
+  participant M as meta group
+  participant A as group A
+  participant B as group B
+  O->>M: move shard s to B
+  Note over M: log: s is on its way to B
+  M->>A: give s to B
+  Note over A: take no more requests for s<br/>finish those under way<br/>wait until all replicas have them
+  Note over A: log "give s". This decides it
+  A->>B: s is yours, all before time P is done
+  Note over B: let its own time pass P
+  Note over B: log "take s"
+  B->>M: s is here
+  Note over M: log: B has s
+  M-->>O: done
+```
+
+- **Each group's part is in its own log,** and what is left to do follows from
+  the logs. A new leader of any of the three goes on from there, and messages may be
+  lost, repeated or late: each names the **term** of the shard, which rises
+  whenever it is given.
+- **A gives nothing while anything is open.** No transaction that names the shard
+  waits, is remembered as undecided, or could still be refused. If that takes
+  more than 250 ms, A opens again and tries a second later. After 3 s it logs that it
+  keeps the shard, and the move is over.
+- **B begins above P.** All that A answered about the shard, reads included,
+  is at or below P, A's clock when it tells B after the give. B logs "take" once it can promise
+  that nothing of its own comes at or below that.
+- **A replica of B takes the shard only when A's on the same node has given
+  it.** Until then it applies no further entry of B. A stops taking requests only
+  once all its replicas are within 1,000 entries, and gives only once they have
+  everything from before that, so this is short.
+- **If A's replica on a node goes on from a snapshot,** it may never carry out the
+  give, and what the node has of the shard is not whole. Then B's replica there asks
+  for a snapshot of B. If it is elected meanwhile, it serves nothing and hands over to
+  another one that has its whole log. While it waits for the snapshot, it takes no entries but
+  goes on confirming those it has, as the others may need its vote to commit them.
+- **A snapshot of B with a shard that A's replica on the node has yet to give**
+  is dropped and asked for again until A's has given it: A's may still run
+  transactions that read the shard.
+- **A snapshot replaces only what it holds** and what it says the group gave away. A
+  shard that was given to the group later stays.
+- **A read takes the catalog and the data as a pair** (`Db::state`), so that a group
+  never answers for a shard from data that is older or newer than its ownership.
+- **An index created during a move** is reported as done only once the shard's next
+  group has it.
+- **While a move is pending,** the meta group moves no replica of either group
+  (`Directory::busy`).
+- **History** may be shorter after a move: what A had already dropped on a node
+  is noted with the shard, and older reads are refused.
+
+On three nodes in one process, with a RAM disk and 64 writers on the shard, a move
+takes about 6 ms, and the longest any write waited was 8 to 17 ms.
 
 A cluster's group count is fixed when it is created (`--groups`, default
 12, kept as `Config::groups` in the data directory's `GROUPS` file. It
@@ -611,8 +682,8 @@ sequenceDiagram
 - The server routes by its replica of the directory (`Ctx::locate`). It
   holds a request for a keyspace that is in the directory but not yet in
   its group.
-- A client caches each keyspace's group and asks a node with a topology
-  request on a miss.
+- A client caches each keyspace's group, asks a node with a topology
+  request on a miss, and learns of a move from `NOT_LEADER` (§1.2).
 
 ### 3.3 Write path
 
@@ -2004,6 +2075,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
 `Request.no_forward` asks for a redirect rather than forwarding (§1.2).
+`Error.group`, with `NOT_LEADER`, is the group that the request is for.
 HLC timestamps in `zeta.v1` are `fixed64`: they are always near 2^56, where
 a varint takes 8 or 9 bytes.
 
@@ -2022,6 +2094,7 @@ a varint takes 8 or 9 bytes.
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
+| `shards` | 30 | lists each keyspace's group, up to 1,000 at a time, or moves one and answers once it is there (R-PART-8); goes to the meta group |
 
 Other details:
 
@@ -2097,14 +2170,14 @@ flowchart LR
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
-| Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
+| Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire; shards that move while nodes crash, under the linearizability checker, and under a subscription |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
 | Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
-| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
+| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created and shards moved between the groups as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
 | Group simulation | `zeta-replica/tests/groups_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |

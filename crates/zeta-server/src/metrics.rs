@@ -20,7 +20,7 @@ use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 20] = [
+pub const OPS: [&str; 21] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -40,6 +40,7 @@ pub const OPS: [&str; 20] = [
     "batch",
     "delete_range",
     "set_ttl",
+    "shards",
     "invalid",
 ];
 
@@ -65,6 +66,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::Batch(_)) => 16,
         Some(Op::DeleteRange(_)) => 17,
         Some(Op::SetTtl(_)) => 18,
+        Some(Op::Shards(_)) => 19,
         None => INVALID,
     }
 }

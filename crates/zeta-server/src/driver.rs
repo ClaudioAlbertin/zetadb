@@ -755,7 +755,9 @@ impl Driver {
                 let announced = &self.announced;
                 if placing.may_propose(table.version, now)
                     && let Some(c) =
-                        plan_placement(&table, &nodes, &Default::default(), |r| announced.placed(r))
+                        plan_placement(&table, &nodes, &self.meta.directory().busy(), |r| {
+                            announced.placed(r)
+                        })
                 {
                     tracing::info!(change = ?c.groups, "proposed where replicas go");
                     placing.propose(&mut x, &c, now);
@@ -800,6 +802,7 @@ impl Driver {
                 }
                 continue;
             }
+            x.tell_moves(&dir);
             if dir.version <= x.db().catalog_version() {
                 continue;
             }
@@ -966,6 +969,10 @@ impl Driver {
                     let _ = reply.send(Answer::refused(e, Instant::now()));
                 }
             },
+            Input::SendShard(group, keyspace, to, reply) => {
+                let t = self.token(Waiter::Write(reply, Instant::now()));
+                self.propose(group, Proposal::SendShard(t, keyspace, to));
+            }
             Input::Read(group, reply) => {
                 // Draining a long queue takes time: the lease check must see
                 // the current time.
@@ -1043,7 +1050,8 @@ impl Driver {
             let Some(mut x) = self.store.replica_mut(group) else {
                 continue;
             };
-            if x.orders() {
+            // The meta group only hears which shards moved.
+            if x.orders() || group == layout::META_GROUP {
                 if let Err(e) = x.step_orders(all).and_then(|()| x.run_order()) {
                     fatal(&e);
                     std::process::abort();
@@ -1288,6 +1296,7 @@ impl Driver {
         } = self;
         *first_job = None;
         *unsent = false;
+        let mut gave = false;
         let began = Instant::now();
         for (group, mut x) in store.replicas_mut() {
             let mut send = |msgs: Vec<RaftMessage>| {
@@ -1390,6 +1399,8 @@ impl Driver {
                 };
                 send_order(wakers, peers, order_clients, leader, out.order);
             }
+            // The group that gets it may wait for this one's replica here.
+            gave |= out.gave;
             *unsent |= x.order_unsent();
             if x.is_ordered() && s.order_reads.get().is_none() {
                 let _ = s.order_reads.set(x.order_reads().clone());
@@ -1423,6 +1434,9 @@ impl Driver {
                     _ => {}
                 }
             }
+        }
+        if gave {
+            wakers.wake_all();
         }
         let now = Instant::now();
         let due = *maintains

@@ -311,6 +311,7 @@ message Request {
     BatchRequest batch = 27;
     DeleteRangeRequest delete_range = 28;
     SetTtlRequest set_ttl = 29;
+    ShardsRequest shards = 30;
   }
 }
 
@@ -324,9 +325,10 @@ message TopologyRequest {
 message TopologyResponse {
   // The cluster's groups, the meta group (group 0) included, fixed when
   // it was created. A keyspace lives wholly in one of the others, which
-  // the meta group chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
-  // its group's leader; a transaction to its anchor's (R-TXN-6). A
-  // schema change goes to the meta group.
+  // the meta group chose when the keyspace was created, and where it stays
+  // until it is moved (`shards`, R-PART-8). A request about a keyspace goes
+  // to its group's leader; a transaction to that of the first keyspace it
+  // names. A schema change goes to the meta group.
   uint32 groups = 1;
   // Each group's leader's client address; empty if unknown.
   repeated string leaders = 2;
@@ -411,6 +413,39 @@ message Node {
   // How many replicas of the other groups it has, those on their way in or
   // out included (R-PART-7).
   uint32 replicas = 7;
+}
+
+// The shards, each of which holds a keyspace, and the groups that have them
+// (R-PART-8), answered with `shards`: move one, or list them. Goes to the meta
+// group's leader.
+message ShardsRequest {
+  // Move a shard to another group, and answer once it is there. The two groups
+  // must have their replicas on the same nodes. If the group that has it
+  // cannot give it for a few seconds, because a node is down for one, it keeps
+  // it: UNAVAILABLE.
+  MoveShard move = 1;
+  // List those of the keyspaces that come after this one by name, 1,000 at
+  // most. Not with `move`, which is answered with that shard.
+  string after = 2;
+}
+
+message MoveShard {
+  string keyspace = 1;
+  uint32 group = 2;
+}
+
+message ShardsResponse {
+  repeated Shard shards = 1;
+  // There are more, after the last of these.
+  bool more = 2;
+}
+
+message Shard {
+  string keyspace = 1;
+  // The group that has it, or had it last if it is just changing hands.
+  uint32 group = 2;
+  // Where it is to go, while it is on its way.
+  optional uint32 moving_to = 3;
 }
 
 // A request's place in its client session (R-API-6).
@@ -544,6 +579,9 @@ message Error {
   // OVERLOADED only: about how long to wait before retrying, when the
   // server can tell (R-LAT-2).
   optional uint32 retry_after_ms = 6;
+  // NOT_LEADER only: the group that the request is for, as the node knows. A
+  // client that sent it to another one remembers where the keyspace is now.
+  optional uint32 group = 7;
 }
 
 // Between nodes only: the time a node took for a request, and how much of it
@@ -604,6 +642,7 @@ message Response {
     GetManyResponse get_many = 12;
     BatchResponse batch = 13;
     DeleteRangeResponse delete_range = 14;
+    ShardsResponse shards = 17;
   }
 }
 

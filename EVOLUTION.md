@@ -9395,7 +9395,8 @@ many small things of which none takes more than a tenth. The two busy threads ar
 Affects: R-TXN-6, R-HA-3, R-LAT-1; step 5 of [proposals/ordered-groups.md](proposals/ordered-groups.md).
 
 One build of commit 09241fe, with locks and with every range ordered, on three nodes of 2 CPUs and 2 GiB each in containers on one laptop. 1,000 accounts,
-values of 1 KiB, runs of 3 to 12 s, one or two of each. The rates are about 80% of what locks can do.
+values of 1 KiB, runs of 3 to 12 s, one or two of each. The data was on an SSD, and 32 connections had up to 64 requests each under way, or 256 in the
+last two rows. The rates are about 80% of what locks can do.
 
 | Load | Locks: p50, p99 | Order: p50, p99 |
 |---|---|---|
@@ -9491,7 +9492,41 @@ outcome that was logged anyway. Between the effects and that entry, the group kn
   retry could never succeed.
 - **Rejected: to remember ids of transactions for some time,** without sessions. It needs a limit in time that a client can rely on, where a session has a limit in numbers.
 - **Rejected: to let the coordinating node write the reply** as one more transaction. That node may stop between the two, and then nobody has it.
-- **What it costs.** On one node with a RAM disk, medians of five runs of 2 s, before and after: W1 on one group 276.7 and 279.9 k/s, W8 on one group
-  42.5 and 42.7 k/s, W7 on three groups 75.5 and 63.7 k/s, W8 on three groups 31.2 and 29.0 k/s. Two thirds of W7's transfers cross there, and each now also writes a session's header and a reply, and
-  sends a reply through the log. A profile shows no single place where the time goes.
+- **What it costs.** One node with a RAM disk, 32 connections with 32 requests each (1,024 at once), values of 128 bytes, medians of five runs of 2 s:
+
+  | Load | Before: k/s, p50, p99 | After: k/s, p50, p99 |
+  |---|---|---|
+  | W1, 1 group | 276.7, 3.2, 13.1 ms | 279.9, 3.2, 13.0 ms |
+  | W8, 1 group | 42.5, 24.3, 39.5 ms | 42.7, 24.1, 40.0 ms |
+  | W7, 3 groups | 75.5, 13.2, 22.7 ms | 63.7, 14.6, 33.2 ms |
+  | W8, 3 groups | 31.2, 34.8, 48.0 ms | 29.0, 36.9, 54.0 ms |
+
+  Two thirds of W7's transfers cross there, and each now also writes a session's header and a reply, and sends a reply through the log. A profile shows
+  no single place where the time goes.
 - **The simulation** sends requests across groups in sessions again and again, and checks in the agreed logs that each ran once at most, and that every copy was told the same.
+
+## E-0321 · 2026-12-28 · Decision · A shard is handed over, with an entry in each group's log
+
+Affects: R-PART-1, R-PART-5, R-PART-6, R-PART-8 (new), R-WIRE-2; step 3 of `proposals/shards-and-groups.md`. On the branch of the experiment only.
+
+A shard moves between two groups on the same nodes, by command. The proposal had the move as one transaction of both groups. What was built is a
+hand-over: the first group finishes what it has, logs that it gives the shard, and the second logs that it takes it.
+
+- **Why not as a transaction.** As one, a move would need its own kind of part, conflict and answer in the core of the order. The hand-over needs only one thing of it: to
+  say when nothing names the shard any more. The weak points that a review had found in the first idea of a hand-over, lost messages, new leaders and calling
+  off, are gone because the give alone decides, and because each message names the term of the shard.
+- **The meta group asks and is told, but decides nothing about the data.** If it is away, a shard that was given is still taken over, and the directory hears later.
+- **Waiting costs more than work.** The first version took 100 to 490 ms for a move: each party looked only every 200 ms whether it had something to do, and
+  the giving group waited until all replicas had all of its log before it began to refuse requests. Now each acts on what it is told at once, and followers need only be near
+  first. A move takes about 6 ms on three nodes in one process (RAM disk, 64 writers on the shard, one write at a time each); their median stays at 1.3 ms, and the longest wait
+  was 8 to 17 ms.
+- **What simulation found,** each only with rebuilt nodes or snapshots in play: a leader that took a shard over while its own node lacked the data; a
+  snapshot from before a move that deleted a shard given since; and a follower that still had a transaction waiting that the log had long called off. All three
+  follow from one fact: two groups on a node can be at different points, and either may skip ahead.
+- **A keyspace that is nowhere is not one that moved.** Both were first answered alike, and a transaction that named an unknown keyspace was
+  tried until its deadline. A group now keeps the names of what it gave away.
+- **What a review found,** which no simulation had: a replica that asked for a snapshot said nothing else to its leader. If its last confirmation was
+  lost and a third node was down, the group could commit nothing, and so could not make the snapshot it was asked for. The simulation now keeps one node down for
+  5 s at the end of some runs, but has not hit this case, with or without the fix, so the fix rests on reading the code. Two more were in what surrounds the replicas: a read that took the catalog after the data, and an index that was
+  reported as created by the group that had just given the shard away.
+- **What is left behind** (#216). If a node no longer has a replica of the group that owns a shard, but had the data from an earlier owner, nothing deletes that data there.

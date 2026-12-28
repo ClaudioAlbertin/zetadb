@@ -1,7 +1,9 @@
 package zeta
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,6 +241,68 @@ func TestARedirectIsItsGroupsOwn(t *testing.T) {
 	led(seed, other)
 	c.shared.setLeader(1, "")
 	led(seed, "")
+}
+
+// A keyspace that moved to another group is looked for there from then on, and
+// the leaders of both groups stay known. Of a batch, only the writes to it go
+// there.
+// spec: R-PART-8, R-WIRE-2, R-API-8
+func TestAKeyspaceThatMovedIsFound(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	answer := func(name, other string) func(*pb.Request) *pb.Response {
+		one := func(req *pb.Request) *pb.Response {
+			if other == "" || !strings.HasPrefix(req.GetPut().GetKeyspace(), "moved") {
+				return wrote(1)
+			}
+			// They are in group 1, which the other node leads.
+			r := refused(pb.ErrorCode_NOT_LEADER)
+			r.GetError().Message, r.GetError().Group = other, new(uint32(1))
+			return r
+		}
+		return func(req *pb.Request) *pb.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			b := req.GetBatch()
+			if b == nil {
+				asked = append(asked, name)
+				return one(req)
+			}
+			asked = append(asked, fmt.Sprintf("%s %d", name, len(b.Ops)))
+			all := &pb.BatchResponse{}
+			for _, w := range b.Ops {
+				all.Results = append(all.Results, one(w))
+			}
+			return &pb.Response{Result: &pb.Response_Batch{Batch: all}}
+		}
+	}
+	other, _ := fakeServer(t, answer("other", ""))
+	seed, _ := fakeServer(t, answer("seed", other))
+	c := connect(t, seed)
+	placed := func(keyspace string) {
+		t.Helper()
+		group, _ := c.shared.placement(keyspace)
+		assert.Equal(t, uint32(1), group)
+	}
+	for _, ks := range []string{"moved", "moved", "k"} {
+		putIn(t, c, ks)
+	}
+	require.Equal(t, []string{"seed", "other", "other", "seed"}, asked)
+	placed("moved")
+	require.Equal(t, []string{seed, other}, c.shared.leadersNow())
+
+	_, err := c.groupOf(t.Context(), c.deadline(t.Context()), "moved too")
+	require.NoError(t, err)
+	asked = nil
+	var ops []BatchOp
+	for _, ks := range []string{"moved too", "k", "k"} {
+		ops = append(ops, PutOp(ks, Key(1), nil))
+	}
+	for _, r := range c.Batch(t.Context(), ops...) {
+		require.NoError(t, r.Err)
+	}
+	require.Equal(t, []string{"seed 3", "other 1"}, asked)
+	placed("moved too")
 }
 
 // A node that cannot be reached leads none of its groups any more; the others

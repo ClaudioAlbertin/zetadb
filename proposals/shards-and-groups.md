@@ -1,10 +1,10 @@
 # Proposal: shards that move between groups
 
-Date: 2026-12-28. Status: **for the owner to decide**; to be built on the branch of the experiment first. Works out steps 2 and 6 of [ordered-groups.md](ordered-groups.md). Based on a reading of the code as of today. What it says about the code is from there; the rest is **[analysis]**, and nothing of it is measured or simulated yet. A reviewer who had not seen it before looked for schedules that break the first version, and found eight. The move as a transaction and most of the rules in §3 come from that.
+Date: 2026-12-28. Status: **for the owner to decide**; to be built on the branch of the experiment first. Works out steps 2 and 6 of [ordered-groups.md](ordered-groups.md). Based on a reading of the code as of today. What it says about the code is from there; the rest is **[analysis]**, and nothing of it is measured or simulated yet. A reviewer who had not seen it before looked for schedules that break the first version, and found eight. Most of the rules in §3 come from that. Steps 1 to 3 are built on the branch, and §3 says how moves work there.
 
 ## 1. In short
 
-> A **shard** is data: a keyspace with its indexes, for now. A **group** is a replicated log with a leader, and it owns shards. There are about as many groups as nodes, so that each node leads one. A shard changes its group by a transaction, without its data being copied.
+> A **shard** is data: a keyspace with its indexes, for now. A **group** is a replicated log with a leader, and it owns shards. There are about as many groups as nodes, so that each node leads one. A shard changes its group by an entry in each group's log, without its data being copied.
 
 Before this, one word, "range", meant both. A keyspace was placed in one of 12 logs when it was created and stayed there for good, wherever load and transactions would rather have had it.
 
@@ -46,44 +46,38 @@ The stored form of keys hardly changes. Most of the work is that a group's state
 
 **A shard moves only between groups that have their replicas on the same nodes.** All nodes then have its data already, as a node's groups share one storage engine, so nothing is copied. On three nodes this is always so. On more, §4.
 
-**The move is itself a transaction across the two groups.** It touches the whole shard, and like any other it gets one place in the order: before it the shard is A's, after it B's.
+**It is handed over, with one entry in each group's log** (E-0321). The first version of this section made the move a transaction across the two groups. When it was built, a hand-over proved simpler, as the order of transactions then needs to know nothing of moves but when nobody names the shard any more.
 
 ```mermaid
 sequenceDiagram
   participant M as Meta group
   participant A as Group A
   participant B as Group B
-  M->>A: move r to B, if A owns it in term 4
-  M->>B: move r from A, if A owns it in term 4
-  A->>B: earliest time I can give
-  B->>A: earliest time I can give
-  Note over A,B: the later one, P, is the place of the move
-  A->>A: log "give r at P"
-  B->>B: log "take r at P"
-  Note over A: runs once everything before P on r is decided
-  Note over B: runs once A has given r, then what came for r after P
-  B->>M: done, B owns r in term 5
+  Note over M: log: r is on its way to B
+  M->>A: give r to B
+  Note over A: takes no more for r, finishes what it has
+  Note over A: log "give r, term 5", at P
+  A->>B: r is yours in term 5, from P on
+  Note over B: its own time passes P
+  Note over B: log "take r, term 5"
+  B->>M: B has r in term 5
+  Note over M: log: r is in B
 ```
 
-There is nothing to close, to hand over or to open again. The rules for transactions already say that nothing overtakes, that a leader who lost its office decides nothing, that a move happens in both groups or in neither, and what a new leader does with half of one. If work on r stays undecided for too long, A refuses the move before it is logged, as it refuses any transaction that cannot get its turn. A stuck partner thus delays a move and never the shard.
-
-What a move needs beyond that:
-
-- **Ownership is a condition.** The move names the term it expects. A late or repeated copy finds another one and does nothing, also after r has moved back.
-- **Reads.** A's leader answers no read of r above P. Without this, a read there could miss what B writes.
-- **Time and history go with the shard.** Up to which time r is complete, how far back it can be read, and which records are due to expire are facts about r. B may be ahead of A in all of them. B serves r only once it has caught up on what is due.
-- **Sessions go with the shard.** A client that sends a write again after a move must get the first answer, not a second write. Answers are therefore stored with the shard, and a transaction on several shards keeps its answer with the first one it names (E-0320). This also protects transactions across groups from running twice, which they were not before. What a leader remembers of r beside that, it forgets when r leaves.
-- **Whoever is turned away is told so by the log.** A part of a transaction for a shard that A no longer owns is refused by a log entry, as others are. Otherwise a late copy of it could still run beside the second try.
-- **Clients notice a short wait.** The server sends a request on to the new owner, as with a new leader today, and the answer tells the client. Clients keep what they learned for ever at present, so both need a change.
+- **The give decides.** Before it A can go back, and does if it cannot finish in time or a node is down. After it, B gets the shard whatever happens. Everything between follows from the logs, so new leaders go on with it.
+- **The term makes messages harmless.** It rises with each move. A late or repeated message names an old one and does nothing, also after r has moved back.
+- **Reads and time.** Nothing that A answered about r is later than P, and B does nothing at or before P. So a read misses nothing that is written later.
+- **History, expiry and sessions go with the shard.** They lie under its number. Up to when a replica has the full history is noted with the shard. A client that sends a write again after a move gets the first answer, as answers are stored with the shard (E-0320).
+- **Clients notice a short wait.** Requests for r wait while it changes hands, and are then sent to B. The answer tells a client that asked A where r is now.
 
 ### Nodes that lag behind
 
 This is the hard part. Two groups on one node can be at different points, and either may be rebuilt from a snapshot.
 
-- **B's replica takes r only when A's replica on the node has given it,** so that the data is complete. Until then only r waits there, not the rest of B.
-- **If A's replica skipped that point,** because a snapshot took it past, the data of r here is of no use. B's replica then asks for a snapshot of its own. Until it has one, it votes but does not lead: a leader cannot receive a snapshot, and the group would stand still for good.
+- **B's replica takes r only when A's replica on the node has given it,** so that the data is complete. Until then B's log waits there. A stops taking requests for r only once all its replicas are close behind, and gives only once they have all that came before, so that this is short.
+- **If A's replica skipped that point,** because a snapshot took it past, the data of r here is of no use. B's replica then asks for a snapshot of its own. Until it has one, it votes, and if it is elected, it hands over: a leader cannot receive a snapshot, and the group would stand still for good.
 - **Nothing old lands on something new.** No snapshot and no clean-up touches a shard that this node already has in a later term. This is checked at the moment it takes effect, not when it begins.
-- **B's snapshot with r waits for A's replica,** until that one has given r or has recorded for good that it goes on only from a snapshot after that point. Otherwise A's replica could still run old transactions that read r, and would find it changed. The second half matters: if each of two groups waited for the other's snapshot, a node would never recover.
+- **B's snapshot with r waits for A's replica,** until that one has given r or goes on only from a snapshot after that point. Otherwise A's replica could still run old transactions that read r, and would find it changed. The second half matters: if each of two groups waited for the other's snapshot, a node would never recover.
 - **All groups of a node are written out together,** as today. The idea of writing them out one by one ([ordered-groups.md](ordered-groups.md), §4) would need another look.
 
 ## 4. More nodes than replicas
@@ -114,7 +108,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 
 - **Copying a shard between groups while it is written to.** It needs a second kind of snapshot and a way to catch up, beside the one for replicas.
 - **Carrying waiting transactions along.** They hold places from A, and other groups know them as A's. The move simply comes after them.
-- **A protocol of its own for the hand-over,** the first version of this proposal: A closes the shard, finishes, gives it away, and B takes it. It needed its own answers to lost messages, new leaders and calling off, and got several of them wrong. As a transaction, a move has them already.
+- **The move as a transaction across the two groups,** as this proposal had it for a while. It would have been a special case in every rule of the order. The first idea of a hand-over had no good answers to lost messages, new leaders and calling off; the one that was built has: only the give decides, and each message names the term.
 - **Two owners for a while,** as with a write that goes to both. Every rule of the order would need a second version.
 - **Moving shards by what is used together,** in the first version of this proposal. It would make performance change without anybody's doing (§5).
 - **A fixed number of groups,** as today. It needs nothing new, but then the number is wrong as soon as nodes are added: with one for each node at first, new nodes lead nothing; with twelve from the start, more transactions cross.
@@ -134,7 +128,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 |---|---|---|
 | 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour. **Done (E-0318)** | Tests pass unchanged |
 | 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done (E-0319, E-0320)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8. Met, but for transactions across groups, which now keep their replies: W7 on three groups loses 16 %, W8 7 % (E-0320) |
-| 3 | A shard moves between groups on the same nodes, by hand | The simulation moves shards all the time, with every fault it has, and finds nothing |
+| 3 | A shard moves between groups on the same nodes, by hand. **Done (E-0321)** | The simulation moves shards all the time, with every fault it has, and finds nothing |
 | 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
 | 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |
 | later | Splitting a shard (M4) | |
@@ -143,6 +137,6 @@ Steps 2 and 3 are the large ones. Step 4 is where users gain.
 
 ## 9. Questions for the owner
 
-1. **The direction:** a move is a transaction between two groups on the same nodes, and temporary groups do the rest?
+1. **The direction:** shards move between two groups on the same nodes without a copy, and temporary groups do the rest?
 2. **Sessions per shard** and not per log? The API stays the same.
 3. **It changes decided items** when it reaches the main branch: one log per shard (R-REPL-2) and how a keyspace gets its place (R-PART-6), and it rewrites R-PART-5 and R-PART-7.
