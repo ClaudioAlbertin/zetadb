@@ -428,7 +428,7 @@ impl Db {
     fn blocks(&self, changing: &Changing<'_>, stage: &SnapshotStage) -> Result<Option<Claim>> {
         let view = self.store.read();
         for (id, term) in &stage.gets {
-            match changing.claim(&view, self.sys, *id, *term)? {
+            match changing.claim(&view, self.sys, (*id, *term), None)? {
                 Claim::Mine | Claim::Free => {}
                 blocked => return Ok(Some(blocked)),
             }

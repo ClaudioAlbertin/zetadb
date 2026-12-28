@@ -31,25 +31,39 @@ fn load(vfs: &Arc<SimVfs>) -> (Arc<Lsm>, Vec<Db>) {
 }
 
 impl Node {
-    /// Group 1 has the shard, with a record written at 100 ms.
-    fn new() -> Node {
+    /// No group has the shard yet.
+    fn empty() -> Node {
         let vfs = Arc::new(SimVfs::new());
         let (store, dbs) = load(&vfs);
         for db in &dbs {
             db.begin_order(Some(1)).unwrap();
         }
-        let n = Node { vfs, store, dbs };
+        Node { vfs, store, dbs }
+    }
+
+    /// Group 1 applies that it gets the shard.
+    fn create(&self) -> Taken {
         let def = KeyspaceDef::new(ID, 1, KS, &[IndexDef::new("u", true)], true);
         let i = CatalogInstall {
             after: 0,
             version: 1,
             defs: vec![def],
         };
-        n.db(1).install_catalog_at(&i, Some(2)).unwrap();
-        n.db(1).register_session_at(ID, 9, Some(3)).unwrap();
-        n.put(1, at(100), 1, None, Some(1));
-        n.settle(1, 150, 4);
+        self.db(1).install_catalog_at(&i, Some(2)).unwrap()
+    }
+
+    /// Group 1 has the shard, with a record written at 100 ms.
+    fn new() -> Node {
+        let n = Node::empty();
+        n.fill();
         n
+    }
+
+    fn fill(&self) {
+        assert_eq!(self.create(), Taken::Done);
+        self.db(1).register_session_at(ID, 9, Some(3)).unwrap();
+        self.put(1, at(100), 1, None, Some(1));
+        self.settle(1, 150, 4);
     }
 
     fn db(&self, g: usize) -> &Db {
@@ -177,10 +191,10 @@ fn a_shard_passes_to_another_group_with_all_that_is_in_it() {
     assert!(!n.db(1).give_at(ID, 3, 2, Some(7)).unwrap());
 
     n.settle(2, 300, 2);
-    assert_eq!(n.db(2).claim(ID, 1).unwrap(), Claim::Mine);
-    assert_eq!(n.db(2).take_at(ID, 1, Some(3)).unwrap(), Taken::Done);
+    assert_eq!(n.db(2).claim(ID, 1, 1).unwrap(), Claim::Mine);
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Done);
     // Once more in the log changes nothing.
-    assert_eq!(n.db(2).take_at(ID, 1, Some(4)).unwrap(), Taken::Done);
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(4)).unwrap(), Taken::Done);
     let check = |n: &Node| {
         assert_eq!(n.get(2, 150, 1).unwrap(), Some(at(100)));
         assert_eq!(n.get(2, 99, 1).unwrap(), None);
@@ -202,7 +216,7 @@ fn a_shard_passes_to_another_group_with_all_that_is_in_it() {
     // And back.
     assert!(n.db(2).give_at(ID, 1, 2, Some(6)).unwrap());
     n.settle(1, 400, 7);
-    assert_eq!(n.db(1).take_at(ID, 2, Some(8)).unwrap(), Taken::Done);
+    assert_eq!(n.db(1).take_at(ID, 2, 2, Some(8)).unwrap(), Taken::Done);
     let n = n.reopen();
     assert_eq!(n.get(1, 400, 1).unwrap(), Some(at(310)));
     assert_eq!(n.get(1, 200, 1).unwrap(), Some(at(100)));
@@ -217,14 +231,14 @@ fn a_replica_that_is_ahead_waits_for_the_one_that_gives() {
         n.settle(g, 300, 2);
     }
     // The shard went from 1 to 2 to 3, but here none of them has got there.
-    assert_eq!(n.db(3).take_at(ID, 2, Some(3)).unwrap(), Taken::Wait);
+    assert_eq!(n.db(3).take_at(ID, 2, 2, Some(3)).unwrap(), Taken::Wait);
     n.db(1).give_at(ID, 2, 1, Some(5)).unwrap();
-    assert_eq!(n.db(3).take_at(ID, 2, Some(3)).unwrap(), Taken::Wait);
-    assert_eq!(n.db(2).take_at(ID, 1, Some(3)).unwrap(), Taken::Done);
-    assert_eq!(n.db(3).take_at(ID, 2, Some(3)).unwrap(), Taken::Wait);
+    assert_eq!(n.db(3).take_at(ID, 2, 2, Some(3)).unwrap(), Taken::Wait);
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Done);
+    assert_eq!(n.db(3).take_at(ID, 2, 2, Some(3)).unwrap(), Taken::Wait);
     assert_eq!(n.db(3).applied_index(), 2);
     n.db(2).give_at(ID, 3, 2, Some(4)).unwrap();
-    assert_eq!(n.db(3).take_at(ID, 2, Some(3)).unwrap(), Taken::Done);
+    assert_eq!(n.db(3).take_at(ID, 2, 2, Some(3)).unwrap(), Taken::Done);
     assert_eq!(n.get(3, 300, 1).unwrap(), Some(at(100)));
 }
 
@@ -233,7 +247,7 @@ fn moved() -> Node {
     let n = Node::new();
     n.db(1).give_at(ID, 2, 1, Some(5)).unwrap();
     n.settle(2, 300, 2);
-    n.db(2).take_at(ID, 1, Some(3)).unwrap();
+    n.db(2).take_at(ID, 1, 1, Some(3)).unwrap();
     n.put(2, at(310), 1, None, None);
     n.settle(2, 320, 4);
     n
@@ -274,7 +288,7 @@ fn a_replica_that_finds_a_shard_gone_goes_on_from_a_snapshot() {
     // Group 1 went on from a snapshot without the shard, and what it had of it
     // is gone.
     n.copy(1, &all).unwrap();
-    assert_eq!(n.db(2).take_at(ID, 1, Some(3)).unwrap(), Taken::Lost);
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Lost);
     assert!(!n.db(2).whole());
     assert_eq!(n.db(2).resolved_ts().unwrap(), 0);
     n.copy(2, &all).unwrap();
@@ -304,14 +318,14 @@ fn a_snapshot_is_dropped_if_a_shard_changes_hands_meanwhile() {
     assert_eq!(n.get(2, 320, 1).unwrap(), Some(at(310)));
 }
 
-/// The snapshot of group 1 from `all`, complete but not installed.
-fn arrived(n: &Node, all: &Node) -> SnapshotStage {
+/// The snapshot of group `g` from `all`, complete but not installed.
+fn arrived(n: &Node, g: usize, all: &Node) -> SnapshotStage {
     n.flush();
-    let index = all.db(1).pin_snapshot(u64::MAX).unwrap();
-    let mut s = n.db(1).begin_snapshot_stage(index, 1).unwrap();
-    let c = all.db(1).snapshot_chunk(index, None, usize::MAX).unwrap();
+    let index = all.db(g).pin_snapshot(u64::MAX).unwrap();
+    let mut s = n.db(g).begin_snapshot_stage(index, 1).unwrap();
+    let c = all.db(g).snapshot_chunk(index, None, usize::MAX).unwrap();
     let c = c.unwrap();
-    n.db(1)
+    n.db(g)
         .append_snapshot_chunk(&mut s, &c.data, c.done)
         .unwrap();
     s
@@ -324,11 +338,11 @@ fn arrived(n: &Node, all: &Node) -> SnapshotStage {
 fn no_shard_changes_hands_once_a_snapshot_is_to_be_installed() {
     let (all, n) = (moved(), Node::new());
     n.db(1).give_up();
-    let mut s = arrived(&n, &all);
+    let mut s = arrived(&n, 1, &all);
     assert!(n.db(1).reserve_install(&mut s).unwrap());
     // Group 2's own snapshot, which has the shard, has to wait.
     assert_eq!(n.copy(2, &all), Err(Claim::Wait));
-    assert_eq!(n.db(2).claim(ID, 1).unwrap(), Claim::Wait);
+    assert_eq!(n.db(2).claim(ID, 1, 1).unwrap(), Claim::Wait);
     assert!(n.db(1).install_snapshot_stage(s).unwrap().is_none());
     assert!(n.db(1).whole());
     n.copy(2, &all).unwrap();
@@ -339,7 +353,7 @@ fn no_shard_changes_hands_once_a_snapshot_is_to_be_installed() {
     // One that is dropped keeps nobody waiting.
     let n = Node::new();
     n.db(1).give_up();
-    let mut s = arrived(&n, &all);
+    let mut s = arrived(&n, 1, &all);
     assert!(n.db(1).reserve_install(&mut s).unwrap());
     drop(s);
     n.copy(2, &all).unwrap();
@@ -354,9 +368,9 @@ fn a_replica_does_not_go_on_with_a_shard_about_to_be_replaced() {
     let (all, n) = (moved(), moved());
     all.db(2).give_at(ID, 1, 2, Some(5)).unwrap();
     all.settle(1, 400, 6);
-    assert_eq!(all.db(1).take_at(ID, 2, Some(7)).unwrap(), Taken::Done);
+    assert_eq!(all.db(1).take_at(ID, 2, 2, Some(7)).unwrap(), Taken::Done);
     n.db(2).give_up();
-    let mut s = arrived(&n, &all);
+    let mut s = arrived(&n, 1, &all);
     assert!(n.db(1).reserve_install(&mut s).unwrap());
     assert!(!n.db(2).go_on().unwrap());
     assert!(!n.db(2).whole());
@@ -365,6 +379,67 @@ fn a_replica_does_not_go_on_with_a_shard_about_to_be_replaced() {
     n.copy(2, &all).unwrap();
     n.check(1);
     n.check(2);
+}
+
+/// All of it was only in the logs, which the groups begin again from in any order.
+// spec: R-PART-8, R-VER-6
+#[test]
+fn a_replica_waits_for_one_that_has_yet_to_create_the_shard() {
+    let n = Node::empty();
+    n.db(2).settle(at(300), Some(2)).unwrap();
+    assert_eq!(n.db(2).claim(ID, 1, 1).unwrap(), Claim::Wait);
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Wait);
+    assert!(n.db(2).whole());
+    n.fill();
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Wait);
+    n.db(1).give_at(ID, 2, 1, Some(5)).unwrap();
+    assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Done);
+    assert_eq!(n.get(2, 200, 1).unwrap(), Some(at(100)));
+
+    // Nobody waits for one that is not there or goes on from a snapshot.
+    let n = Node::empty();
+    n.db(1).give_up();
+    assert_eq!(n.db(2).claim(ID, 1, 1).unwrap(), Claim::Free);
+}
+
+/// The replica of the group that had the shard first lags so far that it has yet
+/// to create it, when the one of the group that has it now goes on from a
+/// snapshot. The first must not write to it any more.
+// spec: R-PART-8, R-VER-6
+#[test]
+fn a_replica_that_lags_does_not_create_a_shard_that_moved_on() {
+    let all = moved();
+    for reserved in [true, false] {
+        let n = Node::empty();
+        n.db(2).settle(at(300), Some(2)).unwrap();
+        // What follows in its log would have to wait for the other. It hears of a
+        // snapshot first.
+        assert_eq!(n.db(2).take_at(ID, 1, 1, Some(3)).unwrap(), Taken::Wait);
+        n.db(2).give_up();
+        let mut s = arrived(&n, 2, &all);
+        assert!(n.db(2).reserve_install(&mut s).unwrap());
+        let mut s = Some(s);
+        if !reserved {
+            let left = n.db(2).install_snapshot_stage(s.take().unwrap()).unwrap();
+            assert!(left.is_none());
+        }
+        // Created a second time, it is as gone.
+        for _ in 0..2 {
+            assert_eq!(n.create(), Taken::Lost);
+            assert!(!n.db(1).whole());
+            assert_eq!(n.db(1).applied_index(), 1);
+        }
+        if let Some(s) = s {
+            assert!(n.db(2).install_snapshot_stage(s).unwrap().is_none());
+        }
+        assert_eq!(n.get(2, 320, 1).unwrap(), Some(at(310)));
+        // It goes on from where it gave the shard.
+        n.copy(1, &all).unwrap();
+        assert!(n.db(1).whole() && n.db(2).whole());
+        assert_eq!(n.get(2, 320, 1).unwrap(), Some(at(310)));
+        n.check(1);
+        n.check(2);
+    }
 }
 
 // spec: R-PART-8
@@ -392,7 +467,7 @@ fn the_directory_follows_a_shard_and_keeps_its_indexes() {
     install(&a);
     install(&b);
     assert!(a.catalog().by_name.is_empty());
-    assert_eq!(b.take_at(def.id, 1, None).unwrap(), Taken::Done);
+    assert_eq!(b.take_at(def.id, 1, 1, None).unwrap(), Taken::Done);
     assert!(a.unheard_moves(&meta.directory()).is_empty());
     let moved = b.unheard_moves(&meta.directory());
     assert_eq!(moved.len(), 1);
@@ -417,7 +492,7 @@ fn the_directory_follows_a_shard_and_keeps_its_indexes() {
     meta.move_shard_at(id, 1, 2, None).unwrap();
     install(&a);
     assert!(a.catalog_version() < meta.directory().version);
-    assert_eq!(a.take_at(def.id, 2, None).unwrap(), Taken::Done);
+    assert_eq!(a.take_at(def.id, 2, 2, None).unwrap(), Taken::Done);
     install(&a);
     assert_eq!(a.catalog_version(), meta.directory().version);
     assert_eq!(a.catalog().get(KS).unwrap().indexes.len(), 2);
@@ -446,7 +521,8 @@ fn a_group_that_lost_a_shard_leaves_the_others_alone() {
     all.put_in(2, at(330), 1, None, Some(later));
     all.settle(2, 340, 5);
     let n = Node::new();
-    assert_eq!(n.db(1).take_at(ID + 1, 1, Some(5)).unwrap(), Taken::Lost);
+    n.db(3).set_held(false);
+    assert_eq!(n.db(1).take_at(ID + 1, 1, 3, Some(5)).unwrap(), Taken::Lost);
     n.copy(2, &all).unwrap();
     n.db(1).store_sessions().unwrap();
     let reply = n.db(2).replied(later).unwrap();
@@ -564,7 +640,10 @@ fn the_latest_replies_are_there_wherever_they_are_stored() {
                 index += 1;
                 assert!(n.db(g).give_at(ID, to as u32, term, Some(index)).unwrap());
                 n.settle(to, now, index);
-                let took = n.db(to).take_at(ID, term, Some(index + 1)).unwrap();
+                let took = n
+                    .db(to)
+                    .take_at(ID, term, g as u32, Some(index + 1))
+                    .unwrap();
                 assert!(matches!(took, Taken::Done), "seed {seed}");
                 (g, index) = (to, index + 1);
             }

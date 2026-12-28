@@ -164,12 +164,30 @@ impl Changing<'_> {
         })
     }
 
-    pub(super) fn claim(&self, view: &ReadView, group: u32, id: u32, term: u32) -> Result<Claim> {
+    /// What is here of shard `id`, to `group`, which is to have it since `term`,
+    /// from group `from` if that is known.
+    pub(super) fn claim(
+        &self,
+        view: &ReadView,
+        group: u32,
+        (id, term): (u32, u32),
+        from: Option<u32>,
+    ) -> Result<Claim> {
         if self.reserved(group, id) {
             return Ok(Claim::Wait);
         }
         let Some((g, t)) = owner_in(view, id)? else {
-            return Ok(Claim::Free);
+            // The one that gives it may have yet to create it, as when all of them
+            // begin again from their logs. It has given it by now if it says so, or
+            // if there is no replica of it that would.
+            let to_come = from.is_some_and(|f| {
+                let given = |o: &Arc<Owner>| {
+                    let cat = o.catalog();
+                    cat.given.get(&id).is_some_and(|g| g.term >= term)
+                };
+                self.get(&f).is_none_or(|o| o.live() && !given(o))
+            });
+            return Ok(if to_come { Claim::Wait } else { Claim::Free });
         };
         let order = |mine| match t.cmp(&term) {
             std::cmp::Ordering::Less if mine => Claim::Free,
@@ -311,16 +329,17 @@ impl Db {
     }
 
     /// What is here of shard `id`, to this group, which is to have it since
-    /// `term`. [`Claim::Mine`] stays so until the group takes it over.
-    pub fn claim(&self, id: u32, term: u32) -> Result<Claim> {
+    /// `term`, from group `from`. [`Claim::Mine`] stays so until the group takes
+    /// it over.
+    pub fn claim(&self, id: u32, term: u32, from: u32) -> Result<Claim> {
         let owners = self.store.owners.lock();
-        owners.claim(&self.store.read(), self.sys, id, term)
+        owners.claim(&self.store.read(), self.sys, (id, term), Some(from))
     }
 
-    /// Take over shard `id`, which was given to this group for the `term`th
+    /// Take over shard `id`, which group `from` gave to this one as the `term`th
     /// time, as the command at log index `at`. Nobody may have read or written
     /// it above this group's commit timestamp.
-    pub fn take_at(&self, id: u32, term: u32, at: Option<u64>) -> Result<Taken> {
+    pub fn take_at(&self, id: u32, term: u32, from: u32, at: Option<u64>) -> Result<Taken> {
         let mut g = self.lock_writer();
         let ts = g.next_ts();
         let cat = self.catalog();
@@ -332,7 +351,7 @@ impl Db {
             return Ok(Taken::Done);
         }
         let mut changing = self.store.owners.lock();
-        match changing.claim(&self.store.read(), self.sys, id, term)? {
+        match changing.claim(&self.store.read(), self.sys, (id, term), Some(from))? {
             Claim::Mine => {}
             Claim::Wait => return Ok(Taken::Wait),
             Claim::Free | Claim::Newer => {

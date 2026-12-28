@@ -3191,7 +3191,11 @@ impl Replica {
                 {
                     return Err(io_err(e));
                 }
-                Applied::Admin(r)
+                match r {
+                    // It goes on from a snapshot, as with one it takes over.
+                    Ok(zeta_core::Taken::Lost) => Applied::NotYet,
+                    r => Applied::Admin(r.map(drop)),
+                }
             }
             Some(ipb::command::Cmd::Order(o)) => {
                 if o.begin {

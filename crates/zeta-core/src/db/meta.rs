@@ -21,6 +21,7 @@ use crate::limits::{MAX_SCAN_BYTES, check_indexes};
 use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
+use super::shard::{Taken, owner_in};
 use super::{Db, Placement, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
 
 /// In the meta group: the directory's version, raised by every change.
@@ -422,7 +423,11 @@ impl Db {
     /// many installs as it names, and does nothing otherwise: computed
     /// before another install applied, it may hold older definitions.
     /// Each definition must be of a keyspace of this group.
-    pub fn install_catalog_at(&self, i: &CatalogInstall, at: Option<u64>) -> Result<()> {
+    ///
+    /// A replica that lags may create a shard that has long been given to another
+    /// group, whose replica here has it by now, or is about to. Then nothing is
+    /// applied, as all that follows would overwrite it: [`Taken::Lost`].
+    pub fn install_catalog_at(&self, i: &CatalogInstall, at: Option<u64>) -> Result<Taken> {
         for d in &i.defs {
             if d.group != self.sys || d.id < layout::FIRST_SHARD {
                 return Err(Error::InvalidArgument(format!(
@@ -458,10 +463,22 @@ impl Db {
         };
         let defs: Vec<KeyspaceDef> = defs.map(own).collect();
         let version = self.catalog_version().max(i.version);
-        for d in &defs {
+        self.store.make_room()?;
+        let mut changing = self.store.owners.lock();
+        if apply {
+            let view = self.store.read();
+            for d in defs.iter().filter(|d| cat.by_id(d.id).is_none()) {
+                if owner_in(&view, d.id)?.is_some() || changing.reserved(self.sys, d.id) {
+                    drop(view);
+                    self.store_sessions_of(&mut w)?;
+                    changing.lose(self.sys);
+                    return Ok(Taken::Lost);
+                }
+            }
+        }
+        for d in defs.iter().filter(|_| apply) {
             self.hold(d.id);
         }
-        self.store.make_room()?;
         self.commit(ts, |tx| {
             if apply {
                 for d in &defs {
@@ -478,9 +495,10 @@ impl Db {
             }
             record_applied(self.sys, tx, at, ts)
         })?;
+        drop(changing);
         self.committed(&mut w, at, ts);
         if !apply {
-            return Ok(());
+            return Ok(Taken::Done);
         }
         self.catalog_version.store(version, Ordering::Release);
         self.catalog_installs.store(before + 1, Ordering::Release);
@@ -494,7 +512,7 @@ impl Db {
             }
             self.own.set_catalog(next);
         }
-        Ok(())
+        Ok(Taken::Done)
     }
 }
 

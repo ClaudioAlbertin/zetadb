@@ -516,7 +516,8 @@ sequenceDiagram
   is at or below P, A's clock when it tells B after the give. B logs "take" once it can promise
   that nothing of its own comes at or below that.
 - **A replica of B takes the shard only when A's on the same node has given
-  it.** Until then it applies no further entry of B. A stops taking requests only
+  it.** Until then it applies no further entry of B, also if A's has yet to
+  create it, as when both begin again from their logs. A stops taking requests only
   once all its replicas are within 1,000 entries, and gives only once they have
   everything from before that, so this is short.
 - **If A's replica on a node goes on from a snapshot,** it may never carry out the
@@ -526,7 +527,10 @@ sequenceDiagram
   goes on confirming those it has, as the others may need its vote to commit them.
 - **A snapshot of B with a shard that A's replica on the node has yet to give**
   is dropped and asked for again until A's has given it: A's may still run
-  transactions that read the shard.
+  transactions that read the shard. If A's replica lags so far that it has yet to
+  create the shard, nothing on the node shows that, and the snapshot is installed. A's
+  then finds the shard there, or reserved for B's snapshot, when it is to create
+  it. It does not, and asks for a snapshot too (`Db::install_catalog_at`).
 - **A snapshot replaces only what it holds** and what it says the group gave away. A
   shard that was given to the group later stays.
 - **A read takes the catalog and the data as a pair** (`Db::state`), so that a group

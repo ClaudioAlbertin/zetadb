@@ -364,7 +364,7 @@ impl Replica {
             let ready = order.group.settled(t.ts, &mut t.mark) && due(t.logged_at, now);
             // This node must have it: a replica that does not goes on from a
             // snapshot of one that does.
-            let claim = ready.then(|| self.db.claim(*id, t.m.term));
+            let claim = ready.then(|| self.db.claim(*id, t.m.term, t.from));
             if claim == Some(Ok(zeta_core::Claim::Free)) {
                 // The other group's replica here went on from a snapshot
                 // itself, and so skipped that it gave it.
@@ -459,7 +459,7 @@ impl Replica {
                 self.db.settle(resolved, None).map_err(io_err)?;
             }
         }
-        let taken = self.db.take_at(m.shard, m.term, Some(index));
+        let taken = self.db.take_at(m.shard, m.term, m.from, Some(index));
         Ok(match taken.map_err(io_err)? {
             zeta_core::Taken::Done => {
                 self.moves.moved_at = None;
