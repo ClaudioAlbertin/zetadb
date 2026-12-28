@@ -80,7 +80,7 @@ impl Target for Redis {
             ),
             // KEYS: tenant set. Returns up to 100 records in id order.
             scan: Script::new(
-                "local ids = redis.call('ZGROUP', KEYS[1], 0, 99)
+                "local ids = redis.call('ZRANGE', KEYS[1], 0, 99)
                  local out = {}
                  for i, id in ipairs(ids) do out[i] = redis.call('HGETALL', 'r:' .. id) end
                  return out",
