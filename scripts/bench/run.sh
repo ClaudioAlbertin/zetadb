@@ -8,46 +8,46 @@
 #
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
-#     zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv tikv3 fdb scylla1 scylla3
-#   On request only: zeta1r zeta3r zeta3p zeta3mem galera3 tigerbeetle. `all` runs every target.
+#     zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3
+#   On request only: zeta1r zeta3r zeta3p zeta3mem galera3. `all` runs every target.
 #
 # Settings, as environment variables:
-#   MODE         closed (default): peak throughput, clients waiting for
-#                  their answers;
-#                rate:N: N requests per second on schedule, latency from
-#                  when each was due;
-#                slo:MS: rated capacity, the highest rate whose p99 is
-#                  within MS ms, and the latency at 80% of it (R-LAT-1).
-#                  A search takes up to 12 runs per workload, so pick a
-#                  few targets and workloads, and a short DURATION.
-#                In the rate modes CONNECTIONS x INFLIGHT caps the
-#                requests out at once; raise it to push a target past its
-#                capacity and see whether it refuses quickly (R-LAT-2).
-#   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; W7 and W7z run only on the
-#                targets that can apply a transfer all or nothing. W8
-#                runs on Postgres and MariaDB once per way of placing an
-#                order (zeta-bench --help, --order-style).
-#   DURATION     measured seconds per run or search step (default 20)
-#   WARMUP       unmeasured seconds before each (default 5)
-#   VALUE_SIZES  value sizes in bytes, run one after another (default 1024;
-#                the standard sizes: VALUE_SIZES=128,1024,16384). Away
-#                from 1024 only W1-W5 run, unless WORKLOADS says otherwise.
+#   SETUPS       the load and value size, run one after another, by name
+#                (SPEC §4.1) or as CONNECTIONSxINFLIGHTxBYTES. Default all
+#                four:
+#                  typical  32x1x1024    an application's connection pool
+#                  busy     32x64x1024   as much as the database can do
+#                  small    32x64x128
+#                  large    32x64x16384
+#                CONNECTIONS is over all the target's nodes; each keeps
+#                INFLIGHT requests out (zeta-bench --help says how each
+#                target handles more than one).
+#   ROUNDS       default 3: every setup and target runs once per round, so
+#                that a drift of the machine meets all of them alike. The
+#                table shows the median and the range.
+#   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; also w7z. W7, W7z
+#                and W8 run only with values of 1 KiB.
+#   DURATION     measured seconds per workload and round (default 60: in
+#                less, a slow database may do none of the work it puts
+#                off, such as checkpoints, and look better than it is)
+#   WARMUP       unmeasured seconds before each (default 3)
 #   RECORDS      default 200000 at 1 KiB, and as many as keep the data
 #                near 200 MiB at other sizes
-#   CONNECTIONS  connections to the target (default 64)
-#   INFLIGHT     requests each connection keeps out at once (default 1, as
-#                from an application's pool; zeta-bench --help says how
-#                each target handles more)
+#   RATE         Zeta only: send this many requests per second on schedule,
+#                whatever the answers, with latency from when each was due:
+#                for steadiness, overload (R-LAT-2) and failover. One
+#                round of `busy` unless set otherwise; its connections x
+#                in flight cap the requests out at once.
+#   VARIANTS=1   also run Postgres's other ways of placing an order (W8):
+#                with SERIALIZABLE, and with advisory locks
 #   BUILD=0      skip building, use target/linux/release as it is
 #   ZETA_BIN     run the binaries in this directory instead, and build
 #                nothing: zeta-server, zeta-bench and libfdb_c.so, as
 #                scripts/build-linux.sh leaves them in target/linux/stripped.
-#                To compare server builds, copy that directory per build and
-#                give every copy the same zeta-bench, so that only the server
-#                differs. That zeta-bench must know --build.
+#                Several, separated by commas, are compared: each round runs
+#                every one, all driven by the last one's zeta-bench.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
-#   PG_DEFAULTS=1, GROUPS, MARIA_VERSION, FDB_VERSION, TB_VERSION,
-#   TB_TRANSFERS: see the target files.
+#   PG_DEFAULTS=1, GROUPS, MARIA_VERSION, FDB_VERSION: see the target files.
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is
 # printed at the end (zeta-bench report FILE does the same for any file).
@@ -59,18 +59,18 @@
 # separate machines, and the network between them has almost no latency.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# Absolute, since Docker takes a relative path for a volume's name.
-[ -z "${ZETA_BIN:-}" ] || ZETA_BIN=$(cd "$ZETA_BIN" >/dev/null && pwd)
+CALLER=$PWD
 cd "$HERE/../.."
 # shellcheck source=lib.sh
 source "$HERE/lib.sh"
+use_prebuilt
 for f in "$HERE"/targets/*.sh; do
   # shellcheck disable=SC1090
   source "$f"
 done
 
-DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis sqlite tikv tikv3 fdb scylla1 scylla3"
-ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3p zeta3mem galera3 tigerbeetle"
+DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3"
+ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3p zeta3mem galera3"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
 elif [ "$*" = all ]; then
@@ -81,16 +81,43 @@ fi
 for t in "${targets[@]}"; do
   declare -F "run_$t" >/dev/null || { echo "unknown target $t; the targets are: $ALL_TARGETS" >&2; exit 2; }
 done
-check_mode
-use_prebuilt
+check_settings "${targets[@]}"
+[ -z "${CHECK_ONLY:-}" ] || exit 0 # do.sh, before it creates servers
+# Docker runs an image for whatever platform it was last pulled for, emulated
+# and slow if it is not this machine's.
+[ -n "${BENCH_REMOTE:-}" ] ||
+  export DOCKER_DEFAULT_PLATFORM=linux/$(docker version --format '{{.Server.Arch}}')
 
 [ "${BUILD:-1}" = 0 ] || scripts/build-linux.sh
-name_build
 start
-for size in ${VALUE_SIZES//,/ }; do
-  use_value_size "$size"
-  for t in "${targets[@]}"; do
-    run_target "$t"
+# An interrupt ends the run, whatever the command it hit makes of it.
+trap 'exit 130' INT TERM
+failed=()
+for round in $(seq 1 "$ROUNDS"); do
+  for setup in ${SETUPS//,/ }; do
+    use_setup "$setup"
+    [ -n "$WORKLOADS" ] || continue
+    for t in "${targets[@]}"; do
+      for b in "${BUILDS[@]}"; do
+        use_build "$b"
+        echo "== round $round of $ROUNDS, $setup, $t, build $BUILD_NAME"
+        # A target that fails must not cost the results of the others. Not
+        # `|| rc=$?`, under which a subshell would run on after an error.
+        set +e
+        (set -e; trap 'exit 130' INT TERM; run_target "$t")
+        rc=$?
+        set -e
+        [ $rc != 130 ] || exit 130 # interrupted
+        if [ $rc != 0 ]; then
+          failed+=("$t ($setup, round $round)")
+          cleanup
+        fi
+      done
+    done
   done
 done
 summary
+if [ ${#failed[@]} -gt 0 ]; then
+  printf 'FAILED: %s\n' "${failed[@]}" >&2
+  exit 1
+fi

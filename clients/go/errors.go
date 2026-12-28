@@ -166,23 +166,36 @@ func unknownOutcome(why string) *Error {
 // no answer to it.
 func unexpectedAnswer() *Error { return unknownOutcome("unexpected response") }
 
+// contextErr is why ctx ended, or nil. Its timer may fire a little after its
+// deadline, and until then ctx.Err() is nil, so this looks at the clock too.
+func contextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // notRun is the error of a request that had no effect, and ended with ctx,
 // with its deadline or with the client.
 func (c *Client) notRun(ctx context.Context) error {
+	cause := contextErr(ctx)
 	switch {
-	case ctx.Err() == context.Canceled:
+	case cause == context.Canceled:
 		return context.Canceled
-	case ctx.Err() == nil && c.shared.isClosed():
+	case cause == nil && c.shared.isClosed():
 		return &Error{kind: ErrClosed}
 	}
-	return &Error{kind: ErrDeadlineExceeded, cause: ctx.Err()}
+	return &Error{kind: ErrDeadlineExceeded, cause: cause}
 }
 
 // unanswered is the error of a write that may have been applied, and ended
 // likewise.
 func (c *Client) unanswered(ctx context.Context) error {
 	e := unknownOutcome("no answer within the deadline")
-	e.cause = ctx.Err()
+	e.cause = contextErr(ctx)
 	switch {
 	case e.cause == context.Canceled:
 		e.Message = "canceled"
@@ -192,11 +205,16 @@ func (c *Client) unanswered(ctx context.Context) error {
 	return e
 }
 
-// unreached is err, of a call that reached no node by its deadline, which
-// says more than the deadline. It notes if that was the context's.
-func unreached(ctx context.Context, deadline time.Time, err error) error {
+// dueTo is err, of a call that was given up for its deadline, maybe a
+// little before it: no node was reached, say, or the server refused it. It
+// notes if that deadline was the context's. A closed client ends calls too,
+// whatever their deadline.
+func (c *Client) dueTo(ctx context.Context, deadline time.Time, err error) error {
+	if c.shared.isClosed() {
+		return err
+	}
 	var e *Error
-	if cd, ok := ctx.Deadline(); ok && !cd.After(deadline) && errors.As(err, &e) {
+	if cd, ok := ctx.Deadline(); ok && !cd.After(deadline) && errors.As(err, &e) && e.cause == nil {
 		late := *e // Other calls may have been given e too.
 		late.cause = context.DeadlineExceeded
 		return &late

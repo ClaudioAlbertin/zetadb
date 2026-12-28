@@ -168,7 +168,7 @@ func (c *Client) register(ctx context.Context, keyspace string, group uint32, de
 	if err == nil {
 		s.sessions[keyspace] = x
 	} else if errors.Is(err, ErrUnknownOutcome) {
-		return c.notRun(ctx)
+		return c.dueTo(ctx, deadline, c.notRun(ctx))
 	}
 	return err
 }
@@ -324,7 +324,11 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 			for _, w := range batch {
 				out[w.at] = &BatchResult{Err: err}
 				if (maybeExecuted || w.maybeExecuted) && !errors.Is(err, ErrUnknownOutcome) {
-					out[w.at].Err = c.unanswered(ctx)
+					final := c.unanswered(ctx)
+					if errors.Is(err, context.DeadlineExceeded) {
+						final = c.dueTo(ctx, deadline, final)
+					}
+					out[w.at].Err = final
 				}
 			}
 			batch = next
@@ -371,14 +375,15 @@ func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWr
 				}
 				// This attempt never ran, or may have, or an earlier one.
 				if w.maybeExecuted || e.kind == ErrUnavailable {
-					final = c.unanswered(ctx)
+					final = c.dueTo(ctx, deadline, c.unanswered(ctx))
 				} else if e.kind == errNotLeader {
-					final = c.notRun(ctx)
+					final = c.dueTo(ctx, deadline, c.notRun(ctx))
 				}
 			case ErrDeadlineExceeded:
 				if w.maybeExecuted {
 					final = c.unanswered(ctx)
 				}
+				final = c.dueTo(ctx, deadline, final)
 			case ErrLimitExceeded:
 				if w.maybeExecuted {
 					final = refusedUnanswered(e.Message)

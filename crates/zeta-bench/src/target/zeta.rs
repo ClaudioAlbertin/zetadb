@@ -17,16 +17,15 @@
 //! nothing, a declined order. Two round trips, nothing locked, nothing
 //! retried.
 
-use std::time::Duration;
-
 use zeta_client::{
     BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, key,
 };
 
-use super::{Ledger, Shop, Target, kv};
+use super::{Ledger, Shop, TIMEOUT, Target, kv};
 use crate::cli::{Config, Placement};
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
 };
 
 const KS: &str = "bench";
@@ -42,6 +41,8 @@ pub struct Zeta {
     clients: Vec<Client>,
     keyspaces: u64,
     ledgers: Option<Ledgers>,
+    /// Records a W4 reads.
+    scan: usize,
 }
 
 /// W7 over several ledgers, each placed on purpose (`--placement`). Every
@@ -154,8 +155,6 @@ fn addrs(cfg: &Config) -> Vec<String> {
 }
 
 impl Target for Zeta {
-    const LEDGER: bool = true;
-
     async fn setup(cfg: &Config) {
         let c = Client::connect(addrs(cfg)).await.expect("connect to zeta");
         if let Some(l) = ledgers(cfg) {
@@ -183,18 +182,19 @@ impl Target for Zeta {
 
     async fn open(cfg: &Config) -> Self {
         let mut clients = Vec::new();
-        for _ in 0..cfg.connections {
+        for _ in 0..cfg.clients() {
             clients.push(
                 Client::connect(addrs(cfg))
                     .await
                     .expect("connect to zeta")
-                    .with_timeout(Duration::from_secs(10)),
+                    .with_timeout(TIMEOUT),
             );
         }
         Zeta {
             clients,
             keyspaces: cfg.keyspaces,
             ledgers: ledgers(cfg),
+            scan: scan_records(cfg.value_size) as usize,
         }
     }
 
@@ -219,7 +219,7 @@ impl Target for Zeta {
             Op::Scan(t) => c
                 .scan(space(t))
                 .index_prefix("by_tenant", key![t])
-                .limit(100)
+                .limit(self.scan)
                 .page(None)
                 .await
                 .map(|_| ()),

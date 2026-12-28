@@ -33,6 +33,7 @@ use super::{Ledger, MAX_ATTEMPTS, Shop, Target};
 use crate::cli::Config;
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
 };
 
 /// MariaDB's ER_CONSTRAINT_FAILED: a CHECK constraint refused a row.
@@ -43,6 +44,8 @@ const DEADLOCK: u16 = 1213;
 
 pub struct MariaDb {
     pool: Pool,
+    /// W4's statement.
+    scan: String,
     retries: AtomicU64,
 }
 
@@ -63,8 +66,6 @@ fn pool(cfg: &Config, conns: usize) -> Pool {
 }
 
 impl Target for MariaDb {
-    const LEDGER: bool = true;
-
     /// The tables.
     async fn setup(cfg: &Config) {
         let mut c = pool(cfg, 1).get_conn().await.expect("connect to mariadb");
@@ -101,6 +102,10 @@ impl Target for MariaDb {
         drop(held);
         MariaDb {
             pool,
+            scan: format!(
+                "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = ? ORDER BY id LIMIT {}",
+                scan_records(cfg.value_size)
+            ),
             retries: AtomicU64::new(0),
         }
     }
@@ -126,7 +131,12 @@ impl Target for MariaDb {
             Op::Insert(id) => {
                 c.exec_drop(
                     "INSERT INTO bench (id, tenant, ext, version, value) VALUES (?, ?, ?, 1, ?)",
-                    (id as i64, (id / PER_TENANT) as i64, format!("ext-{id}"), value),
+                    (
+                        id as i64,
+                        (id / PER_TENANT) as i64,
+                        format!("ext-{id}"),
+                        value,
+                    ),
                 )
                 .await
             }
@@ -138,10 +148,7 @@ impl Target for MariaDb {
                 .await
             }
             Op::Scan(t) => c
-                .exec::<Row, _, _>(
-                    "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = ? ORDER BY id LIMIT 100",
-                    (t as i64,),
-                )
+                .exec::<Row, _, _>(self.scan.as_str(), (t as i64,))
                 .await
                 .map(|_| ()),
             Op::Transfer {

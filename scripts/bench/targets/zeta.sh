@@ -69,7 +69,10 @@ run_ranged() { # nodes
     [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "GROUPS holds group counts, not $r" >&2; exit 2; }
     echo "== Zeta, $n node(s), 12 keyspaces, $r group(s)"
     start_zeta "$n" --groups "$r"
-    run_bench zeta "zeta-${n}node-${r}groups" --url "${url%,}" --keyspaces 12
+    # A client sends its requests to the groups' leaders, at most one node
+    # per group. If the first node leads none, a client also keeps the
+    # connection to it that it asked for the leaders, idle.
+    run_bench zeta "zeta-${n}node-${r}groups" --url "${url%,}" --keyspaces 12 --nodes $((r < n ? r : n))
     stop "${nodes[@]}"
   done
 }

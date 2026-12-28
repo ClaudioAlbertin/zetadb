@@ -671,10 +671,8 @@ keeps the guarantee of R-CONS-1.
     public `Frame` reserves. A replica message names its group, carries
     the sender's HLC (R-TXN-7) and holds either a Raft message (raft-rs's
     own encoding, as `bytes`) or one of Zeta's replication messages. A
-    node opens each connection to a peer with a hello naming its group
-    count; the peer closes a connection whose count differs from its own,
-    or that sends replica messages before a hello, since nodes with
-    different counts would place keyspaces in different groups. A probe
+    node opens each connection to a peer with a hello, sent at once; the
+    peer closes one that sends replica messages before a hello. A probe
     comes alone on a connection of its own, and is answered with one
     probe reply, after which the connection closes.
 - **R-WIRE-5** **gRPC gateway.** Each node also exposes the same `.proto`
@@ -807,9 +805,9 @@ version.
 - **R-PERF-1** **The Postgres baseline.** Compare against Postgres on the same
   hardware with **equivalent durability**: `synchronous_commit=on` and a
   synchronous standby in another zone, which gives RPO 0. For every standard
-  workload below, Zeta MUST beat Postgres on both counts, measured as R-PERF-5
-  says: a higher **rated capacity**, and a lower p99 and p99.9 at a **common
-  rate**, 80% of the lower of the two rated capacities, a load both serve.
+  workload below, Zeta MUST beat Postgres, measured as R-PERF-5 says: a higher
+  throughput in every setup that runs the workload, and a lower p99 in the
+  typical setup (E-0306).
 - **R-PERF-2** **Scale.** A reference cluster *(tbd: e.g. 9 nodes × 8 vCPU,
   NVMe, 3 zones)* sustains **≥ 100k writes/s** of workload W2. Throughput grows
   roughly linearly as nodes are added.
@@ -832,20 +830,41 @@ version.
   pipeline split across threads, or parallel execution within a group
   (E-0098, T-040). Today a node runs replica threads that each run several groups
   (E-0103); the others stay open.
-- **R-PERF-5** [PROPOSED] **Measure at a rate, not as fast as possible.**
-  Latency is measured under an open-loop load: requests fall due at a
-  fixed rate whatever happened to earlier ones, and each request's
-  latency counts from when it fell due, so time spent waiting behind a
-  stalled server counts. A system's **rated capacity** for a workload is
-  the highest such rate at which its p99 stays within a stated target
-  *(tbd: per operation, from the latency targets below; the benchmark's
-  default is 10 ms)* and at most 0.1% of requests fail. R-LAT-1's 80% is
-  80% of that rate. Latency is measured at the client, so it includes the
-  network hop that R-LAT-1's targets exclude. A closed loop, where each
-  client waits for its answer before sending the next request, measures
-  only peak throughput: under overload it leaves out the requests the
-  clients were kept from sending, so its latencies understate the tail
-  (E-0160).
+- **R-PERF-5** [PROPOSED] **How databases are compared.** By a closed loop:
+  a fixed number of requests is out at all times, each followed by the next
+  once it is answered. There are four setups:
+
+  | Setup | Connections × requests in flight on each | Values | Workloads |
+  |---|---|---|---|
+  | typical | 32 × 1 | 1 KiB | all |
+  | busy | 32 × 64 | 1 KiB | all |
+  | small values | 32 × 64 | 128 B | W1–W5 |
+  | large values | 32 × 64 | 16 KiB | W1–W5 |
+
+  - **Connections** are network connections to the whole database, not client
+    objects, and about as many for each. They are counted during the run and
+    recorded with the result. A database whose client library decides the number
+    itself is noted with the results.
+  - **Three rounds**, in which the databases take turns. Results give the
+    median and the range. Results of a database that has not changed may be
+    kept and shown beside newer ones of Zeta from the same machine, if both are
+    dated. If more than 0.1% of the requests fail in a round,
+    the result does not count.
+  - **A minute per measurement**, so that every database also does the work it
+    puts off, such as checkpoints and compaction. Zeta alone may take less.
+  - **In Docker**, the servers and the load generator, with the same limits on
+    CPU and memory for each database. A native run is never compared with one
+    in Docker.
+  - **On an SSD.** A RAM disk may serve to try something out while optimizing,
+    but only a run on an SSD decides.
+  - **What the latencies leave out.** While a server stalls, a closed loop
+    sends it nothing, so its latencies understate what an application
+    would see. At 32 × 64 they also include waiting in line, above all
+    where a database runs one request at a time per connection. Results say so.
+  - **A fixed rate** is for Zeta alone: whether its latency is steady,
+    what it does under overload (R-LAT-2) and during failover. Requests fall due
+    on schedule whatever happened to earlier ones, and each one's latency
+    counts from when it fell due.
 
 Standard workloads (1 KiB values unless stated otherwise):
 
@@ -854,18 +873,20 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W1 | Point read by primary key |
 | W2 | Insert with 2 secondary keys |
 | W3 | Update value (key set unchanged) |
-| W4 | Index range scan, 100 records |
+| W4 | Index range scan, 100 records; 10 with 16 KiB values, as 2,048 answers of 100 would take over 3 GB at once |
 | W5 | Mixed: 70% W1, 20% W3, 5% W2, 5% W4 |
-| W6 | Cross-partition transaction touching 4 records |
-| W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at |
+| W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at. A database without transactions across records (ScyllaDB) does this and W8 step by step, undoing on failure, and results say so (E-0306) |
+| W7z | W7 with the accounts drawn from a Zipf distribution, so a few are hot; for Zeta alone, and on request |
 | W8 [PROPOSED] | Place an order: read the prices of 1–5 items, check their stock and the customer's credit, take the stock, charge the customer and record the order and its lines, all or nothing. Items are drawn from a Zipf distribution, so a few are hot. Each system places it the way an application on it is normally written; for Postgres and MariaDB that is an interactive transaction that locks the rows it changes. Afterwards the stock taken and the credit spent must match the orders (E-0161) |
 
-Value sizes [PROPOSED]: W1–W5 are also measured with 128 B and 16 KiB
-values, to show the per-request overhead that dominates small values and
-the bandwidth and compaction cost of large ones. The data is held near
-the same size at every value size (200 MiB, as 200,000 records of 1 KiB),
-so that a run measures the value size and not a dataset that outgrows the
-cache. W7 and W8 keep their own row shapes (E-0191).
+W6 was never built. W7 with its accounts and transfers in several groups
+takes its place.
+
+The other value sizes [PROPOSED] show the per-request overhead that dominates
+small values, and the bandwidth and compaction cost of large ones. The data is
+held near the same size at every value size (200 MiB, as 200,000 records of
+1 KiB), so that a run measures the value size and not a dataset that outgrows
+the cache. W7 and W8 keep their own row shapes (E-0191).
 
 Latency targets, measured at the server and excluding the client's network hop:
 
@@ -875,9 +896,9 @@ Latency targets, measured at the server and excluding the client's network hop:
 | Single-partition write, p99 | ≤ cross-zone RTT + fsync + 0.5 ms *(tbd)* |
 | p99.99 / p50 ratio, any op | ≤ 10× *(tbd)* |
 
-- **R-LAT-1** Those targets MUST hold **at all times** at up to 80% of rated
-  capacity. That includes compaction, garbage collection, snapshotting,
-  follower catch-up, CDC, node joins, splits and rebalancing. The only
+- **R-LAT-1** Those targets MUST hold **at all times** at up to 80% of the
+  throughput measured in the busy setup (R-PERF-5). That includes compaction,
+  garbage collection, snapshotting, follower catch-up, CDC, node joins, splits and rebalancing. The only
   exception is node or zone failure, which is covered by R-HA-3.
 - **R-LAT-2** Above capacity, the server MUST **shed load with a fast error**
   (`Overloaded`, with a retry hint) instead of queueing without bound. Every
@@ -1069,8 +1090,8 @@ The system tolerates, with no data loss:
 - **R-PART-4** [OPEN] **Co-located indexes**, an optional optimization: an index
   declared as co-located stores its entries under the record's own key prefix
   (e.g. by tenant). Writes then stay in a single partition, at the cost of a
-  hot tenant being unable to split past its prefix. Revisit after the W6
-  benchmarks.
+  hot tenant being unable to split past its prefix. Revisit after
+  benchmarks of W7 across groups.
 - **R-PART-5** [PROPOSED] **As many groups as are asked for** (E-0323; step M2 of
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
   - **Count.** A cluster has a number of groups **in use**, the groups 1 to N,
@@ -1743,7 +1764,7 @@ tier.
 |---|---|---|---|
 | **quick** | ≤ 5 min *(tbd)* | After every significant change | Functional: unit tests; model-based tests at reduced iteration counts; DST on a small fixed seed set; end-to-end tests. |
 | **full** | ≤ 60 min *(tbd)* | At the end of a development session, and before merging a session's work | Functional: everything in quick, plus DST on the large fixed seed set; consistency checking (R-VER-3); crash-consistency runs; CDC conformance. |
-| **perf** | Per benchmark | Only for a change that may affect performance, running the benchmarks it may affect; before merging such a change | Non-functional: the W1–W8 benchmarks on a real multi-node cluster, including failover injection; the Postgres comparison (R-PERF-1); storage engine comparisons; failover under load on Kubernetes. |
+| **perf** | Per benchmark | Only for a change that may affect performance, while working on it (**quick**, the workloads it may affect) and before merging it (**full**, all of them); the comparison only on request | Non-functional: W1–W8 on Zeta alone, in a few or all setups; the **comparison** with Postgres (R-PERF-1) and other databases; storage engine comparisons; failover under load on Kubernetes. |
 | **extended** | Hours | **Only on explicit request** | The accelerated soak (R-PERF-3); DST fuzzing with fresh seeds; the 24 h soak, eventually. |
 
 ### 10.2 Requirements
@@ -1803,7 +1824,7 @@ tier.
 | Q-13 | CDC cursors: stored by the client or server-side subscriptions | §3.5 | Decided: the client (R-CDC-7, E-0122) |
 | Q-14 | Optimistic interactive transactions | §3.3 | Open, later |
 | Q-15 | Client languages | §3.4 | Open; Rust and Go exist (E-0221) |
-| Q-16 | Co-located indexes | §6.2 | Open, after the W6 benchmarks |
+| Q-16 | Co-located indexes | §6.2 | Open, after benchmarks of W7 across groups |
 | Q-17 | Should CDC events include the previous value? | §3.5 | Proposed: no, the feed delivers latest states (R-CDC-2, E-0131) |
 | Q-19 | Backups and point-in-time recovery: required before anyone runs critical production data on Zeta | — | Open |
 | Q-20 | Multi-tenancy, isolation, quotas and metering for managed offerings | §1.3 | Open, later; must not be ruled out |

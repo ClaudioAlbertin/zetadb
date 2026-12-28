@@ -6,6 +6,7 @@
 //! acknowledgement promises there.
 
 use std::future::Future;
+use std::time::Duration;
 
 use crate::cli::Config;
 use crate::workload::Op;
@@ -16,22 +17,18 @@ pub mod mariadb;
 pub mod postgres;
 pub mod redis;
 pub mod scylla;
-pub mod sqlite;
 pub mod tikv;
 pub mod zeta;
 
 /// A database the benchmark can drive.
 pub trait Target: Send + Sync + Sized + 'static {
-    /// Whether it runs W7 and W7z: a transfer changes two balances and
-    /// records itself all or nothing, and refuses an overdraft.
-    const LEDGER: bool = false;
-
     /// Start from an empty database holding the benchmark's schema.
     fn setup(cfg: &Config) -> impl Future<Output = ()> + Send;
 
-    /// Open `cfg.connections` connections. A request for client `i` goes
-    /// on connection `i`, which has up to `cfg.inflight` requests out at
-    /// a time.
+    /// Open `cfg.connections` connections, over all the target's nodes. A
+    /// request for client `i` goes on connection `i`, which has up to
+    /// `cfg.inflight` requests out at a time; where one client of the
+    /// target connects to several nodes, `cfg.clients()` share them.
     fn open(cfg: &Config) -> impl Future<Output = Self> + Send;
 
     /// Run `op` for client `client`. `value` is the value an insert or
@@ -45,14 +42,10 @@ pub trait Target: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<(), String>> + Send;
 
     /// W7: open `records` accounts, each with the opening balance.
-    fn open_accounts(&self, _records: u64) -> impl Future<Output = ()> + Send {
-        async { unreachable!("this target does not run W7") }
-    }
+    fn open_accounts(&self, records: u64) -> impl Future<Output = ()> + Send;
 
     /// W7: what the accounts hold, to check that no money was made or lost.
-    fn ledger(&self) -> impl Future<Output = Ledger> + Send {
-        async { unreachable!("this target does not run W7") }
-    }
+    fn ledger(&self) -> impl Future<Output = Ledger> + Send;
 
     /// W8: list the items with their prices and stock, and give every
     /// customer their credit. `setup` has created the shop, empty.
@@ -67,6 +60,11 @@ pub trait Target: Send + Sync + Sized + 'static {
         0
     }
 }
+
+/// How long a request may take where a client library has a limit of its
+/// own: the same for all, and long enough that a stalled target shows as
+/// latency and not as errors.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most times a transaction is tried before it counts as an error.
 pub const MAX_ATTEMPTS: u32 = 100;
@@ -162,6 +160,15 @@ pub mod kv {
         v
     }
 
+    /// W7: an account (its balance) and a transfer (debit ‖ credit ‖ amount).
+    pub fn account(a: u64) -> Vec<u8> {
+        key(b'a', &[a])
+    }
+
+    pub fn transfer(id: u64) -> Vec<u8> {
+        key(b'x', &[id])
+    }
+
     /// W8: an item's price, an item's stock, a customer's credit, an order
     /// (customer ‖ total) and an order line (quantity ‖ price), each a
     /// big-endian u64 or two.
@@ -193,20 +200,67 @@ pub mod kv {
         k
     }
 
-    /// Numbers as the W8 records hold them.
+    /// Numbers as the W7 and W8 records hold them.
     pub fn nums(ns: &[u64]) -> Vec<u8> {
         ns.iter().flat_map(|n| n.to_be_bytes()).collect()
     }
 
-    /// The `i`th number of a W8 record.
+    /// The `i`th number of a W7 or W8 record.
     pub fn num(v: &[u8], i: usize) -> u64 {
-        // Invariant: W8 records are whole big-endian u64s, written by nums.
-        u64::from_be_bytes(v[i * 8..i * 8 + 8].try_into().expect("a W8 number"))
+        // Invariant: these records are whole big-endian u64s, written by nums.
+        u64::from_be_bytes(v[i * 8..i * 8 + 8].try_into().expect("a whole number"))
     }
 
     /// The version in front of a stored record.
     pub fn version(stored: &[u8]) -> u64 {
         // Invariant: every stored record starts with its 8-byte version.
         u64::from_be_bytes(stored[..8].try_into().expect("a versioned record"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workload::{CUSTOMERS, ITEMS, OPENING_CREDIT, OPENING_STOCK};
+
+    /// One order: 2 units at 5.
+    fn shop() -> Shop {
+        Shop {
+            stock: u128::from(ITEMS * OPENING_STOCK) - 2,
+            credit: u128::from(CUSTOMERS * OPENING_CREDIT) - 10,
+            orders: 1,
+            billed: 10,
+            ordered: 2,
+            lines_value: 10,
+        }
+    }
+
+    #[test]
+    fn a_shop_adds_up_only_if_nothing_is_lost_or_made() {
+        shop().check().unwrap();
+        for wrong in [
+            Shop {
+                stock: shop().stock + 1,
+                ..shop()
+            },
+            Shop {
+                stock: shop().stock - 1,
+                ..shop()
+            },
+            Shop {
+                credit: shop().credit + 1,
+                ..shop()
+            },
+            Shop {
+                credit: shop().credit - 1,
+                ..shop()
+            },
+            Shop {
+                lines_value: 9,
+                ..shop()
+            },
+        ] {
+            assert!(wrong.check().is_err(), "{wrong:?}");
+        }
     }
 }

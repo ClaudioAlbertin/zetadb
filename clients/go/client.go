@@ -126,7 +126,7 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 		if err = c.topology(ctx, c.deadline(ctx)); err == nil {
 			return c, nil
 		}
-		if ctx.Err() != nil {
+		if contextErr(ctx) != nil {
 			err = c.notRun(ctx)
 			break
 		}

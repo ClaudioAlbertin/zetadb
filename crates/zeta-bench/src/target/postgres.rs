@@ -41,6 +41,7 @@ use super::{Ledger, MAX_ATTEMPTS, Shop, Target};
 use crate::cli::Config;
 use crate::workload::{
     CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
+    scan_records,
 };
 
 pub struct Postgres {
@@ -100,8 +101,6 @@ async fn prepare(c: &Client, sql: &str) -> Statement {
 }
 
 impl Target for Postgres {
-    const LEDGER: bool = true;
-
     async fn setup(cfg: &Config) {
         connect(cfg)
             .await
@@ -139,7 +138,10 @@ impl Target for Postgres {
                 update: prepare(&c, "UPDATE bench SET value = $2, version = version + 1 WHERE id = $1").await,
                 scan: prepare(
                     &c,
-                    "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT 100",
+                    &format!(
+                        "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT {}",
+                        scan_records(cfg.value_size)
+                    ),
                 )
                 .await,
                 // Both rows change in one statement, locked in index order,

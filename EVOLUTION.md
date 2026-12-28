@@ -9127,6 +9127,109 @@ trait.
 What a replica thread does with the queue, but for the check of the deadline,
 is still the simulation's own version of `driver.rs`.
 
+## E-0305 · 2026-12-26 · Experiment · A radix tree and a skiplist for the memtable: neither adopted
+
+Affects: `lsm/memtable.rs`; R-PERF-4, R-EXEC-2 (#22, #176).
+
+The memtable stays a B-tree behind one lock, with the start of each key inline
+(E-0100). Two replacements were built and measured on a shared cloud machine with
+4 cores, five interleaved runs each, medians, so only the comparisons count. The
+code is on the branches `claude/issue-22` and `claude/issue-176`.
+
+| The memtable alone | Adaptive radix tree | Skiplist |
+|---|---|---|
+| Insert | +26% to +63% | -49% |
+| Point read | +15% to +57% | -57% |
+| Scan of 100 keys | -28% to -41% | -36%, backwards -68% |
+| Flush | -7% to -30% | not measured |
+| Keys committed by 2 threads at once | not measured | +116% |
+
+**Through a server neither was clearly faster** in W1, W2, W3, W4 or W7. With the
+skiplist W1 over six ranges was 7% slower.
+
+- **Radix tree:** every key is a leaf of its own, where a B-tree keeps about ten
+  side by side. Scans and flushes pay for that. Linking the leaves might help.
+- **Skiplist** (`crossbeam-skiplist`): commits fill it without the lock. It costs an
+  allocation per key and more cache misses per lookup.
+
+With the B-tree, two threads commit less than half of what one does alone, so the
+lock does limit the memtable, but a server on two cores did not get there. The
+skiplist is worth another look if a node with many cores does (#25).
+
+## E-0306 · 2026-12-26 · Reversal · Databases are compared at a fixed number of requests out, not at a rate
+
+Affects: R-PERF-1, R-PERF-5, R-LAT-1. Replaces the search for a rated capacity of
+E-0160, the Postgres goal of E-0162 and the default load of E-0190. Amends
+E-0191.
+
+R-PERF-5 compared databases at a rate, for a truthful tail latency. That did not work
+in practice:
+
+- **No rate suits them all.** Their throughputs on one workload differ by up to 60
+  times. A rate that the slowest can serve leaves the others idle.
+- **Searching for each one's own rate is slow and fragile.** It takes up to 12 runs
+  per workload, and one stall can fail a step and move the result (E-0198).
+
+The owner decided to go back to the closed loop. There are four setups (R-PERF-5) so
+that the matrix stays small. The goal for Postgres follows them: more throughput
+in every setup, and a lower p99 at 32 × 1, where latency is not mostly waiting in
+line. The owner approved the change to R-PERF-1.
+
+- **32 × 64, not 32 × 32.** With 4 CPUs, Zeta still did more with 4,096 requests out
+  than with 1,024 (117 k/s against 98 k/s). With too few, a faster Zeta would wait
+  for the clients.
+- **Connections, not clients.** A client object opens one connection in some
+  libraries and one per node in others. The load generator now counts the
+  connections it has during a run.
+- **Rejected:** 32 × 4 and 32 × 128, which add runs but no other question; values of
+  mixed sizes, which hide which size is slow; and a fixed rate beside the closed
+  loop for Postgres only.
+- **What is lost:** the closed loop's tail latencies are too low when a server stalls
+  (E-0160). A fixed rate remains for Zeta alone, where that matters most.
+
+W6 is dropped, as W7 across ranges answers the same question. A database's other ways of
+doing a workload (Postgres's W8 with SERIALIZABLE or advisory locks) now run only on
+request. For Postgres the owner keeps row locks
+(`SELECT ... FOR UPDATE`) as the default, being the most used way. SERIALIZABLE is common
+too, but slow on W8's popular items. Advisory locks are rarer; in the run of
+2026-12-21 they matched row locks on one node (1.9 k orders/s against 2.0 k), did more
+on three (0.9 k against 0.7 k), and had a much lower p99 on both.
+
+Every database now runs W7 and W8, since moving money and placing an order are what
+applications need of any of them. TiKV and FoundationDB have transactions for it,
+and Redis a script.
+
+ScyllaDB's way is simpler than in E-0206, which it replaces but for the durability
+settings. The former one had never run, and was hard to follow:
+
+- **Every record is its own partition,** found by tenant through ScyllaDB's own index.
+  With 100 records to a partition, unrelated conditional updates waited for each other.
+- **An insert claims the external id, then writes the record.** An update is one
+  `UPDATE ... IF EXISTS`.
+- **A transfer or order is saved as started, then changed step by step, then marked
+  done.** Each step is one conditional write with a receipt. If something runs out, the
+  client undoes the steps before. The intent used to be saved last, so that nothing
+  could have finished it after a crash.
+- **A step whose outcome is unknown is settled by its receipt.** The first test on three
+  nodes showed that this is no rare case: ScyllaDB answers "write timeout due to
+  uncertainty" whenever clients compete for a partition, even with 32 requests out.
+- **It also refuses reads once its queue is full,** where the others let them wait, so
+  the client tries a refused index scan again. The wait counts.
+- **Rejected:** leaving W7 and W8 out for ScyllaDB; all accounts in one partition, which
+  would be all or nothing but one at a time; and plain writes, which let a duplicate
+  overwrite a record.
+
+Benchmarks always run in Docker, on every machine, so that results stay
+comparable. Until now nothing said so, and some earlier runs were native.
+
+What stays weaker on ScyllaDB than elsewhere: others can see a transfer half done, the index may lag,
+and an update raises no version number.
+
+SQLite leaves the benchmarks. It runs inside the application, without a network or a
+server, so it answers another question than the other databases do. TigerBeetle
+leaves too: it is too specialized, and ran only its own benchmark, whose results do
+not compare with W1 to W8.
+
 ## E-0307 · 2026-12-27 · Experiment · What crossing ranges costs, and how a range could use many cores
 
 Affects: R-TXN-6, R-PART-6, R-PERF-4 (#52); steps 0 and 1 of

@@ -48,17 +48,16 @@
 #   DO_CLIENT_SIZE  the load generator, default s-4vcpu-8gb; if it limits a
 #                   run (results report how late it sent requests), give
 #                   it more
-# and run.sh's settings (MODE, WORKLOADS, CONNECTIONS, ...), passed through,
-# except ZETA_BIN, which works only locally.
+# and run.sh's settings (SETUPS, ROUNDS, WORKLOADS, ...), passed through,
+# except ZETA_BIN, which works only locally. Its defaults take over an hour
+# per target, during which the servers are billed.
 # Each database container may use all but 1 GB of its server's memory and
-# all its CPUs, except that TigerBeetle's get 3 GB, and TiKV (with
-# three stores, the first) shares its server with its placement driver
+# all its CPUs, except that TiKV (with three stores, the first) shares its server with its placement driver
 # (1 CPU, 1 GB).
 #
 # Targets: every one of run.sh's, by name (not `all`). On one database server: zeta1, zeta1r,
-# postgres, mariadb, redis, sqlite, tikv, fdb and scylla1; on three: zeta3,
-# zeta3r, zeta3p, zeta3mem, pgsync, galera3, tikv3, tigerbeetle and scylla3. SQLite
-# runs inside the load generator, on that server's disk.
+# postgres, mariadb, redis, tikv, fdb and scylla1; on three: zeta3,
+# zeta3r, zeta3p, zeta3mem, pgsync, galera3, tikv3 and scylla3.
 #
 # Before each target every server's fsync latency is measured, and across
 # it the share of CPU time that the host gave to others (steal). They go to
@@ -75,8 +74,8 @@ DO_SIZE=${DO_SIZE:-s-4vcpu-8gb}
 DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 # DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
 IMAGE=docker-20-04
-SINGLE_TARGETS="zeta1 zeta1r postgres mariadb redis sqlite tikv fdb scylla1"
-MULTI_TARGETS="zeta3 zeta3r zeta3p zeta3mem pgsync galera3 tikv3 tigerbeetle scylla3"
+SINGLE_TARGETS="zeta1 zeta1r postgres mariadb redis tikv fdb scylla1"
+MULTI_TARGETS="zeta3 zeta3r zeta3p zeta3mem pgsync galera3 tikv3 scylla3"
 # Without debug information (scripts/build-linux.sh): the same code,
 # a fifth of the upload.
 BIN_AMD64="$PWD/target/linux-amd64/stripped"
@@ -99,9 +98,11 @@ check_targets() {
   done
 }
 
-# run.sh would look for ZETA_BIN's directory on servers that lack it.
-no_prebuilt() {
+# Refuse settings that run.sh would, before anything is built or created.
+check_settings() { # targets...
+  # run.sh would look for its directory on servers that lack it.
   [ -z "${ZETA_BIN:-}" ] || die "ZETA_BIN works only with scripts/bench/run.sh, not on remote servers"
+  CHECK_ONLY=1 scripts/bench/run.sh "$@"
 }
 
 # The firewall on every droplet tagged zeta-bench; created the first time.
@@ -213,7 +214,7 @@ run() {
   [ -s "$BENCH_REMOTE/hosts" ] || die "no servers; create them with: $0 up"
   [ $# -gt 0 ] || set -- zeta3 pgsync
   check_targets "$@"
-  no_prebuilt
+  check_settings "$@"
   local t
   for t in "$@"; do
     [[ " $SINGLE_TARGETS " == *" $t "* || -n "$(host_ip db3)" ]] || die "$t needs three database servers: $0 up 3"
@@ -299,7 +300,7 @@ print("%d droplets, together $%.4f an hour" % (len(ds), sum(d["size"]["price_hou
 session() {
   [ $# -gt 0 ] || set -- zeta3 pgsync
   check_targets "$@"
-  no_prebuilt
+  check_settings "$@"
   need_doctl
   # Never delete droplets this session did not create.
   [ -z "$(droplets)" ] || die "droplets tagged $TAG exist already; delete them with: $0 down"
@@ -317,11 +318,19 @@ session() {
     return
   fi
   up 3
-  run "${multi[@]}"
+  # A failure among the three-node targets must not cost the results of the
+  # others. Not `|| rc=$?`, under which run would go on after an error.
+  local rc
+  set +e
+  (set -e; run "${multi[@]}")
+  rc=$?
+  set -e
+  [ $rc != 130 ] || exit 130 # interrupted
   if [ ${#single[@]} -gt 0 ]; then
     shrink
     run "${single[@]}"
   fi
+  return $rc
 }
 
 cmd=${1:-}

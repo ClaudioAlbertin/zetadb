@@ -68,9 +68,9 @@ How much each mode saves depends on which of the two dominates:
 
 None of the modes raises what the disks can absorb in the long run.
 They change latency below saturation, absorb bursts, and, where fsyncs
-are few and large, flush more bytes per fsync. Rated capacity (R-PERF-5)
-shows the gain: a lower p99 lets the rate climb further before the
-target is missed. **[analysis]**
+are few and large, flush more bytes per fsync. The four setups
+(R-PERF-5) show the gain: with a fixed number of requests out, a lower
+latency is also a higher throughput. **[analysis]**
 
 ## Mode 1: `memory` (majority in memory)
 

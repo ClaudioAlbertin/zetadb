@@ -1,6 +1,8 @@
 # In-memory ordered indexes: what Zeta can learn from them
 
-Research note for Zeta (a distributed key-value database in Rust whose Raft-replicated nodes run Zeta's own LSM engine). Group: memtable and index structures (Masstree, ART, HOT, START, Wormhole, skip lists, B-trees, and Rust crates). Date: 2026-12-17.
+Research note for Zeta (a distributed key-value database in Rust whose Raft-replicated nodes run Zeta's own LSM engine). Group: memtable and index structures (Masstree, ART, HOT, START, Wormhole, skip lists, B-trees, and Rust crates). Date: 2026-12-17, updated 2026-12-26.
+
+**Since measured on Zeta (E-0305):** an adaptive radix tree and `crossbeam-skiplist` were both built in place of the B-tree, and neither was adopted. The radix tree was faster at inserts and point reads but slower at scans and flushes; the skiplist was slower at everything on one thread and faster only when several threads commit at once. Through a server neither was clearly faster. The rest of this note is from before that.
 
 ## Method and confidence
 

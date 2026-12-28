@@ -18,6 +18,17 @@ use zeta_core::rng::SimRng;
 /// index.
 pub const PER_TENANT: u64 = 100;
 
+/// The records W4 reads: all of a tenant's, but only 10 if values have
+/// 16 KiB or more. With 2,048 requests out, 100 such records each would be
+/// over 3 GB of answers at once, more than a database node may use.
+pub fn scan_records(value_size: usize) -> u64 {
+    if value_size >= 16 << 10 {
+        10
+    } else {
+        PER_TENANT
+    }
+}
+
 /// W7: the balance every account opens with.
 pub const OPENING_BALANCE: u64 = 1_000_000;
 
@@ -53,7 +64,8 @@ pub enum Workload {
     W2,
     /// Update a value, keys unchanged.
     W3,
-    /// Read one tenant's 100 records through the tenant index.
+    /// Read one tenant's records, [`scan_records`] of them, through the
+    /// tenant index.
     W4,
     /// 70% W1, 20% W3, 5% W2, 5% W4.
     W5,
@@ -107,8 +119,7 @@ impl Workload {
         }
     }
 
-    /// Transfers between accounts, which only targets that can apply them
-    /// all or nothing run.
+    /// Transfers between accounts.
     pub fn is_ledger(self) -> bool {
         matches!(self, Workload::W7 | Workload::W7z)
     }
@@ -245,6 +256,12 @@ mod tests {
             assert_eq!(Workload::parse(name).unwrap().name(), name);
         }
         assert!(Workload::parse("w6").is_err());
+    }
+
+    // spec: R-PERF-5
+    #[test]
+    fn scans_of_large_values_read_fewer_records() {
+        assert_eq!([128, 1024, 16 << 10].map(scan_records), [100, 100, 10]);
     }
 
     #[test]

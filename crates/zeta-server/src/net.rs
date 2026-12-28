@@ -135,6 +135,15 @@ pub(crate) async fn dial_peer(addr: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
+/// Dial `addr` and send `hello` at once, not with the first message. A peer
+/// that is still starting closes the link when it gets one: at once, and not
+/// when the link has stood for a while and its loss counts as an outage (#93).
+async fn open_link(addr: &str, hello: &[u8]) -> std::io::Result<TcpStream> {
+    let mut s = dial_peer(addr).await?;
+    s.write_all(hello).await?;
+    Ok(s)
+}
+
 /// The sending end of the link to another node.
 #[derive(Clone)]
 pub(crate) struct Peer {
@@ -178,9 +187,11 @@ pub(crate) fn spawn_peer(
         let mut log = LinkLog::new(node, &addr);
         let mut backoff = Duration::from_millis(20);
         let mut buf = BytesMut::with_capacity(256 << 10);
+        let mut hello = BytesMut::new();
+        wire::encode_frame(&mut hello, &node_frame(Body::Hello(ipb::PeerHello {})));
         loop {
-            let mut stream = match dial_peer(&addr).await {
-                // The backoff resets only once a write succeeds: a peer
+            let mut stream = match open_link(&addr, &hello).await {
+                // The backoff resets only once a message is written: a peer
                 // that accepts and closes at once (one refusing this node's
                 // hello, say) must not be redialed in a tight loop.
                 Ok(s) => s,
@@ -195,7 +206,7 @@ pub(crate) fn spawn_peer(
                     continue;
                 }
             };
-            wire::encode_frame(&mut buf, &node_frame(Body::Hello(ipb::PeerHello {})));
+            gauges.traffic.sent(Link::Nodes, hello.len());
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
             up.store(true, Relaxed);
@@ -583,6 +594,26 @@ mod tests {
         drop(first);
         let again = tokio::time::timeout(Duration::from_secs(2), l.accept()).await;
         assert!(again.is_ok(), "the closed connection was not redialed");
+    }
+
+    /// A link says hello at once, before there is a message for the peer: one
+    /// that is still starting then closes it before it counts as standing (#93).
+    // spec: R-WIRE-1
+    #[tokio::test]
+    async fn a_link_says_hello_without_traffic() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _tx = super::spawn_peer(
+            2,
+            l.local_addr().unwrap().to_string(),
+            Arc::new(zeta_core::hlc::Hlc::logical()),
+            Arc::new(Gauges::new(1)),
+            Arc::new(Announced::new()),
+        );
+        let (mut s, _) = l.accept().await.unwrap();
+        let first = read_frame(&mut s, |_| MAX_PROBE_FRAME);
+        let first = tokio::time::timeout(Duration::from_secs(2), first).await;
+        let first = first.expect("silent").and_then(decode_node_frame);
+        assert!(matches!(first, Some(Body::Hello(_))));
     }
 
     /// A peer that accepts and closes every connection at once is redialed
