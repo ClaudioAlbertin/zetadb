@@ -23,9 +23,9 @@ somewhere. Each gap measured so far, and what it points to:
 
 | Gap | Evidence | What it points to |
 |---|---|---|
-| Inserts at 1 request in flight: Postgres 23.5 k/s against Zeta's 20.4 k/s (W2) | BENCHMARKS.md headline; E-0091 | The commit path's fsync and the background writes that compete with it, not the shape of the tree |
-| 100-record scans: Postgres 7.7 k/s against Zeta's 5.5 k/s (W4), though Postgres's p99 is 80 ms against 23 ms | BENCHMARKS.md headline | The scan path: runs merged per scan, a seek per run, no prefetch |
-| In process, RocksDB writes 3–4× faster, scans 3.3× faster, and stalls at most 0.2 ms against Zeta's 0.8–3.4 s | BENCHMARKS.md, "Storage engine against fjall and RocksDB" | One compaction at a time, output files cut by size only (`lsm/mod.rs` `add_raw`), L0 compacted all at once |
+| Inserts at 1 request in flight: Postgres 23.5 k/s against Zeta's 20.4 k/s (W2) | BENCHMARKS.md at commit 4b0f66c, 2026-12-18; E-0091 | The commit path's fsync and the background writes that compete with it, not the shape of the tree |
+| 100-record scans: Postgres 7.7 k/s against Zeta's 5.5 k/s (W4), though Postgres's p99 is 80 ms against 23 ms | BENCHMARKS.md at commit 4b0f66c, 2026-12-18 | The scan path: runs merged per scan, a seek per run, no prefetch |
+| In process, RocksDB writes 3–4× faster, scans 3.3× faster, and stalls at most 0.2 ms against Zeta's 0.8–3.4 s | BENCHMARKS.md at commit 4b0f66c, "Storage engine against fjall and RocksDB" | One compaction at a time, output files cut by size only (`lsm/mod.rs` `add_raw`), L0 compacted all at once |
 | The log writes 2.7× its content at 1 in flight, and its tail comes from btrfs stalling every sync at once | E-0101, E-0105 | The file system on the log's path |
 
 The literature gives no single structure that wins everywhere:
@@ -690,5 +690,6 @@ then:
   `research/leanstore-umbra.md`, `research/aerospike.md` and
   `research/innodb.md`.
 
-The log measurements are in `bench-results/logwrite-*.jsonl` and in
-BENCHMARKS.md, "Raft log write path (2026-12-21)".
+The log measurements are in BENCHMARKS.md, "Raft log write path
+(2026-12-21)", and their raw rows in `bench-results/logwrite-*.jsonl` at
+commit 4b0f66c.

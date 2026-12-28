@@ -233,6 +233,10 @@ full *test* tiers.
 - **Long enough.** Never less than 20 s per run for writes, the default: the
   storage engine merges only every 6 to 15 s, and a run without a merge looks
   better than it is. Confirm a difference below 10 % with `DURATION=60`.
+- **Raw rows stay out of git,** which ignores `bench-results/`. Give the numbers
+  that matter in the commit message. BENCHMARKS.md holds only the comparison
+  with other systems, each table replaced by the next, and only the raw rows of
+  its tables are committed.
 - **A closed loop** in the four setups: 32 connections with 1 or 64 requests in
   flight. `RATE` is for Zeta's steadiness and overload, not for comparisons.
 - **One at a time.** Check that no other benchmark or heavy build runs on the
