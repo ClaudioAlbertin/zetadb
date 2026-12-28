@@ -215,7 +215,7 @@ full *test* tiers.
 | When | Command |
 |---|---|
 | While working on a change that may affect performance | `scripts/test-perf.sh quick AREA`: a few workloads, Zeta alone, minutes |
-| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 45 minutes |
+| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 75 minutes |
 | Only when the human asks | `scripts/test-perf.sh comparison`: with the other databases, hours |
 
 - **What may affect performance:** the path of a read, write or transaction;
@@ -230,6 +230,9 @@ full *test* tiers.
   alone) may run natively, to find a cause, but its numbers decide nothing.
 - **On the SSD.** A RAM disk only serves to try something out while optimizing;
   confirm it on the SSD.
+- **Long enough.** Never less than 20 s per run for writes, the default: the
+  storage engine merges only every 6 to 15 s, and a run without a merge looks
+  better than it is. Confirm a difference below 10 % with `DURATION=60`.
 - **A closed loop** in the four setups: 32 connections with 1 or 64 requests in
   flight. `RATE` is for Zeta's steadiness and overload, not for comparisons.
 - **One at a time.** Check that no other benchmark or heavy build runs on the
