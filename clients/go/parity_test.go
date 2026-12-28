@@ -104,7 +104,7 @@ func TestSameLimitsAsRust(t *testing.T) {
 	}{
 		{"crates/zeta-core/src/limits.rs", "MAX_BATCH_OPS", maxBatchOps},
 		{"crates/zeta-core/src/limits.rs", "SESSION_WINDOW", sessionWindow},
-		{"crates/zeta-core/src/layout.rs", "META_RANGE", metaRange},
+		{"crates/zeta-core/src/layout.rs", "META_GROUP", metaGroup},
 		{"crates/zeta-core/src/hlc.rs", "LOGICAL_BITS", logicalBits},
 		{"crates/zeta-proto/src/lib.rs", "DEFAULT_REQUEST_BYTES", defaultRequestBytes},
 		{"crates/zeta-proto/src/lib.rs", "FRAME_TAG", frameTag},
@@ -166,16 +166,24 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ReadMode":              "session bounded_ms as_of",
 		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
-			"get_many batch delete_range set_ttl cross",
+			"get_many batch delete_range set_ttl shards",
 		"TopologyRequest":        "keyspaces",
-		"TopologyResponse":       "ranges leaders placements max_request_bytes leads holders",
+		"TopologyResponse":       "groups leaders placements max_request_bytes leads holders",
 		"Holders":                "slots",
-		"Placement":              "keyspace range",
-		"NodesRequest":           "action slots zone replication_factor",
-		"NodesResponse":          "nodes replication_factor",
+		"Placement":              "keyspace group",
+		"NodesRequest":           "action slots zone replication_factor groups",
+		"NodesResponse":          "nodes replication_factor groups",
 		"Node":                   "slot addr zone removed member live replicas",
+		"ShardsRequest":          "move after use",
+		"MoveShard":              "keyspace group",
+		"ShardsResponse":         "shards more report",
+		"Shard":                  "keyspace group moving_to",
+		"ShardReport":            "over_ms together groups moves other silent",
+		"Together":               "keyspaces reads writes groups",
+		"GroupUse":               "group reads writes crossing work",
+		"ShardAdvice":            "keyspace from to crossing crossing_after work_after busiest busiest_after",
 		"Origin":                 "session seq",
-		"RegisterSessionRequest": "session range",
+		"RegisterSessionRequest": "session keyspace",
 		"Record":                 "pk value version keys expires_at_ms",
 		"WriteResult":            "version deleted existed incremented value",
 		"TxnFailure":             "is_condition index error",
@@ -186,21 +194,18 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"DeleteRangeResponse":    "deleted next",
 		"ScanItem":               "key record",
 		"ScanResponse":           "items cursor",
-		"Error":                  "code message current_version value retry_after_ms",
-		"Response": "ts id error ok write get scan txn topology cross changes nodes get_many " +
-			"batch delete_range timing",
-		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us lock_us " +
+		"Error":                  "code message current_version value retry_after_ms group",
+		"Response": "ts id error ok write get scan txn topology changes nodes get_many " +
+			"batch delete_range timing shards",
+		"Timing": "total_us pacing_us queue_us commit_us apply_us read_us lease_us order_us " +
 			"resolve_us install_us network_us node spans left_out", // Between nodes only.
-		"Span":  "name start_us took_us range sent_to node within",
+		"Span":  "name start_us took_us group sent_to node within",
 		"Tuple": "components", "UniqueKey": "index key", "Frame": "request response", "Empty": "",
 	}
 	msgs := pb.File_zeta_v1_zeta_proto.Messages()
 	for i := range msgs.Len() {
 		m := msgs.Get(i)
 		name := string(m.Name())
-		if strings.HasPrefix(name, "Cross") {
-			continue // Between nodes only.
-		}
 		want, ok := known[name]
 		if !assert.True(t, ok, "message %s is new: handle it, then list it here", name) {
 			continue

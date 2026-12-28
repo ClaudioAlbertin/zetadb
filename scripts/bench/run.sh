@@ -9,7 +9,7 @@
 # Usage: scripts/bench/run.sh [TARGET...]
 #   With no targets, the default set:
 #     zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3
-#   On request only: zeta1r zeta3r zeta3mem galera3. `all` runs every target.
+#   On request only: zeta1r zeta3r zeta3p zeta3mem galera3. `all` runs every target.
 #
 # Settings, as environment variables:
 #   SETUPS       the load and value size, run one after another, by name
@@ -22,14 +22,14 @@
 #                CONNECTIONS is over all the target's nodes; each keeps
 #                INFLIGHT requests out (zeta-bench --help says how each
 #                target handles more than one).
-#   ROUNDS       default 3: every setup and target runs once per round, so
+#   ROUNDS       default 2: every setup and target runs once per round, so
 #                that a drift of the machine meets all of them alike. The
 #                table shows the median and the range.
 #   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; also w7z. W7, W7z
 #                and W8 run only with values of 1 KiB.
-#   DURATION     measured seconds per workload and round (default 60: in
-#                less, a slow database may do none of the work it puts
-#                off, such as checkpoints, and look better than it is)
+#   DURATION     measured seconds per workload and round (default 20: in
+#                less, a database may do none of the work it puts off,
+#                such as checkpoints and merges, and look better than it is)
 #   WARMUP       unmeasured seconds before each (default 3)
 #   RECORDS      default 200000 at 1 KiB, and as many as keep the data
 #                near 200 MiB at other sizes
@@ -47,10 +47,12 @@
 #                Several, separated by commas, are compared: each round runs
 #                every one, all driven by the last one's zeta-bench.
 #   ZETA_ARGS    extra zeta-server flags, for experiments
-#   PG_DEFAULTS=1, RANGES, MARIA_VERSION, FDB_VERSION: see the target files.
+#   PG_DEFAULTS=1, GROUPS, MARIA_VERSION, FDB_VERSION: see the target files.
 #
 # Results go to bench-results/<time>.jsonl, and a table of them is
 # printed at the end (zeta-bench report FILE does the same for any file).
+# The conditions of the run are printed above it, and kept in
+# bench-results/<time>.conditions.txt: quote them with the numbers.
 # The field `build` of a zeta-bench result holds the directory of the
 # binaries and the first 12 digits of zeta-server's SHA-256.
 #
@@ -70,7 +72,7 @@ for f in "$HERE"/targets/*.sh; do
 done
 
 DEFAULT_TARGETS="zeta1 zeta3 postgres pgsync mariadb redis tikv tikv3 fdb scylla1 scylla3"
-ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3mem galera3"
+ALL_TARGETS="$DEFAULT_TARGETS zeta1r zeta3r zeta3p zeta3mem galera3"
 if [ $# -eq 0 ]; then
   read -ra targets <<< "$DEFAULT_TARGETS"
 elif [ "$*" = all ]; then
@@ -116,7 +118,7 @@ for round in $(seq 1 "$ROUNDS"); do
     done
   done
 done
-summary
+summary "${targets[@]}"
 if [ ${#failed[@]} -gt 0 ]; then
   printf 'FAILED: %s\n' "${failed[@]}" >&2
   exit 1

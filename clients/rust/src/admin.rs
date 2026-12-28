@@ -1,10 +1,10 @@
-//! Managing the cluster's nodes.
+//! Managing the cluster's nodes, and which group has what.
 
 use crate::{Error, raw};
 
-pub use crate::raw::Node;
+pub use crate::raw::{GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
 
-/// Manages the cluster's nodes: see [`Client::admin`](crate::Client::admin).
+/// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).
 #[derive(Clone)]
 pub struct Admin {
     pub(crate) raw: raw::Client,
@@ -21,7 +21,7 @@ impl Admin {
     /// other: a node is out, and may be stopped, once it is no `member` any
     /// more. Until then [`Admin::admit_nodes`] takes the removal back. Refused
     /// if the nodes left would not hold a live majority of the cluster, or of
-    /// the nodes that vote in the meta range.
+    /// the nodes that vote in the meta group.
     pub async fn remove_nodes(&self, slots: &[u64]) -> Result<Vec<Node>, Error> {
         Ok(self.raw.remove_nodes(slots).await?)
     }
@@ -37,16 +37,53 @@ impl Admin {
         Ok(self.raw.evacuate_zone(zone).await?)
     }
 
-    /// On how many nodes each range is kept, or on all of them if there are
+    /// On how many nodes each group is kept, or on all of them if there are
     /// fewer.
     pub async fn replication_factor(&self) -> Result<u32, Error> {
         Ok(self.raw.replication_factor().await?)
     }
 
-    /// Change the replication factor. Returns once it is decided: the ranges
+    /// Change the replication factor. Returns once it is decided: the groups
     /// then get replicas, or give them up, one after the other, which
     /// [`Admin::nodes`] shows.
     pub async fn set_replication_factor(&self, replicas: u32) -> Result<(), Error> {
         Ok(self.raw.set_replication_factor(replicas).await?)
+    }
+
+    /// In how many groups the keyspaces are, or are to be.
+    pub async fn groups(&self) -> Result<u32, Error> {
+        Ok(self.raw.groups().await?)
+    }
+
+    /// Change how many groups the keyspaces are in: usually to the number of
+    /// nodes, after nodes joined or left. Returns once it is decided. Missing
+    /// groups then begin, empty: [`Admin::shard_report`] tells what best moves
+    /// there. With fewer, the keyspaces of those after the last go to the
+    /// others, which [`Admin::shards`] shows.
+    pub async fn set_groups(&self, groups: u32) -> Result<(), Error> {
+        Ok(self.raw.set_groups(groups).await?)
+    }
+
+    /// Every keyspace's shard, by name, and which group has it.
+    pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
+        Ok(self.raw.shards().await?)
+    }
+
+    /// What the keyspaces are used for: how much each group has to do, which
+    /// keyspaces transactions use together, and which moves would help. Nothing
+    /// moves by itself.
+    pub async fn shard_report(&self) -> Result<ShardReport, Error> {
+        Ok(self.raw.shard_report().await?)
+    }
+
+    /// Move a keyspace's shard to another group. Returns once it is there.
+    /// Between groups on the same nodes that takes some milliseconds, for which
+    /// requests for it wait. To a group on other nodes, its data is copied there
+    /// first, while it is used. A shard moves only while the nodes of both
+    /// groups are up. If it is not there by the deadline, this fails with an
+    /// unknown outcome, and the move goes on: [`Admin::shards`] tells where the
+    /// shard is. It is safe to call again.
+    pub async fn move_shard(&self, keyspace: &str, group: u32) -> Result<(), Error> {
+        Ok(self.raw.move_shard(keyspace, group).await?)
     }
 }

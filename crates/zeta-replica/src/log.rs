@@ -261,7 +261,7 @@ struct Group {
     conf: Option<ConfState>,
     /// The index of the configuration change `conf` reflects, 0 if none.
     conf_index: u64,
-    /// The version of the range's entry in the table of placements that
+    /// The version of the group's entry in the table of placements that
     /// `conf` follows (R-PART-7), 0 if none.
     conf_placed: u64,
 }
@@ -299,7 +299,7 @@ impl Group {
 }
 
 /// What a group's log holds, to be read without the lock of the node's log:
-/// a replica asks on every pass, and with many ranges their threads would
+/// a replica asks on every pass, and with many groups their threads would
 /// spend most of an idle node's time on that lock (E-0279). Only the replica
 /// that owns the group changes it, so it always reads what it last wrote.
 #[derive(Default)]
@@ -723,6 +723,22 @@ impl LogStore {
     }
 }
 
+impl Group {
+    /// A new group, as replica `id` founds it with the members `conf`.
+    fn founded(id: u64, conf: ConfState) -> Group {
+        let mut gr = Group {
+            replica: id,
+            conf: Some(conf),
+            snap_index: INIT_INDEX,
+            snap_term: INIT_TERM,
+            ..Group::default()
+        };
+        gr.hard.term = INIT_TERM;
+        gr.hard.commit = INIT_INDEX;
+        gr
+    }
+}
+
 /// One Raft group's view of the node's shared log: what raft-rs reads as
 /// its [`Storage`], and where the replica appends.
 pub struct RaftLog {
@@ -803,19 +819,15 @@ impl RaftLog {
             let mut l = log.lock().expect("log lock poisoned");
             match l.groups.entry(group) {
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    let founding = found && !bootstrap.voters.is_empty();
-                    let mut gr = Group {
-                        replica: id,
-                        conf: Some(bootstrap),
-                        ..Group::default()
-                    };
-                    if founding {
-                        gr.snap_index = INIT_INDEX;
-                        gr.snap_term = INIT_TERM;
-                        gr.hard.term = INIT_TERM;
-                        gr.hard.commit = INIT_INDEX;
-                    }
-                    v.insert(gr);
+                    v.insert(if found && !bootstrap.voters.is_empty() {
+                        Group::founded(id, bootstrap)
+                    } else {
+                        Group {
+                            replica: id,
+                            conf: Some(bootstrap),
+                            ..Group::default()
+                        }
+                    });
                     l.push_replica(group);
                     l.push_hard(group);
                     l.push_conf(group);
@@ -889,6 +901,24 @@ impl RaftLog {
         self.replace(id, false)
     }
 
+    /// Found the group, durably, as its replica `id`, with the members `conf`,
+    /// on a node that never held it: see [`RaftLog::found`].
+    pub fn begin(&mut self, id: u64, conf: ConfState) -> io::Result<()> {
+        // Invariant: the caller checked. A replica that forgot its votes could
+        // elect two leaders.
+        assert_eq!(self.replica(), (0, false), "the node held the group before");
+        let g = self.group;
+        let mut l = self.lock();
+        *l.group_mut(g) = Group::founded(id, conf);
+        // Which replica it is comes last: with only some of the others written,
+        // the node still holds none.
+        l.push_hard(g);
+        l.push_conf(g);
+        l.push_compact(g);
+        l.push_replica(g);
+        l.sync()
+    }
+
     fn replace(&mut self, replica: u64, gone: bool) -> io::Result<()> {
         let g = self.group;
         let mut l = self.lock();
@@ -932,7 +962,7 @@ impl RaftLog {
         self.summary.conf_index.load(Ordering::Acquire)
     }
 
-    /// The version of the range's entry in the table of placements that the
+    /// The version of the group's entry in the table of placements that the
     /// configuration follows, 0 if none.
     pub fn conf_placed(&self) -> u64 {
         self.summary.conf_placed.load(Ordering::Acquire)
@@ -940,7 +970,7 @@ impl RaftLog {
 
     /// Record a new configuration, as of the configuration change at
     /// `index` (or a snapshot's), that follows version `placed` of the
-    /// range's placement. Not durable until a flush. The index may
+    /// group's placement. Not durable until a flush. The index may
     /// be lower than before: a snapshot's configuration can be older than
     /// one this replica was given early (E-0252), and the changes between
     /// the two are then applied again.
@@ -1146,7 +1176,7 @@ impl RaftLog {
         drop(gr);
         l.push_compact(g);
         // No fsync of its own: the record goes with the writer's next one,
-        // shared with every other range's appends and compactions (T-030),
+        // shared with every other group's appends and compactions (T-030),
         // and the segments it frees are deleted once it is durable.
         let job = l.submit()?;
         l.compacted_in = Some(job);

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, CrossOp, Error, Origin};
+use zeta_core::{BatchOp, Error, Origin};
 
 use crate::replica::{Prepared, Reply};
 
@@ -36,8 +36,8 @@ pub trait Shell: Sync {
         self.sleep_until(at)
     }
 
-    /// Whether this node leads `range`, as far as it knows.
-    fn leads(&self, range: u32) -> bool;
+    /// Whether this node leads `group`, as far as it knows.
+    fn leads(&self, group: u32) -> bool;
 
     /// How far storage is behind: this node's, or that of the quorum its
     /// commits wait for, whichever presses harder.
@@ -49,7 +49,10 @@ pub trait Shell: Sync {
 
     /// The error for a request over `limit`, which is counted.
     fn refuse(&self, limit: Limit, retry_after_ms: Option<u32>) -> Error;
+}
 
+/// One whose replica thread takes writes that nothing orders.
+pub trait Unordered: Shell {
     /// Hand a write to the replica thread, without waiting.
     fn send(&self, w: Write) -> Result<Self::Answer, NotSent>;
 }
@@ -78,7 +81,7 @@ pub enum NotSent {
 /// A write or a transaction on its way to a replica thread, encoded for the
 /// log already by the task that received it.
 pub struct Write {
-    pub range: u32,
+    pub group: u32,
     pub op: Prepared,
     /// What it holds of the budget for bytes until the thread takes it.
     pub bytes: usize,
@@ -150,6 +153,11 @@ impl Admission {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
+    /// A write that held `bytes` of the budget is over ([`Reserved::keep`]).
+    pub fn give_back(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
     /// Hold `bytes` of the budget for a write still waiting in the pacer,
     /// whose body counts against memory before it is queued (T-023).
     fn reserve(&self, bytes: usize) -> bool {
@@ -173,7 +181,7 @@ impl Admission {
 
 /// Bytes a write holds of the admission budget while it waits in the
 /// pacer; given back on drop unless the write was queued.
-struct Reserved<'a> {
+pub struct Reserved<'a> {
     admission: &'a Admission,
     bytes: usize,
 }
@@ -187,18 +195,57 @@ impl<'a> Reserved<'a> {
     }
 }
 
-impl Drop for Reserved<'_> {
-    fn drop(&mut self) {
-        self.admission.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+impl Reserved<'_> {
+    /// How many they are. Whoever asks gives them back with
+    /// [`Admission::give_back`].
+    pub fn keep(self) -> usize {
+        std::mem::ManuallyDrop::new(self).bytes
     }
 }
 
-/// Queue a write of `bytes` for this node's replica of `range`, once storage
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.admission.give_back(self.bytes);
+    }
+}
+
+/// Wait until storage can take a transaction of `bytes` in ordered groups,
+/// the first of which this node leads. It holds its bytes of the budget until
+/// it is over, as the groups keep it until then.
+pub async fn admit<S: Shell>(
+    s: &S,
+    group: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<Reserved<'_>, Error> {
+    let (held, wait) = admit_after(s, s.now(), group, bytes, deadline)?;
+    if let Some(at) = wait {
+        s.wait_turn(at).await;
+    }
+    Ok(held)
+}
+
+/// The same for whoever cannot wait here, `now`: also returns until when to
+/// wait, if storage cannot take it yet.
+pub fn admit_after<S: Shell>(
+    s: &S,
+    now: u64,
+    group: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<(Reserved<'_>, Option<u64>), Error> {
+    let held = Reserved::new(s.admission(), bytes);
+    let held = held.ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
+    let wait = turn(s, now, group, bytes, deadline)?;
+    Ok((held, wait))
+}
+
+/// Queue a write of `bytes` for this node's replica of `group`, once storage
 /// can take it. Its bytes count against the node's budget while it waits.
 /// Its result is the [`outcome`] of what this returns.
-pub async fn enqueue<S: Shell>(
+pub async fn enqueue<S: Unordered>(
     s: &S,
-    range: u32,
+    group: u32,
     op: BatchOp,
     origin: Option<Origin>,
     bytes: usize,
@@ -206,11 +253,9 @@ pub async fn enqueue<S: Shell>(
 ) -> Result<S::Answer, Error> {
     let held =
         Reserved::new(s.admission(), bytes).ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    if is_paced(&op) {
-        pace(s, range, bytes, deadline).await?;
-    }
+    pace(s, group, bytes, deadline).await?;
     let w = Write {
-        range,
+        group,
         // Encoded here, on this task, not on the replica thread.
         op: Prepared::new(op, origin),
         bytes,
@@ -224,32 +269,34 @@ pub async fn enqueue<S: Shell>(
     send_admitted(s, bytes, || s.send(w))
 }
 
-/// Whether a write waits its turn in the pacer (R-LAT-4). Of a
-/// transaction across ranges only the prepare does, which carries its
-/// data and holds no lock in this range yet: the steps after it release
-/// locks, so holding them back would only make others wait longer.
-fn is_paced(op: &BatchOp) -> bool {
-    match op {
-        BatchOp::Write(_) | BatchOp::Txn(_) => true,
-        BatchOp::Cross(c) => matches!(c, CrossOp::Prepare { .. }),
-    }
-}
-
 /// Wait until storage can take a write of `bytes` (R-LAT-4). A write may
 /// wait at most half the time left before its deadline, leaving the other
 /// half for its commit; one that would have to wait longer is rejected at
 /// once with `Overloaded`, unexecuted, and takes no share of the rate.
 /// Only the leader paces: a follower forwards nothing and answers
 /// `NotLeader` without delay.
-async fn pace<S: Shell>(s: &S, range: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
-    if !s.leads(range) {
-        return Ok(());
+async fn pace<S: Shell>(s: &S, group: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
+    if let Some(at) = turn(s, s.now(), group, bytes, deadline)? {
+        s.wait_turn(at).await;
+    }
+    Ok(())
+}
+
+/// Until when [`pace`] waits, if it has to.
+fn turn<S: Shell>(
+    s: &S,
+    now: u64,
+    group: u32,
+    bytes: usize,
+    deadline: u64,
+) -> Result<Option<u64>, Error> {
+    if !s.leads(group) {
+        return Ok(None);
     }
     // A commit waits for a quorum, so writes go no faster than the slower
-    // of this node's storage and the quorum's (T-022). The ranges share
+    // of this node's storage and the quorum's (T-022). The groups share
     // the node's engine, and so one pacer, fed one debt for the node.
     let debt = s.debt();
-    let now = s.now();
     let left = deadline.saturating_sub(now);
     match s.pacer().admit(now, bytes as u64, debt, left / 2) {
         // The hint: when the writes admitted so far will have gone.
@@ -261,11 +308,8 @@ async fn pace<S: Shell>(s: &S, range: u32, bytes: usize, deadline: u64) -> Resul
                 .clamp(1, u32::MAX as u64) as u32;
             Err(s.refuse(Limit::Pacing, Some(ms)))
         }
-        Some(0) => Ok(()),
-        Some(w) => {
-            s.wait_turn(now + w).await;
-            Ok(())
-        }
+        Some(0) => Ok(None),
+        Some(w) => Ok(Some(now + w)),
     }
 }
 

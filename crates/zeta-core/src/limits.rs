@@ -11,8 +11,9 @@ pub const MAX_KEY_BYTES: usize = u16::MAX as usize;
 pub const DEFAULT_MAX_KEY_BYTES: usize = 1 << 10;
 /// The longest name, whose length a catalog entry holds in two bytes.
 pub const MAX_NAME_BYTES: usize = u16::MAX as usize;
-/// An index's id has two bytes, and 0 is the primary key.
-pub const MAX_INDEXES_PER_KEYSPACE: usize = u16::MAX as usize;
+/// An index's id has two bytes, 0 is the primary key, and the last few are
+/// for what else belongs to a shard.
+pub const MAX_INDEXES_PER_KEYSPACE: usize = crate::layout::FIRST_OTHER as usize - 1;
 /// A record holds how many index keys it has in two bytes.
 pub const MAX_KEYS_PER_RECORD: usize = u16::MAX as usize;
 /// The size of a record's index keys together, each with its index's name
@@ -26,10 +27,6 @@ pub const MAX_KEY_SET_BYTES: usize = 256 << 20;
 /// operation is always let through.
 pub const MAX_TXN_WRITTEN_BYTES: usize = 512 << 20;
 pub const MAX_TXN_READ_BYTES: usize = 2 << 30;
-/// What a cross-range transaction may write in one range, values included:
-/// until it is decided this is one stored value, which must fit in a
-/// message along with the keys it holds locked.
-pub(crate) const MAX_PART_BYTES: usize = 1500 << 20;
 /// The longest value an operator may allow, 1000 MiB: a write of one that
 /// expects another as long must fit in a protobuf message, which ends at
 /// 2 GiB. The limit in force is a setting, which the server checks on
@@ -66,6 +63,7 @@ pub const LIMIT_NAMES: &[&str] = &[
     "snapshot size",
     "changes per add",
     "batch size",
+    "keyspaces",
     "request size",
 ];
 
@@ -77,6 +75,16 @@ pub fn limit_name(s: &str) -> &'static str {
         .find(|n| **n == s)
         .copied()
         .unwrap_or("unknown limit")
+}
+
+/// Refuse a keyspace's indexes, `n` of them with names of `sizes` bytes, if
+/// they are more than the formats can hold.
+pub(crate) fn check_indexes(n: usize, sizes: impl Iterator<Item = usize>) -> Result<()> {
+    const WHAT: &str = "indexes per keyspace";
+    if n > MAX_INDEXES_PER_KEYSPACE {
+        return Err(Error::LimitExceeded(WHAT));
+    }
+    check_key_set(WHAT, n, sizes)
 }
 
 /// Refuse a record's index keys, or a keyspace's indexes, `what`, if they

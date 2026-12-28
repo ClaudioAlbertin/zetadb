@@ -11,8 +11,8 @@ import (
 // with a counter within it, so timestamps compare in order.
 type Timestamp uint64
 
-// A timestamp's counter is its low 16 bits.
-const logicalBits = 16
+// A timestamp's counter is its low 20 bits.
+const logicalBits = 20
 
 // TimestampAt returns the first timestamp of t's millisecond; for a time
 // before 1970, the first of all.

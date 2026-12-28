@@ -10,6 +10,7 @@
 //! one writer lock; callers batch many operations into one commit
 //! ([`Db::write_batch_at`]).
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -18,162 +19,143 @@ use crate::error::{Error, Result};
 use crate::layout::PREFIX_LEN;
 use crate::limits::MAX_NAME_BYTES;
 use crate::lsm::{Lsm, LsmOptions, ReadView, WriteView};
-use crate::session::Sessions;
-use crate::types::IndexDef;
+use crate::session::{Aside, Sessions, Unstored};
+use crate::types::{IndexDef, Origin};
 use crate::vfs::Vfs;
 use crate::{layout, session};
 
+mod batch;
 mod changes;
 mod expiry;
 mod meta;
 mod nodes;
 mod ops;
+mod order;
 mod placement;
 mod read;
+pub mod shard;
 mod snapshot;
 mod write;
-pub(crate) use changes::{ChangeAt, note_change};
-pub(crate) use expiry::{expired, released};
+pub use batch::{Did, Job, Keep, Todo, Tried};
 pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory, validate_keyspace};
 use nodes::load_nodes;
 pub use nodes::{MAX_NODE_CHANGE, MAX_ZONE_BYTES, NodeChange, NodeInfo, Nodes};
-pub(crate) use ops::{Counters, txn_in};
+use ops::Counters;
+pub use order::OrderRow;
 use placement::load_placement;
 pub use placement::{Place, Placed, PlacedReplica, Placement, PlacementChange, SLOT_BITS};
+pub use read::At;
 pub(crate) use read::read_record;
-pub use read::{At, Moment, StaleTransactions};
 pub use snapshot::{SnapshotChunk, SnapshotStage};
 
 pub type DbOptions = LsmOptions;
 
 pub struct Db {
     store: Arc<Lsm>,
-    /// Whether other ranges share the engine ([`Db::open_range`]). Then the
+    /// Whether other groups share the engine ([`Db::open_group`]). Then the
     /// engine's owner decides when memtables freeze, and a snapshot
-    /// replaces only this range's keys.
+    /// replaces only this group's keys.
     shared: bool,
-    /// Whether the node holds a replica of the range ([`Db::set_held`]).
-    held: std::sync::atomic::AtomicBool,
-    /// The system keyspace of the range this database holds
-    /// (`layout::system_ks`); its keyspaces take the ids after it.
+    /// The group this database holds, and the number that what is its own lies
+    /// under (`layout::system_ks`). Its shards have numbers of their own.
     sys: u32,
-    /// The state pinned for a snapshot being sent, and its applied index.
-    pinned: Mutex<Option<(u64, ReadView)>>,
+    /// The state pinned for a snapshot being sent.
+    pinned: Mutex<Option<snapshot::Pinned>>,
     /// The memtable is frozen (so later made durable) only at applied
     /// indexes up to here: see [`Db::limit_freezes_to`].
     freeze_limit: std::sync::atomic::AtomicU64,
-    catalog: RwLock<Arc<Catalog>>,
-    /// The meta range's directory: empty in every other range.
+    /// What it owns, for the other groups of the engine to see.
+    own: Arc<shard::Owner>,
+    /// The meta group's directory: empty in every other group.
     directory: RwLock<Arc<Directory>>,
-    /// The meta range's table of nodes: empty in every other range.
+    /// The meta group's table of nodes: empty in every other group.
     nodes: RwLock<Arc<Nodes>>,
-    /// The meta range's table of placements: empty in every other range.
+    /// The meta group's table of placements: empty in every other group.
     placement: RwLock<Arc<Placement>>,
     /// The change feed retention of the entry being applied (R-CDC-5).
     cdc_retention: std::sync::atomic::AtomicU64,
-    /// The directory version this range's catalog matches (R-PART-6).
+    /// The directory version this group's catalog matches (R-PART-6).
     catalog_version: std::sync::atomic::AtomicU64,
-    /// How many installs this range's catalog has applied.
+    /// How many installs this group's catalog has applied.
     catalog_installs: std::sync::atomic::AtomicU64,
     /// Held for the duration of every write.
     writer: Mutex<WriterState>,
-    /// How many keys cross-range transactions hold locked (R-TXN-6), for
-    /// readers: a view taken with none skips the lock table.
-    locks: LockCount,
+    /// From when on the engine keeps this group's history in any case
+    /// ([`Lsm::hold`]). An ordered group has versions above its commit
+    /// timestamp already, and may need those before them until it gets there,
+    /// for reads and for transactions with an earlier place, even if other
+    /// groups are long past it.
+    needed_from: Arc<std::sync::atomic::AtomicU64>,
     /// Expired records deleted since the database was opened (R-OBS-1).
     expired: std::sync::atomic::AtomicU64,
-}
-
-/// How many keys cross-range transactions hold locked, for readers to skip
-/// the lock table when there are none.
-///
-/// A reader holds its view while the range commits on, so the count is
-/// read around taking the view, not when checking a key: a commit that
-/// releases the last lock must not let a view taken before it skip the
-/// lock it still holds (T-066). The writer publishes more locks before the
-/// commit that lays them, fewer only after the commit that releases them,
-/// and counts each change, so that a reader notices one made while it
-/// took its view.
-struct LockCount {
-    n: std::sync::atomic::AtomicU64,
-    changes: std::sync::atomic::AtomicU64,
-}
-
-impl LockCount {
-    fn new(n: u64) -> LockCount {
-        LockCount {
-            n: std::sync::atomic::AtomicU64::new(n),
-            changes: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn set(&self, n: u64) {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.n.store(n, SeqCst);
-        self.changes.fetch_add(1, SeqCst);
-    }
-
-    /// Before a commit that leaves `n` locks, under the writer lock.
-    fn before(&self, n: u64) {
-        if n > self.n.load(std::sync::atomic::Ordering::SeqCst) {
-            self.set(n);
-        }
-    }
-
-    /// After a commit (or none) that left `n` locks, under the writer
-    /// lock.
-    fn after(&self, n: u64) {
-        if n != self.n.load(std::sync::atomic::Ordering::SeqCst) {
-            self.set(n);
-        }
-    }
-
-    /// A view of `store`, and whether it may hold locks: false only if
-    /// none were held from before it was taken until after.
-    fn read(&self, store: &Lsm) -> (ReadView, bool) {
-        self.around(|| store.read())
-    }
-
-    /// `take`'s result, and whether locks may have been held at any time
-    /// while it ran.
-    fn around<V>(&self, take: impl FnOnce() -> V) -> (V, bool) {
-        use std::sync::atomic::Ordering::SeqCst;
-        let changes = self.changes.load(SeqCst);
-        let none = self.n.load(SeqCst) == 0;
-        let view = take();
-        let locks = !none || self.changes.load(SeqCst) != changes;
-        (view, locks)
-    }
+    /// Commits since then, to see whether anything was written meanwhile.
+    commits: std::sync::atomic::AtomicU64,
 }
 
 struct WriterState {
-    /// Catalog changes since opened (none are undone without a reload).
-    catalog_changes: u64,
-    /// Client sessions (R-API-6), indexed from their headers.
-    sessions: Sessions,
+    /// The client sessions of each shard (R-API-6), indexed from their
+    /// headers.
+    sessions: BTreeMap<u32, Sessions>,
+    /// What of them is not in the engine yet ([`Db::store_sessions`]).
+    unstored: Unstored,
+    /// What belongs to memtables that are frozen and is stored by their
+    /// flushes, the newest last.
+    aside: Vec<Arc<Aside>>,
     /// The last version assigned.
     last_version: u64,
     /// As in [`Counters`] (R-API-9).
     next_expiry_ms: u64,
-    expiry_passed_locked: bool,
     /// Whether the last purge of delete markers left some (R-CDC-5).
     purge_behind: bool,
     /// The last replicated log index applied (0 outside replication).
     applied: u64,
-    /// Keys locked by cross-range transactions (R-TXN-6).
-    locks: u64,
     /// The commit timestamp of the last applied log entry (R-TXN-10).
     commit_ts: u64,
     /// The leader's stamp on the entry about to be applied, if set.
     stamp: u64,
+    /// Whether the group's order decides what commits when
+    /// ([`Db::begin_order`]).
+    ordered: bool,
 }
 
 impl WriterState {
+    /// Whether the session that a request was sent in is known.
+    fn knows(&self, o: &Origin) -> bool {
+        let sessions = self.sessions.get(&o.shard);
+        sessions.is_some_and(|s| s.contains(o.session))
+    }
+
+    /// `f` of the number and the reply in the slot of `o`, if the engine may
+    /// not have it yet.
+    fn reply<R>(&self, o: Origin, f: impl FnOnce(u64, &[u8]) -> R) -> Option<R> {
+        if let Some((seq, reply)) = self.unstored.get(o) {
+            return Some(f(*seq, reply));
+        }
+        for a in self.aside.iter().rev() {
+            if let Some((seq, reply)) = a.get().get(o) {
+                return Some(f(*seq, reply));
+            }
+        }
+        None
+    }
+
+    /// For [`Db::needed_from`].
+    fn needs(&self) -> u64 {
+        match self.ordered {
+            true => self.commit_ts,
+            false => u64::MAX,
+        }
+    }
+
     /// The commit timestamp of the next applied entry: its leader's stamp,
     /// but always above the last one, so that commit timestamps match on
-    /// every replica and increase within the range (R-TXN-10).
+    /// every replica and increase within the group (R-TXN-10). Only the
+    /// order moves that of an ordered group.
     fn next_ts(&self) -> u64 {
+        if self.ordered {
+            return self.commit_ts;
+        }
         // Saturating: a timestamp never wraps to below the last one.
         self.stamp.max(self.commit_ts.saturating_add(1))
     }
@@ -182,9 +164,11 @@ impl WriterState {
     fn counters(&self) -> Counters {
         Counters {
             version: self.last_version,
+            step: 1,
             next_expiry_ms: self.next_expiry_ms,
-            expiry_passed_locked: self.expiry_passed_locked,
             expired: 0,
+            met_expired: false,
+            unheld: false,
         }
     }
 
@@ -192,20 +176,19 @@ impl WriterState {
     fn count(&mut self, n: &Counters) {
         self.last_version = n.version;
         self.next_expiry_ms = n.next_expiry_ms;
-        self.expiry_passed_locked = n.expiry_passed_locked;
     }
 }
 
 const LAST_VERSION: &str = "last_version";
-const SESSION_CLOCK: &str = "session_clock";
 const PURGE_BEHIND: &str = "purge_behind";
+const ORDERED: &str = "ordered";
 const APPLIED_INDEX: &str = "applied_index";
 const COMMIT_TS: &str = "commit_ts";
-/// The commit timestamp of the last snapshot installed: the range holds no
+/// The commit timestamp of the last snapshot installed: the group holds no
 /// history below it (R-STOR-4). Sorts after `COMMIT_TS`, so an install
 /// meets the snapshot's commit timestamp before it writes this.
 const HISTORY_FLOOR: &str = "history_floor";
-/// While the range is empty after [`Db::begin_wipe`]: the log index it was at.
+/// While the group is empty after [`Db::begin_wipe`]: the log index it was at.
 const WIPED_AT: &str = "wiped_at";
 /// A snapshot is pinned only while it is at least this far above the
 /// horizon (see [`crate::lsm::Lsm::pin`]).
@@ -222,7 +205,7 @@ impl Db {
     /// the log from there.
     pub fn open(vfs: Arc<dyn Vfs>, prefix: &str, opts: DbOptions) -> Result<Db> {
         let store = Arc::new(Lsm::open(vfs, prefix, opts)?);
-        let db = Db::load(store, layout::META_RANGE, false)?;
+        let db = Db::load(store, layout::META_GROUP, false)?;
         // Each flushed memtable ends with the write that recorded its tag.
         let (tag, applied) = (db.store.durable_tag(), db.applied_index());
         if tag != applied {
@@ -233,132 +216,185 @@ impl Db {
         Ok(db)
     }
 
-    /// Open range `range` of an engine that other ranges share (R-STOR-5).
+    /// Open group `group` of an engine that other groups share (R-STOR-5).
     /// Its state is what the engine holds durably for it: the caller
-    /// replays the range's log from [`Db::applied_index`]. Freezing the
-    /// shared memtable is the caller's: it must never make a range's state
-    /// durable ahead of that range's log ([`Db::limit_freezes_to`]
+    /// replays the group's log from [`Db::applied_index`]. Freezing the
+    /// shared memtable is the caller's: it must never make a group's state
+    /// durable ahead of that group's log ([`Db::limit_freezes_to`]
     /// explains why), so this database never freezes it.
-    pub fn open_range(store: Arc<Lsm>, range: u32) -> Result<Db> {
-        if range >= layout::MAX_RANGES {
-            return Err(Error::LimitExceeded("ranges"));
+    pub fn open_group(store: Arc<Lsm>, group: u32) -> Result<Db> {
+        if group >= layout::MAX_GROUPS {
+            return Err(Error::LimitExceeded("groups"));
         }
-        Db::load(store, range, true)
+        Db::load(store, group, true)
     }
 
-    /// The database of range `range`, as `store` holds it.
-    fn load(store: Arc<Lsm>, range: u32, shared: bool) -> Result<Db> {
-        let sys = layout::system_ks(range);
-        let (catalog, state) = load_state(sys, &store)?;
+    /// The database of group `group`, as `store` holds it.
+    fn load(store: Arc<Lsm>, group: u32, shared: bool) -> Result<Db> {
+        let sys = layout::system_ks(group);
+        let (catalog, state, whole) = load_state(sys, &store)?;
+        let own = Arc::new(shard::Owner::new(catalog, whole));
+        if shared {
+            store.owners.join(group, &own);
+        }
         let directory = load_directory(sys, &store)?;
         let nodes = load_nodes(sys, &store)?;
         let placement = load_placement(sys, &store)?;
         let (catalog_version, catalog_installs) = load_catalog_version(sys, &store)?;
-        Ok(Db {
+        let needed_from = Arc::new(std::sync::atomic::AtomicU64::new(state.needs()));
+        let db = Db {
+            needed_from,
             store,
             shared,
-            held: std::sync::atomic::AtomicBool::new(true),
             sys,
             pinned: Mutex::new(None),
             freeze_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
-            catalog: RwLock::new(Arc::new(catalog)),
+            own,
             directory: RwLock::new(Arc::new(directory)),
             nodes: RwLock::new(Arc::new(nodes)),
             placement: RwLock::new(Arc::new(placement)),
             cdc_retention: std::sync::atomic::AtomicU64::new(0),
             catalog_version: std::sync::atomic::AtomicU64::new(catalog_version),
             catalog_installs: std::sync::atomic::AtomicU64::new(catalog_installs),
-            locks: LockCount::new(state.locks),
             writer: Mutex::new(state),
             expired: std::sync::atomic::AtomicU64::new(0),
-        })
+            commits: std::sync::atomic::AtomicU64::new(0),
+        };
+        db.hold(sys);
+        for d in db.catalog().by_name.values() {
+            db.hold(d.id);
+        }
+        Ok(db)
     }
 
-    /// Run `f` as one atomic engine commit. A range sharing the engine
-    /// builds its writes outside the engine's write lock, so ranges
+    /// Let the engine keep the history that this group needs of what lies
+    /// under `id`, before anything is written there.
+    fn hold(&self, id: u32) {
+        self.store.hold(id.to_be_bytes(), &self.needed_from);
+    }
+
+    /// Run `f` as one atomic engine commit. A group sharing the engine
+    /// builds its writes outside the engine's write lock, so groups
     /// applied on different threads build theirs at once (R-PERF-4): its
     /// keys are its own, and its writes are serialized by `writer` or by
     /// the one thread applying it.
     fn commit<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
-        if self.shared {
+        self.count_commit();
+        let r = if self.shared {
             self.store.write_disjoint(ts, f)
         } else {
             self.store.write_at(ts, f)
+        };
+        if r.is_err() {
+            // It may have been to delete expired records, which are still there.
+            for ks in self.catalog().by_name.values() {
+                ks.first_expiry.set(0);
+            }
         }
+        r
     }
 
-    /// This range's keys in the engine: `[lo, hi)`, or to the end.
-    fn span(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-        layout::range_span(layout::range_of(self.sys))
+    fn count_commit(&self) {
+        self.commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState)> {
+/// The numbers that group `sys`'s keys lie under in `view`, in order: its own,
+/// and those of its shards.
+fn ids_in(view: &ReadView, sys: u32) -> Result<Vec<u32>> {
+    let shards = shards_in(view, sys)?;
+    let ids = shards.into_iter().map(|(id, _)| id);
+    Ok(std::iter::once(sys).chain(ids).collect())
+}
+
+/// The shards that group `sys` says it owns, each with its term.
+fn shards_in(view: &ReadView, sys: u32) -> Result<Vec<(u32, u32)>> {
+    let mut shards = Vec::new();
+    let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SHARDS_INDEX));
+    view.scan(as_ref(&lo), as_ref(&hi), false, |k, v| {
+        let shard = shard_entry(k, v);
+        shards.push(shard.ok_or_else(|| Error::Corruption("bad shard entry".into()))?);
+        Ok(true)
+    })?;
+    Ok(shards)
+}
+
+/// The shard that an entry of a group's list of them names, and its term;
+/// `None` for any other entry.
+fn shard_entry(k: &[u8], v: &[u8]) -> Option<(u32, u32)> {
+    let id = layout::parse_shard_key(k).filter(|id| *id >= layout::FIRST_SHARD)?;
+    Some((id, u32::from_be_bytes(v.try_into().ok()?)))
+}
+
+/// Write the definition of a shard that group `sys` owns.
+fn put_shard(w: &mut WriteView, sys: u32, def: &KeyspaceDef) -> Result<()> {
+    w.insert(&layout::shard_key(sys, def.id), &def.term.to_be_bytes())?;
+    w.insert(&layout::definition_key(def.id), &def.encode())
+}
+
+/// The sessions of a shard, from their headers.
+fn sessions_in(view: &ReadView, shard: u32) -> Result<Sessions> {
+    let mut sessions = Sessions::default();
+    // Session ids are random: a key may continue with any byte.
+    let (lo, hi) = layout::prefix_range(&layout::prefix(shard, layout::SESSION_INDEX));
+    view.scan(
+        lo.as_ref().map(Vec::as_slice),
+        hi.as_ref().map(Vec::as_slice),
+        false,
+        |k, v| {
+            let id = k[PREFIX_LEN..]
+                .try_into()
+                .map(u128::from_be_bytes)
+                .map_err(|_| Error::Corruption("bad session key".into()))?;
+            sessions.touch(id, session::decode_header(v)?);
+            Ok(true)
+        },
+    )?;
+    Ok(sessions)
+}
+
+/// The state of group `sys`, and whether it is all there: not if another group
+/// took over a shard that this one, being behind, still counts as its own
+/// ([`shard`]).
+fn load_state(sys: u32, store: &Lsm) -> Result<(Catalog, WriterState, bool)> {
     {
         let view = store.read();
-        let mut catalog = Catalog::default();
-        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::CATALOG_INDEX));
-        view.scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |_, v| {
-                let def = KeyspaceDef::decode(v)?;
-                catalog.by_name.insert(def.name.clone(), Arc::new(def));
-                Ok(true)
-            },
-        )?;
+        let mut catalog = Catalog {
+            given: shard::given_in(&view, sys)?,
+            ..Catalog::default()
+        };
+        let mut whole = true;
+        for (id, term) in shards_in(&view, sys)? {
+            match shard::definition(&view, id)? {
+                Some(def) if (def.group, def.term) == (sys, term) => {
+                    catalog.by_name.insert(def.name.clone(), Arc::new(def));
+                }
+                _ => whole = false,
+            }
+        }
         let meta_u64 = |name: &str| meta_u64_in(&view, sys, name);
-        let mut sessions = Sessions::default();
-        sessions.clock = meta_u64(SESSION_CLOCK)?;
-        // Session ids are random: a key may continue with any byte.
-        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::SESSION_INDEX));
-        view.scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |k, v| {
-                let id = k[PREFIX_LEN..]
-                    .try_into()
-                    .map(u128::from_be_bytes)
-                    .map_err(|_| Error::Corruption("bad session key".into()))?;
-                sessions.touch(id, session::decode_header(v)?);
-                Ok(true)
-            },
-        )?;
-        let mut locks = 0;
-        let (lo, hi) = layout::prefix_range(&layout::prefix(sys, layout::LOCK_INDEX));
-        view.scan(
-            lo.as_ref().map(Vec::as_slice),
-            hi.as_ref().map(Vec::as_slice),
-            false,
-            |_, _| {
-                locks += 1;
-                Ok(true)
-            },
-        )?;
+        let mut sessions = BTreeMap::new();
+        for ks in catalog.by_name.values() {
+            sessions.insert(ks.id, sessions_in(&view, ks.id)?);
+        }
         let state = WriterState {
-            catalog_changes: 0,
             sessions,
+            unstored: Unstored::default(),
+            aside: Vec::new(),
             last_version: meta_u64(LAST_VERSION)?,
-            next_expiry_ms: expiry::first_expiry(&view, sys, 0)?,
-            expiry_passed_locked: false,
+            next_expiry_ms: expiry::first_expiry(&view, &catalog)?,
             purge_behind: meta_u64(PURGE_BEHIND)? != 0,
             applied: meta_u64(APPLIED_INDEX)?,
-            locks,
             commit_ts: meta_u64(COMMIT_TS)?,
             stamp: 0,
+            ordered: meta_u64(ORDERED)? != 0,
         };
-        Ok((catalog, state))
+        Ok((catalog, state, whole))
     }
 }
 
 impl Db {
-    /// How many keys cross-range transactions hold locked (R-TXN-6).
-    pub fn lock_count(&self) -> u64 {
-        self.lock_writer().locks
-    }
-
     /// The last version assigned to any write. Versions come from one
     /// counter, so this is the database's logical write clock.
     pub fn last_version(&self) -> u64 {
@@ -369,6 +405,12 @@ impl Db {
     /// (R-API-9, R-OBS-1).
     pub fn expired_records(&self) -> u64 {
         self.expired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Changes whenever this group writes. Two equal ones under the writer
+    /// lock say that it did not in between.
+    fn write_mark(&self) -> u64 {
+        self.commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn count_expired(&self, n: u64) {
@@ -417,7 +459,8 @@ impl Db {
                 "a shared engine is checkpointed by its owner".into(),
             ));
         }
-        let w = self.lock_writer();
+        let mut w = self.lock_writer();
+        self.store_sessions_of(&mut w)?;
         // While an earlier freeze still waits for its flush, another would
         // only add a small memtable: let the flush finish.
         if self.store.frozen() == 0 && w.applied <= self.freeze_limit() {
@@ -433,6 +476,8 @@ impl Db {
     fn committed(&self, w: &mut WriterState, at: Option<u64>, ts: u64) {
         // With or without a log index: the next commit goes above it.
         w.commit_ts = ts;
+        self.needed_from
+            .store(w.needs(), std::sync::atomic::Ordering::Release);
         let Some(i) = at else { return };
         w.applied = i;
         // Keep the history reads at a timestamp need (R-STOR-4).
@@ -441,6 +486,8 @@ impl Db {
         if !self.shared
             && self.store.active_bytes() >= self.store.memtable_bytes()
             && i <= self.freeze_limit()
+            // Else [`Db::checkpoint`] does it, which can fail.
+            && w.unstored.is_empty()
         {
             self.store.freeze(i);
         }
@@ -473,7 +520,7 @@ impl Db {
     }
 
     pub fn catalog(&self) -> Arc<Catalog> {
-        self.catalog.read().expect("catalog lock poisoned").clone()
+        self.own.catalog()
     }
 
     fn lock_writer(&self) -> std::sync::MutexGuard<'_, WriterState> {
@@ -488,7 +535,7 @@ impl Db {
 
     /// [`Db::create_keyspace`] as the command at replicated log index `at`.
     /// For a database on its own: in a cluster, keyspaces are defined in
-    /// the meta range's directory ([`Db::define_keyspace_at`]) and
+    /// the meta group's directory ([`Db::define_keyspace_at`]) and
     /// installed from there, and this would bypass the directory;
     /// `changes` says whether the keyspace keeps a change feed (R-CDC-5).
     pub fn create_keyspace_at(
@@ -509,15 +556,21 @@ impl Db {
                 Err(Error::AlreadyExists(name.to_string()))
             };
         }
-        let def = KeyspaceDef::new(cat.next_keyspace_id(self.sys)?, name, indexes, changes);
+        // Other groups may do the same without knowing of this one, in tests of
+        // an engine they share. So each has numbers of its own to give, which
+        // lie between those of the others, as in a cluster.
+        let last = cat.by_name.values().map(|d| d.id).max();
+        let id = last.unwrap_or(self.sys).checked_add(layout::FIRST_SHARD);
+        let id = id.ok_or(Error::LimitExceeded("keyspaces"))?;
+        let def = KeyspaceDef::new(id, self.sys, name, indexes, changes);
+        self.hold(id);
         self.store.make_room()?;
         self.commit(ts, |tx| {
-            tx.insert(&layout::catalog_key(self.sys, name), &def.encode())?;
+            put_shard(tx, self.sys, &def)?;
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        w.catalog_changes += 1;
-        self.publish(cat, def);
+        self.publish(&mut w, cat, def);
         Ok(())
     }
 
@@ -540,23 +593,23 @@ impl Db {
         };
         self.store.make_room()?;
         self.commit(ts, |tx| {
-            tx.insert(&layout::catalog_key(self.sys, keyspace), &def.encode())?;
+            put_shard(tx, self.sys, &def)?;
             record_applied(self.sys, tx, at, ts)
         })?;
         self.committed(&mut w, at, ts);
-        w.catalog_changes += 1;
-        self.publish(cat, def);
+        self.publish(&mut w, cat, def);
         Ok(())
     }
 
-    fn publish(&self, old: Arc<Catalog>, def: KeyspaceDef) {
+    fn publish(&self, w: &mut WriterState, old: Arc<Catalog>, def: KeyspaceDef) {
+        w.sessions.entry(def.id).or_default();
         let mut cat = (*old).clone();
         cat.by_name.insert(def.name.clone(), Arc::new(def));
-        *self.catalog.write().expect("catalog lock poisoned") = Arc::new(cat);
+        self.own.set_catalog(cat);
     }
 }
 
-/// A `u64` meta value of range `sys` in `view`, 0 if unset.
+/// A `u64` meta value of group `sys` in `view`, 0 if unset.
 fn meta_u64_in(view: &ReadView, sys: u32, name: &str) -> Result<u64> {
     view.get_with(&layout::meta_key(sys, name), |b| match b {
         Some(b) => Ok(u64::from_be_bytes(
@@ -596,101 +649,4 @@ fn validate_name(name: &str) -> Result<()> {
         return Err(Error::LimitExceeded("name length"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{BatchOp, CrossOp, ScanRequest, Txn, WriteOp};
-
-    /// A reader holds its view while the range commits on: a view taken
-    /// while a cross-range part holds a key still meets the lock after the
-    /// part resolves and the range holds no lock any more, instead of
-    /// reading the value from before the transaction (T-066).
-    // spec: R-CONS-1, R-TXN-6
-    #[test]
-    fn a_view_from_before_a_resolve_still_meets_its_lock() {
-        let db = Db::open(
-            Arc::new(crate::vfs::SimVfs::new()),
-            "state",
-            DbOptions::default(),
-        )
-        .unwrap();
-        db.create_keyspace("k", &[]).unwrap();
-        let pk = crate::tuple![1u64];
-        let put = |v: u8| WriteOp::Put {
-            keyspace: "k".into(),
-            pk: pk.clone(),
-            value: vec![v],
-            keys: None,
-            cond: None,
-            ttl_ms: None,
-        };
-        let base = db.applied_index();
-        let apply = |i: u64, op: BatchOp| {
-            db.stamp_next(i * 100);
-            db.apply_batch_from_at(&[op], &[], Some(base + i)).unwrap();
-        };
-        let (_, locks) = db.locks.read(&db.store);
-        assert!(!locks, "none held: reads skip the lock table");
-        apply(1, BatchOp::Write(put(1)));
-        let part = Txn {
-            conditions: Vec::new(),
-            ops: vec![put(2)],
-        };
-        let prepare = CrossOp::Prepare {
-            id: 5,
-            anchor: 1,
-            age: 1,
-            part,
-            participants: Vec::new(),
-        };
-        apply(2, BatchOp::Cross(prepare));
-        let (before, locks) = db.locks.read(&db.store);
-        let resolve = CrossOp::Resolve {
-            id: 5,
-            commit: true,
-            at: 0,
-            ts: 200,
-        };
-        apply(3, BatchOp::Cross(resolve));
-        assert_eq!(db.lock_count(), 0);
-        assert!(locks, "taken while a part held a key");
-        assert!(matches!(
-            db.get_in(&before, locks.then_some(&before), 200, "k", &pk),
-            Err(Error::Locked(l)) if l.holder.id == 5
-        ));
-        assert!(matches!(
-            db.scan_in(
-                &before,
-                locks.then_some(&before),
-                200,
-                None,
-                &ScanRequest::prefix("k", None, crate::tuple![], 10)
-            ),
-            Err(Error::Locked(l)) if l.holder.id == 5
-        ));
-        // A view taken after has the part's write, and skips the lock table.
-        let (after, locks) = db.locks.read(&db.store);
-        assert!(!locks);
-        let got = db
-            .get_in(&after, locks.then_some(&after), 200, "k", &pk)
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.value, vec![2]);
-    }
-
-    /// A lock laid while a reader takes its view counts, though the count
-    /// was 0 when the reader looked, and again once it is released (E-0204).
-    // spec: R-TXN-6
-    #[test]
-    fn a_lock_laid_while_a_view_is_taken_counts() {
-        let count = LockCount::new(0);
-        let ((), locks) = count.around(|| count.before(1));
-        assert!(locks, "raised while the view was taken");
-        let ((), locks) = count.around(|| count.after(0));
-        assert!(locks, "released while the view was taken");
-        let ((), locks) = count.around(|| ());
-        assert!(!locks, "none held, none laid");
-    }
 }

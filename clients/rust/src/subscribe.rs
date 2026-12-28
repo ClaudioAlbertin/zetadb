@@ -239,7 +239,7 @@ struct Feed {
     from: ChangesFrom,
     /// The watermark of its last round.
     watermark: Option<u64>,
-    /// The resolved timestamp last reported for its range.
+    /// The resolved timestamp last reported for its group.
     resolved: u64,
     /// Whether it finished the current round.
     done: bool,
@@ -341,7 +341,7 @@ impl Subscription {
     /// where its replica has resolved. Together, at one timestamp: at
     /// least every keyspace's last watermark (a round that outlived the
     /// history may have ended later than asked), and otherwise as far as
-    /// all their ranges have resolved.
+    /// all their groups have resolved.
     fn start_round(&mut self) {
         for f in &mut self.feeds {
             f.done = false;

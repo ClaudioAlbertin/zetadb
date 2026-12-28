@@ -146,7 +146,7 @@ impl Exporter {
             self.counts.queue_full.fetch_add(n, Ordering::Relaxed);
             return;
         }
-        let (keyspace, range) = target(ctx, raw);
+        let (keyspace, group) = target(ctx, raw);
         let op = metrics::OPS[op.min(metrics::INVALID)];
         let mut about = vec![
             KeyValue::new("db.system.name", "zeta"),
@@ -160,11 +160,11 @@ impl Exporter {
             None => Cow::from(op),
         };
         about.extend(keyspace.map(|k| KeyValue::new("db.collection.name", k)));
-        about.extend(range.map(range_id));
+        about.extend(group.map(group_id));
         let error = code.map(metrics::code_name);
         about.extend(error.map(|e| KeyValue::new("error.type", e)));
         let silent = r.unanswered.map(i64::from);
-        about.extend(silent.map(|r| KeyValue::new("zeta.no_answer_from_range", r)));
+        about.extend(silent.map(|r| KeyValue::new("zeta.no_answer_from_group", r)));
         if r.spans.left_out > 0 {
             about.push(KeyValue::new(
                 "zeta.spans_left_out",
@@ -209,8 +209,8 @@ fn node_id(node: u64) -> KeyValue {
     KeyValue::new("zeta.node", node as i64)
 }
 
-fn range_id(range: u32) -> KeyValue {
-    KeyValue::new("zeta.range", i64::from(range))
+fn group_id(group: u32) -> KeyValue {
+    KeyValue::new("zeta.group", i64::from(group))
 }
 
 /// One request's trace on its way to the queue.
@@ -272,7 +272,7 @@ impl Out<'_> {
         }
         let to = s.sent_to.clone();
         let about = [
-            s.range.map(range_id),
+            s.group.map(group_id),
             s.node.map(node_id),
             to.map(|a| KeyValue::new("server.address", a)),
         ];
@@ -286,12 +286,11 @@ impl Out<'_> {
 }
 
 /// Errors that say what the data is, or where to ask: nothing went wrong.
-const EXPECTED: [&str; 7] = [
+const EXPECTED: [&str; 6] = [
     "already_exists",
     "not_found",
     "condition_failed",
     "unique_violation",
-    "conflict",
     "not_leader",
     "not_resolved",
 ];

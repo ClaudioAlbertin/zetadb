@@ -20,8 +20,9 @@ pub struct Model {
     version: u64,
     /// The wall-clock part of the current log entry's timestamp.
     now_ms: u64,
-    /// Client sessions (R-API-6) and the clock that orders their use.
-    sessions: BTreeMap<u128, Session>,
+    /// Client sessions (R-API-6), by shard and id, and the clock that orders
+    /// their use.
+    sessions: BTreeMap<(u32, u128), Session>,
     session_clock: u64,
 }
 
@@ -151,10 +152,9 @@ impl Model {
         Self::default()
     }
 
-    /// Apply `txn` with versions after `base`, as a cross-range transaction
-    /// does that reserved them when it prepared (R-TXN-6). The next version
-    /// assigned stays where it was. Its records' time to live counts from
-    /// `ts`, when it prepared (R-API-9).
+    /// Apply `txn` with versions after `base`, as a transaction at an earlier
+    /// place does (R-TXN-6). The next version assigned stays where it was. Its
+    /// records' time to live counts from `ts` (R-API-9).
     pub fn apply_txn_after(&mut self, base: u64, ts: u64, txn: &Txn) -> Result<TxnOutcome> {
         let now = self.version;
         self.version = base;
@@ -169,7 +169,7 @@ impl Model {
         r
     }
 
-    /// Skip `n` versions, as a prepare reserves them (R-TXN-6).
+    /// Skip `n` versions, for transactions placed before later ones (R-TXN-6).
     pub fn reserve_versions(&mut self, n: u64) {
         self.version += n;
     }
@@ -178,17 +178,11 @@ impl Model {
     /// that much later, and those due by then are gone (R-API-9). The
     /// model deletes them all at once, where the engine has a budget.
     pub fn begin_entry(&mut self, ts: u64) {
-        self.begin_entry_except(ts, |_, _| false);
-    }
-
-    /// [`Model::begin_entry`] while cross-range transactions hold locks:
-    /// the records that `locked` picks, by keyspace and primary key, stay.
-    pub fn begin_entry_except(&mut self, ts: u64, locked: impl Fn(&str, &Tuple) -> bool) {
         self.now_ms = crate::hlc::millis(ts);
-        for (name, ks) in &mut self.keyspaces {
-            ks.records.retain(|pk, r| {
-                r.expires_at_ms.is_none_or(|t| t > self.now_ms) || locked(name, pk)
-            });
+        let now = self.now_ms;
+        for ks in self.keyspaces.values_mut() {
+            ks.records
+                .retain(|_, r| r.expires_at_ms.is_none_or(|t| t > now));
         }
     }
 
@@ -196,14 +190,14 @@ impl Model {
         self.version
     }
 
-    /// Register a client session (R-API-6); when the table is full, evict
-    /// the session used least recently.
-    pub fn register_session(&mut self, id: u128) {
+    /// Register a client session of a shard (R-API-6); when it has too many,
+    /// evict the one used least recently.
+    pub fn register_session(&mut self, shard: u32, id: u128) {
         self.session_clock += 1;
-        if !self.sessions.contains_key(&id) && self.sessions.len() >= MAX_SESSIONS {
-            let oldest = self
-                .sessions
-                .iter()
+        let id = (shard, id);
+        let of_shard = || self.sessions.range((shard, 0)..=(shard, u128::MAX));
+        if !self.sessions.contains_key(&id) && of_shard().count() >= MAX_SESSIONS {
+            let oldest = of_shard()
                 .map(|(id, s)| (s.last_used, *id))
                 .min()
                 .map(|(_, id)| id);
@@ -221,7 +215,7 @@ impl Model {
     /// What a request in a session gets before it is executed: `Some` if
     /// it is not to be executed.
     fn admit(&mut self, o: Origin) -> Option<Result<Remembered>> {
-        let Some(s) = self.sessions.get_mut(&o.session) else {
+        let Some(s) = self.sessions.get_mut(&(o.shard, o.session)) else {
             return Some(Err(Error::SessionExpired));
         };
         self.session_clock += 1;
@@ -236,7 +230,7 @@ impl Model {
     }
 
     fn remember(&mut self, o: Origin, r: Remembered) {
-        if let Some(s) = self.sessions.get_mut(&o.session) {
+        if let Some(s) = self.sessions.get_mut(&(o.shard, o.session)) {
             s.replies.insert(o.seq % SESSION_WINDOW, (o.seq, r));
         }
     }
@@ -295,7 +289,7 @@ impl Model {
     pub fn create_keyspace(&mut self, name: &str, indexes: &[IndexDef]) -> Result<()> {
         check_name(name)?;
         let sizes = indexes.iter().map(|d| d.name.len());
-        check_key_set("indexes per keyspace", indexes.len(), sizes)?;
+        check_indexes(indexes.len(), sizes)?;
         for (i, d) in indexes.iter().enumerate() {
             check_name(&d.name)?;
             if indexes[..i].iter().any(|o| o.name == d.name) {
@@ -334,7 +328,7 @@ impl Model {
         }
         let sizes = ks.indexes.iter().map(|d| d.name.len());
         let sizes = sizes.chain([index.name.len()]);
-        check_key_set("indexes per keyspace", ks.indexes.len() + 1, sizes)?;
+        check_indexes(ks.indexes.len() + 1, sizes)?;
         ks.indexes.push(index.clone());
         Ok(())
     }

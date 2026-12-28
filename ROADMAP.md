@@ -14,8 +14,8 @@ deterministic simulation, grows with the code from the start.
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
-| 3 | Multiple ranges, timestamps and transactions | mostly done (2026-12-18): fixed ranges, routing, cross-range transactions, the meta range; splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; the checker for the R-CONS-7 anomaly and server push for change feeds to do |
+| 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-28): groups whose number can change, routing, cross-group transactions, the meta group; splits to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -55,7 +55,7 @@ Benchmarks:
 This is a sanity baseline only. It is not R-PERF-1, which needs replication on
 both sides.
 
-Out of scope: replication, multiple ranges, multi-record transactions, CDC,
+Out of scope: replication, multiple groups, multi-record transactions, CDC,
 read modes, HLC and MVCC.
 
 ### Stage 1 outcome (see E-0026..E-0032)
@@ -73,7 +73,7 @@ moved to stage 4. Main findings:
   - Durability must therefore come from an append-only log, not from tree
     commits. That is the first thing stage 2 builds.
 
-## Stage 2 — Replication (one range, 3 nodes)
+## Stage 2 — Replication (one group, 3 nodes)
 
 - **The write path first.** The Raft log becomes the durable write-ahead log.
   The state machine (the tree) commits without fsync, and checkpoints are
@@ -87,7 +87,7 @@ moved to stage 4. Main findings:
   - Leaseholder reads with a ReadIndex fallback (R-HA-2).
   - Automatic failover (R-HA-3) and leadership transfer on shutdown (R-HA-4).
   - ~~Zone-aware replica placement (R-HA-1)~~: done in stage 3 (E-0263).
-- **Verification.** A linearizability checker for single-range histories
+- **Verification.** A linearizability checker for single-group histories
   (R-VER-3, partial).
 - **Benchmarks.** Write latency with 3 replicas (with injected latency between
   zones), and failover time.
@@ -182,57 +182,61 @@ Still to do:
   by the storage debt of a quorum (R-LAT-4, E-0071, E-0079), provisionally;
 - make the simulator's directory sync per entry, to check POSIX ordering;
 - make the adopted format ready for stage 3 (E-0045): a per-entry
-  timestamp for MVCC, range tombstones for range-scoped snapshot installs,
-  and per-range applied indexes kept as data.
+  timestamp for MVCC, range tombstones for group-scoped snapshot installs,
+  and per-group applied indexes kept as data.
 
-## Stage 3 — Multiple ranges, timestamps and transactions
+## Stage 3 — Multiple groups, timestamps and transactions
 
-- **Ranges.** Ranges, the directory of keyspaces in a meta range, and
-  automatic splits by size and by load (R-PART-1..2). The plan is in
+- **Groups.** Groups, the directory of keyspaces in a meta group, and
+  splits and merges on command (R-PART-1..2; automatic ones perhaps later, E-0327). The plan is in
   `proposals/multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
-  each range has its own span of keys and state in the shared engine,
-  and a snapshot replaces one range alone (E-0081). Several Raft groups
+  each group has its own keys and state in the shared engine,
+  and a snapshot replaces one group alone (E-0081). Several logs
   now run on a node over the shared engine and log, under simulation
-  (E-0082). The server runs a fixed set of ranges, created with the
-  cluster, and the client routes each request to its keyspace's range
+  (E-0082). The server runs several groups, and the client routes each request to its keyspace's group
   leader (E-0084): M2 is done, short of its benchmark. Any node now
-  forwards a request to its range's leader (E-0087). The meta range (M3)
-  is done: range 0 holds every keyspace's definition, but no keyspace
-  (E-0250), places new ones, and the other ranges install their
+  forwards a request to its group's leader (E-0087). The meta group (M3)
+  is done: group 0 holds every keyspace's definition, but no keyspace
+  (E-0250), places new ones, and the other groups install their
   definitions through their own logs (E-0144). A cluster can have more nodes
-  than replicas ([proposal](proposals/replica-placement.md), T-056): each range
+  than replicas ([proposal](proposals/replica-placement.md), T-056): each group
   is on `--replication-factor` nodes (E-0259), any node answers for all of them
   (E-0256, E-0258), and replicas move as nodes come and go, and spread over
   zones (E-0263, E-0264). The factor can be changed at any time (E-0266), and a replica takes another's
   place in one step (E-0267).
+  A keyspace's data, its shard, can be moved to another group on the same nodes
+  while it is used, by command (E-0321, R-PART-8).
+  A new cluster has as many groups as nodes, and `zeta shards report` says which
+  transactions cross groups and which moves would help (E-0322, R-OBS-7).
+  The number of groups can be changed while a cluster runs, and a shard can move to a group on
+  other nodes (E-0323, `zeta groups N`), so a cluster can start with one node, grow and shrink.
   Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
-  - Cross-range parallel commit, ordered by locks (R-TXN-6, E-0117):
-    done, with recovery of a lost coordinator (E-0118..E-0120), of
-    transactions abandoned with a part prepared, in the background
-    (E-0197), retries of steps refused as overloaded (E-0199), a limit on
-    how many a node coordinates at once (E-0298), and lines to wait in for
-    each other's locks (E-0299 to E-0301). Still to do: deduplicating retries by
-    session (T-059), forgetting markers and peer-only steps (T-060).
-  - The `txn` API (R-TXN-1..4): done within one range (E-0073).
-  - Idempotent writes through client sessions (R-API-6): done (E-0075).
+  - One order that all groups agree on before a transaction runs, instead of
+    locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else
+    (E-0317). Still to do: a lower median within one
+    group (E-0316).
+  - The `txn` API (R-TXN-1..4): done within one group (E-0073).
+  - Idempotent writes through client sessions (R-API-6): done (E-0075), also
+    for transactions across groups (E-0320).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a
     transfer is one round trip with no conflicts: done (E-0076).
-  - Global secondary indexes that stay consistent across ranges (R-DATA-10).
-- **Reads.** Multi-range strong reads, validated by a second pass (R-TXN-9).
-- **Verification.** A checker of R-CONS-1 for cross-range
-  transactions, with coordinator crashes injected. Today: a model-based
-  test of coordinators and recoveries over a faulty network (one range
-  per participant, no Raft), and a three-node e2e test that crashes the
-  busiest node during transfers, and the ranges simulation over Raft
-  running transfers with coordinators that crash (E-0121), and a checker
-  of what clients see across ranges, beyond balances and outcomes
-  (E-0287).
+  - Global secondary indexes that stay consistent across groups (R-DATA-10): to do with splits. Until then a
+    keyspace and its indexes lie in one group.
+- **Reads.** Strong reads across groups (R-TXN-7): to do with splits. Until then no
+  read spans groups (R-TXN-9).
+- **Verification.** Done for the order of transactions: a simulation on Raft and
+  the engine runs the agreed order on the reference model and compares all
+  that anybody was told or read (E-0309), and a three-node e2e test crashes
+  the busiest node during transfers. The simulation has clusters with more
+  nodes than replicas, too, whose replicas move and whose nodes lose their
+  disks. Still to do: a check of what clients saw across groups that needs no
+  logs, for real clusters (R-VER-3).
 - **Simpler alternative.** Compare against one Raft group for the whole
-  keyspace, to show the ranges pay for themselves (T-058).
-- **Benchmarks.** W7 across ranges (issue 199), and how throughput
+  keyspace, to show the groups pay for themselves (T-058).
+- **Benchmarks.** W7 across groups (issue 199), and how throughput
   scales with node count.
   And a ledger workload run on Zeta and Postgres alike
   (`research/ledgers-on-databases.md`): transfers between accounts with
@@ -249,14 +253,14 @@ Still to do:
 
 - **Timestamps.** HLC timestamps and MVCC in storage (R-TXN-7, R-STOR-4),
   moved here from Stage 3 (E-0117): the features below are the first to
-  need a timestamp comparable across ranges. Done: HLC commit timestamps,
-  one timestamp per cross-range transaction (E-0125), versions kept for a
-  history window, reads of a range as of a timestamp with resolved
+  need a timestamp comparable across groups. Done: HLC commit timestamps,
+  one timestamp per cross-group transaction (E-0125), versions kept for a
+  history window, reads of a group as of a timestamp with resolved
   timestamps and history floors (E-0127), and entries that keep an idle
-  range's commit timestamp moving (E-0130), and snapshots that scans
+  group's commit timestamp moving (E-0130), and snapshots that scans
   hold while their pages keep coming (E-0152). Clocks are skewed and
-  drift in the simulators (E-0156). An R-CONS-1 checker allows the
-  R-CONS-7 anomaly and runs in the range simulator (E-0287). Still to do:
+  drift in the simulators (E-0156). The simulation of
+  ordered groups checks R-CONS-1 and allows the R-CONS-7 anomaly. Still to do:
   two weaknesses found on the way (#116, #117).
 
 - **Snapshots and follower reads.**
@@ -264,8 +268,8 @@ Still to do:
   - Follower reads in the `session`, `bounded` and `as_of` modes
     (R-CONS-3..6): mostly done (E-0139), on the wire, tested end to end,
     and checked in every mode by both simulators under faults, in the
-    single-range one by the linearizability checker too (E-0283);
-    idle ranges read at followers are advanced every 200 ms (E-0154);
+    single-group one by the linearizability checker too (E-0283);
+    idle groups, when read at followers are advanced every 200 ms (E-0154);
     reads go to the client's zone once it names it (E-0155).
     Left out: the client does not find its own zone, and does not report
     the timestamps of a batch's reads.
@@ -325,9 +329,9 @@ Still to do:
   zero-allocation hot path (R-EXEC-*). A node scales with its cores, from
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the
   shared resources each count exposes (T-040). Begun ahead of the stage:
-  replica threads per group of ranges (E-0103) and strong reads off the
+  replica threads that each run several groups (E-0103) and strong reads off the
   replica threads (E-0104); next, applying on its own thread (T-039) for
-  a single hot range.
+  a single hot group.
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3). The
   extended tier's fuzzing on fresh seeds exists (`scripts/test-extended.sh`,
   `ZETA_SEED_BASE`); the soak does not.

@@ -2,34 +2,25 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use prost::Message;
-use zeta_core::{
-    At, BatchOp, Db, Error, Holder, Moment, Origin, Record, ScanRequest, coord, layout,
-};
+use prost::Message as _;
+use zeta_core::{At, Db, Error, Origin, Record, ScanRequest, TxnOutcome, coord, layout};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
-use zeta_replica::Reply;
 use zeta_replica::membership::slot_of;
 
-use crate::cross::{
-    MAX_LOCK_PAUSE, coordinate, new_txn_id, now_ms, run_step, wait_gone, wait_turn,
-};
 use crate::ctx::Ctx;
-use crate::lines::Ahead;
 use crate::net::{decode_node_frame, error_response};
-use crate::queue::{Input, ReplyTx, WRITE_COST, ask, enqueue, outcome};
-use crate::read::{
-    Began, Expiring, FeedPermit, Fresh, Many, Mode, current_read, fresh, read_mode, read_permit,
-    redirect, strong_read,
-};
+use crate::order::{self, Records};
+use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
+use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect};
 use crate::trace::{self, Stage};
 use crate::{metrics, unavailable};
 
-/// Execute one request; `op` is set to its operation's index in
-/// [`metrics::OPS`] once it is decoded.
+/// Execute one request, which came at `began`.
 ///
 /// `raw` is the frame `req` came in: a request run again is decoded from
 /// it once more, rather than cloned up front for a retry that is rare.
@@ -37,26 +28,144 @@ pub(crate) async fn execute(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     raw: Bytes,
-    op_kind: &mut usize,
+    began: Instant,
 ) -> Result<pb::Response, Error> {
     let no_forward = req.no_forward;
     let decode = move || match decode_node_frame(raw.clone()) {
         Some(Body::Request(r)) => Ok(r),
         _ => Err(Error::InvalidArgument("undecodable request".into())),
     };
-    *op_kind = metrics::op_index(req.op.as_ref());
     if req.timeout_ms == 0 {
         return Err(Error::InvalidArgument("a request needs a timeout".into()));
     }
-    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms as u64);
+    let deadline = deadline(began, &req);
     run_waiting(ctx, req, no_forward, deadline, decode).await
 }
 
-/// Run a request; one that meets a cross-range transaction's lock did
-/// nothing: wait for the lock and run it again, from `again` (R-TXN-6).
-/// A read at a timestamp this replica has not resolved yet waits for it
-/// the same way (R-CONS-5), and so does a request for a keyspace its
-/// range has not installed yet (R-PART-6).
+/// When a request that came at `began` is to be over.
+pub(crate) fn deadline(began: Instant, req: &pb::Request) -> Instant {
+    began + Duration::from_millis(req.timeout_ms as u64)
+}
+
+/// The session that a write was sent in. The first keyspace it names keeps it.
+pub(crate) fn origin_of(
+    ctx: &Ctx,
+    op: &pb::request::Op,
+    origin: Option<pb::Origin>,
+) -> Result<Option<Origin>, Error> {
+    let shard = || wire::request_keyspace(op).and_then(|k| ctx.shard(k));
+    let origin = origin.and_then(|o| Some((o, shard()?)));
+    let origin = origin.map(|(o, shard)| wire::sent_from_pb(&o, shard));
+    origin.transpose()
+}
+
+/// A write or a transaction as its groups get it.
+pub(crate) struct Prepared {
+    pub(crate) parts: Vec<coord::Part>,
+    /// The only one of them, encoded.
+    pub(crate) encoded: Option<Bytes>,
+    /// What it takes of the budget.
+    pub(crate) bytes: usize,
+    /// Whether it came as a transaction.
+    pub(crate) txn: bool,
+    pub(crate) longest_key: usize,
+    pub(crate) longest_value: usize,
+}
+
+/// Prepare one whose first keyspace is in `group`.
+pub(crate) fn prepare(ctx: &Ctx, group: u32, op: pb::request::Op) -> Result<Prepared, Error> {
+    let is_txn = matches!(op, pb::request::Op::Txn(_));
+    let t = wire::into_txn(op)?;
+    // What names a keyspace that is nowhere goes with the first part, whose
+    // group does not have it either: it says so in its turn.
+    let group_of = |k: &str| ctx.locate(k).unwrap_or(group);
+    let mut all = wire::txn_keyspaces(&t).map(group_of);
+    // What the log and other nodes get of it is what came.
+    let encoded: Option<Bytes> = match all.all(|g| g == group) {
+        true => Some(t.encode_to_vec().into()),
+        false => None,
+    };
+    drop(all);
+    let bytes = encoded.as_ref().map_or_else(|| t.encoded_len(), Bytes::len) + WRITE_COST;
+    let txn = wire::txn_from_pb(t)?;
+    if is_txn {
+        zeta_core::model::check_txn(&txn)?;
+    }
+    let compared = txn.conditions.iter().map(|c| c.cond.value_len());
+    let written = txn.ops.iter().map(|op| op.longest_value());
+    Ok(Prepared {
+        bytes,
+        txn: is_txn,
+        longest_value: compared.chain(written).max().unwrap_or(0),
+        longest_key: txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0),
+        parts: match encoded {
+            Some(_) => vec![coord::Part::whole(group, txn)],
+            None => coord::split(txn, group_of),
+        },
+        encoded,
+    })
+}
+
+impl Prepared {
+    /// What of it is over the operator's limits on keys to store and on values
+    /// (R-DATA-8). Checked here rather than as the log is applied: nodes may
+    /// differ in them while they are being changed. So only the node that runs
+    /// the request refuses it; another one names the leader, whose limit may be
+    /// higher.
+    pub(crate) fn too_large(&self, ctx: &Ctx) -> Option<&'static str> {
+        if self.longest_key > ctx.cfg.max_key_bytes {
+            Some("key size")
+        } else if self.longest_value > ctx.cfg.max_value_bytes {
+            Some("value size")
+        } else {
+            None
+        }
+    }
+}
+
+/// The answer to a write, or to a transaction.
+pub(crate) fn respond(outcome: TxnOutcome, ts: u64, txn: bool) -> Result<pb::Response, Error> {
+    use pb::response::Result as R;
+    if txn {
+        return Ok(response(ts, R::Txn(wire::txn_outcome_to_pb(outcome))));
+    }
+    match outcome {
+        TxnOutcome::Committed(mut o) => Ok(response(
+            ts,
+            R::Write(wire::write_outcome_to_pb(o.remove(0))),
+        )),
+        TxnOutcome::Aborted(mut failed) => Err(failed.remove(0).1),
+    }
+}
+
+/// The error of one that did not find a keyspace which there is: created, but
+/// its group had not installed it, or it was nowhere when the parts were made.
+/// It is to run again (R-PART-6).
+pub(crate) fn moved(ctx: &Ctx, outcome: &TxnOutcome) -> Option<Error> {
+    let TxnOutcome::Aborted(failed) = outcome else {
+        return None;
+    };
+    let mut errors = failed.iter().map(|(_, e)| e);
+    let there = |e: &&Error| matches!(e, Error::KeyspaceNotFound(k) if ctx.locate(k).is_some());
+    errors.find(there).cloned()
+}
+
+/// A response that refuses a request, about `keyspace` if any. One to be sent
+/// elsewhere says to which group, as its shard may have moved.
+fn refusal(ctx: &Ctx, keyspace: Option<&str>, e: &Error) -> pb::Response {
+    let mut r = error_response(e);
+    if let Some(pb::response::Result::Error(p)) = &mut r.result
+        && matches!(e, Error::NotLeader { .. })
+    {
+        p.group = keyspace.and_then(|k| ctx.locate(k));
+    }
+    r
+}
+
+/// Run a request; one that its group cannot serve yet did nothing: run it
+/// again, from `again`, once it can. That is a read at a timestamp not
+/// resolved yet (R-CONS-5), and a request for a keyspace that the group has not
+/// installed yet, or gave another group (R-PART-8).
 async fn run_waiting(
     ctx: &Arc<Ctx>,
     req: pb::Request,
@@ -64,78 +173,51 @@ async fn run_waiting(
     deadline: Instant,
     again: impl Fn() -> Result<pb::Request, Error>,
 ) -> Result<pb::Response, Error> {
-    let range_of = |req: &pb::Request| {
+    let group_of = |req: &pb::Request| {
         let op = req.op.as_ref();
-        op.and_then(|op| wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k)).ok())
-            .unwrap_or(0)
+        op.map_or(0, |op| {
+            wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k))
+        })
     };
     // About a keyspace this node does not know: to where it is (R-WIRE-2).
     if let Some(k) = req.op.as_ref().and_then(wire::request_keyspace)
         && ctx.locate(k).is_none()
     {
-        match find(ctx, k, deadline).await? {
+        match Box::pin(find(ctx, k, deadline)).await? {
             Place::Nowhere => return Err(Error::KeyspaceNotFound(k.to_string())),
             Place::At(leader) if no_forward => {
                 return Err(Error::NotLeader {
                     leader: Some(leader),
                 });
             }
-            Place::At(leader) => return ctx.forwarder.forward(&leader, req, deadline).await,
-            Place::Here => wait_located(ctx, k, deadline).await?,
+            Place::At(leader) => {
+                return Box::pin(ctx.forwarder.forward(&leader, req, deadline)).await;
+            }
+            Place::Here => Box::pin(wait_located(ctx, k, deadline)).await?,
         }
     }
-    let range = range_of(&req);
     // The node that runs a transaction, leader or not, sends each part to
-    // its keyspace's range, so it has to know them all. One that is nowhere
+    // its keyspace's group, so it has to know them all. One that is nowhere
     // fails its part.
     if let Some(pb::request::Op::Txn(t)) = &req.op
-        && (no_forward || ctx.leader_addr(range).is_none())
+        && (no_forward || ctx.leader_addr(group_of(&req)).is_none())
     {
         for k in wire::txn_keyspaces(t) {
-            if ctx.locate(k).is_none() && !matches!(find(ctx, k, deadline).await?, Place::Nowhere) {
-                wait_located(ctx, k, deadline).await?;
+            if ctx.locate(k).is_none()
+                && !matches!(Box::pin(find(ctx, k, deadline)).await?, Place::Nowhere)
+            {
+                Box::pin(wait_located(ctx, k, deadline)).await?;
             }
         }
     }
-    let writes = {
-        use pb::request::Op::*;
-        !matches!(
-            req.op,
-            Some(Get(_) | GetBy(_) | GetMany(_) | Scan(_) | Changes(_) | DeleteRange(_))
-        )
-    };
     let mut req = Some(req);
-    let mut waiting = None;
-    let mut me = None;
-    let mut ahead = None;
-    let mut began = None;
     let mut unresolved = Duration::from_millis(1);
     loop {
         let req = match req.take() {
             Some(r) => r,
             None => again()?,
         };
-        match run(ctx, req, no_forward, deadline, ahead.take(), &mut began).await {
-            // A read need not queue: it waits for those that hold locks now,
-            // and not for whoever comes after them.
-            Err(Error::Locked(lock)) if !writes => {
-                if began.is_none() {
-                    began = Some(Began {
-                        moment: ctx.dbs[range as usize].moment()?,
-                        current: false,
-                    });
-                }
-                wait_gone(ctx, range, lock, &mut waiting, deadline).await?;
-            }
-            Err(Error::Locked(lock)) => {
-                let me = *me.get_or_insert_with(|| Holder {
-                    age: now_ms(),
-                    id: new_txn_id(ctx),
-                    anchor: range,
-                });
-                let turn = wait_turn(ctx, range, lock, me, &mut waiting, deadline);
-                ahead = Some(turn.await?);
-            }
+        match run(ctx, req, no_forward, deadline).await {
             Err(Error::NotResolved { .. }) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -143,42 +225,54 @@ async fn run_waiting(
                 }
                 let pause = tokio::time::sleep(unresolved.min(deadline - now));
                 trace::wait(Stage::Resolve, pause).await;
-                unresolved = (unresolved * 2).min(MAX_LOCK_PAUSE);
+                unresolved = (unresolved * 2).min(MAX_RESOLVE_PAUSE);
             }
             Err(Error::KeyspaceNotFound(k)) if ctx.locate(&k).is_some() => {
-                // Created, but its range has not installed it yet: that
-                // range's leader is about to (R-PART-6). Or that leader's
-                // copy of the directory is behind this one.
+                // Created, but its group has not installed it yet: that
+                // group's leader is about to (R-PART-6). Or that leader's
+                // copy of the directory is behind this one. Or its shard went
+                // to another group, which this copy is about to say.
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(unavailable(format!(
-                        "keyspace {k} is not yet installed in its range"
+                        "keyspace {k} is not yet installed in its group"
                     )));
                 }
                 let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
                 trace::wait(Stage::Install, pause).await;
             }
-            // A replica only knows that it does not lead.
-            Err(Error::NotLeader { leader: None }) => {
-                // The directory may have learned of the keyspace meanwhile.
-                let range = again().as_ref().map_or(range, range_of);
-                return Err(Error::NotLeader {
-                    leader: ctx.leader_addr(range),
-                });
+            Err(Error::NotLeader { mut leader }) => {
+                let req = again()?;
+                // A replica only knows that it does not lead. The directory may
+                // have learned of the keyspace meanwhile.
+                if leader.is_none() {
+                    leader = ctx.leader_addr(group_of(&req));
+                }
+                let of = req.op.as_ref().and_then(wire::request_keyspace);
+                return Ok(refusal(ctx, of, &Error::NotLeader { leader }));
             }
             r => return r,
         }
     }
 }
 
-/// How long a range's leader waits for an install it proposed before it
+/// The longest pause between two looks at whether a timestamp is resolved.
+const MAX_RESOLVE_PAUSE: Duration = Duration::from_millis(8);
+
+/// How long a group's leader waits for an install it proposed before it
 /// proposes another.
 pub(crate) const INSTALL_RETRY: Duration = Duration::from_millis(500);
 
-/// Keyspaces one topology request may ask the ranges of.
+/// The most shards in one answer.
+const MAX_SHARDS: usize = 1_000;
+
+/// How long another node has to say what it counted.
+const REPORT_WAIT: Duration = Duration::from_secs(2);
+
+/// Keyspaces one topology request may ask the groups of.
 const MAX_PLACEMENTS: usize = 64;
 
-/// The pause between two looks at whether a range has installed a
+/// The pause between two looks at whether a group has installed a
 /// keyspace definition.
 const INSTALL_PAUSE: Duration = Duration::from_millis(2);
 
@@ -195,19 +289,22 @@ async fn wait_located(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Er
     Ok(())
 }
 
-/// Wait until the range holding keyspace `name` has installed the
+/// Wait until the group holding keyspace `name` has installed the
 /// definition of it that the directory holds now (R-PART-6). A schema change's reply waits
 /// for this, so that a request after it finds the change in place.
 async fn wait_installed(ctx: &Ctx, name: &str, deadline: Instant) -> Result<(), Error> {
-    let dir = ctx.dbs[layout::META_RANGE as usize].directory();
     loop {
-        if ctx.installed(&dir, name) {
+        // Anew each time: a shard may move meanwhile. While it does, its next
+        // group is the one to look at.
+        let dir = ctx.dbs[layout::META_GROUP as usize].directory();
+        let moves = dir.keyspaces.get(name).is_ok_and(|d| d.moving.is_some());
+        if !moves && ctx.installed(&dir, name) {
             return Ok(());
         }
         let now = Instant::now();
         if now >= deadline {
             return Err(unavailable(format!(
-                "keyspace {name} is defined, but not yet installed in its range"
+                "keyspace {name} is defined, but not yet installed in its group"
             )));
         }
         let pause = tokio::time::sleep(INSTALL_PAUSE.min(deadline - now));
@@ -226,19 +323,19 @@ fn response(ts: u64, result: pb::response::Result) -> pb::Response {
 
 /// Where a keyspace is that this node's directory lacks.
 enum Place {
-    /// In a range the node at this address leads.
+    /// In a group the node at this address leads.
     At(String),
-    /// In a range this node leads: its directory is about to have it.
+    /// In a group this node leads: its directory is about to have it.
     Here,
     Nowhere,
 }
 
-/// Find a keyspace this node's directory lacks. Only the meta range's
+/// Find a keyspace this node's directory lacks. Only the meta group's
 /// leader can tell (R-PART-6): ask it, or, on that node, make sure the
 /// directory has every change committed. Whatever fails here, the request
 /// this is for has not run.
 async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Error> {
-    let meta = layout::META_RANGE;
+    let meta = layout::META_GROUP;
     let unknown = || Error::NotLeader { leader: None };
     if ctx.leads(meta) {
         read_permit(ctx, meta, deadline).await?;
@@ -261,35 +358,30 @@ async fn find(ctx: &Ctx, keyspace: &str, deadline: Instant) -> Result<Place, Err
         Err(_) => return Err(unknown()),
     };
     let t = match answer.result {
-        // Its word counts only while it leads the meta range.
+        // Its word counts only while it leads the meta group.
         Some(pb::response::Result::Topology(t)) if t.leads.first() == Some(&true) => t,
         _ => return Err(unknown()),
     };
-    let Some(range) = t.placements.first().and_then(|p| p.range) else {
+    let Some(group) = t.placements.first().and_then(|p| p.group) else {
         return Ok(Place::Nowhere);
     };
-    match t.leaders.get(range as usize) {
+    match t.leaders.get(group as usize) {
         Some(a) if Some(a) == ctx.peer_addr(ctx.cfg.id).as_ref() => Ok(Place::Here),
         Some(a) if !a.is_empty() => Ok(Place::At(a.clone())),
         _ => Err(unknown()),
     }
 }
 
-/// Run one request on this node, or forward it to the leader of its range.
-/// If a write had to wait for a lock, those behind it in line are `ahead`'s
-/// to call: they go on once it is queued. A read that had to wait reads as
-/// of when it `began` to.
+/// Run one request on this node, or forward it to the leader of its group.
 pub(crate) async fn run(
     ctx: &Arc<Ctx>,
     req: pb::Request,
     no_forward: bool,
     deadline: Instant,
-    ahead: Option<Ahead<'_>>,
-    began: &mut Option<Began>,
 ) -> Result<pb::Response, Error> {
     use pb::request::Op;
     let mode = read_mode(&req)?;
-    // A range another node leads: forward the request there, unless it
+    // A group another node leads: forward the request there, unless it
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
     // and is answered `NotLeader`. A read that need not be strong runs
     // here first (R-CONS-3).
@@ -299,17 +391,19 @@ pub(crate) async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let range = wire::request_range(op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
-        if let Some(addr) = ctx.leader_addr(range) {
-            drop(ahead);
-            return ctx.forwarder.forward(&addr, req, deadline).await;
+        let group = wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k));
+        if let Some(addr) = ctx.leader_addr(group) {
+            return Box::pin(ctx.forwarder.forward(&addr, req, deadline)).await;
         }
     }
-    // Only the meta range's leader knows which nodes are live.
-    let lists =
-        matches!(&req.op, Some(Op::Nodes(n)) if n.action() == pb::nodes_request::Action::List);
+    // Only the meta group's leader knows which nodes are live.
+    let lists = match &req.op {
+        Some(Op::Nodes(n)) => n.action() == pb::nodes_request::Action::List,
+        Some(Op::Shards(s)) => s.r#move.is_none(),
+        _ => false,
+    };
     let original = (mode.is_some() || feed || lists).then(|| req.clone());
-    let origin = wire::origin_from_pb(req.origin)?;
+    let origin = req.origin;
     let op = req
         .op
         .ok_or_else(|| Error::InvalidArgument("request without an operation".into()))?;
@@ -331,26 +425,32 @@ pub(crate) async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let range = wire::request_range(&op, ctx.cfg.all_ranges(), |k| ctx.locate(k))?;
+    let group = wire::request_group(&op, ctx.dbs.count(), |k| ctx.locate(k));
+    // No keyspace is in the meta group: it is nowhere, or this node learned
+    // only just now where.
+    if group == layout::META_GROUP
+        && let Some(k) = wire::request_keyspace(&op)
+    {
+        return Err(Error::KeyspaceNotFound(k.to_string()));
+    }
+    let used = crate::usage::Usage::sample(&op);
+    let origin = origin_of(ctx, &op, origin)?;
     let call = Call {
         ctx,
-        db: &ctx.dbs[range as usize],
-        range,
+        db: &ctx.dbs[group as usize],
+        group,
         mode,
         original,
         no_forward,
         deadline,
-        ahead,
-        began,
     };
-    match op {
-        Op::Topology(t) => topology(ctx, t, deadline).await,
+    let served = match op {
+        Op::Topology(t) => Box::pin(topology(ctx, t, deadline)).await,
         Op::Get(g) => call.get(g).await,
         Op::GetBy(g) => call.get_by(g).await,
         Op::GetMany(g) => call.get_many(g).await,
         Op::Scan(s) => call.scan(s).await,
-        Op::Changes(c) => call.changes(c).await,
-        Op::Txn(t) => call.txn(t, origin).await,
+        Op::Changes(c) => Box::pin(call.changes(c)).await,
         Op::Batch(w) => {
             let results = batch(ctx, w.ops, no_forward, deadline).await?;
             // This node leads none of it, so none of it ran: say so once,
@@ -362,82 +462,56 @@ pub(crate) async fn run(
             let results = pb::BatchResponse { results };
             Ok(response(ts, pb::response::Result::Batch(results)))
         }
-        Op::DeleteRange(d) => call.delete_range(d).await,
-        Op::Cross(c) => {
-            let only_wait = c.only_wait;
-            let (_, op) = wire::cross_from_pb(c)?;
-            let r = run_step(ctx, range, op, only_wait, deadline).await?;
-            Ok(call.done(r))
-        }
-        Op::CreateKeyspace(c) => call.create_keyspace(c).await,
-        Op::CreateIndex(c) => call.create_index(c).await,
+        Op::DeleteRange(d) => Box::pin(call.delete_range(d)).await,
+        Op::CreateKeyspace(c) => Box::pin(call.create_keyspace(c)).await,
+        Op::CreateIndex(c) => Box::pin(call.create_index(c)).await,
         Op::RegisterSession(r) => {
             let session = wire::session_from_pb(&r.session)?;
-            call.ask(|tx| Input::RegisterSession(range, session, tx))
+            let missing = || Error::KeyspaceNotFound(r.keyspace.clone());
+            let shard = ctx.shard(&r.keyspace).ok_or_else(missing)?;
+            call.ask(|tx| Input::RegisterSession(group, shard, session, tx))
                 .await
         }
-        Op::Nodes(n) => call.nodes(n).await,
-        write => {
-            let bytes = write.encoded_len() + WRITE_COST;
-            let op = wire::write_op_from_pb(write)?;
-            call.check_sizes(op.longest_key(), op.longest_value(), call.leads())?;
-            call.write(BatchOp::Write(op), origin, bytes).await
-        }
+        Op::Nodes(n) => Box::pin(call.nodes(n)).await,
+        Op::Shards(s) => Box::pin(call.shards(s)).await,
+        write => call.write(prepare(ctx, group, write)?, origin).await,
+    };
+    // A weaker read that this node had to pass on counts on both.
+    if let Some(used) = used
+        && served.is_ok()
+    {
+        ctx.usage.count(used);
     }
+    served
 }
 
 /// A request running on this node, and what running it needs whatever its
 /// operation.
 struct Call<'a> {
     ctx: &'a Arc<Ctx>,
-    /// This node's replica of the request's range.
+    /// This node's replica of the request's group.
     db: &'a Arc<Db>,
-    range: u32,
+    group: u32,
     /// How stale a read may be; `None` for a strong one.
     mode: Option<Mode>,
     /// The request as it came, if another node may have to run it: a read
     /// this replica is not fresh enough for, or a listing of nodes, which
-    /// goes to the meta range's leader.
+    /// goes to the meta group's leader.
     original: Option<pb::Request>,
     no_forward: bool,
     deadline: Instant,
-    /// Has who waits behind this request in line go on, when dropped.
-    ahead: Option<Ahead<'a>>,
-    /// When a strong read met a lock, if it did.
-    began: &'a mut Option<Began>,
 }
 
 impl Call<'_> {
     fn leads(&self) -> bool {
-        self.ctx.leads(self.range)
+        self.ctx.leads(self.group)
     }
 
-    /// The operator's limits on keys to store and on values (R-DATA-8),
-    /// given the longest of each. Checked here rather than as the log is
-    /// applied: nodes may differ in them while they are being changed.
-    /// So only the node that `runs` the request refuses it; another one
-    /// names the leader, whose limit may be higher.
-    fn check_sizes(&self, key: usize, value: usize, runs: bool) -> Result<(), Error> {
-        let over = if key > self.ctx.cfg.max_key_bytes {
-            "key size"
-        } else if value > self.ctx.cfg.max_value_bytes {
-            "value size"
-        } else {
-            return Ok(());
-        };
-        if runs {
-            return Err(Error::LimitExceeded(over));
-        }
-        Err(Error::NotLeader {
-            leader: self.ctx.leader_addr(self.range),
-        })
-    }
-
-    /// Send the request on to its range's leader.
+    /// Send the request on to its group's leader.
     async fn redirect(self) -> Result<pb::Response, Error> {
         redirect(
             self.ctx,
-            self.range,
+            self.group,
             self.original,
             self.no_forward,
             self.deadline,
@@ -445,43 +519,44 @@ impl Call<'_> {
         .await
     }
 
-    /// Read in the request's mode: with `at` from a snapshot this replica
-    /// has, or that a read which met a lock goes on with, or `strong` from its latest state once that is allowed; or
-    /// send the request to the leader. `cursor` is the timestamp a scan
-    /// goes on at.
-    async fn read<T: Expiring>(
+    /// Read in the request's mode with `at`, from a snapshot this replica has,
+    /// or send the request to the leader. `cursor` is the timestamp a scan goes
+    /// on at.
+    async fn read<T>(
         self,
         cursor: Option<u64>,
+        records: Records<'_>,
         at: impl Fn(At<'_>) -> Result<T, Error>,
-        strong: impl Fn() -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
-        let read = match fresh(self.ctx, self.db, self.range, self.mode, cursor)? {
-            Fresh::At(snapshot) => trace::time(Stage::Read, || at(snapshot))?,
-            // A scan's later pages read at their cursor's timestamp.
-            Fresh::Strong if cursor.is_some() => {
-                strong_read(self.ctx, self.range, self.deadline, strong).await?
-            }
-            Fresh::Strong => {
-                let (ctx, db) = (self.ctx, self.db);
-                let read = |began: Option<&Moment>| match began {
-                    Some(m) => at(db.since(m)?),
-                    None => strong(),
-                };
-                current_read(ctx, db, self.range, self.deadline, self.began, read).await?
-            }
-            Fresh::Elsewhere => return self.redirect().await,
+        let exact = cursor.or(match self.mode {
+            Some(Mode::AsOf(t)) => Some(t),
+            _ => None,
+        });
+        let served = match fresh(self.ctx, self.db, self.group, self.mode, cursor) {
+            // The leader knows when nothing can change there any more before
+            // its log says so.
+            Err(Error::NotResolved { .. }) if self.leads() => Fresh::Strong,
+            r => r?,
         };
-        Ok(respond(read))
+        let snapshot = match served {
+            Fresh::At(snapshot) => snapshot,
+            Fresh::Strong => {
+                let ts =
+                    order::read_ts(self.ctx, self.group, records, exact, self.deadline).await?;
+                self.db.as_of(ts)?
+            }
+            Fresh::Elsewhere => return Box::pin(self.redirect()).await,
+        };
+        Ok(respond(trace::time(Stage::Read, || at(snapshot))?))
     }
 
     async fn get(self, g: pb::GetRequest) -> Result<pb::Response, Error> {
         let pk = wire::tuple_from_pb(g.pk)?;
-        let db = self.db;
         self.read(
             None,
+            Records::Of(&g.keyspace, std::slice::from_ref(&pk)),
             |at| Ok((at.get(&g.keyspace, &pk)?, at.ts())),
-            || db.get_ts(&g.keyspace, &pk),
             record_response,
         )
         .await
@@ -489,11 +564,10 @@ impl Call<'_> {
 
     async fn get_by(self, g: pb::GetByRequest) -> Result<pb::Response, Error> {
         let key = wire::tuple_from_pb(g.key)?;
-        let db = self.db;
         self.read(
             None,
+            Records::By(&g.keyspace, &g.index, &key),
             |at| Ok((at.get_by(&g.keyspace, &g.index, &key)?, at.ts())),
-            || db.get_by_ts(&g.keyspace, &g.index, &key),
             record_response,
         )
         .await
@@ -508,17 +582,11 @@ impl Call<'_> {
         // Well within a frame, keys included: the client asks for the
         // rest at the same timestamp (R-API-8).
         let budget = zeta_core::limits::MAX_SCAN_BYTES;
-        let db = self.db;
-        let many = |(records, ts): (Vec<_>, u64)| Many {
-            more: records.len() < pks.len(),
-            records,
-            ts,
-        };
         self.read(
             None,
-            |at| Ok(many((at.get_many(&g.keyspace, &pks, budget)?, at.ts()))),
-            || db.get_many_ts(&g.keyspace, &pks, budget).map(many),
-            |Many { records, ts, .. }| {
+            Records::Of(&g.keyspace, &pks),
+            |at| Ok((at.get_many(&g.keyspace, &pks, budget)?, at.ts())),
+            |(records, ts)| {
                 let records = records
                     .into_iter()
                     .map(|r| pb::GetResponse {
@@ -552,8 +620,8 @@ impl Call<'_> {
         }
         self.read(
             cursor,
+            Records::All,
             |at| at.scan(&req),
-            || db.scan(&req),
             |page| {
                 if page.cursor.is_some() && cursor.is_none() {
                     db.hold_snapshot(page.ts, hlc.now());
@@ -592,9 +660,7 @@ impl Call<'_> {
             )),
             // Behind the cursor or the round's end: the leader waits for
             // it; any other replica sends it there.
-            Err(Error::NotResolved { .. } | Error::Locked(_)) if !self.leads() => {
-                self.redirect().await
-            }
+            Err(Error::NotResolved { .. }) if !self.leads() => self.redirect().await,
             Err(e) => Err(e),
         }
     }
@@ -618,13 +684,8 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let db = self.db;
-        let began = self.began.as_ref();
-        let scan = || match began {
-            Some(b) => db.since(&b.moment)?.scan(&req),
-            None => db.scan(&req),
-        };
-        let page = strong_read(self.ctx, self.range, self.deadline, scan).await?;
+        let ts = order::read_ts(self.ctx, self.group, Records::All, None, self.deadline).await?;
+        let page = self.db.as_of(ts)?.scan(&req)?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -661,42 +722,17 @@ impl Call<'_> {
         Ok(response(ts, R::DeleteRange(deleted)))
     }
 
-    async fn txn(self, t: pb::TxnRequest, origin: Option<Origin>) -> Result<pb::Response, Error> {
-        let ctx = self.ctx;
-        let bytes = t.encoded_len() + WRITE_COST;
-        let txn = wire::txn_from_pb(t)?;
-        zeta_core::model::check_txn(&txn)?;
-        let compared = txn.conditions.iter().map(|c| c.cond.value_len());
-        let written = txn.ops.iter().map(|op| op.longest_value());
-        let value = compared.chain(written).max().unwrap_or(0);
-        let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
-        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(layout::META_RANGE));
-        // One across ranges runs on any node, but a client that follows
-        // leaders is better served by the anchor's.
-        let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
-        self.check_sizes(key, value, runs)?;
-        if parts.len() <= 1 {
-            return self.write(BatchOp::Txn(txn), origin, bytes).await;
-        }
-        // Across ranges: this node coordinates (R-TXN-6). The origin is
-        // not used: such a transaction is not yet deduplicated by its
-        // session (T-059).
-        let (outcome, ts) = coordinate(ctx, parts, self.deadline).await?;
-        let outcome = wire::txn_outcome_to_pb(outcome);
-        Ok(response(ts, pb::response::Result::Txn(outcome)))
-    }
-
     async fn create_keyspace(self, c: pb::CreateKeyspaceRequest) -> Result<pb::Response, Error> {
         let name = c.name.clone();
         let indexes = c.indexes.into_iter().map(wire::index_def_from_pb).collect();
         // The node's default, resolved here so that the log entry says for
         // every replica (R-CDC-5).
         let changes = c.changes.unwrap_or(self.ctx.cfg.changes);
-        let range = self.range;
-        let input = |tx| Input::CreateKeyspace(range, c.name, indexes, changes, tx);
-        let r = ask(self.ctx, self.deadline, input).await?;
+        let group = self.group;
+        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, tx);
+        ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
-        Ok(self.done(r))
+        Ok(self.done())
     }
 
     async fn create_index(self, c: pb::CreateIndexRequest) -> Result<pb::Response, Error> {
@@ -705,18 +741,18 @@ impl Call<'_> {
             .index
             .map(wire::index_def_from_pb)
             .ok_or_else(|| Error::InvalidArgument("missing index".into()))?;
-        let range = self.range;
-        let input = |tx| Input::CreateIndex(range, c.keyspace, index, tx);
-        let r = ask(self.ctx, self.deadline, input).await?;
+        let group = self.group;
+        let input = |tx| Input::CreateIndex(group, c.keyspace, index, tx);
+        ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
-        Ok(self.done(r))
+        Ok(self.done())
     }
 
     /// List the nodes, or change one and answer with the list.
     async fn nodes(self, n: pb::NodesRequest) -> Result<pb::Response, Error> {
         if n.action() != pb::nodes_request::Action::List {
-            let range = self.range;
-            let input = |tx| Input::Nodes(range, n, tx);
+            let group = self.group;
+            let input = |tx| Input::Nodes(group, n, tx);
             ask(self.ctx, self.deadline, input).await?;
         } else if !self.leads() {
             return self.redirect().await;
@@ -727,41 +763,190 @@ impl Call<'_> {
         ))
     }
 
+    /// Move a shard, list them, or say what they are used for.
+    async fn shards(self, s: pb::ShardsRequest) -> Result<pb::Response, Error> {
+        let report = match s.r#use() {
+            pb::ShardUse::Unspecified => None,
+            pb::ShardUse::Node => Some(self.ctx.usage.counted()),
+            pb::ShardUse::Cluster if !self.leads() => return self.redirect().await,
+            pb::ShardUse::Cluster => Some(self.shard_report().await?),
+        };
+        if report.is_some() {
+            let shards = pb::ShardsResponse {
+                report,
+                ..Default::default()
+            };
+            return Ok(response(0, pb::response::Result::Shards(shards)));
+        }
+        let shards = match s.r#move {
+            Some(m) => {
+                let shard = self.move_shard(m.keyspace, m.group).await?;
+                pb::ShardsResponse {
+                    shards: vec![shard],
+                    ..Default::default()
+                }
+            }
+            None if !self.leads() => return self.redirect().await,
+            None => {
+                read_permit(self.ctx, self.group, self.deadline).await?;
+                let dir = self.db.directory();
+                let names = &dir.keyspaces.by_name;
+                let mut all: Vec<_> = names.values().filter(|d| d.name > s.after).collect();
+                all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                pb::ShardsResponse {
+                    more: all.len() > MAX_SHARDS,
+                    shards: all
+                        .iter()
+                        .take(MAX_SHARDS)
+                        .map(|d| shard_to_pb(d))
+                        .collect(),
+                    report: None,
+                }
+            }
+        };
+        Ok(response(0, pb::response::Result::Shards(shards)))
+    }
+
+    /// What the shards are used for, as all nodes counted it (R-OBS-7).
+    async fn shard_report(&self) -> Result<pb::ShardReport, Error> {
+        read_permit(self.ctx, self.group, self.deadline).await?;
+        let asked = pb::ShardsRequest {
+            r#use: pb::ShardUse::Node as i32,
+            ..Default::default()
+        };
+        let asked = pb::Request {
+            op: Some(pb::request::Op::Shards(asked)),
+            ..Default::default()
+        };
+        let mut nodes = tokio::task::JoinSet::new();
+        let others = node_list(self.ctx).nodes.into_iter();
+        for n in others.filter(|n| n.member && n.slot != self.ctx.cfg.id) {
+            let (ctx, req) = (self.ctx.clone(), asked.clone());
+            let deadline = self.deadline.min(Instant::now() + REPORT_WAIT);
+            nodes.spawn(async move {
+                let r = match n.live {
+                    true => ctx.forwarder.forward(&n.addr, req, deadline).await.ok(),
+                    false => None,
+                };
+                match r.and_then(|r| r.result) {
+                    Some(pb::response::Result::Shards(s)) => (n.slot, s.report),
+                    _ => (n.slot, None),
+                }
+            });
+        }
+        let (mut counted, mut silent) = (vec![self.ctx.usage.counted()], Vec::new());
+        while let Some(r) = nodes.join_next().await {
+            // Invariant: none of them panics or is cancelled.
+            match r.expect("a node was asked") {
+                (_, Some(r)) => counted.push(r),
+                (slot, None) => silent.push(slot),
+            }
+        }
+        silent.sort_unstable();
+        let dir = self.db.directory();
+        let table = self.db.placement();
+        let groups: Vec<u32> = (1..=table.in_use).collect();
+        // Away from the network threads: there may be thousands of keyspaces.
+        let work = move || {
+            let all = dir.keyspaces.by_name.values();
+            let at = |d: &Arc<zeta_core::catalog::KeyspaceDef>| crate::usage::Place {
+                group: d.group,
+                moving: d.moving.is_some() || d.goal.is_some(),
+            };
+            let place = all.map(|d| (d.name.clone(), at(d))).collect();
+            crate::usage::report(counted, &place, &groups)
+        };
+        let report = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        Ok(pb::ShardReport { silent, ..report })
+    }
+
+    /// Move the shard of `keyspace` to group `to`, and wait until it is there.
+    async fn move_shard(&self, keyspace: String, to: u32) -> Result<pb::Shard, Error> {
+        let input = |tx| Input::SendShard(self.group, keyspace.clone(), to, tx);
+        ask(self.ctx, self.deadline, input).await?;
+        loop {
+            let dir = self.db.directory();
+            let def = dir.keyspaces.get(&keyspace)?;
+            if def.moving.is_none() && def.goal.is_none() && def.group == to {
+                return Ok(shard_to_pb(def));
+            }
+            // Somebody else had another idea.
+            let home = def.home();
+            if home != to {
+                return Err(Error::InvalidArgument(format!(
+                    "keyspace {keyspace} was sent to group {home} meanwhile"
+                )));
+            }
+            let now = Instant::now();
+            // Another node knows more once this one stops.
+            if now >= self.deadline || self.ctx.order.stopped.load(Ordering::SeqCst) {
+                return Err(unavailable(format!(
+                    "keyspace {keyspace} is still on its way to group {to}, and goes on"
+                )));
+            }
+            let pause = tokio::time::sleep(INSTALL_PAUSE.min(self.deadline - now));
+            trace::wait(Stage::Install, pause).await;
+        }
+    }
+
     /// Have the replica thread do something, and answer with its result.
     async fn ask(self, input: impl FnOnce(ReplyTx) -> Input) -> Result<pb::Response, Error> {
-        let r = ask(self.ctx, self.deadline, input).await?;
-        Ok(self.done(r))
+        ask(self.ctx, self.deadline, input).await?;
+        Ok(self.done())
     }
 
-    /// Run a write of `bytes`, and answer with its result.
-    async fn write(
-        mut self,
-        op: BatchOp,
-        origin: Option<Origin>,
-        bytes: usize,
-    ) -> Result<pb::Response, Error> {
-        let (ctx, deadline) = (self.ctx, self.deadline);
-        let queued = enqueue(ctx, self.range, op, origin, bytes, deadline).await?;
-        // They land behind it in the log, and it leaves no lock.
-        self.ahead.take();
-        let r = outcome(ctx, queued, deadline).await?;
-        Ok(self.done(r))
+    /// Run a write or a transaction.
+    async fn write(self, p: Prepared, origin: Option<Origin>) -> Result<pb::Response, Error> {
+        // One across groups runs on any node, but a client that follows
+        // leaders is better served by the first one's.
+        let runs = self.leads() || (p.parts.len() > 1 && !self.no_forward);
+        if let Some(over) = p.too_large(self.ctx) {
+            return Err(match runs {
+                true => Error::LimitExceeded(over),
+                false => Error::NotLeader {
+                    leader: self.ctx.leader_addr(self.group),
+                },
+            });
+        }
+        let txn = p.txn;
+        let (outcome, ts) = self.order(p, origin).await?;
+        respond(outcome, ts, txn)
     }
 
-    fn done(&self, r: Reply) -> pb::Response {
-        use pb::response::Result as R;
-        // The write's commit timestamp, or a later one: enough for a
-        // session to read its writes (R-CONS-6). The write is in: a
+    /// Run it, and return its commit timestamp too.
+    async fn order(&self, p: Prepared, origin: Option<Origin>) -> Result<(TxnOutcome, u64), Error> {
+        let ctx = self.ctx;
+        let here = matches!(&p.parts[..], [p] if p.group == self.group);
+        if here && !self.leads() {
+            // Before any of it is sent, so that whoever asked can go elsewhere.
+            return Err(Error::NotLeader {
+                leader: ctx.leader_addr(self.group),
+            });
+        }
+        let (outcome, ts) = order::run(ctx, p, origin, self.deadline).await?;
+        match moved(ctx, &outcome) {
+            Some(e) => Err(e),
+            None => Ok((outcome, ts)),
+        }
+    }
+
+    fn done(&self) -> pb::Response {
+        // The change's commit timestamp, or a later one: enough for a
+        // session to read its writes (R-CONS-6). The change is in: a
         // failure to read the timestamp only leaves the session's as it
         // was.
         let ts = self.db.applied_ts().unwrap_or(0);
-        let result = match r {
-            Reply::Write(w) => R::Write(wire::write_outcome_to_pb(w)),
-            Reply::Ok => R::Ok(pb::Empty {}),
-            Reply::Txn(o) => R::Txn(wire::txn_outcome_to_pb(o)),
-            Reply::Cross(o) => R::Cross(wire::cross_outcome_to_pb(o)),
-        };
-        response(ts, result)
+        response(ts, pb::response::Result::Ok(pb::Empty {}))
+    }
+}
+
+fn shard_to_pb(d: &zeta_core::catalog::KeyspaceDef) -> pb::Shard {
+    pb::Shard {
+        keyspace: d.name.clone(),
+        group: d.group,
+        moving_to: d.goal.or(d.moving),
     }
 }
 
@@ -770,7 +955,7 @@ fn record_response((record, ts): (Option<Record>, u64)) -> pb::Response {
     response(ts, pb::response::Result::Get(pb::GetResponse { record }))
 }
 
-/// Which node leads each range, and where the keyspaces asked about live.
+/// Which node leads each group, and where the keyspaces asked about live.
 async fn topology(
     ctx: &Ctx,
     t: pb::TopologyRequest,
@@ -779,35 +964,37 @@ async fn topology(
     if t.keyspaces.len() > MAX_PLACEMENTS {
         return Err(Error::LimitExceeded("keyspaces in a topology request"));
     }
-    let ranges = 0..ctx.cfg.all_ranges();
-    let leaders = ranges
+    // Those known now: another may begin while this asks around.
+    let count = ctx.dbs.count();
+    let groups = 0..count;
+    let leaders = groups
         .clone()
         // Unknown, or a single node (which has no peer addresses): empty.
         .map(|r| ctx.peer_addr(ctx.leader(r)).unwrap_or_default())
         .collect();
-    let mut leads: Vec<bool> = ranges.map(|r| ctx.leads(r)).collect();
-    // The meta range's leader says that a keyspace does not exist only once
+    let mut leads: Vec<bool> = groups.map(|r| ctx.leads(r)).collect();
+    // The meta group's leader says that a keyspace does not exist only once
     // its directory has every change committed (R-PART-6). If it cannot make
     // sure, it may no longer be that leader.
-    let meta = layout::META_RANGE as usize;
+    let meta = layout::META_GROUP as usize;
     if leads[meta] && t.keyspaces.iter().any(|k| ctx.locate(k).is_none()) {
-        leads[meta] = read_permit(ctx, layout::META_RANGE, deadline).await.is_ok();
+        leads[meta] = read_permit(ctx, layout::META_GROUP, deadline).await.is_ok();
     }
     let placements = t
         .keyspaces
         .into_iter()
         .map(|k| pb::Placement {
-            range: ctx.locate(&k),
+            group: ctx.locate(&k).filter(|g| *g < count),
             keyspace: k,
         })
         .collect();
-    let holders = (0..ctx.cfg.all_ranges())
+    let holders = (0..count)
         .map(|r| pb::Holders {
             slots: ctx.announced.holders(r),
         })
         .collect();
     let topology = pb::TopologyResponse {
-        ranges: ctx.cfg.all_ranges(),
+        groups: count,
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
@@ -817,7 +1004,7 @@ async fn topology(
     Ok(response(0, pb::response::Result::Topology(topology)))
 }
 
-/// Run single writes of one range at once, each as a request of its own
+/// Run single writes of one group at once, each as a request of its own
 /// with its own origin, and give each one's response in order: a write
 /// result or an error (R-API-8). The replica's batching proposes them
 /// together.
@@ -840,7 +1027,6 @@ async fn batch_inner(
     deadline: Instant,
 ) -> Result<Vec<pb::Response>, Error> {
     use pb::request::Op;
-    // More could not all be in one session.
     if ops.len() as u64 > zeta_core::limits::SESSION_WINDOW {
         return Err(Error::LimitExceeded("batch size"));
     }
@@ -866,7 +1052,7 @@ async fn batch_inner(
     let trace = trace::current();
     for (i, op) in ops.into_iter().enumerate() {
         let ctx = ctx.clone();
-        // As a request of its own: it waits for locks and installs too.
+        // As a request of its own: it waits for an install too.
         set.spawn(async move {
             let what = metrics::OPS[metrics::op_index(op.op.as_ref())];
             let again = op.clone();
@@ -892,23 +1078,21 @@ async fn batch_inner(
 }
 
 /// The `NotLeader` that every write of a batch was answered with, if they
-/// all were and name the same leader.
+/// all were and name the same group and leader.
 fn all_redirected(results: &[pb::Response]) -> Option<Error> {
-    let error = |r: &pb::Response| match &r.result {
-        Some(pb::response::Result::Error(e)) => Some(wire::error_from_pb(e.clone())),
-        _ => None,
+    let first = &results.first()?.result;
+    let Some(pb::response::Result::Error(e)) = first else {
+        return None;
     };
-    let first = error(results.first()?)?;
-    let same = matches!(first, Error::NotLeader { .. })
-        && results.iter().all(|r| error(r).as_ref() == Some(&first));
-    same.then_some(first)
+    let same = e.code() == pb::ErrorCode::NotLeader && results.iter().all(|r| r.result == *first);
+    same.then(|| wire::error_from_pb(e.clone()))
 }
 
 /// The cluster's nodes as this node knows them (R-REPL-4b): those of the
-/// table of nodes, its peers, and the meta range's members, with what
-/// this node's replica of the meta range says of each.
+/// table of nodes, its peers, and the meta group's members, with what
+/// this node's replica of the meta group says of each.
 fn node_list(ctx: &Ctx) -> pb::NodesResponse {
-    let meta = layout::META_RANGE as usize;
+    let meta = layout::META_GROUP as usize;
     let table = ctx.dbs[meta].nodes();
     let placement = ctx.dbs[meta].placement();
     let s = &ctx.status[meta];
@@ -940,5 +1124,6 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
     pb::NodesResponse {
         nodes,
         replication_factor: placement.factor,
+        groups: placement.in_use,
     }
 }

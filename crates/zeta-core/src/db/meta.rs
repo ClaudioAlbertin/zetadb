@@ -1,48 +1,50 @@
-//! The meta range's directory and catalog (R-PART-6, E-0144).
+//! The meta group's directory and catalog (R-PART-6, E-0144).
 //!
-//! Range [`layout::META_RANGE`] holds every keyspace's definition in its
-//! directory, and decides there which range each keyspace lives in and
-//! its id, from that range's block. A schema change commits in the meta
-//! range first. Every range then installs the definitions of its own
+//! Group [`layout::META_GROUP`] holds every keyspace's definition in its
+//! directory, and decides there which group each keyspace lives in and
+//! its id, from that group's block. A schema change commits in the meta
+//! group first. Every group then installs the definitions of its own
 //! keyspaces into its catalog, as a command in its own log
 //! ([`Db::install_catalog_at`]), so its replicas apply writes against the
-//! same definitions in the same order. Each range records the directory
-//! version its catalog matches; a range behind it installs what changed
+//! same definitions in the same order. Each group records the directory
+//! version its catalog matches; a group behind it installs what changed
 //! ([`Db::catalog_behind`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
-use crate::limits::{MAX_SCAN_BYTES, check_key_set};
+use crate::limits::{MAX_SCAN_BYTES, check_indexes};
 use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
-use super::{Db, WriterState, meta_u64_in, record_applied, validate_name};
+use super::shard::{Taken, owner_in};
+use super::{Db, Placement, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
 
-/// In the meta range: the directory's version, raised by every change.
+/// In the meta group: the directory's version, raised by every change.
 const DIRECTORY_VERSION: &str = "directory_version";
-/// In every range: the directory version its catalog matches.
+/// In every group: the directory version its catalog matches.
 const CATALOG_VERSION: &str = "catalog_version";
-/// In every range: how many installs its catalog has applied.
+/// In every group: how many installs its catalog has applied.
 const CATALOG_INSTALLS: &str = "catalog_installs";
 /// Definitions one install carries at most, to keep its log entry small; it
 /// also ends at [`MAX_SCAN_BYTES`] of them.
 const MAX_INSTALL: usize = 256;
 
-/// Definitions for a range's catalog from the meta range's directory.
+/// Definitions for a group's catalog from the meta group's directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogInstall {
-    /// How many installs the range must have applied before this one.
+    /// How many installs the group must have applied before this one.
     pub after: u64,
     /// The directory version the catalog matches once this applies.
     pub version: u64,
     pub defs: Vec<KeyspaceDef>,
 }
 
-/// Every keyspace's definition and where it lives, as the meta range
+/// Every keyspace's definition and where it lives, as the meta group
 /// holds it.
 #[derive(Clone, Debug, Default)]
 pub struct Directory {
@@ -51,13 +53,49 @@ pub struct Directory {
 }
 
 impl Directory {
-    /// The range holding keyspace `name`.
+    /// The group holding keyspace `name`.
     pub fn locate(&self, name: &str) -> Result<u32> {
-        Ok(layout::range_of(self.keyspaces.get(name)?.id))
+        Ok(self.keyspaces.get(name)?.group)
+    }
+
+    /// The shards that are on their way to another group, in the order of their
+    /// numbers, and to which.
+    pub fn moving(&self) -> Vec<(&Arc<KeyspaceDef>, u32)> {
+        let all = self.keyspaces.by_name.values();
+        let mut all: Vec<_> = all.filter_map(|d| Some((d, d.moving?))).collect();
+        all.sort_unstable_by_key(|(d, _)| d.id);
+        all
+    }
+
+    /// Of `groups`, the one with the fewest keyspaces, counting those that are
+    /// to end up there; the lowest of several.
+    pub fn emptiest(&self, groups: impl IntoIterator<Item = u32>) -> Option<u32> {
+        let mut count = BTreeMap::new();
+        for d in self.keyspaces.by_name.values() {
+            *count.entry(d.home()).or_insert(0u32) += 1;
+        }
+        let of = |g: &u32| (count.get(g).copied().unwrap_or(0), *g);
+        groups.into_iter().min_by_key(of)
+    }
+
+    /// The groups that give or get one. Their replicas stay where they are
+    /// meanwhile: what is in the shard is only on those nodes.
+    pub fn busy(&self) -> BTreeSet<u32> {
+        self.moving()
+            .into_iter()
+            .flat_map(|(d, to)| [d.group, to])
+            .collect()
     }
 }
 
-/// The directory version range `sys`'s catalog matches, and how many
+/// Whether both groups have their replicas on the same nodes, and none is on
+/// its way.
+fn together(table: &Placement, a: u32, b: u32) -> bool {
+    let on = table.settled_on(a);
+    on.is_some() && on == table.settled_on(b)
+}
+
+/// The directory version group `sys`'s catalog matches, and how many
 /// installs it has applied.
 pub(super) fn load_catalog_version(sys: u32, store: &Lsm) -> Result<(u64, u64)> {
     let view = store.read();
@@ -67,10 +105,10 @@ pub(super) fn load_catalog_version(sys: u32, store: &Lsm) -> Result<(u64, u64)> 
     ))
 }
 
-/// The directory in `store`, if range `sys` is the meta range.
+/// The directory in `store`, if group `sys` is the meta group.
 pub(super) fn load_directory(sys: u32, store: &Lsm) -> Result<Directory> {
     let mut dir = Directory::default();
-    if sys != layout::system_ks(layout::META_RANGE) {
+    if sys != layout::system_ks(layout::META_GROUP) {
         return Ok(dir);
     }
     let view = store.read();
@@ -92,7 +130,7 @@ pub(super) fn load_directory(sys: u32, store: &Lsm) -> Result<Directory> {
 }
 
 impl Db {
-    /// The meta range's directory; empty in any other range.
+    /// The meta group's directory; empty in any other group.
     pub fn directory(&self) -> Arc<Directory> {
         self.directory
             .read()
@@ -100,7 +138,7 @@ impl Db {
             .clone()
     }
 
-    /// The range that keyspace `name` of the directory lies in. Every
+    /// The group that keyspace `name` of the directory lies in. Every
     /// request asks, so this takes no reference to the directory, whose
     /// count all cores would contend for.
     pub fn locate(&self, name: &str) -> Result<u32> {
@@ -111,28 +149,29 @@ impl Db {
     }
 
     fn is_meta(&self) -> Result<()> {
-        if self.sys == layout::system_ks(layout::META_RANGE) {
+        if self.sys == layout::system_ks(layout::META_GROUP) {
             Ok(())
         } else {
             Err(Error::InvalidArgument(
-                "schema changes go to the meta range".into(),
+                "schema changes go to the meta group".into(),
             ))
         }
     }
 
-    /// In the meta range: define keyspace `name`, as the command at log
-    /// index `at` (R-PART-6). It goes to whichever of the `ranges` ranges
-    /// holds the fewest keyspaces, lowest first, with the next id of that
-    /// range's block, and never to the meta range, unless there is no other:
-    /// no cluster has fewer than two, but a database on its own is one
-    /// range. Idempotent for the same definition; another one with
+    /// In the meta group: define keyspace `name`, as the command at log
+    /// index `at` (R-PART-6). It goes to whichever group in use holds the
+    /// fewest keyspaces, or is to, lowest first, as a shard with the next
+    /// number of all. Before there is a table of placements, the groups are
+    /// the first `groups`, and never the meta group, unless there is no other:
+    /// a database on its own is one. Idempotent for the same definition;
+    /// another one with
     /// the name is `AlreadyExists`. Returns the definition.
     pub fn define_keyspace_at(
         &self,
         name: &str,
         indexes: &[IndexDef],
         changes: bool,
-        ranges: u32,
+        groups: u32,
         at: Option<u64>,
     ) -> Result<KeyspaceDef> {
         self.is_meta()?;
@@ -146,26 +185,24 @@ impl Db {
                 Err(Error::AlreadyExists(name.to_string()))
             };
         }
-        if ranges == 0 || ranges > layout::MAX_RANGES {
-            return Err(Error::InvalidArgument(format!("{ranges} ranges")));
+        if groups == 0 || groups > layout::MAX_GROUPS {
+            return Err(Error::InvalidArgument(format!("{groups} groups")));
         }
-        // Fewest keyspaces first, so that they spread over the ranges.
-        let mut count = vec![0u32; ranges as usize];
-        for d in dir.keyspaces.by_name.values() {
-            if let Some(c) = count.get_mut(layout::range_of(d.id) as usize) {
-                *c += 1;
-            }
-        }
-        // A range whose block of ids is used up takes no more.
-        let (_, id) = (u32::from(ranges > 1)..ranges)
-            .filter_map(|r| Some((r, next_id(&dir.keyspaces, r).ok()?)))
-            .min_by_key(|(r, _)| (count[*r as usize], *r))
-            .ok_or(Error::LimitExceeded("keyspaces per range"))?;
-        let def = KeyspaceDef::new(id, name, indexes, changes);
+        // Fewest keyspaces first, so that they spread over the groups.
+        let table = self.placement();
+        let all: Vec<u32> = match table.version {
+            0 => (u32::from(groups > 1)..groups).collect(),
+            _ => (1..=table.in_use).filter(|g| table.takes(*g)).collect(),
+        };
+        let Some(group) = dir.emptiest(all) else {
+            return Err(Error::Unavailable("no group has begun yet".into()));
+        };
+        let id = dir.keyspaces.next_id()?;
+        let def = KeyspaceDef::new(id, group, name, indexes, changes);
         self.commit_definition(&mut w, &dir, def, at)
     }
 
-    /// In the meta range: add index `index` to keyspace `keyspace`, as the
+    /// In the meta group: add index `index` to keyspace `keyspace`, as the
     /// command at log index `at`. Metadata only: the index starts empty.
     /// Idempotent for the same index. Returns the keyspace's definition.
     pub fn define_index_at(
@@ -185,9 +222,95 @@ impl Db {
         self.commit_definition(&mut w, &dir, def, at)
     }
 
-    /// Record `def` in the directory, raising its version. The meta range's
+    /// In the meta group: keyspace `name` is to end up in group `to`, as the
+    /// command at log index `at`. It takes the last step there at once if the
+    /// two groups have their replicas on the same nodes; otherwise the meta
+    /// group's leader sees to the steps ([`Db::pass_shard_at`]). A later goal
+    /// replaces an earlier one, and the group that it is in ends it.
+    pub fn send_shard_at(&self, name: &str, to: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        let def = dir.keyspaces.get(name)?;
+        let goal = Some(to).filter(|to| def.moving.is_some() || *to != def.group);
+        if def.goal == goal {
+            return Ok(());
+        }
+        let bad = |what: String| Err(Error::InvalidArgument(what));
+        if to == layout::META_GROUP || def.group == layout::META_GROUP {
+            return bad("the meta group neither gives nor gets data".into());
+        }
+        let table = self.placement();
+        if to > table.in_use {
+            return bad(format!("there is no group {to} in use"));
+        }
+        let mut def = (**def).clone();
+        def.goal = goal;
+        if goal.is_some() && def.moving.is_none() && together(&table, def.group, to) {
+            def.moving = goal;
+        }
+        self.commit_definition(&mut w, &dir, def, at).map(drop)
+    }
+
+    /// In the meta group: keyspace `name`, which has a goal, takes the next step
+    /// there and moves to group `to`, as the command at log index `at`. Both
+    /// groups must have their replicas on the same nodes.
+    /// [`Db::move_shard_at`] says what came of it.
+    pub fn pass_shard_at(&self, name: &str, to: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        let def = dir.keyspaces.get(name)?;
+        if def.goal.is_none() || def.moving.is_some() || def.group == to {
+            return Ok(());
+        }
+        if !together(&self.placement(), def.group, to) {
+            let why = format!("groups {} and {to} are not on the same nodes", def.group);
+            return Err(Error::Unavailable(why));
+        }
+        let mut def = (**def).clone();
+        def.moving = Some(to);
+        self.commit_definition(&mut w, &dir, def, at).map(drop)
+    }
+
+    /// In the meta group: record that `group` took over shard `id`, which was
+    /// given for the `term`th time, as the command at log index `at`. It does
+    /// nothing if the directory knows of that, or of a later time.
+    pub fn move_shard_at(&self, id: u32, group: u32, term: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        match dir.keyspaces.by_id(id).filter(|d| d.term < term) {
+            Some(d) => {
+                let def = d.owned_by(group, term);
+                self.commit_definition(&mut w, &dir, def, at).map(drop)
+            }
+            None => {
+                let ts = w.next_ts();
+                self.store.make_room()?;
+                self.commit(ts, |tx| record_applied(self.sys, tx, at, ts))?;
+                self.committed(&mut w, at, ts);
+                Ok(())
+            }
+        }
+    }
+
+    /// The shards of this group of which directory `dir` does not know yet that
+    /// they came here ([`Db::move_shard_at`]).
+    pub fn unheard_moves(&self, dir: &Directory) -> Vec<Arc<KeyspaceDef>> {
+        let cat = self.catalog();
+        let known = |d: &KeyspaceDef| dir.keyspaces.by_name.get(&d.name).map(|d| d.term);
+        let all = cat.by_name.values();
+        // One that the directory does not have is newer than this copy of it.
+        let new = all.filter(|d| d.term > 0 && known(d).is_some_and(|t| t < d.term));
+        let mut new: Vec<_> = new.cloned().collect();
+        new.sort_unstable_by_key(|d| d.id);
+        new
+    }
+
+    /// Record `def` in the directory, raising its version. The meta group's
     /// own catalog always matches the directory: a keyspace of the meta
-    /// range is installed in the same commit.
+    /// group is installed in the same commit.
     fn commit_definition(
         &self,
         w: &mut WriterState,
@@ -197,7 +320,10 @@ impl Db {
     ) -> Result<KeyspaceDef> {
         let ts = w.next_ts();
         let version = dir.version + 1;
-        let own = layout::range_of(def.id) == layout::META_RANGE;
+        let own = def.group == layout::META_GROUP;
+        if own {
+            self.hold(def.id);
+        }
         self.store.make_room()?;
         self.commit(ts, |tx| {
             tx.insert(&layout::directory_key(&def.name), &def.encode())?;
@@ -206,7 +332,7 @@ impl Db {
                 &version.to_be_bytes(),
             )?;
             if own {
-                tx.insert(&layout::catalog_key(self.sys, &def.name), &def.encode())?;
+                put_shard(tx, self.sys, &def)?;
             }
             tx.insert(
                 &layout::meta_key(self.sys, CATALOG_VERSION),
@@ -217,8 +343,7 @@ impl Db {
         self.committed(w, at, ts);
         self.catalog_version.store(version, Ordering::Release);
         if own {
-            w.catalog_changes += 1;
-            self.publish(self.catalog(), def.clone());
+            self.publish(w, self.catalog(), def.clone());
         }
         let mut next = dir.clone();
         next.version = version;
@@ -229,18 +354,18 @@ impl Db {
         Ok(def)
     }
 
-    /// The directory version this range's catalog matches.
+    /// The directory version this group's catalog matches.
     pub fn catalog_version(&self) -> u64 {
         self.catalog_version.load(Ordering::Acquire)
     }
 
-    /// The installs applied to this range's catalog so far: the next
+    /// The installs applied to this group's catalog so far: the next
     /// install must name this count to apply.
     pub fn catalog_installs(&self) -> u64 {
         self.catalog_installs.load(Ordering::Acquire)
     }
 
-    /// What this range must install to match directory `dir`: the
+    /// What this group must install to match directory `dir`: the
     /// definitions of its keyspaces that its catalog lacks or holds
     /// otherwise, or `None` if it matches. Past what one
     /// install carries, the version stays, so that the next install carries
@@ -250,17 +375,28 @@ impl Db {
         if dir.version <= have {
             return Ok(None);
         }
-        let range = layout::range_of(self.sys);
         let cat = self.catalog();
         let mut defs: Vec<KeyspaceDef> = dir
             .keyspaces
             .by_name
             .values()
-            .filter(|d| layout::range_of(d.id) == range)
-            .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
+            .filter(|d| d.group == self.sys)
+            .filter(|d| installs(&cat, d))
             .map(|d| (**d).clone())
             .collect();
         defs.sort_by_key(|d| d.id);
+        // A shard that this group is about to take over may lack an index that
+        // it has in the directory by now: it is installed after that.
+        let comes = |d: &KeyspaceDef| {
+            d.group == self.sys
+                && d.term > 0
+                && !cat.by_name.contains_key(&d.name)
+                && cat.given.get(&d.id).is_none_or(|g| g.term < d.term)
+        };
+        let comes = dir.keyspaces.by_name.values().any(|d| comes(d));
+        if comes && defs.is_empty() {
+            return Ok(None);
+        }
         let mut bytes = 0;
         let fit = defs.iter().take(MAX_INSTALL).take_while(|d| {
             let room = bytes < MAX_SCAN_BYTES;
@@ -268,7 +404,7 @@ impl Db {
             room
         });
         let fit = fit.count();
-        let version = if defs.len() > fit {
+        let version = if comes || defs.len() > fit {
             defs.truncate(fit);
             have
         } else {
@@ -281,26 +417,29 @@ impl Db {
         }))
     }
 
-    /// Apply install `i` to this range's catalog, as the command at log
+    /// Apply install `i` to this group's catalog, as the command at log
     /// index `at` (R-PART-6): its definitions, and that the catalog now
     /// matches directory version `i.version`. It applies only after as
     /// many installs as it names, and does nothing otherwise: computed
     /// before another install applied, it may hold older definitions.
-    /// Each definition must be of a keyspace of this range.
-    pub fn install_catalog_at(&self, i: &CatalogInstall, at: Option<u64>) -> Result<()> {
-        let range = layout::range_of(self.sys);
+    /// Each definition must be of a keyspace of this group.
+    ///
+    /// A replica that lags may create a shard that has long been given to another
+    /// group, whose replica here has it by now, or is about to. Then nothing is
+    /// applied, as all that follows would overwrite it: [`Taken::Lost`].
+    pub fn install_catalog_at(&self, i: &CatalogInstall, at: Option<u64>) -> Result<Taken> {
         for d in &i.defs {
-            if layout::range_of(d.id) != range || d.id == self.sys {
+            if d.group != self.sys || d.id < layout::FIRST_SHARD {
                 return Err(Error::InvalidArgument(format!(
-                    "keyspace {} (id {}) is not of range {range}",
-                    d.name, d.id
+                    "keyspace {} (id {}) is not of group {}",
+                    d.name, d.id, self.sys
                 )));
             }
         }
         let mut w = self.lock_writer();
         let ts = w.next_ts();
-        let installs = self.catalog_installs();
-        let apply = i.after == installs;
+        let before = self.catalog_installs();
+        let apply = i.after == before;
         let cat = self.catalog();
         if apply {
             for d in &i.defs {
@@ -316,17 +455,34 @@ impl Db {
         }
         // Never a definition older than the one held: an install computed
         // from a directory replica that lags could carry one.
-        let defs: Vec<&KeyspaceDef> = i
-            .defs
-            .iter()
-            .filter(|d| cat.by_name.get(&d.name).is_none_or(|c| older(c, d)))
-            .collect();
+        let defs = i.defs.iter().filter(|d| installs(&cat, d));
+        // The directory may yet have to hear when the shard last changed hands.
+        let own = |d: &KeyspaceDef| match cat.by_name.get(&d.name) {
+            Some(c) => d.owned_by(self.sys, c.term),
+            None => d.owned_by(self.sys, 0),
+        };
+        let defs: Vec<KeyspaceDef> = defs.map(own).collect();
         let version = self.catalog_version().max(i.version);
         self.store.make_room()?;
+        let mut changing = self.store.owners.lock();
+        if apply {
+            let view = self.store.read();
+            for d in defs.iter().filter(|d| cat.by_id(d.id).is_none()) {
+                if owner_in(&view, d.id)?.is_some() || changing.reserved(self.sys, d.id) {
+                    drop(view);
+                    self.store_sessions_of(&mut w)?;
+                    changing.lose(self.sys);
+                    return Ok(Taken::Lost);
+                }
+            }
+        }
+        for d in defs.iter().filter(|_| apply) {
+            self.hold(d.id);
+        }
         self.commit(ts, |tx| {
             if apply {
                 for d in &defs {
-                    tx.insert(&layout::catalog_key(self.sys, &d.name), &d.encode())?;
+                    put_shard(tx, self.sys, d)?;
                 }
                 tx.insert(
                     &layout::meta_key(self.sys, CATALOG_VERSION),
@@ -334,48 +490,40 @@ impl Db {
                 )?;
                 tx.insert(
                     &layout::meta_key(self.sys, CATALOG_INSTALLS),
-                    &(installs + 1).to_be_bytes(),
+                    &(before + 1).to_be_bytes(),
                 )?;
             }
             record_applied(self.sys, tx, at, ts)
         })?;
+        drop(changing);
         self.committed(&mut w, at, ts);
         if !apply {
-            return Ok(());
+            return Ok(Taken::Done);
         }
         self.catalog_version.store(version, Ordering::Release);
-        self.catalog_installs.store(installs + 1, Ordering::Release);
+        self.catalog_installs.store(before + 1, Ordering::Release);
+        for d in &defs {
+            w.sessions.entry(d.id).or_default();
+        }
         if !defs.is_empty() {
-            w.catalog_changes += 1;
             let mut next = (*cat).clone();
             for d in defs {
-                next.by_name.insert(d.name.clone(), Arc::new(d.clone()));
+                next.by_name.insert(d.name.clone(), Arc::new(d));
             }
-            *self.catalog.write().expect("catalog lock poisoned") = Arc::new(next);
+            self.own.set_catalog(next);
         }
-        Ok(())
+        Ok(Taken::Done)
     }
 }
 
-/// Whether definition `held` is older than `new` of the same keyspace. A
-/// keyspace's definition only ever gains indexes.
-fn older(held: &KeyspaceDef, new: &KeyspaceDef) -> bool {
-    held.indexes.len() < new.indexes.len()
-}
-
-/// The next free id in range `range`'s block.
-fn next_id(keyspaces: &Catalog, range: u32) -> Result<u32> {
-    let sys = layout::system_ks(range);
-    let max = keyspaces
-        .by_name
-        .values()
-        .map(|k| k.id)
-        .filter(|id| layout::range_of(*id) == range)
-        .max()
-        .unwrap_or(sys);
-    match max.checked_add(1) {
-        Some(id) if layout::range_of(id) == range => Ok(id),
-        _ => Err(Error::LimitExceeded("keyspaces per range")),
+/// Whether a group with catalog `cat` installs `new` from the directory, which
+/// says that the group owns it. A keyspace's definition only ever gains
+/// indexes. A shard that changed hands comes from the group that had it, with
+/// all that is in it, and never from here ([`super::shard`]).
+fn installs(cat: &Catalog, new: &KeyspaceDef) -> bool {
+    match cat.by_name.get(&new.name) {
+        Some(held) => held.indexes.len() < new.indexes.len(),
+        None => new.term == 0 && !cat.given.contains_key(&new.id),
     }
 }
 
@@ -383,8 +531,8 @@ fn next_id(keyspaces: &Catalog, range: u32) -> Result<u32> {
 pub(super) fn validate_keyspace(name: &str, indexes: &[IndexDef]) -> Result<()> {
     validate_name(name)?;
     let sizes = indexes.iter().map(|d| d.name.len());
-    check_key_set("indexes per keyspace", indexes.len(), sizes)?;
-    let mut names = std::collections::HashSet::new();
+    check_indexes(indexes.len(), sizes)?;
+    let mut names = crate::map::Set::default();
     for d in indexes {
         validate_name(&d.name)?;
         if !names.insert(&d.name) {

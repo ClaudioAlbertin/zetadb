@@ -1,4 +1,4 @@
-# One node down at a time, so a majority of every range stays up through
+# One node down at a time, so a majority of every group stays up through
 # drains and upgrades (R-K8S-1).
 apiVersion: policy/v1
 kind: PodDisruptionBudget

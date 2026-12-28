@@ -1,6 +1,6 @@
 {{- $name := include "zeta.fullname" . -}}
 {{- /* The first voters are derived from the cluster's size (R-K8S-2). The
-       range count is fixed, and the replication factor changes by a command. */ -}}
+       number of groups and the replication factor change by a command. */ -}}
 {{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name -}}
 {{- if $existing -}}
 {{- $was := index ($existing.metadata.annotations | default dict) "zeta.dev/cluster-size" | default "" -}}
@@ -9,9 +9,10 @@
 {{- if and $was (lt (int .Values.replicas) (int $was)) -}}
 {{- fail (printf "the cluster has replicas=%s; it can grow but not shrink" $was) -}}
 {{- end -}}
-{{- $ranges := index ($existing.metadata.annotations | default dict) "zeta.dev/ranges" | default "" -}}
-{{- if and $ranges (ne $ranges (toString .Values.ranges)) -}}
-{{- fail (printf "the cluster was created with ranges=%s; it cannot change" $ranges) -}}
+{{- $annotations := $existing.metadata.annotations | default dict -}}
+{{- $groups := index $annotations "zeta.dev/groups" | default "" -}}
+{{- if and (hasKey $annotations "zeta.dev/groups") (ne $groups (toString (.Values.groups | default ""))) -}}
+{{- fail (printf "the cluster was created with groups=%q; keep that value here, and change the number with: zeta groups N" $groups) -}}
 {{- end -}}
 {{- $factor := index ($existing.metadata.annotations | default dict) "zeta.dev/replication-factor" | default "" -}}
 {{- if and $factor (ne $factor (toString .Values.replicationFactor)) -}}
@@ -26,7 +27,7 @@ metadata:
     {{- include "zeta.labels" . | nindent 4 }}
   annotations:
     zeta.dev/cluster-size: {{ .Values.replicas | quote }}
-    zeta.dev/ranges: {{ .Values.ranges | quote }}
+    zeta.dev/groups: {{ .Values.groups | default "" | quote }}
     zeta.dev/replication-factor: {{ .Values.replicationFactor | quote }}
 spec:
   serviceName: {{ $name }}-peers
@@ -90,8 +91,10 @@ spec:
             - 0.0.0.0:8400
             - --data
             - /data
-            - --ranges
-            - {{ .Values.ranges | quote }}
+            {{- with .Values.groups }}
+            - --groups
+            - {{ . | quote }}
+            {{- end }}
             - --replication-factor
             - {{ .Values.replicationFactor | quote }}
             - --changes

@@ -45,7 +45,7 @@ func (o withTS) served(ts Timestamp) { *o.ts = ts }
 // same moment.
 //
 // What was read is at most as old as that says, but for clock skew, and can be
-// current: a strong read has the time of the last commit in its range, usually
+// current: a strong read has the time of the last commit in its group, usually
 // up to about a second ago if nothing is written there. So can a bounded one,
 // even if that is further back than its bound.
 func WithTS(ts *Timestamp) ReadOption { return withTS{ts} }

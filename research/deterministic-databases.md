@@ -1,6 +1,6 @@
-# Deterministic databases (Calvin, SLOG, Detock): what Zeta can learn from them
+# Deterministic databases (Calvin, SLOG, Detock, Granola): what Zeta can learn from them
 
-Zeta is a distributed key-value database in Rust (Multi-Raft over raft-rs, leader leases, RPO 0, hash partitioning, runs fully deterministically under a simulator). Date: 2026-12-17.
+Zeta is a distributed key-value database in Rust (Multi-Raft over raft-rs, leader leases, RPO 0, hash partitioning, runs fully deterministically under a simulator). Date: 2026-12-17; updated 2026-12-26 (Granola and Skeen's ordering in §9a, how Detock spreads its logs, and Zeta's transactions are not interactive).
 
 ## Method and confidence
 
@@ -12,6 +12,9 @@ Sources:
 - Ren, Thomson, Abadi, "An evaluation of the advantages and disadvantages of deterministic database systems" (VLDB 2014) and "Lightweight locking for main memory database systems" (VLDB 2012, VLL).
 - Ren, Li, Abadi et al., "SLOG: serializable, low-latency, geo-replicated transactions" (VLDB 2019), https://www.vldb.org/pvldb/vol12/p1747-ren.pdf
 - Nguyen, Ren, Abadi et al., "Detock: high performance multi-region transactions at scale" (SIGMOD 2023).
+- Cowling and Liskov, "Granola: low-overhead distributed transaction coordination" (USENIX ATC 2012), https://www.usenix.org/system/files/conference/atc12/atc12-final118.pdf, §2-5 read on 2026-12-26.
+- Gotsman, Lefort, Chockler, "White-box atomic multicast" (DSN 2019), https://arxiv.org/abs/1904.07171, §I-IV read on 2026-12-26.
+- Nguyen, "High performance distributed transactions for multi-region database systems" (dissertation, University of Maryland, 2024), chapter 4 on Detock, https://drum.lib.umd.edu/bitstreams/353a58a3-68a5-439e-94fb-80197e559dc9/download, searched for how logs are exchanged and transactions abort on 2026-12-26.
 - FaunaDB documentation ("Calvin-inspired", now being wound down) and the Fauna blog on its transaction pipeline; Fauna announced a shutdown in 2025 **[unverified]**.
 - Related: Aurora-style and FoundationDB (deterministic *testing* but not deterministic *execution*), H-Store/VoltDB (single-threaded partitions, command logging), Bohm and Aria (Lu et al., VLDB 2020) as modern deterministic engines.
 
@@ -47,6 +50,7 @@ Sources:
 ## 3. Detock
 
 - SLOG's weakness: multi-home transactions use a global ordering and a serial bottleneck. Detock uses **dependency graphs** among multi-home transactions (like EPaxos), executing in a deterministic order after cycle resolution, avoiding the global log. Reported (SIGMOD 2023, https://drum.lib.umd.edu/items/8c710897-0b8c-4693-9041-e75209e792d7): roughly an order of magnitude more throughput than state-of-the-art geo-replication approaches and latency up to 5x better, near-flat performance for multi-region transactions at very high conflict; SLOG's central ordering of multi-home transactions is its bottleneck. Review (https://emptysqua.re/blog/review-detock/): compared with Calvin, SLOG, Janus and CockroachDB; throughput falls as the multi-home share rises, and Calvin wins if most transactions are multi-home.
+- **Every region receives every other region's complete log** and replays it, which is how each can build the same graph alone (dissertation, ch. 4). **[analysis]** Zeta's nodes hold only some ranges once a cluster has more nodes than replicas, so they cannot build the whole graph, and Detock's method does not carry over as it is.
 - Only research code (C++ research code, https://github.com/umd-dslam/Detock).
 
 ## 4. Production and modern deterministic systems
@@ -66,13 +70,13 @@ Zeta already has deterministic replicated state machines per range (Raft log giv
 |---|---|---|
 | Single-range write | 1 RTT + fsync, ~ms | same, if ordered in the range's log |
 | Multi-range transaction | coordinator + consensus per participant (2 rounds) | sequencer batch (epoch up to 10 ms) + execution; no 2PC |
-| Interactive transactions | possible | **not possible** (one-shot / stored procedures) |
+| Interactive transactions | not offered (R-TXN-1) | **not possible** (one-shot / stored procedures) |
 | Tail latency | none added | epoch batching adds a fixed delay, a hot sequencer is a single bottleneck |
 | Aborts | lock conflicts, deadlocks | none for deterministic locking |
 | Recovery | replay Raft log | replay input log, simpler |
 | Read-only | lease local | needs a read-timestamp in the global order or snapshot reads |
 
-Why Calvin is a poor fit for ledgers and payments **[analysis]**: payment flows are often a small read-modify-write of two accounts in one call (known read/write set, so Calvin's restriction is fine), but arbitrary client logic with interactive transactions (reserve, call an external service, then commit) is common, and a design that forbids it narrows the market. The 10 ms epoch is inconsistent with "predictable low tail latency" for single-account operations; SLOG's local ordering avoids it only with geo-partitioned homes. On the other side the **absence of aborts and deadlocks under contention** (hot accounts) is a real benefit, and Aria-style batch determinism shows a path to retain interactive-free dynamic transactions.
+Why Calvin is a poor fit for ledgers and payments **[analysis]**: payment flows are often a small read-modify-write of two accounts in one call (known read/write set, so Calvin's restriction is fine). Zeta's transactions are not interactive (R-TXN-1), so that restriction costs it nothing. The 10 ms epoch is inconsistent with "predictable low tail latency" for single-account operations; SLOG's local ordering avoids it only with geo-partitioned homes. On the other side the **absence of aborts and deadlocks under contention** (hot accounts) is a real benefit, and Aria-style batch determinism shows a path to retain interactive-free dynamic transactions.
 
 ## 6. Where determinism helps Zeta directly
 
@@ -96,8 +100,38 @@ Why Calvin is a poor fit for ledgers and payments **[analysis]**: payment flows 
 ## 9. What Zeta should not take
 
 - Calvin's global sequencer and 10 ms epochs (fixed latency penalty, single bottleneck).
-- Dropping interactive transactions.
 - Detock as is (research, graph resolution is complex).
+
+## 9a. Ordering by agreed timestamps (2026-12-26)
+
+A third way, between Calvin's one sequencer and locks: the ranges a transaction touches agree on its place in the order, and each runs what conflicts in that order.
+
+**Skeen's rule** (white-box paper, §III). Each destination proposes a timestamp from its clock, all exchange them, and the highest is final. A message is delivered once no undecided message there has a lower proposal. There is no central sequencer. A message can wait for one that arrived just after it but got a lower timestamp (the "convoy effect").
+
+**Granola** (§4) uses it for one-round transactions, which are Zeta's kind: propose, write request and proposal to the replicated log, exchange votes, run at the highest timestamp. No locks, no conflicts, one log write before the answer; the final timestamp travels with later log messages (§5.1). It reports 3 times the TPC-C throughput of a locking design, on small servers from 2005, in memory, with replication only emulated (§6).
+
+**The catch.** This covers only *independent* transactions, where every participant reaches the same decision by itself (§2.1). A transfer refused for a low balance is *coordinated*: one participant can refuse alone. Then the range switches to locks and conflicts are retried (§4.5). Most of Zeta's transactions have such a condition. If a participant fails, the ranges it shares transactions with also fall back to locks (§5.4). It does not promise real-time order for clients that talk outside the system (§4.6), much like R-CONS-7.
+
+**What Zeta has already [analysis].** A prepare gets a timestamp in its range's log, and the transaction commits at the highest (R-TXN-10). That is Skeen's rule, but only used to stamp the result: conflicts are still settled by locks and wait-die.
+
+**What it would take [analysis, neither proven nor measured].** Order first, then decide:
+
+1. A prepare that meets a conflict is logged and queued, not refused.
+2. The highest proposal fixes its place; ties go by id.
+3. A range evaluates its part once every conflicting transaction that is or may still be earlier is decided, and sends yes or no.
+4. All yes: every range applies it. One no: none does.
+
+It cannot deadlock: a transaction waits only for earlier ones, and the earliest undecided one waits for none. The gain is on popular records: the range that holds one can work through its queue in memory once it has the others' answers, instead of handing a lock on through the log for each transaction. Transactions that do not compete gain little, as they still write to each range's log.
+
+[ordered-groups.md](../proposals/ordered-groups.md) works this out further, with rules for these problems. Since 2026-12-27 it agrees on the place **before** logging, where Granola logs its proposal first. The number of messages the client waits for is the same, but every log entry then knows its place, which removes the second problem below.
+
+Open problems, hardest first:
+
+- **Recovery.** A new leader must reach the same answers. They depend on other ranges' answers, so those must stay available until each range has logged the outcome.
+- **An early yes can be overtaken.** A later arrival may still get a place before a transaction whose final timestamp another range set. Either the range answers only once the place is final (one more message), or its logged proposal also reserves a short span of timestamps for which its answer holds.
+- **State ahead of the log.** Followers need the outcome too, and snapshots the queue.
+- **A range without a leader** holds up what conflicts with its transactions, as locks do today.
+- **Keys not named in the request**, such as an old index entry that a put removes, are known only once the record is read.
 
 ## Verification (2026-12-17)
 

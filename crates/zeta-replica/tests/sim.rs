@@ -1,5 +1,5 @@
 //! Deterministic simulation of one Raft group of three replicas
-//! (SPEC R-VER-2), with a consistency checker (R-VER-3, single range).
+//! (SPEC R-VER-2), with a consistency checker (R-VER-3, single group).
 //!
 //! Everything (network delays, loss, duplication, partitions, crashes with
 //! torn writes, stalled nodes, leadership transfers, client behaviour) comes
@@ -437,7 +437,7 @@ struct Client {
     returned_call: u64,
 }
 
-/// A state of the range: its commit timestamp, and the last log index in it.
+/// A state of the group: its commit timestamp, and the last log index in it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Snapshot {
     ts: u64,
@@ -455,7 +455,7 @@ impl Snapshot {
 }
 
 /// A timestamp an operation's response reported, and when that operation was
-/// called and returned: the state at it is one the range had in between.
+/// called and returned: the state at it is one the group had in between.
 struct Reported {
     at: Snapshot,
     call: u64,
@@ -470,6 +470,9 @@ struct ModeRead {
     version: Option<u64>,
     mode: &'static str,
 }
+
+/// The number of the only keyspace.
+const SHARD: u32 = zeta_core::layout::FIRST_SHARD;
 
 /// Client `c`'s session id.
 fn session_of(c: usize) -> u128 {
@@ -690,7 +693,7 @@ struct Sim {
     /// from different, stale views (E-0114).
     views: Vec<BTreeMap<u64, u64>>,
     /// Slots removed from the cluster (R-REPL-4b), as each node knows
-    /// them: the removal reaches each node late, as the meta range's
+    /// them: the removal reaches each node late, as the meta group's
     /// table does. Some membership seeds remove slot [`REMOVED`] once.
     removed: Vec<BTreeSet<u64>>,
     /// Whether this seed removes a slot, and whether its replicas have
@@ -863,7 +866,7 @@ impl Sim {
     fn step(&mut self) {
         self.now += 1;
         self.ticked = false;
-        // The clocks stop with the clients, or an idle range's leader would
+        // The clocks stop with the clients, or an idle group's leader would
         // go on proposing entries that move time, up to the last step.
         if self.modes && self.clients_on {
             for n in &self.nodes {
@@ -1441,7 +1444,7 @@ impl Sim {
         let mut replies = Vec::new();
         r.handle_ready_with(
             Some(&mut |m| early.extend(m)),
-            Some(&mut |t, i, res| replies.push((t, i, res))),
+            Some(&mut |all| replies.append(all)),
         )
         .unwrap_or_else(|e| panic!("seed {}: node {id} storage error: {e}", self.seed));
         // As the server's driver does after each ready (E-0104).
@@ -1591,7 +1594,7 @@ impl Sim {
                     self.stats.writes_acked += 1;
                     let seen = match &result {
                         Ok(Reply::Write(w)) => Ok(w.clone()),
-                        Ok(Reply::Ok | Reply::Txn(_) | Reply::Cross(_)) => {
+                        Ok(Reply::Ok | Reply::Txn(_)) => {
                             panic!("a write answered without an outcome")
                         }
                         Err(e) => Err(discriminant(e)),
@@ -1757,7 +1760,7 @@ impl Sim {
         let resolved = r.db().resolved_ts().unwrap();
         let session = self.clients[c].session;
         // The snapshot, if the replica may serve it, and the time from which
-        // on the range had it: as early as the mode lets it be.
+        // on the group had it: as early as the mode lets it be.
         let (mode, at, call, ret) = match what {
             0 => {
                 let at = (resolved >= session.ts).then(|| Snapshot::latest(r));
@@ -2085,6 +2088,7 @@ impl Sim {
                     client.origin = matches!(r, Req::Write(_) | Req::Txn(_)).then(|| {
                         client.next_seq += 1;
                         Origin {
+                            shard: SHARD,
                             session: session_of(c),
                             seq: client.next_seq - 1,
                         }
@@ -2211,18 +2215,20 @@ impl Sim {
             if self.now.is_multiple_of(50) {
                 for id in 1..=NODES {
                     let r = self.nodes[(id - 1) as usize].replica.as_mut().unwrap();
-                    if r.is_leader() {
+                    if r.is_leader() && r.db().catalog().get(KS).is_err() {
                         r.propose(Proposal::CreateKeyspace(
                             0,
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
                             true,
-                            // One range, the meta range: placed there.
+                            // One group, the meta group: placed there.
                             1,
                         ));
+                        self.ready(id);
+                    } else if r.is_leader() {
                         // Each client's session (R-API-6).
                         for c in 0..CLIENTS {
-                            r.propose(Proposal::RegisterSession(0, session_of(c)));
+                            r.propose(Proposal::RegisterSession(0, SHARD, session_of(c)));
                         }
                         self.ready(id);
                     }
@@ -2265,7 +2271,6 @@ fn replay(
                     let origin = wire::origin_from_pb(op.origin.clone()).unwrap();
                     let op = match wire::batch_op_from_pb(op).unwrap() {
                         BatchOp::Write(op) => op,
-                        BatchOp::Cross(_) => unreachable!("one range: no cross-range steps"),
                         BatchOp::Txn(txn) => {
                             txn_results.insert((i, pos), model.apply_txn_from(origin, &txn));
                             for op in &txn.ops {
@@ -2326,9 +2331,15 @@ fn replay(
             | ipb::command::Cmd::Nodes(_)
             | ipb::command::Cmd::Placement(_) => {}
             ipb::command::Cmd::RegisterSession(r) => {
-                model.register_session(wire::session_from_pb(&r.session).unwrap());
+                model.register_session(r.shard, wire::session_from_pb(&r.session).unwrap());
             }
-            ipb::command::Cmd::CreateIndex(_) | ipb::command::Cmd::InstallCatalog(_) => {
+            ipb::command::Cmd::CreateIndex(_)
+            | ipb::command::Cmd::InstallCatalog(_)
+            | ipb::command::Cmd::Order(_)
+            | ipb::command::Cmd::Send(_)
+            | ipb::command::Cmd::Give(_)
+            | ipb::command::Cmd::Take(_)
+            | ipb::command::Cmd::Moved(_) => {
                 unreachable!("not used here")
             }
         }
@@ -3117,11 +3128,14 @@ fn a_leader_that_applies_its_own_removal_steps_down() {
         }
         let l = l.unwrap_or_else(|| panic!("seed {seed}: no leader"));
         let x = if l == 1 { 2 } else { 1 };
+        // The leader asks the others first whether they are there.
+        let asked = (0..2_000).any(|_| {
+            sim.step();
+            let r = sim.nodes[(l - 1) as usize].replica.as_mut();
+            r.is_some_and(|r| r.propose_conf_change(MemberChange::Remove(x), 0))
+        });
+        assert!(asked, "seed {seed}: the removal is never proposed");
         let r = sim.nodes[(l - 1) as usize].replica.as_mut().unwrap();
-        assert!(
-            r.propose_conf_change(MemberChange::Remove(x), 0),
-            "seed {seed}"
-        );
         r.transfer_leader(x);
         sim.ready(l);
         ran += 1;
@@ -3334,7 +3348,7 @@ fn the_read_gate_closes_before_a_transfer() {
     }
 }
 
-/// A group of one voter and one learner, as a range has while a second
+/// A group of one voter and one learner, as a group has while a second
 /// replica is added to its only one. The voter's own vote elects it, before
 /// its new term is durable. If it sends entries of that term and then
 /// crashes, it leads the same term again, puts other entries at the same

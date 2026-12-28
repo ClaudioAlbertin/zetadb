@@ -20,7 +20,8 @@ if run storage; then
   ZETA_TEST_SCALE=20 cargo test --release -p zeta-core --test model_based --test crash --test lsm
 fi
 if run transactions; then
-  ZETA_TEST_SCALE=100 cargo test --release -p zeta-core --test coord --test cross
+  ZETA_TEST_SCALE=30 cargo test --release -p zeta-core --test ordered
+  ZETA_TEST_SCALE=60 cargo test --release -p zeta-replica --test order_sim --test order_raft_sim
 fi
 if run replication; then
   ZETA_TEST_SCALE=20 cargo test --release -p zeta-replica

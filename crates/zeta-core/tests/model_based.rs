@@ -166,9 +166,11 @@ fn run_sessions(seed: u64, steps: usize) {
     let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
     let mut model = Model::new();
     setup(&db, &mut model);
-    // Sessions 1..=4 get registered at some point; 9 never does.
-    let mut next_seq: BTreeMap<u128, u64> = BTreeMap::new();
-    let mut sent: BTreeMap<(u128, u64), Sent> = BTreeMap::new();
+    // Sessions 1..=4 of each of two shards get registered at some point; 9
+    // never does.
+    let shards = ["a", "b"].map(|ks| db.catalog().get(ks).unwrap().id);
+    let mut next_seq: BTreeMap<(u32, u128), u64> = BTreeMap::new();
+    let mut sent: BTreeMap<Origin, Sent> = BTreeMap::new();
     for step in 0..steps {
         let ctx = format!("seed {seed} step {step}");
         let session = if rng.chance(1, 20) {
@@ -176,9 +178,10 @@ fn run_sessions(seed: u64, steps: usize) {
         } else {
             rng.range(1, 5) as u128
         };
+        let shard = shards[rng.below(2)];
         // A new request, a retry of one already sent, or one so old its
         // reply slot has moved on.
-        let next = *next_seq.get(&session).unwrap_or(&0);
+        let next = *next_seq.get(&(shard, session)).unwrap_or(&0);
         let seq = match rng.below(10) {
             0..=5 => {
                 // Jump ahead now and then, so slots wrap around.
@@ -188,18 +191,23 @@ fn run_sessions(seed: u64, steps: usize) {
                     } else {
                         0
                     };
-                next_seq.insert(session, s + 1);
+                next_seq.insert((shard, session), s + 1);
                 s
             }
             6..=8 if next > 0 => next - 1 - rng.range(0, next.min(5)),
             _ => next.saturating_sub(1024 + rng.range(0, 3)),
         };
-        let origin = Some(Origin { session, seq });
+        let o = Origin {
+            shard,
+            session,
+            seq,
+        };
+        let origin = Some(o);
         match rng.below(12) {
             0 => {
                 let id = if session == 9 { 1 } else { session };
-                db.register_session_at(id, None).unwrap();
-                model.register_session(id);
+                db.register_session_at(shard, id, None).unwrap();
+                model.register_session(shard, id);
             }
             1..=6 => {
                 // A batch as the server builds one from many clients: the
@@ -212,10 +220,12 @@ fn run_sessions(seed: u64, steps: usize) {
                         0 | 1 => origin,
                         2 => None,
                         3 => Some(Origin {
+                            shard: shards[rng.below(2)],
                             session: rng.range(1, 5) as u128,
                             seq: rng.range(0, 3000),
                         }),
                         _ => Some(Origin {
+                            shard,
                             session,
                             seq: seq + SESSION_WINDOW,
                         }),
@@ -226,7 +236,7 @@ fn run_sessions(seed: u64, steps: usize) {
                 // its own writes.
                 let ops: Vec<BatchOp> = origins
                     .iter()
-                    .map(|o| match o.and_then(|o| sent.get(&(o.session, o.seq))) {
+                    .map(|o| match o.and_then(|o| sent.get(&o)) {
                         Some(Sent::Write(op)) => BatchOp::Write(op.clone()),
                         Some(Sent::Txn(t)) => BatchOp::Txn(t.clone()),
                         None if rng.chance(1, 3) => BatchOp::Txn(exp.txn(txn(&mut rng))),
@@ -240,8 +250,7 @@ fn run_sessions(seed: u64, steps: usize) {
                     match (op, g) {
                         (BatchOp::Write(op), BatchResult::Write(g)) => {
                             if let Some(o) = origin {
-                                sent.entry((o.session, o.seq))
-                                    .or_insert(Sent::Write(op.clone()));
+                                sent.entry(o).or_insert(Sent::Write(op.clone()));
                             }
                             let want = model.apply_from(origin, op);
                             assert!(
@@ -251,8 +260,7 @@ fn run_sessions(seed: u64, steps: usize) {
                         }
                         (BatchOp::Txn(t), BatchResult::Txn(g)) => {
                             if let Some(o) = origin {
-                                sent.entry((o.session, o.seq))
-                                    .or_insert(Sent::Txn(t.clone()));
+                                sent.entry(o).or_insert(Sent::Txn(t.clone()));
                             }
                             let want = model.apply_txn_from(origin, t);
                             assert!(
@@ -265,11 +273,11 @@ fn run_sessions(seed: u64, steps: usize) {
                 }
             }
             7..=9 => {
-                let t = match sent.get(&(session, seq)) {
+                let t = match sent.get(&o) {
                     Some(Sent::Txn(t)) => t.clone(),
                     _ => exp.txn(txn(&mut rng)),
                 };
-                sent.entry((session, seq)).or_insert(Sent::Txn(t.clone()));
+                sent.entry(o).or_insert(Sent::Txn(t.clone()));
                 db.stamp_next(exp.stamp());
                 let a = db.write_txn_from_at(&t, origin, None).unwrap();
                 model.begin_entry(db.commit_ts());
@@ -310,9 +318,19 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
     let mut model = Model::new();
     setup(&db, &mut model);
     let max = zeta_core::limits::MAX_SESSIONS as u128;
+    let shard = db.catalog().get("b").unwrap().id;
+    let origin = |session, seq| Origin {
+        shard,
+        session,
+        seq,
+    };
+    // One of another shard, which has as many of its own.
+    let other = db.catalog().get("a").unwrap().id;
+    db.register_session_at(other, 1, None).unwrap();
+    model.register_session(other, 1);
     for id in 0..max {
-        db.register_session_at(id, None).unwrap();
-        model.register_session(id);
+        db.register_session_at(shard, id, None).unwrap();
+        model.register_session(shard, id);
     }
     let put = |pk: u64| WriteOp::Put {
         keyspace: "b".into(),
@@ -324,21 +342,21 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
     };
     // Session 1 writes, then every other session is used after it, so
     // session 1 becomes the least recently used, with replies to forget.
-    let o1 = Some(Origin { session: 1, seq: 5 });
+    let o1 = Some(origin(1, 5));
     let first = db.write_batch_from_at(&[put(7)], &[o1], None).unwrap();
     assert!(same(&first[0], &model.apply_from(o1, &put(7))));
     for id in (0..max).filter(|&id| id != 1) {
-        db.register_session_at(id, None).unwrap();
-        model.register_session(id);
+        db.register_session_at(shard, id, None).unwrap();
+        model.register_session(shard, id);
     }
-    let o = Some(Origin { session: 0, seq: 0 });
+    let o = Some(origin(0, 0));
     let a = db.write_batch_from_at(&[put(1)], &[o], None).unwrap();
     assert!(same(&a[0], &model.apply_from(o, &put(1))));
-    db.register_session_at(max, None).unwrap();
-    model.register_session(max);
-    assert_eq!(db.sessions(), max as usize);
+    db.register_session_at(shard, max, None).unwrap();
+    model.register_session(shard, max);
+    assert_eq!(db.sessions(), max as usize + 1);
     for (session, expired) in [(1, true), (0, false), (2, false), (max, false)] {
-        let o = Some(Origin { session, seq: 0 });
+        let o = Some(origin(session, 0));
         let got = db.write_batch_from_at(&[put(2)], &[o], None).unwrap();
         let want = model.apply_from(o, &put(2));
         assert!(
@@ -347,13 +365,21 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
         );
         assert_eq!(matches!(got[0], Err(Error::SessionExpired)), expired);
     }
+    let o = Some(Origin {
+        shard: other,
+        session: 1,
+        seq: 0,
+    });
+    let got = db.write_batch_from_at(&[put(3)], &[o], None).unwrap();
+    assert!(same(&got[0], &model.apply_from(o, &put(3))));
+    assert!(got[0].is_ok(), "the other shard's was not evicted: {got:?}");
     // Session 0's first reply is still remembered after a reopen.
     db.checkpoint().unwrap();
     while db.background_work().unwrap() {}
     drop(db);
     db = Db::open(Arc::new(vfs), "state", DbOptions::default()).unwrap();
-    assert_eq!(db.sessions(), max as usize);
-    let o = Some(Origin { session: 0, seq: 0 });
+    assert_eq!(db.sessions(), max as usize + 1);
+    let o = Some(origin(0, 0));
     let got = db.write_batch_from_at(&[put(99)], &[o], None).unwrap();
     assert_eq!(got, a, "the retry gets the first reply");
     assert!(same(&got[0], &model.apply_from(o, &put(99))));
@@ -363,9 +389,9 @@ fn sessions_are_bounded_and_evicted_least_recently_used() {
     let (at, data) = db.export_snapshot().unwrap();
     db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
     db.import_snapshot(&data, at, 1).unwrap();
-    assert_eq!(db.sessions(), max as usize);
-    db.register_session_at(1, None).unwrap();
-    model.register_session(1);
+    assert_eq!(db.sessions(), max as usize + 1);
+    db.register_session_at(shard, 1, None).unwrap();
+    model.register_session(shard, 1);
     let again = db.write_batch_from_at(&[put(7)], &[o1], None).unwrap();
     assert!(same(&again[0], &model.apply_from(o1, &put(7))));
     assert_ne!(again, first, "a new version, not the forgotten reply");
@@ -384,6 +410,7 @@ fn sessions_with_any_id_survive_a_reopen_and_a_snapshot() {
     let mut db = Db::open(Arc::new(vfs.clone()), "state", DbOptions::default()).unwrap();
     let mut model = Model::new();
     setup(&db, &mut model);
+    let shard = db.catalog().get("b").unwrap().id;
     let ids = [
         0u128,
         1 << 120,
@@ -392,12 +419,13 @@ fn sessions_with_any_id_survive_a_reopen_and_a_snapshot() {
         (0xFE << 120) | u64::MAX as u128,
     ];
     for id in ids {
-        db.register_session_at(id, None).unwrap();
+        db.register_session_at(shard, id, None).unwrap();
     }
     let known = |db: &Db, what: &str| {
         assert_eq!(db.sessions(), ids.len(), "{what}: sessions lost");
         for (i, id) in ids.iter().enumerate() {
             let o = Some(Origin {
+                shard,
                 session: *id,
                 seq: i as u64,
             });

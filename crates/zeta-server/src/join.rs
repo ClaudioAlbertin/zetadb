@@ -25,14 +25,14 @@ use crate::unavailable;
 /// second until it is settled.
 pub(crate) const ANNOUNCE_TTL: Duration = Duration::from_secs(5);
 
-/// What a cluster is founded with: from it follows who votes in each range
+/// What a cluster is founded with: from it follows who votes in each group
 /// (`founding_members`), so all founders must found it with the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Founding {
     pub(crate) slots: BTreeSet<u64>,
     pub(crate) factor: usize,
-    /// Every range, the meta range included.
-    pub(crate) ranges: u32,
+    /// Every group, the meta group included.
+    pub(crate) groups: u32,
 }
 
 impl Founding {
@@ -40,7 +40,7 @@ impl Founding {
         Founding {
             slots: cfg.slots().into_iter().collect(),
             factor: cfg.replication_factor,
-            ranges: cfg.all_ranges(),
+            groups: cfg.founding_groups(),
         }
     }
 
@@ -49,7 +49,7 @@ impl Founding {
         Founding {
             slots: r.founders.iter().copied().collect(),
             factor: r.replication_factor as usize,
-            ranges: r.ranges,
+            groups: r.groups,
         }
     }
 
@@ -62,14 +62,14 @@ impl Founding {
             founders: self.slots.iter().copied().collect(),
             removed,
             replication_factor: self.factor as u32,
-            ranges: self.ranges,
+            groups: self.groups,
         }
     }
 
     fn is_that_of(&self, r: &ipb::PeerProbeReply) -> bool {
         self.slots.iter().eq(&r.founders)
             && self.factor as u32 == r.replication_factor
-            && self.ranges == r.ranges
+            && self.groups == r.groups
     }
 }
 
@@ -97,8 +97,8 @@ enum Start {
 type Replies = BTreeMap<u64, Option<ipb::PeerProbeReply>>;
 
 /// From the peers' answers, what node `slot` does, which would found the
-/// cluster with `mine`.
-fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
+/// cluster with `mine`; `any_groups` if its settings name no number of groups.
+fn decide_start(slot: u64, answers: &Replies, mine: &Founding, any_groups: bool) -> Start {
     let replies: Vec<_> = answers.values().flatten().collect();
     let in_state = |s: State| replies.iter().filter(move |r| r.state() == s);
     if in_state(State::Formed).next().is_some() {
@@ -110,7 +110,8 @@ fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
         Some(r) => (Founding::of_reply(r), State::Founding),
         None => (mine.clone(), State::Empty),
     };
-    let agree = (of.factor, of.ranges) == (mine.factor, mine.ranges)
+    let agree = of.factor == mine.factor
+        && (any_groups || of.groups == mine.groups)
         && in_state(state).all(|r| of.is_that_of(r));
     // Every founder: one that does not answer may know of a vote this node
     // gave and forgot.
@@ -124,8 +125,9 @@ fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
 }
 
 /// The file that says which replica this node is, on its first line, and
-/// then the replication factor, `replicas`, and for a founder the slots of
-/// all `founders`.
+/// then what the cluster was founded with, if it did: the replication factor,
+/// `replicas`, the number of `groups`, the meta group included, and the slots
+/// of all `founders`.
 pub(crate) const NODE_FILE: &str = "NODE";
 
 /// Read [`NODE_FILE`]'s text; `None` if it is not one.
@@ -136,6 +138,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
     for line in lines {
         match line.split_once(' ')? {
             ("replicas", n) => founding.factor = n.parse().ok()?,
+            ("groups", n) => founding.groups = n.parse().ok().filter(|n| *n > 1)?,
             ("founders", slots) => {
                 let slots = slots.split(' ').map(|s| s.parse().ok());
                 founding.slots = slots.collect::<Option<_>>()?;
@@ -153,7 +156,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
 /// A founder goes on only once every founder has recorded that it is one,
 /// with the same settings (E-0259). Until then none of them votes, so the
 /// cluster has not formed, and one that starts late founds it too. Were it to
-/// join instead, a range placed on it and another late node would lack a
+/// join instead, a group placed on it and another late node would lack a
 /// majority for good.
 pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
     let path = cfg.data.join(NODE_FILE);
@@ -185,10 +188,16 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
         }
         None => {
             let me = decide(cfg, listener).await?;
-            let mut text = format!("{}\nreplicas {}\n", me.id, me.founding.factor);
+            let mut text = format!("{}\n", me.id);
             if me.id == cfg.id {
-                let slots: Vec<String> = me.founding.slots.iter().map(u64::to_string).collect();
-                text += &format!("founders {}\n", slots.join(" "));
+                let Founding {
+                    slots,
+                    factor,
+                    groups,
+                } = &me.founding;
+                let slots: Vec<String> = slots.iter().map(u64::to_string).collect();
+                let slots = slots.join(" ");
+                text += &format!("replicas {factor}\ngroups {groups}\nfounders {slots}\n");
             }
             write_file(&cfg.data, NODE_FILE, &text)?;
             me
@@ -219,13 +228,12 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
     match while_answering(listener, reply, probe_until_decided(cfg, &mine)).await {
         Start::Found(founding) => {
             tracing::info!(node = cfg.id, "founding the cluster");
-            let room = cfg.ranges as usize * founding.factor;
+            let room = (founding.groups as usize - 1) * founding.factor;
             if founding.slots.len() > room {
                 tracing::warn!(
                     nodes = founding.slots.len(),
                     holding_data = room,
-                    "more nodes than replicas: some hold no data; --ranges was too low, \
-                     and cannot change later"
+                    "more nodes than replicas: some hold no data until there are more groups"
                 );
             }
             Ok(Identity {
@@ -233,7 +241,9 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 founding,
             })
         }
-        Start::Join | Start::Wait => {
+        // Invariant: it does not return before there is something to do.
+        Start::Wait => unreachable!("still waiting for the peers"),
+        Start::Join => {
             use std::hash::BuildHasher;
             let r = std::collections::hash_map::RandomState::new().hash_one(
                 std::time::SystemTime::now()
@@ -259,7 +269,6 @@ fn question(cfg: &Config) -> ipb::PeerProbe {
         slot: cfg.id,
         id: 0,
         joining: false,
-        ranges: cfg.all_ranges(),
         addr: String::new(),
     }
 }
@@ -292,7 +301,7 @@ async fn probe_until_decided(cfg: &Config, mine: &Founding) -> Start {
     loop {
         let replies = probe_all(&addrs, &ask).await;
         let replies: Replies = slots.iter().copied().zip(replies).collect();
-        match decide_start(cfg.id, &replies, mine) {
+        match decide_start(cfg.id, &replies, mine, cfg.groups == 0) {
             Start::Wait => {
                 let n = replies.values().flatten().count();
                 let differ = replies.values().flatten().filter(|r| !mine.is_that_of(r));
@@ -303,7 +312,7 @@ async fn probe_until_decided(cfg: &Config, mine: &Founding) -> Start {
                         peers = replies.len(),
                         other_settings = differ.count(),
                         "waiting for every peer, started with the same peers, \
-                         --ranges and --replication-factor, before founding the cluster"
+                         --groups and --replication-factor, before founding the cluster"
                     );
                     said = Some(n);
                 }
@@ -369,7 +378,7 @@ async fn every_founder(cfg: &Config, mine: &Founding) -> Result<(), Error> {
                 node = cfg.id,
                 waiting_for = ?late,
                 "waiting for the other nodes that found the cluster, started with the \
-                 same --ranges and --replication-factor"
+                 same --groups and --replication-factor"
             );
             said = late;
         }
@@ -468,14 +477,13 @@ pub(crate) async fn send_probe_reply(
 pub(crate) const MAX_PROBE_FRAME: usize = 1024;
 
 /// A node that joined tells its peers it is there, and where: once a second
-/// until it is settled in every range it is to hold ([`Ctx::unsettled`]),
+/// until it is settled in every group it is to hold ([`Ctx::unsettled`]),
 /// then every ten seconds (E-0114).
 pub(crate) async fn announce(ctx: Arc<Ctx>) {
     let ask = ipb::PeerProbe {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: true,
-        ranges: ctx.cfg.all_ranges(),
         addr: ctx.cfg.peers.get(&ctx.cfg.id).cloned().unwrap_or_default(),
     };
     let addrs: Vec<String> = ctx
@@ -504,7 +512,7 @@ mod tests {
         Founding {
             slots: slots.iter().copied().collect(),
             factor: 3,
-            ranges: 13,
+            groups: 13,
         }
     }
 
@@ -519,7 +527,7 @@ mod tests {
         let d = |replies: &[Option<ipb::PeerProbeReply>]| {
             // Nodes 1 and 2.
             let replies = (1..).zip(replies.iter().cloned()).collect();
-            decide_start(3, &replies, &founding(&mine))
+            decide_start(3, &replies, &founding(&mine), false)
         };
         assert_eq!(
             d(&[r(State::Empty, &mine), r(State::Founding, &mine)]),
@@ -536,14 +544,14 @@ mod tests {
             d(&[r(State::Empty, &[1, 2, 3, 4]), r(State::Empty, &mine)]),
             Start::Wait
         );
-        // The same for the replication factor and the number of ranges.
+        // The same for the replication factor and the number of groups.
         for other in [
             Founding {
                 factor: 2,
                 ..founding(&mine)
             },
             Founding {
-                ranges: 7,
+                groups: 7,
                 ..founding(&mine)
             },
         ] {
@@ -571,9 +579,17 @@ mod tests {
         let one = Some(was.reply(State::Founding, 1, false));
         let empty = Some(now.reply(State::Empty, 0, false));
         let d = |slot, replies: &[(u64, Option<ipb::PeerProbeReply>)]| {
-            decide_start(slot, &replies.iter().cloned().collect(), &now)
+            decide_start(slot, &replies.iter().cloned().collect(), &now, false)
         };
         let known = [(1, one.clone()), (2, empty.clone())];
+        // With no number of groups in its settings, it takes the recorded one.
+        let five = Founding {
+            groups: 5,
+            ..now.clone()
+        };
+        let any = |any| decide_start(3, &known.iter().cloned().collect(), &five, any);
+        assert_eq!(any(true), Start::Found(was.clone()));
+        assert_eq!(any(false), Start::Wait);
         // Node 4, which is not a founder, need not be up.
         assert_eq!(d(3, &known), Start::Found(was));
         assert_eq!(
@@ -623,16 +639,20 @@ mod tests {
     // spec: R-REPL-4a
     #[test]
     fn the_node_file_keeps_what_the_cluster_was_founded_with() {
-        let cfg = Config::default();
+        let cfg = Config {
+            groups: 3,
+            ..Config::default()
+        };
         let read = |text: &str| parse_node_file(text, &cfg);
-        let me = read("4\nreplicas 2\nfounders 1 4 9\n").unwrap();
-        assert_eq!((me.id, me.founding.factor), (4, 2));
+        let me = read("4\nreplicas 2\ngroups 6\nfounders 1 4 9\n").unwrap();
+        assert_eq!((me.id, me.founding.factor, me.founding.groups), (4, 2, 6));
         assert_eq!(me.founding.slots, [1, 4, 9].into());
         assert_eq!(read("65537\n").unwrap().id, 65537);
         for bad in [
             "",
             "x\n",
             "4\nreplicas x\n",
+            "4\ngroups 1\n",
             "4\nfounders 1,2\n",
             "4\nmore 1\n",
         ] {

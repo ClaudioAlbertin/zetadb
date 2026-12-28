@@ -41,20 +41,22 @@ mod run;
 mod stats;
 mod view;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::error::{Error, Result};
+use crate::map::{Map, Set};
 use crate::vfs::Vfs;
+use crate::workers::{Caller, Workers, each};
 use compaction::Unclaim;
 pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
-use memtable::Memtable;
+use memtable::{Memtable, Sorted};
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
 pub use stats::{CacheStats, EngineStats, Work};
-pub use view::{ReadView, Savepoint, WriteView};
+pub use view::{ReadView, Savepoint, WriteView, Writes};
 
 #[derive(Clone, Debug)]
 pub struct LsmOptions {
@@ -126,6 +128,22 @@ fn se(e: impl std::fmt::Display) -> Error {
 /// ([`Lsm::freeze_until`]).
 pub type Hold = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
+/// Entries that belong to a frozen memtable and are added to it only by its
+/// flush, so that no writer waits for that. Whoever has them finds them there
+/// until then.
+pub trait Late: Send + Sync {
+    /// Their commit timestamp: that of no entry of theirs in the memtable is
+    /// higher.
+    fn ts(&self) -> u64;
+    /// Pass each to `add`, as key and value.
+    fn each(&self, add: &mut dyn FnMut(&[u8], &[u8]));
+    /// Whoever reads the engine from now on finds them.
+    fn done(&self);
+}
+
+/// Most late entries added under one hold of the memtable's locks.
+const LATE_AT_ONCE: usize = 64;
+
 /// A frozen memtable, the state at `tag`.
 #[derive(Clone)]
 struct Frozen {
@@ -133,6 +151,33 @@ struct Frozen {
     tag: u64,
     /// What its flush waits for before it installs, if anything.
     hold: Option<Hold>,
+    /// What it still lacks.
+    late: Arc<Mutex<Vec<Arc<dyn Late>>>>,
+}
+
+impl Frozen {
+    /// Add what the memtable still lacks, once: others wait until it is there.
+    fn add_late(&self, seq: &AtomicU64) {
+        let mut all = self.late.lock().expect("late lock poisoned");
+        for late in all.drain(..) {
+            let (mut chunk, mut some) = (memtable::Chunk::default(), memtable::Pending::new());
+            late.each(&mut |k, v| {
+                let w = view::Written {
+                    value: Some(chunk.copy(v)),
+                    ts: None,
+                };
+                some.insert(memtable::Key::new(chunk.copy(k)), w);
+                if some.len() == LATE_AT_ONCE {
+                    let some = std::mem::take(&mut some);
+                    self.mem.apply(seq, late.ts(), some, &mut chunk);
+                }
+            });
+            if !some.is_empty() {
+                self.mem.apply(seq, late.ts(), some, &mut chunk);
+            }
+            late.done();
+        }
+    }
 }
 
 /// Everything a reader needs, as of one moment.
@@ -205,6 +250,13 @@ fn key_range(runs: &[Arc<Run>]) -> (Vec<u8>, Vec<u8>) {
     (lo.to_vec(), hi.to_vec())
 }
 
+/// What a lane wrote ([`Lsm::end_lane`]).
+pub(crate) struct Lane {
+    /// The memtable it read.
+    mem: Arc<Memtable>,
+    writes: Sorted,
+}
+
 /// What compactions in progress hold.
 #[derive(Default)]
 struct Claims {
@@ -220,19 +272,27 @@ struct Claims {
 }
 
 pub struct Lsm {
+    /// Which group has which shard ([`crate::db::shard`]).
+    pub(crate) owners: crate::db::shard::Owners,
     vfs: Arc<dyn Vfs>,
     prefix: String,
     opts: LsmOptions,
     current: RwLock<Arc<Version>>,
     /// The last committed sequence number.
     seq: AtomicU64,
-    /// Serializes writers (one writer at a time), and holds the chunk their
+    /// Serializes the writers of [`Lsm::write_at`], and holds the chunk their
     /// keys and values are copied into (see [`memtable::Chunk`]).
     write: Mutex<memtable::Chunk>,
+    /// Held shared while a [`Lsm::write_disjoint`] commits, and exclusively
+    /// by whoever replaces the memtable it commits to, or installs runs that
+    /// no memtable may shadow. Taken after `write`.
+    swap: RwLock<()>,
     /// Chunks for [`Lsm::write_disjoint`], which builds writes outside the
     /// write lock: one per writer building at once, so as many as threads
     /// that write.
     chunks: Mutex<Vec<memtable::Chunk>>,
+    /// See [`Lsm::set_workers`].
+    workers: OnceLock<Arc<dyn Workers>>,
     /// The memtables that flushes in progress have claimed. Up to
     /// [`MAX_FLUSHES`] run at once, and they install in the order the
     /// memtables were frozen (E-0059).
@@ -261,12 +321,14 @@ pub struct Lsm {
     failed: std::sync::atomic::AtomicBool,
     /// The live blob files: those the manifest names, and those being
     /// written.
-    blob_files: Mutex<HashMap<u64, BlobFile>>,
+    blob_files: Mutex<Map<u64, BlobFile>>,
     /// The history horizon (R-STOR-4): flushes and compactions keep, of
     /// each key, every version newer than it and the newest at or below
     /// it, so reads are exact at any timestamp from it on. It only grows,
     /// and the manifest records it with the runs it shaped.
     horizon: AtomicU64,
+    /// Those that keep more of some keys ([`Lsm::hold`]).
+    held: Mutex<Map<Prefix, Arc<AtomicU64>>>,
     /// Snapshots that running scans hold (R-CONS-2, E-0152): each
     /// snapshot timestamp, and until when (a timestamp) it is held. The
     /// horizon never passes one that is held.
@@ -282,6 +344,12 @@ pub struct Lsm {
 /// scan keeps only the plain history window.
 pub const MAX_PINS: usize = 4096;
 
+/// The first bytes of a key: the number of a shard or a group.
+pub(crate) type Prefix = [u8; 4];
+
+/// The keys in `[lo, hi)`, to the end if `hi` is `None`.
+pub type Span<'a> = (&'a [u8], Option<&'a [u8]>);
+
 struct BlobFile {
     file: crate::vfs::VfsFile,
     /// Bytes of values written to it (0 while it is being written).
@@ -292,7 +360,7 @@ struct BlobFile {
 }
 
 /// Give `run` the files of the blob files it points into.
-fn attach_blobs(run: &mut Run, files: &HashMap<u64, BlobFile>) -> Result<()> {
+fn attach_blobs(run: &mut Run, files: &Map<u64, BlobFile>) -> Result<()> {
     for b in &mut run.blobs {
         let f = files.get(&b.num).ok_or_else(|| {
             Error::Corruption(format!(
@@ -306,8 +374,8 @@ fn attach_blobs(run: &mut Run, files: &HashMap<u64, BlobFile>) -> Result<()> {
 }
 
 /// Bytes of each blob file that the runs of `v` still point to.
-fn blob_live(v: &Version) -> HashMap<u64, u64> {
-    let mut live = HashMap::new();
+fn blob_live(v: &Version) -> Map<u64, u64> {
+    let mut live = Map::default();
     for r in v.l0.iter().chain(v.levels.iter().flatten()) {
         for b in &r.blobs {
             *live.entry(b.num).or_default() += b.bytes;
@@ -362,7 +430,7 @@ impl Lsm {
         }
         let (live, m) = found.unwrap_or((0, Manifest::default()));
         let cache = BlockCache::new(opts.cache_bytes);
-        let mut blob_files = HashMap::new();
+        let mut blob_files = Map::default();
         for (num, total) in &m.blobs {
             let name = blob_name(prefix, *num);
             if names.binary_search(&name).is_err() {
@@ -440,6 +508,7 @@ impl Lsm {
         vfs.sync_dir().map_err(se)?;
         let mem = Arc::new(Memtable::sized(opts.memtable_bytes));
         let lsm = Lsm {
+            owners: Default::default(),
             vfs,
             prefix: prefix.to_string(),
             opts,
@@ -452,7 +521,9 @@ impl Lsm {
             })),
             seq: AtomicU64::new(1),
             write: Mutex::new(memtable::Chunk::default()),
+            swap: RwLock::new(()),
             chunks: Mutex::new(Vec::new()),
+            workers: OnceLock::new(),
             flushing: Mutex::new(Vec::new()),
             flushed: Condvar::new(),
             retired: Mutex::new(Vec::new()),
@@ -466,6 +537,7 @@ impl Lsm {
             cache,
             blob_files: Mutex::new(blob_files),
             horizon: AtomicU64::new(m.horizon),
+            held: Mutex::default(),
             pins: Mutex::new(BTreeMap::new()),
             pin_floor: AtomicU64::new(u64::MAX),
             pin_expiry: AtomicU64::new(u64::MAX),
@@ -506,9 +578,14 @@ impl Lsm {
     /// A consistent snapshot of the latest committed state.
     pub fn read(&self) -> ReadView {
         // The version first, then the sequence number: everything the
-        // version holds in runs and frozen memtables was committed before.
-        let version = self.version();
+        // version holds in runs and frozen memtables was committed before,
+        // but for late entries, which their owner has until they are there.
+        // Both before the version can be replaced: a commit that followed
+        // the installation of a run must not be seen without that run.
+        let current = self.current.read().expect("version lock poisoned");
+        let version = current.clone();
         let seq = self.seq.load(Ordering::Acquire);
+        drop(current);
         ReadView {
             version,
             seq,
@@ -539,6 +616,25 @@ impl Lsm {
     /// at `h` or later does not need. It never moves back.
     pub fn set_horizon(&self, h: u64) {
         self.horizon.fetch_max(h, Ordering::AcqRel);
+    }
+
+    /// Of keys that start with `prefix`, keep also what reads need at the
+    /// timestamp `from` or later, however far the horizon is past it. It may
+    /// go back only before anything is written that needs it.
+    pub(crate) fn hold(&self, prefix: Prefix, from: &Arc<AtomicU64>) {
+        // Invariant: no code panics while holding this lock.
+        let mut held = self.held.lock().expect("held lock poisoned");
+        held.insert(prefix, from.clone());
+    }
+
+    /// Those for a flush or compaction that begins now.
+    fn horizons(&self) -> merge::Horizons {
+        let held = self.held.lock().expect("held lock poisoned");
+        let held = held.iter().map(|(p, h)| (*p, h.load(Ordering::Acquire)));
+        merge::Horizons {
+            all: self.horizon(),
+            held: held.filter(|(_, h)| *h != u64::MAX).collect(),
+        }
     }
 
     /// [`Lsm::set_horizon`], but never past a snapshot pinned beyond
@@ -593,72 +689,131 @@ impl Lsm {
     }
 
     /// Run `f` as one atomic commit at commit timestamp `ts`. If `f`
-    /// fails, nothing is written. Writers are serialized: `f` reads a
-    /// snapshot no other commit changes until this one is in. A key's
-    /// timestamps never go down from one commit to the next.
+    /// fails, nothing is written. Writers that use this are serialized: `f`
+    /// reads a snapshot none of them changes until this one is in. Keys that
+    /// [`Lsm::write_disjoint`] writes meanwhile must not be among its own. A
+    /// key's timestamps never go down from one commit to the next.
     pub fn write_at<T>(&self, ts: u64, f: impl FnOnce(&mut WriteView) -> Result<T>) -> Result<T> {
         let mut w = self.write.lock().expect("write lock poisoned");
-        let mut view = WriteView {
-            base: self.read(),
-            writes: BTreeMap::new(),
-            chunk: std::mem::take(&mut *w),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
-        };
+        let mut view = WriteView::new(self.read(), std::mem::take(&mut *w));
         let out = f(&mut view);
         // What an aborted write copied stays in the chunk, counted by the
         // next commit.
         *w = std::mem::take(&mut view.chunk);
         let out = out?;
         if !view.writes.is_empty() {
-            let seq = self.seq.load(Ordering::Acquire) + 1;
             view.base
                 .version
                 .mem
-                .apply(seq, ts, view.writes, &view.ts_of, &mut w);
-            self.seq.store(seq, Ordering::Release);
+                .apply(&self.seq, ts, view.writes, &mut w);
         }
         Ok(out)
     }
 
-    /// As [`Lsm::write`], but `f` runs outside the write lock, which is
-    /// held only to commit what it wrote, so writers on several threads
-    /// build their writes at once (R-PERF-4). The caller guarantees that
-    /// no two writers in progress read or write the same keys: ranges
-    /// sharing the engine own disjoint keys, and each range's writes come
+    /// Let these do what can be done on several cores, for all groups that
+    /// share this engine. Until then each does its own. Only the first counts.
+    pub fn set_workers(&self, workers: Arc<dyn Workers>) {
+        let _ = self.workers.set(workers);
+    }
+
+    pub(crate) fn workers(&self) -> &dyn Workers {
+        self.workers.get().map_or(&Caller, |w| &**w)
+    }
+
+    /// A view to build part of a commit in, apart from its other parts
+    /// ([`Lsm::commit_lanes`]). Each write needs a timestamp
+    /// ([`WriteView::write_ts`]), and a key keeps a version for each it is
+    /// written at.
+    pub(crate) fn lane(&self) -> WriteView {
+        let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
+        let mut view = WriteView::new(self.read(), chunk.unwrap_or_default());
+        view.each = true;
+        view
+    }
+
+    /// End a lane's writes. Best on the core that made them. In `past` are the
+    /// timestamps of deletions at which somebody may be reading.
+    pub(crate) fn end_lane(&self, view: WriteView, past: &BTreeSet<u64>) -> Lane {
+        let WriteView {
+            base,
+            writes,
+            older,
+            mut chunk,
+            ..
+        } = view;
+        let writes = Sorted::new(older.into_iter().chain(writes), past, &mut chunk);
+        self.chunks.lock().expect("chunk lock poisoned").push(chunk);
+        Lane {
+            mem: base.version.mem.clone(),
+            writes,
+        }
+    }
+
+    /// Commit what lanes wrote, as one. No two may have written the same key,
+    /// and nobody may read at the timestamps they wrote at until this returns,
+    /// but for deletions in the past ([`Lsm::end_lane`]). Otherwise as
+    /// [`Lsm::write_disjoint`].
+    pub(crate) fn commit_lanes(&self, lanes: Vec<Lane>) {
+        let _s = self.swap.read().expect("swap lock poisoned");
+        let mem = self.version().mem.clone();
+        let several = lanes.len() > 1;
+        let mut all: Vec<Sorted> = lanes
+            .into_iter()
+            .map(|l| {
+                // Invariant: as for a disjoint write.
+                assert!(
+                    Arc::ptr_eq(&mem, &l.mem),
+                    "the memtable froze during a disjoint write"
+                );
+                l.writes
+            })
+            .collect();
+        mem.count(&all);
+        // They come first, so a key's timestamps still only rise.
+        let mut at_once = memtable::Pending::new();
+        all.iter_mut().for_each(|s| at_once.append(&mut s.at_once));
+        if !at_once.is_empty() {
+            let mut counted = memtable::Chunk::default();
+            mem.apply(&self.seq, u64::MAX, at_once, &mut counted);
+        }
+        if all.iter().all(Sorted::is_empty) {
+            return;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let trees = memtable::ForTree::of(all).into_iter().enumerate();
+        let apply = trees.map(|(i, writes)| {
+            let mem = mem.clone();
+            move || mem.apply_tree(seq, i, writes)
+        });
+        match several {
+            true => drop(each(self.workers(), apply.collect())),
+            false => apply.for_each(|f| f()),
+        }
+    }
+
+    /// As [`Lsm::write`], but without the write lock, so writers on several
+    /// threads build their writes at once (R-PERF-4), and commit them at once
+    /// too if they are of different groups ([`Memtable::apply`]). The caller guarantees that
+    /// no two writers in progress read or write the same keys: groups
+    /// sharing the engine own disjoint keys, and each group's writes come
     /// from one thread. Nothing may freeze the memtable while such a
-    /// write is in progress (the node freezes with every range locked).
+    /// write is in progress (the node freezes with every group locked).
     pub fn write_disjoint<T>(
         &self,
         ts: u64,
         f: impl FnOnce(&mut WriteView) -> Result<T>,
     ) -> Result<T> {
         let chunk = self.chunks.lock().expect("chunk lock poisoned").pop();
-        let mut view = WriteView {
-            base: self.read(),
-            writes: BTreeMap::new(),
-            chunk: chunk.unwrap_or_default(),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
-        };
+        let mut view = WriteView::new(self.read(), chunk.unwrap_or_default());
         let out = f(&mut view);
         let WriteView {
             base,
             writes,
-            ts_of,
             mut chunk,
             ..
         } = view;
         if out.is_ok() && !writes.is_empty() {
-            let _w = self.write.lock().expect("write lock poisoned");
+            let _s = self.swap.read().expect("swap lock poisoned");
             let mem = self.version().mem.clone();
             // Invariant: no freeze runs while a disjoint write builds (the
             // caller's), so it commits to the memtable it read.
@@ -666,9 +821,7 @@ impl Lsm {
                 Arc::ptr_eq(&mem, &base.version.mem),
                 "the memtable froze during a disjoint write"
             );
-            let seq = self.seq.load(Ordering::Acquire) + 1;
-            mem.apply(seq, ts, writes, &ts_of, &mut chunk);
-            self.seq.store(seq, Ordering::Release);
+            mem.apply(&self.seq, ts, writes, &mut chunk);
         }
         // What an aborted write copied stays in the chunk, counted by the
         // next commit that uses it.
@@ -693,25 +846,47 @@ impl Lsm {
     /// background work. Call between writes, never during one: `tag` must
     /// describe every write so far.
     pub fn freeze(&self, tag: u64) {
-        self.freeze_held(tag, None);
+        self.freeze_held(tag, None, Vec::new());
     }
 
     /// As [`Lsm::freeze`], but the memtable becomes durable only once
     /// `hold` has returned: its flush calls that before it installs. So the
     /// caller may freeze writes that must not be durable yet, and the wait
     /// falls to background work. A writer that has to make room may flush
-    /// too, so `hold` must return without that writer's help.
-    pub fn freeze_until(&self, tag: u64, hold: Hold) {
-        self.freeze_held(tag, Some(hold));
+    /// too, so `hold` must return without that writer's help. `late` belongs
+    /// to the memtable too, which must not be empty.
+    pub fn freeze_until(&self, tag: u64, hold: Hold, late: Vec<Arc<dyn Late>>) {
+        self.freeze_held(tag, Some(hold), late);
     }
 
-    fn freeze_held(&self, tag: u64, hold: Option<Hold>) {
+    /// Add to the frozen memtables what they still lack.
+    pub fn add_late(&self) {
+        self.add_late_until(None);
+    }
+
+    /// The same up to one of them. The oldest first, also while another flush
+    /// is at an older one: who looks for a late entry looks at the newest first,
+    /// and would take an older one for the latest if a newer one was gone.
+    fn add_late_until(&self, last: Option<&Arc<Memtable>>) {
+        for f in self.version().frozen.iter().rev() {
+            f.add_late(&self.seq);
+            if last.is_some_and(|m| Arc::ptr_eq(m, &f.mem)) {
+                break;
+            }
+        }
+    }
+
+    fn freeze_held(&self, tag: u64, hold: Option<Hold>, late: Vec<Arc<dyn Late>>) {
         let _w = self.write.lock().expect("write lock poisoned");
+        let _s = self.swap.write().expect("swap lock poisoned");
         if self.version().mem.is_empty() {
+            assert!(late.is_empty(), "late entries of an empty memtable");
             return;
         }
+        let late = Arc::new(Mutex::new(late));
         self.update(|v| {
             let mut frozen = vec![Frozen {
+                late: late.clone(),
                 mem: v.mem.clone(),
                 tag,
                 hold: hold.clone(),
@@ -965,7 +1140,7 @@ impl Lsm {
         &self,
         split: u64,
         blobs: bool,
-        relocate: HashSet<u64>,
+        relocate: Set<u64>,
         fill: impl FnOnce(&mut Splitter<'_>) -> Result<()>,
     ) -> Result<Vec<Arc<Run>>> {
         let mut s = Splitter {
@@ -1055,7 +1230,7 @@ impl Lsm {
     /// level 0. Returns false if there was none, or [`MAX_FLUSHES`] are in
     /// progress already.
     fn flush_one(&self) -> Result<bool> {
-        let Frozen { mem, tag, hold } = {
+        let next = {
             let mut st = self.flushing.lock().expect("flush lock poisoned");
             self.check_failed()?;
             if st.len() >= MAX_FLUSHES {
@@ -1075,17 +1250,19 @@ impl Lsm {
             st.push(next.mem.clone());
             next
         };
+        let Frozen { mem, tag, hold, .. } = next;
         // Release the claim however this ends, and wake those waiting.
         let _claim = Unclaim {
             lsm: self,
             mem: &mem,
         };
+        self.add_late_until(Some(&mem));
         // A newer run cannot exist below an older one, and nothing older is
         // left in memory: no tombstone can be dropped here. One run, however
         // large: level 0 runs overlap anyway.
-        let horizon = self.horizon();
-        let new = self.write_runs(u64::MAX, true, HashSet::new(), |s| {
-            mem.for_each_retained(horizon, |k, ts, v| s.add(k, ts, v))
+        let horizons = self.horizons();
+        let new = self.write_runs(u64::MAX, true, Set::default(), |s| {
+            mem.for_each_retained(|k| horizons.of(k), |k, ts, v| s.add(k, ts, v))
         })?;
         // The runs are only files until the manifest names them: a crash
         // before that leaves nothing of them.
@@ -1214,7 +1391,7 @@ impl Lsm {
         // out (within its budget) and the file goes once nothing points
         // to it.
         let live = blob_live(&v);
-        let garbage: HashSet<u64> = {
+        let garbage: Set<u64> = {
             let files = self.blob_files.lock().expect("blob files lock poisoned");
             files
                 .iter()
@@ -1325,33 +1502,24 @@ impl Lsm {
         tag: u64,
         f: impl FnOnce(&mut WriteView) -> Result<()>,
     ) -> Result<()> {
-        let mut view = WriteView {
-            base: ReadView {
-                version: Arc::new(Version {
-                    // Never written: the smallest filter.
-                    mem: Arc::new(Memtable::sized(0)),
-                    frozen: Vec::new(),
-                    l0: Vec::new(),
-                    levels: Vec::new(),
-                    durable_tag: 0,
-                }),
-                seq: 0,
-                ts: u64::MAX,
-            },
-            writes: BTreeMap::new(),
-            chunk: memtable::Chunk::default(),
-            undo: Vec::new(),
-            undoing: false,
-            reads: None,
-            write_ts: None,
-            ts_of: BTreeMap::new(),
-            work: Default::default(),
+        let nothing = ReadView {
+            version: Arc::new(Version {
+                // Never written: the smallest filter.
+                mem: Arc::new(Memtable::sized(0)),
+                frozen: Vec::new(),
+                l0: Vec::new(),
+                levels: Vec::new(),
+                durable_tag: 0,
+            }),
+            seq: 0,
+            ts: u64::MAX,
         };
+        let mut view = WriteView::new(nothing, memtable::Chunk::default());
         f(&mut view)?;
         let mut sink = self.run_sink();
-        for (k, v) in &view.writes {
-            if let Some(v) = v {
-                self.sink_put(&mut sink, k, 0, v)?;
+        for (k, w) in &view.writes {
+            if let Some(v) = &w.value {
+                self.sink_put(&mut sink, &k.bytes, 0, v)?;
             }
         }
         self.install_sink(tag, sink)
@@ -1368,13 +1536,14 @@ impl Lsm {
             done: Vec::new(),
             created: Vec::new(),
             last: None,
+            last_ts: 0,
             split: true,
         }
     }
 
-    /// Start writing one run that will replace the keys of one span
+    /// Start writing one run that will replace the keys of some spans
     /// ([`Lsm::install_range`]). Unlike [`Lsm::run_sink`] it is never cut,
-    /// so the span's new state adds one run to level 0.
+    /// so their new state adds one run to level 0.
     pub fn range_sink(&self) -> RunSink {
         let mut sink = self.run_sink();
         sink.split = false;
@@ -1382,16 +1551,17 @@ impl Lsm {
     }
 
     /// Add a live entry to `sink` at commit timestamp `ts`; keys must come
-    /// in strictly increasing order. Each key's timestamp must be at least
-    /// that of every version of it the sink replaces, and at most that of
-    /// every later write of it (E-0125).
+    /// in increasing order, and the versions of one from the newest down.
+    /// A key's timestamp must be at most that of every later write of it
+    /// (E-0125). It may be below that of versions it replaces: a replica of
+    /// an ordered group may have run more than the sender of its snapshot.
     pub fn sink_put(&self, sink: &mut RunSink, key: &[u8], ts: u64, value: &[u8]) -> Result<()> {
         self.sink_add(sink, key, ts, Some(value))
     }
 
-    /// Add a deletion to `sink` at commit timestamp `ts` (for
-    /// [`Lsm::install_range`]: a key the span no longer has); keys must
-    /// come in strictly increasing order.
+    /// Add a deletion to `sink` at commit timestamp `ts`, in order as
+    /// [`Lsm::sink_put`]: a key that a span no longer has
+    /// ([`Lsm::install_range`]), or a version of one.
     pub fn sink_delete(&self, sink: &mut RunSink, key: &[u8], ts: u64) -> Result<()> {
         self.sink_add(sink, key, ts, None)
     }
@@ -1403,8 +1573,21 @@ impl Lsm {
         ts: u64,
         value: Option<&[u8]>,
     ) -> Result<()> {
-        if sink.last.as_deref().is_some_and(|l| l >= key) {
-            return Err(Error::Corruption("entries out of order".into()));
+        let again = match sink.last.as_deref().map(|l| l.cmp(key)) {
+            Some(std::cmp::Ordering::Greater) => {
+                return Err(Error::Corruption("entries out of order".into()));
+            }
+            Some(std::cmp::Ordering::Equal) if sink.last_ts <= ts => {
+                return Err(Error::Corruption("versions out of order".into()));
+            }
+            o => o == Some(std::cmp::Ordering::Equal),
+        };
+        // The versions of a key stay in one run.
+        if sink.split
+            && !again
+            && let Some(w) = sink.open.take_if(|w| w.bytes() >= self.file_bytes())
+        {
+            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
         if sink.open.is_none() {
             let num = self.new_file();
@@ -1414,10 +1597,7 @@ impl Lsm {
         }
         let w = sink.open.as_mut().expect("a run is open");
         w.add(key, ts, value)?;
-        if sink.split && w.bytes() >= self.file_bytes() {
-            let w = sink.open.take().expect("a run is open");
-            sink.done.push(Arc::new(w.finish(self.cache.clone())?));
-        }
+        sink.last_ts = ts;
         match &mut sink.last {
             Some(l) => {
                 l.clear();
@@ -1443,6 +1623,7 @@ impl Lsm {
             _f = self.flushed.wait(_f).expect("flush lock poisoned");
         }
         let _w = self.write.lock().expect("write lock poisoned");
+        let _s = self.swap.write().expect("swap lock poisoned");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
         // On failure, the sink's drop removes the new runs.
         self.commit(|_| Version {
@@ -1467,8 +1648,8 @@ impl Lsm {
     }
 
     /// Whether a memtable, active or frozen, holds a key (or a deletion)
-    /// in `[lo, hi)`, to the end if `hi` is `None`.
-    pub fn span_in_memtables(&self, lo: &[u8], hi: Option<&[u8]>) -> bool {
+    /// in the span.
+    pub fn span_in_memtables(&self, (lo, hi): Span<'_>) -> bool {
         let v = self.version();
         let hi = hi.map_or(Bound::Unbounded, Bound::Excluded);
         std::iter::once(&v.mem)
@@ -1479,30 +1660,35 @@ impl Lsm {
             })
     }
 
-    /// Replace the keys in `[lo, hi)` (to the end if `hi` is `None`) with
+    /// Replace the keys in these spans with
     /// what `sink` holds ([`Lsm::range_sink`]), durably and atomically:
-    /// puts for the span's new state, and deletes for every key it no
-    /// longer has. Keys outside the span are untouched. The new run goes on
-    /// top of level 0, so it hides everything older in the span. That is
+    /// puts for their new state, and deletes for every key they no
+    /// longer have. Keys outside them are untouched. The new run goes on
+    /// top of level 0, so it hides everything older of its keys, whatever its
+    /// timestamps: reads and merges take a newer source's versions first. That is
     /// right only if nothing newer exists: no memtable may hold a key in
-    /// the span (freeze and flush first), and the caller writes nothing in
-    /// the span until this returns. If a memtable does hold one, this
+    /// a span (freeze and flush first), and the caller writes nothing in
+    /// them until this returns. If a memtable does hold one, this
     /// fails and changes nothing.
-    pub fn install_range(&self, lo: &[u8], hi: Option<&[u8]>, mut sink: RunSink) -> Result<()> {
+    pub fn install_range(&self, spans: &[Span<'_>], mut sink: RunSink) -> Result<()> {
         if let Some(w) = sink.open.take() {
             sink.done.push(Arc::new(w.finish(self.cache.clone())?));
         }
         let new = std::mem::take(&mut sink.done);
-        let in_span = |k: &[u8]| k >= lo && hi.is_none_or(|h| k < h);
+        let in_span = |k: &[u8]| {
+            let mut all = spans.iter();
+            all.any(|(lo, hi)| k >= *lo && hi.is_none_or(|h| k < h))
+        };
         if new
             .iter()
             .any(|r| !in_span(r.first_key()) || !in_span(r.last_key()))
         {
-            return Err(Error::InvalidArgument("keys outside the span".into()));
+            return Err(Error::InvalidArgument("keys outside the spans".into()));
         }
         // Wait for merges and flushes in progress before taking the write
-        // lock, so writers (other ranges') never wait on them (T-029).
-        // Lock order: merge, flushing, write; writers take only the last.
+        // lock, so writers (other groups') never wait on them (T-029).
+        // Lock order: merge, flushing, write, swap; writers take only one of
+        // the last two.
         let _m = self.merge.write().expect("merge lock poisoned");
         // No flush in progress, and none starts while this holds the lock:
         // a flush would put its run above the new one.
@@ -1512,9 +1698,10 @@ impl Lsm {
         }
         // Held only to check the memtables and commit.
         let _w = self.write.lock().expect("write lock poisoned");
-        if self.span_in_memtables(lo, hi) {
+        let _s = self.swap.write().expect("swap lock poisoned");
+        if spans.iter().any(|s| self.span_in_memtables(*s)) {
             return Err(Error::InvalidArgument(
-                "a memtable holds keys in the span; flush it first".into(),
+                "a memtable holds keys in a span; flush it first".into(),
             ));
         }
         // On failure, the sink's drop removes the new runs.

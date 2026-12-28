@@ -5,7 +5,7 @@
 # Installs a three-node cluster in a throwaway namespace and runs the W7
 # ledger workload against it while, one after another:
 #   1. the StatefulSet restarts every pod (a rolling restart);
-#   2. the pod leading range 1, which holds a keyspace, is deleted;
+#   2. the pod leading group 1, which holds a keyspace, is deleted;
 #   3. a pod loses its volume (its claim is deleted) and rejoins as a new
 #      replica (R-REPL-4a);
 #   4. the cluster grows from three nodes to four, and the new one takes
@@ -82,7 +82,7 @@ kubectl --context "$CONTEXT" delete namespace "$NS" --wait=true >/dev/null 2>&1 
 h install zeta deploy/helm/zeta --create-namespace \
   --set image.repository=zeta --set image.tag=smoke --set image.pullPolicy=Never \
   --set spread.zones=ScheduleAnyway --set spread.nodes=ScheduleAnyway \
-  --set storage.size=1Gi --set ranges=2 --wait --timeout 5m >/dev/null
+  --set storage.size=1Gi --set groups=2 --wait --timeout 5m >/dev/null
 say "three nodes ready"
 
 k run zeta-bench --image=zeta-bench:smoke --image-pull-policy=Never --restart=Never -- \
@@ -102,9 +102,9 @@ say "   done"
 sleep 10
 bench_running
 
-say "2. deleting the pod that leads range 1"
-leader=$(status zeta-0 | awk '/^range  leader/ {t = 1; next} t && $1 == "1" {print $2; exit}')
-[[ -n "$leader" && "$leader" != 0 ]] || fail "no leader of range 1 known"
+say "2. deleting the pod that leads group 1"
+leader=$(status zeta-0 | awk '/^group  leader/ {t = 1; next} t && $1 == "1" {print $2; exit}')
+[[ -n "$leader" && "$leader" != 0 ]] || fail "no leader of group 1 known"
 victim=zeta-$(( (leader & 0xFFFF) - 1 ))
 since=$(date +%s)
 k delete pod "$victim" --wait=false >/dev/null
@@ -142,7 +142,7 @@ since=$(date +%s)
 h upgrade zeta deploy/helm/zeta --reuse-values --set replicas=4 --wait --timeout 10m >/dev/null ||
   fail "growing the cluster"
 k rollout status statefulset zeta --timeout=5m >/dev/null || fail "rollout after growing"
-# Three replicas of each of the two ranges, on all four nodes.
+# Three replicas of each of the two groups, on all four nodes.
 placed() {
   k exec zeta-0 -- zeta nodes 2>/dev/null |
     awk 'NR > 1 && $5 == "member" {n++; r += $4; e += $4 == 0} END {print n + 0, r + 0, e + 0}'

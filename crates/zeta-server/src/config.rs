@@ -9,8 +9,9 @@ use std::time::Duration;
 use zeta_core::limits::{
     DEFAULT_MAX_KEY_BYTES, DEFAULT_MAX_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
 };
-use zeta_core::{DbOptions, Error, layout};
+use zeta_core::{DbOptions, Error};
 use zeta_replica::membership::slot_of;
+use zeta_replica::order::MAX_GROUPS;
 use zeta_replica::{Ack, Tuning};
 
 use crate::export;
@@ -34,9 +35,6 @@ pub struct Config {
     /// Capacity of the replica thread's input queue, and the most client
     /// requests a node works on at once, on any path (R-LAT-2).
     pub input_queue: usize,
-    /// Most write operations, and bytes, proposed in one log entry.
-    pub max_batch: usize,
-    pub max_batch_bytes: usize,
     pub max_inflight_per_conn: usize,
     /// Client connections served at once (R-LAT-2); peers' do not count.
     pub max_client_conns: usize,
@@ -50,17 +48,17 @@ pub struct Config {
     /// Internal sizes, of which only `max_log_bytes` is a setting: tests
     /// shrink them to exercise checkpoints and snapshots.
     pub tuning: Tuning,
-    /// The ranges keyspaces are spread over, besides the meta range: the
-    /// same on every node and fixed when the cluster is created. A node
-    /// refuses to start on data written with another count. Provisional:
-    /// splits (M4) replace it.
-    pub ranges: u32,
-    /// How many nodes hold a replica of each range (R-HA-1), or all nodes
+    /// The groups that keyspaces are spread over, besides the meta group. The
+    /// cluster is founded with it: give every founder the same. 0 is as many
+    /// as nodes that found it (E-0322). Later the table of placements holds it
+    /// (R-PART-5).
+    pub groups: u32,
+    /// How many nodes hold a replica of each group (R-HA-1), or all nodes
     /// if there are fewer. The cluster is founded with it: give every node
     /// the same. Later the table of placements holds it (R-PART-7).
     pub replication_factor: usize,
-    /// Replica threads: 0 (the default) for one per core, up to one per
-    /// range (R-PERF-4). Not a setting operators see; tests fix it.
+    /// Replica threads: 0 (the default) for one per core (R-PERF-4). Not a
+    /// setting operators see; tests fix it.
     pub replica_threads: u32,
     /// Where the admin endpoint listens (R-WIRE-3): health, readiness,
     /// metrics and status. `None`: no endpoint.
@@ -117,7 +115,7 @@ impl Config {
     }
 
     /// Collect up to `bytes` of writes in memory before writing them out as
-    /// sorted files. A range's checkpoints would write them out earlier, so
+    /// sorted files. A group's checkpoints would write them out earlier, so
     /// they wait as long.
     pub fn set_write_buffer(&mut self, bytes: usize) {
         self.db.memtable_bytes = bytes;
@@ -133,10 +131,13 @@ impl Config {
         }
     }
 
-    /// Every range of the cluster: the meta range (range 0, R-PART-6) and
-    /// those that keyspaces are spread over.
-    pub(crate) fn all_ranges(&self) -> u32 {
-        self.ranges + 1
+    /// Every group of a cluster that this node founds: the meta group (group 0,
+    /// R-PART-6) and those that keyspaces are spread over.
+    pub(crate) fn founding_groups(&self) -> u32 {
+        match self.groups {
+            0 => (self.peers.len() as u32).clamp(1, MAX_GROUPS - 1) + 1,
+            n => n + 1,
+        }
     }
 
     /// Refuse settings a node cannot run with.
@@ -182,10 +183,10 @@ impl Config {
                 MAX_VALUE_BYTES >> 20
             )));
         }
-        if self.ranges == 0 || self.ranges >= layout::MAX_RANGES {
+        if self.groups >= MAX_GROUPS {
             return Err(Error::InvalidArgument(format!(
-                "a cluster has 1 to {} ranges",
-                layout::MAX_RANGES - 1
+                "a cluster has 1 to {} groups",
+                MAX_GROUPS - 1
             )));
         }
         if let Some(c) = &self.trace_collector
@@ -222,15 +223,13 @@ impl Default for Config {
             log_dir: None,
             db: DbOptions::default(),
             input_queue: 16384,
-            max_batch: 1024,
-            max_batch_bytes: 4 << 20,
             max_inflight_per_conn: 1024,
             max_client_conns: 4096,
             max_queued_bytes: 256 << 20,
             max_feed_reads: 4,
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
-            ranges: 12,
+            groups: 0,
             replication_factor: 3,
             replica_threads: 0,
             admin: None,
@@ -382,12 +381,22 @@ mod tests {
             c.check()
         };
         assert_eq!(with(&|_| ()), Ok(()));
-        // The meta range comes on top (R-PART-5, R-PART-6).
-        assert_eq!(Config::default().ranges, 12);
-        assert_eq!(with(&|c| c.ranges = layout::MAX_RANGES - 1), Ok(()));
-        let refused: [&dyn Fn(&mut Config); 9] = [
-            &|c| c.ranges = 0,
-            &|c| c.ranges = layout::MAX_RANGES,
+        // The meta group comes on top (R-PART-5, R-PART-6), beside one for each
+        // founder unless told otherwise.
+        let founded = |peers: u64, groups| {
+            let peers = (1..=peers).map(|id| (id, String::new())).collect();
+            let c = Config {
+                peers,
+                groups,
+                ..Config::default()
+            };
+            c.founding_groups()
+        };
+        assert_eq!([founded(0, 0), founded(1, 0), founded(5, 0)], [2, 2, 6]);
+        assert_eq!(founded(3, 12), 13);
+        assert_eq!(with(&|c| c.groups = MAX_GROUPS - 1), Ok(()));
+        let refused: [&dyn Fn(&mut Config); 8] = [
+            &|c| c.groups = MAX_GROUPS,
             &|c| c.max_client_conns = 0,
             &|c| c.input_queue = 0,
             &|c| c.max_inflight_per_conn = 0,

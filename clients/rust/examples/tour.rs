@@ -69,7 +69,7 @@ async fn main() -> Result<(), Error> {
     println!("widgets left: {left}");
 
     // --- A transaction ------------------------------------------------------------
-    // All or nothing, across keyspaces and ranges: place an order if the user
+    // All or nothing, across keyspaces and groups: place an order if the user
     // exists and stock lasts.
     let order = db
         .txn()

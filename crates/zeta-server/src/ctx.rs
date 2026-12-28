@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, Directory, PlacedReplica, layout};
+use zeta_core::{Directory, PlacedReplica, layout};
 use zeta_proto::ipb;
-use zeta_replica::ReadGate;
 use zeta_replica::intake::Admission;
 use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
@@ -19,6 +18,7 @@ use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::debts::Debts;
 use crate::export::Exporter;
+use crate::groups::Groups;
 use crate::join::Founding;
 use crate::leads::Announced;
 use crate::logs::Limiter;
@@ -28,42 +28,35 @@ use crate::read::strong_read;
 use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
-    /// Each range's state, by range id.
-    pub(crate) dbs: Vec<Arc<Db>>,
+    /// The state of each group that this node knows of, and its lease.
+    pub(crate) dbs: Arc<Groups>,
     /// Client requests being worked on, at most `input_queue` (R-LAT-2).
     pub(crate) requests: AtomicUsize,
     /// Client connections that may still be opened.
     pub(crate) client_conns: Arc<Semaphore>,
-    /// Recoveries of cross-range transactions this node started: by a
-    /// coordinator whose step's outcome was unknown or that gave way to
-    /// another transaction, or for a lock whose holder seemed gone
-    /// (R-TXN-6).
-    pub(crate) cross_recoveries: AtomicU64,
-    /// Turns to coordinate a transaction across ranges
-    /// (`cross::MAX_COORDINATED`).
+    /// Turns to coordinate a transaction across groups
+    /// (`order::MAX_COORDINATED`).
     pub(crate) coordinating: Semaphore,
-    /// Who waits for the locks of transactions across ranges, in the ranges
-    /// this node leads.
-    pub(crate) lines: crate::lines::Lines,
+    /// What the keyspaces are used for.
+    pub(crate) usage: crate::usage::Usage,
+    /// Requests waiting for ordered groups.
+    pub(crate) order: Arc<crate::order::Clients>,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
     pub(crate) admission: Arc<Admission>,
-    /// Each range's lease, for strong reads served on the request's task
-    /// (E-0104).
-    pub(crate) gates: Vec<Arc<ReadGate>>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
     pub(crate) pacer: Pacer,
     pub(crate) epoch: Instant,
-    /// The id of each range's leader as this node's replica of it knows,
+    /// The id of each group's leader as this node's replica of it knows,
     /// 0 if none. See [`Ctx::leads`] and [`Ctx::leader`].
     pub(crate) leaders: Arc<Vec<AtomicU64>>,
-    /// What the ranges' leaders announce.
+    /// What the groups' leaders announce.
     pub(crate) announced: Arc<Announced>,
     /// What other nodes report of their storage debt.
     pub(crate) debts: Arc<Debts>,
     /// The storage debt of the followers commits wait for: the worst over
-    /// the ranges this node leads, one slot per replica thread. The pacer
+    /// the groups this node leads, one slot per replica thread. The pacer
     /// takes the worst slot, as there is one engine and one pacer.
     pub(crate) quorum_debt: Arc<Vec<std::sync::Mutex<Option<Debt>>>>,
     /// Connections to peers for requests this node forwards.
@@ -74,12 +67,12 @@ pub(crate) struct Ctx {
     /// The directories of the data and of the log, which may be the same,
     /// and what was done in each.
     pub(crate) disks: [(&'static str, Arc<vfs::Disk>); 2],
-    /// Each range's replication state, as its replica thread last
+    /// Each group's replication state, as its replica thread last
     /// published it (R-OBS-3).
-    pub(crate) status: Arc<Vec<metrics::RangeStatus>>,
+    pub(crate) status: Arc<Vec<metrics::GroupStatus>>,
     /// Set once the node has caught up since it started (R-K8S-5).
     pub(crate) caught_up: AtomicBool,
-    /// This node learned from the meta range's leader that it was
+    /// This node learned from the meta group's leader that it was
     /// removed (R-REPL-4b).
     pub(crate) removed: Arc<AtomicBool>,
     /// The change feed retention its leaders propose with, shortened while
@@ -97,13 +90,13 @@ pub(crate) struct Ctx {
     /// The node's clock (R-TXN-7).
     pub(crate) hlc: Arc<Hlc>,
     /// The newest replica id each slot announced while joining (E-0114):
-    /// what the leaders move their ranges' members towards.
+    /// what the leaders move their groups' members towards.
     pub(crate) members: Members,
     /// Latched once the cluster has formed ([`Ctx::formed`]).
     pub(crate) formed: AtomicBool,
     /// The log writer, for how far the disk lags (R-STOR-3).
     pub(crate) log: Arc<logwriter::ThreadWriter>,
-    /// `Ack::Memory`: how many ranges are still recovering from an
+    /// `Ack::Memory`: how many groups are still recovering from an
     /// unclean stop; such a node is not ready (E-0189).
     pub(crate) recovery: Option<Arc<Recovery>>,
     /// What the node founded the cluster with, if it did.
@@ -155,7 +148,6 @@ impl PeerBook {
                 spawn_peer(
                     slot,
                     addr.to_string(),
-                    ctx.cfg.all_ranges(),
                     ctx.hlc.clone(),
                     ctx.gauges.clone(),
                     ctx.announced.clone(),
@@ -171,6 +163,12 @@ impl PeerBook {
         peers.get(&slot).map(|(a, _)| a.clone())
     }
 
+    fn peer(&self, slot: u64) -> Option<Peer> {
+        // Invariant: no code panics while holding this lock.
+        let peers = self.peers.lock().expect("peer book lock poisoned");
+        peers.get(&slot).map(|(_, p)| p.clone())
+    }
+
     pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, Peer)> {
         // Invariant: no code panics while holding this lock.
         self.peers.lock().expect("peer book lock poisoned").clone()
@@ -178,14 +176,14 @@ impl PeerBook {
 }
 
 impl Ctx {
-    /// `Ack::Memory`: whether a range is still recovering from an unclean
+    /// `Ack::Memory`: whether a group is still recovering from an unclean
     /// stop.
     pub(crate) fn recovering(&self) -> bool {
         self.recovery.as_ref().is_some_and(|r| r.any())
     }
 
-    /// `Ack::Memory`: how many ranges are still recovering; 0 otherwise.
-    pub(crate) fn recovering_ranges(&self) -> u64 {
+    /// `Ack::Memory`: how many groups are still recovering; 0 otherwise.
+    pub(crate) fn recovering_groups(&self) -> u64 {
         self.recovery
             .as_ref()
             .map_or(0, |r| r.recovering.load(Ordering::Acquire))
@@ -194,33 +192,49 @@ impl Ctx {
     /// How far this node's storage and log are behind, for write pacing
     /// (R-LAT-4).
     pub(crate) fn storage_debt(&self) -> Debt {
-        // One engine holds every range.
-        let mut debt = self.dbs[layout::META_RANGE as usize].storage_debt();
+        // One engine holds every group.
+        let mut debt = self.dbs[layout::META_GROUP as usize].storage_debt();
         let (lag, max) = self.log.lag();
         debt.log_unsynced = lag as usize;
         debt.max_log_unsynced = max as usize;
         debt
     }
 
-    /// The range holding keyspace `name`, as this node's replica of the
-    /// meta range's directory says (R-PART-6).
+    /// The group holding keyspace `name`, as this node's replica of the
+    /// meta group's directory says (R-PART-6). One that this node is just about
+    /// to open does not count yet.
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_RANGE as usize].locate(name).ok()
+        let group = self.dbs[layout::META_GROUP as usize].locate(name).ok();
+        group.filter(|g| *g < self.dbs.count())
     }
 
-    /// Whether keyspace `name` of directory `dir` is in place in its range:
-    /// this node's replica holds its definition, or the range's leader
+    /// The groups that are to have a leader: one that was only just decided on
+    /// may not have it yet. Without a table, all that the cluster is founded with.
+    pub(crate) fn begun(&self) -> impl Iterator<Item = u32> {
+        let table = self.dbs[layout::META_GROUP as usize].placement();
+        let begun = move |g: &u32| match table.groups.get(g) {
+            Some(p) => p.done > 0,
+            None => *g == layout::META_GROUP || table.version == 0,
+        };
+        (0..self.dbs.count()).filter(begun)
+    }
+
+    /// The number of keyspace `name`'s shard.
+    pub(crate) fn shard(&self, name: &str) -> Option<u32> {
+        let dir = self.dbs[layout::META_GROUP as usize].directory();
+        Some(dir.keyspaces.get(name).ok()?.id)
+    }
+
+    /// Whether keyspace `name` of directory `dir` is in place in its group:
+    /// this node's replica holds its definition, or the group's leader
     /// announced that it does.
     pub(crate) fn installed(&self, dir: &Directory, name: &str) -> bool {
         let Ok(def) = dir.keyspaces.get(name) else {
             return true;
         };
-        let range = layout::range_of(def.id);
-        let Some(db) = self.dbs.get(range as usize) else {
-            return true;
-        };
-        db.catalog().by_name.get(name) == Some(def)
-            || self.announced.installed_version(range) >= dir.version
+        let db = self.dbs.get(def.group as usize);
+        db.is_some_and(|db| db.catalog().by_name.get(name) == Some(def))
+            || self.announced.installed_version(def.group) >= dir.version
     }
 
     /// Nanoseconds since `epoch`, the clock of the read gates, of writes on
@@ -235,7 +249,7 @@ impl Ctx {
     }
 
     /// Whether the cluster this node belongs to has formed: it joined one,
-    /// or some range is past the term it was created in, so a quorum of
+    /// or some group is past the term it was created in, so a quorum of
     /// founders ran and some replica may have voted. A node with empty
     /// data that founded it now could be one that voted and forgot it, so
     /// it must join instead (E-0114). Latched, and set at start from the
@@ -253,6 +267,13 @@ impl Ctx {
             self.formed.store(true, Ordering::Relaxed);
         }
         formed
+    }
+
+    /// The link to another node, whether it was there when this one started or
+    /// joined since.
+    pub(crate) fn peer(&self, slot: u64) -> Option<Peer> {
+        let known = self.peers.get(&slot).cloned();
+        known.or_else(|| self.book.peer(slot))
     }
 
     /// A slot's address: from the configuration, or as it announced it.
@@ -274,7 +295,6 @@ impl Ctx {
             && p.slot == slot_of(p.slot)
             && slot_of(p.id) == p.slot
             && p.id != p.slot
-            && p.ranges == self.cfg.all_ranges()
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {
@@ -295,58 +315,58 @@ impl Ctx {
     }
 
     /// Whether the node that asks is out of the cluster for good, as only the
-    /// meta range's leader can say, by a strong read: that range is rid of it, and either the node is still removed, or it was a founder, which
+    /// meta group's leader can say, by a strong read: that group is rid of it, and either the node is still removed, or it was a founder, which
     /// never announces itself and so could not come back. Until then admitting
     /// it takes its removal back, data and all (R-REPL-4b).
     pub(crate) async fn is_gone(&self, p: &ipb::PeerProbe) -> bool {
-        let meta = &self.status[layout::META_RANGE as usize];
+        let meta = &self.status[layout::META_GROUP as usize];
         let gone = || {
             // Invariant: no code panics while holding this lock.
             let members = meta.members.lock().expect("members lock poisoned");
             let member = members.0.contains(&p.id) || members.1.contains(&p.id);
             !member && (self.is_out(p.slot) || p.id == p.slot)
         };
-        if !self.leads(layout::META_RANGE) || !gone() {
+        if !self.leads(layout::META_GROUP) || !gone() {
             return false;
         }
         let by = Instant::now() + Duration::from_millis(500);
-        let read = strong_read(self, layout::META_RANGE, by, || Ok(gone()));
+        let read = strong_read(self, by, || Ok(gone()));
         read.await.unwrap_or(false)
     }
 
-    /// Whether node `slot` was removed and no range has a replica on it any
-    /// more, by this node's copy of the meta range (R-REPL-4b).
+    /// Whether node `slot` was removed and no group has a replica on it any
+    /// more, by this node's copy of the meta group (R-REPL-4b).
     pub(crate) fn is_out(&self, slot: u64) -> bool {
-        self.dbs[layout::META_RANGE as usize]
+        self.dbs[layout::META_GROUP as usize]
             .nodes_out()
             .contains(&slot)
     }
 
-    /// A range this node is still to become a settled member of. In the meta
-    /// range, which every node holds: a voter or a learner, and the only replica
+    /// A group this node is still to become a settled member of. In the meta
+    /// group, which every node holds: a voter or a learner, and the only replica
     /// of its slot, so that it has replaced whatever replica it succeeds. In
     /// any other, only if this node lost a replica of it: the table of
-    /// placements names that one (R-PART-7) until the range has another in its
+    /// placements names that one (R-PART-7) until the group has another in its
     /// place. A replica the node is to take over from another does not count:
     /// that one stays until this one votes.
     pub(crate) fn unsettled(&self) -> Option<u32> {
         let settled = |r: u32| self.status[r as usize].member.load(Ordering::Relaxed) == 1;
-        if !settled(layout::META_RANGE) {
-            return Some(layout::META_RANGE);
+        if !settled(layout::META_GROUP) {
+            return Some(layout::META_GROUP);
         }
-        let table = self.dbs[layout::META_RANGE as usize].placement();
+        let table = self.dbs[layout::META_GROUP as usize].placement();
         let lost = |r: &PlacedReplica| slot_of(r.id) == self.cfg.id && r.node != self.id;
-        let mut ranges = table.ranges.iter();
-        ranges
+        let mut groups = table.groups.iter();
+        groups
             .find(|(_, p)| p.all().any(lost))
-            .map(|(range, _)| *range)
+            .map(|(group, _)| *group)
     }
 
-    /// Whether this node's replica is a member of the range.
-    pub(crate) fn is_member(&self, range: u32) -> bool {
+    /// Whether this node's replica is a member of the group.
+    pub(crate) fn is_member(&self, group: u32) -> bool {
         // Invariant: no code panics while holding this lock.
-        let members = &self.status[range as usize].members;
-        // A replica knows its range's members once it is one.
+        let members = &self.status[group as usize].members;
+        // A replica knows its group's members once it is one.
         !members.lock().expect("members lock poisoned").0.is_empty()
     }
 }

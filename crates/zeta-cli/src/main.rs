@@ -2,7 +2,7 @@
 //! (R-REPL-4b, R-HA-5).
 
 use std::process::ExitCode;
-use zeta_client::{Client, Node};
+use zeta_client::{Client, Node, Shard, ShardReport};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -11,8 +11,17 @@ Commands:
   nodes                         list the cluster's nodes
   nodes remove SLOT...          remove nodes from the cluster for good
   nodes admit SLOT...           let removed nodes back in, with empty data
-  replication                   on how many nodes each range is kept
-  replication N                 keep each range on N nodes from now on
+  replication                   on how many nodes each group is kept
+  replication N                 keep each group on N nodes from now on
+  groups                        in how many groups the keyspaces are
+  groups N                      keep them in N groups from now on, best as many
+                                as there are nodes. New groups begin empty: see
+                                `shards report` for what to move there. What is
+                                in groups after the Nth goes to the others
+  shards                        which group has each keyspace
+  shards report                 what they are used for, which are used together
+                                in transactions, and which moves would help
+  shards move KEYSPACE GROUP    move a keyspace to another group
   zone evacuate ZONE --surviving
   zone evacuate ZONE --to NEW-ZONE
                                 remove every node of a lost zone; the
@@ -30,6 +39,11 @@ enum Command {
     Evacuate(String),
     Replication,
     Replicate(u32),
+    Groups,
+    SetGroups(u32),
+    Shards,
+    ShardReport,
+    MoveShard(String, u32),
 }
 
 fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
@@ -54,6 +68,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
             .map(|x| x.parse().map_err(|_| format!("not a slot: {x}")))
             .collect()
     };
+    let number = |n: &str| n.parse().map_err(|_| format!("not a number: {n}"));
     let cmd = match rest.as_slice() {
         ["nodes"] | ["nodes", "list"] => Command::List,
         ["nodes", "remove", s @ ..] => Command::Remove(slots(s)?),
@@ -61,10 +76,16 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
         ["zone", "evacuate", zone, "--surviving"] | ["zone", "evacuate", zone, "--to", _] => {
             Command::Evacuate((*zone).into())
         }
-        ["replication"] => Command::Replication,
-        ["replication", n] => {
-            Command::Replicate(n.parse().map_err(|_| format!("not a number: {n}"))?)
+        ["shards"] | ["shards", "list"] => Command::Shards,
+        ["shards", "report"] => Command::ShardReport,
+        ["shards", "move", keyspace, group] => {
+            let group = group.parse().map_err(|_| format!("not a group: {group}"))?;
+            Command::MoveShard((*keyspace).into(), group)
         }
+        ["replication"] => Command::Replication,
+        ["replication", n] => Command::Replicate(number(n)?),
+        ["groups"] => Command::Groups,
+        ["groups", n] => Command::SetGroups(number(n)?),
         ["zone", "evacuate", ..] => {
             return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
         }
@@ -104,6 +125,80 @@ fn print(nodes: &[Node]) {
     }
 }
 
+fn print_shards(shards: &[Shard]) {
+    println!("{:>5}  KEYSPACE", "GROUP");
+    for s in shards {
+        let to = s.moving_to.map(|g| format!("  (on its way to {g})"));
+        println!("{:>5}  {}{}", s.group, s.keyspace, to.unwrap_or_default());
+    }
+}
+
+/// Rates are estimates from a sample, so without digits after the point.
+fn report(r: &ShardReport) -> String {
+    use std::fmt::Write;
+    let percent = |part: f64| format!("{:.0} %", part * 100.0);
+    let over = match r.over.as_secs().div_ceil(60) {
+        0 | 1 => "minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    let mut s = format!(
+        "Per second, over the last {over}:\n\n\
+         GROUP     READS    WRITES  CROSSING  PART OF WORK\n"
+    );
+    // Writing to a string does not fail.
+    for g in &r.groups {
+        let (reads, writes, crossing) = (g.reads, g.writes, g.crossing);
+        let work = percent(g.work);
+        let _ = writeln!(
+            s,
+            "{:>5} {reads:>9.0} {writes:>9.0} {crossing:>9.0} {work:>13}",
+            g.group
+        );
+    }
+    if !r.together.is_empty() {
+        s += "\nUsed together in transactions:\n";
+    }
+    for t in &r.together {
+        let groups: Vec<_> = t.groups.iter().map(u32::to_string).collect();
+        let at = match &groups[..] {
+            [g] => format!("in group {g}"),
+            _ => format!("cross groups {}", groups.join(", ")),
+        };
+        let names = t.keyspaces.join(", ");
+        let _ = writeln!(s, "{:>9.0}  {names}: {at}", t.transactions);
+    }
+    if r.other >= 1.0 {
+        let _ = writeln!(
+            s,
+            "\nLeft out: {:.0} requests on too many combinations of keyspaces",
+            r.other
+        );
+    }
+    s += match r.moves.is_empty() {
+        true => "\nNo single move would help much.\n",
+        false => "\nMoves that would help, each on its own:\n",
+    };
+    for m in &r.moves {
+        let _ = writeln!(
+            s,
+            "  zeta shards move {} {}\n    work for all groups 100 % -> {}, crossing {:.0} -> {:.0}, \
+             busiest group {} -> {}",
+            m.keyspace,
+            m.to,
+            percent(m.work_after),
+            m.crossing,
+            m.crossing_after,
+            percent(m.busiest),
+            percent(m.busiest_after),
+        );
+    }
+    if !r.silent.is_empty() {
+        let nodes: Vec<_> = r.silent.iter().map(u64::to_string).collect();
+        let _ = writeln!(s, "\nWithout what these nodes ran: {}", nodes.join(", "));
+    }
+    s
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -135,6 +230,11 @@ async fn main() -> ExitCode {
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
         Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
         Command::Replicate(n) => c.set_replication_factor(n).await,
+        Command::Groups => c.groups().await.map(|n| println!("{n}")),
+        Command::SetGroups(n) => c.set_groups(n).await,
+        Command::ShardReport => c.shard_report().await.map(|r| print!("{}", report(&r))),
+        Command::Shards => c.shards().await.map(|s| print_shards(&s)),
+        Command::MoveShard(k, g) => c.move_shard(&k, g).await,
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -172,7 +272,24 @@ mod tests {
             parse(&args("replication")).unwrap().1,
             Command::Replication
         ));
+        assert!(matches!(
+            parse(&args("shards move orders 2")).unwrap().1,
+            Command::MoveShard(k, 2) if k == "orders"
+        ));
+        assert!(matches!(parse(&args("shards")).unwrap().1, Command::Shards));
+        assert!(matches!(
+            parse(&args("shards report")).unwrap().1,
+            Command::ShardReport
+        ));
+        assert!(parse(&args("shards move orders")).is_err());
+        assert!(parse(&args("shards move orders x")).is_err());
         assert!(parse(&args("replication x")).is_err());
+        assert!(matches!(parse(&args("groups")).unwrap().1, Command::Groups));
+        assert!(matches!(
+            parse(&args("groups 6")).unwrap().1,
+            Command::SetGroups(6)
+        ));
+        assert!(parse(&args("groups x")).is_err());
         assert!(parse(&args("zone evacuate b")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());

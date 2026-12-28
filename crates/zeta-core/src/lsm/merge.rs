@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 
+use super::Prefix;
 use super::memtable::{Entry, Memtable};
 use super::run;
 use super::run::{Raw, Run, RunCursor};
@@ -252,24 +253,41 @@ impl Cursor for Source<'_> {
     }
 }
 
+/// From when on a flush or compaction keeps what a read at a timestamp needs.
+pub(super) struct Horizons {
+    pub(super) all: u64,
+    /// The same for keys with these prefixes, if that is earlier.
+    pub(super) held: crate::map::Map<Prefix, u64>,
+}
+
+impl Horizons {
+    pub(super) fn of(&self, key: &[u8]) -> u64 {
+        let held = key.first_chunk().and_then(|p| self.held.get(p));
+        held.map_or(self.all, |h| self.all.min(*h))
+    }
+}
+
 /// Which versions a compaction keeps (R-STOR-4): of each key, every version
 /// newer than the horizon, and the newest at or below it, unless that is a
 /// tombstone with nothing older below the output.
 pub(super) struct Retain {
-    horizon: u64,
+    horizons: Horizons,
     bottom: bool,
     key: Vec<u8>,
+    /// This key's.
+    horizon: u64,
     started: bool,
     /// Whether this key's newest version at or below the horizon passed.
     floor_seen: bool,
 }
 
 impl Retain {
-    pub(super) fn new(horizon: u64, bottom: bool) -> Retain {
+    pub(super) fn new(horizons: Horizons, bottom: bool) -> Retain {
         Retain {
-            horizon,
+            horizons,
             bottom,
             key: Vec::new(),
+            horizon: 0,
             started: false,
             floor_seen: false,
         }
@@ -278,6 +296,11 @@ impl Retain {
     /// Whether to keep this version; versions come by key, newest first.
     pub(super) fn keep(&mut self, key: &[u8], ts: u64, tombstone: bool) -> bool {
         if !self.started || key != self.key.as_slice() {
+            // Most have the prefix of the one before.
+            let prefix = |k: &[u8]| k.first_chunk::<{ size_of::<Prefix>() }>().copied();
+            if !self.started || prefix(key) != prefix(&self.key) {
+                self.horizon = self.horizons.of(key);
+            }
             self.key.clear();
             self.key.extend_from_slice(key);
             self.started = true;
@@ -296,14 +319,18 @@ impl Retain {
 
 /// Merges sorted sources; on equal keys the earliest source (the newest
 /// data) wins. Visits tombstones too. A merge of `versions` (forward only)
-/// visits every version, by key and then newest first; on equal keys and
-/// timestamps the earliest source wins.
+/// visits every version, by key and then newest first. All of a source's
+/// versions of a key are newer than those of the next, as reads take it too:
+/// one that is not was replaced ([`super::Lsm::install_range`]), and is left
+/// out.
 pub(super) struct Merge<C: Cursor> {
     sources: Vec<C>,
     reverse: bool,
     versions: bool,
     /// The last key visited, reused to avoid an allocation per entry.
     last: Vec<u8>,
+    /// The timestamp of the last version visited.
+    last_ts: Option<u64>,
 }
 
 impl<C: Cursor> Merge<C> {
@@ -317,6 +344,7 @@ impl<C: Cursor> Merge<C> {
             reverse,
             versions,
             last: Vec::new(),
+            last_ts: None,
         })
     }
 
@@ -344,7 +372,8 @@ impl<C: Cursor> Merge<C> {
         })
     }
 
-    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
+    /// The source with the next entry.
+    fn best(&self) -> Option<usize> {
         let mut best: Option<usize> = None;
         for i in 0..self.sources.len() {
             let Some(k) = self.sources[i].key() else {
@@ -354,22 +383,31 @@ impl<C: Cursor> Merge<C> {
                 None => true,
                 Some(b) => {
                     let bk = self.sources[b].key().expect("best is positioned");
-                    if self.reverse {
-                        k > bk
-                    } else {
-                        k < bk
-                            || (self.versions
-                                && k == bk
-                                && self.sources[i].ts() > self.sources[b].ts())
-                    }
+                    if self.reverse { k > bk } else { k < bk }
                 }
             };
             if better {
                 best = Some(i);
             }
         }
-        let Some(b) = best else {
-            return Ok(None);
+        best
+    }
+
+    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
+        let b = loop {
+            let Some(b) = self.best() else {
+                return Ok(None);
+            };
+            let s = &mut self.sources[b];
+            // A version that a newer source replaced.
+            if self.versions
+                && self.last_ts.is_some_and(|ts| s.ts() >= ts)
+                && s.key() == Some(self.last.as_slice())
+            {
+                s.advance()?;
+                continue;
+            }
+            break b;
         };
         if resolve {
             self.sources[b].resolve()?;
@@ -380,13 +418,44 @@ impl<C: Cursor> Merge<C> {
         let out = f(winner);
         self.last.clear();
         self.last.extend_from_slice(key);
-        // Advance every source positioned at the same key (and, merging
-        // versions, the same timestamp).
+        self.last_ts = Some(ts);
+        if self.versions {
+            // Its older versions come next, and then those of the others.
+            self.sources[b].advance()?;
+            return Ok(Some(out));
+        }
+        // Advance every source positioned at the same key.
         for s in &mut self.sources {
-            if s.key() == Some(self.last.as_slice()) && (!self.versions || s.ts() == ts) {
+            if s.key() == Some(self.last.as_slice()) {
                 s.advance()?;
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shard that is read at an old timestamp keeps its old versions, and
+    /// those before and after it do not.
+    // spec: R-STOR-4, R-PART-8
+    #[test]
+    fn each_shard_keeps_what_its_own_horizon_asks_for() {
+        let held = [(*b"bbbb", 5)].into_iter().collect();
+        let mut retain = Retain::new(Horizons { all: 20, held }, false);
+        let keys = ["aaaa1", "aaaa2", "bbbb1", "bbbb2", "cc", "cccc1", "cccc2"];
+        for key in keys {
+            let kept: Vec<u64> = [30, 10, 6, 4, 2]
+                .into_iter()
+                .filter(|ts| retain.keep(key.as_bytes(), *ts, false))
+                .collect();
+            let want: &[u64] = match key.starts_with("bbbb") {
+                true => &[30, 10, 6, 4],
+                false => &[30, 10],
+            };
+            assert_eq!(kept, want, "{key}");
+        }
     }
 }

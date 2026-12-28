@@ -3,14 +3,20 @@
 # zeta1    one node.
 # zeta3    three nodes: a write is acknowledged once two of the three have
 #          it fsynced. This and the other plain targets keep every keyspace
-#          in one range (`--ranges 1`), as the results in BENCHMARKS.md do.
+#          in one group (`--groups 1`), as the results in BENCHMARKS.md do.
 # zeta3r   (on request) three nodes with the records over 12 keyspaces, run
-#          once per range count in RANGES (default "1 6"); the leaders of
-#          several ranges spread over the nodes (R-PART-5). Only the range
-#          count differs. W7 and W8 keyspaces may lie in different ranges, so
-#          their transactions may span ranges.
+#          once per group count in GROUPS (default "1 6"); the leaders of
+#          several groups spread over the nodes (R-PART-5). Only the group
+#          count differs. W7 and W8 keyspaces may lie in different groups, so
+#          their transactions may span groups.
 # zeta1r   (on request) the same on one node, whose replica threads drive
-#          the ranges in parallel, one per core at most.
+#          the groups in parallel, one per core at most.
+#
+# zeta3p   (on request) three nodes, W7 and W7z only, over 12 ledgers placed on
+#          purpose (zeta-bench --help, --placement): what a transfer costs
+#          that crosses groups, with the work spread alike. PLACEMENTS lists
+#          GROUPS:PLACEMENT pairs, run in turn ROUNDS times (default 5), so
+#          that other load on the machine does not hit one of them alone.
 #
 # zeta3mem (on request) three nodes with `--ack memory` (E-0185,
 #          E-0187): a write is acknowledged once two of the three have it
@@ -36,21 +42,21 @@ start_zeta() { # nodes, extra server flags...
 
 run_zeta1() {
   echo "== Zeta, 1 node"
-  start_zeta 1 --ranges 1
+  start_zeta 1 --groups 1
   run_bench zeta zeta-1node --url zeta-n1:7400
   stop zeta-n1
 }
 
 run_zeta3() {
   echo "== Zeta, 3 nodes"
-  start_zeta 3 --ranges 1
+  start_zeta 3 --groups 1
   run_bench zeta zeta-3node --url "$ZETA3"
   stop zeta-n1 zeta-n2 zeta-n3
 }
 
 run_zeta3mem() {
   echo "== Zeta, 3 nodes, --ack memory"
-  start_zeta 3 --ranges 1 --ack memory
+  start_zeta 3 --groups 1 --ack memory
   run_bench zeta zeta-3node-ack-memory --url "$ZETA3"
   stop zeta-n1 zeta-n2 zeta-n3
 }
@@ -59,17 +65,32 @@ run_ranged() { # nodes
   local n=$1 i r url nodes=()
   for i in $(seq 1 "$n"); do nodes+=("zeta-n$i"); done
   url=$(printf '%s:7400,' "${nodes[@]}")
-  for r in ${RANGES:-1 6}; do
-    [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "RANGES holds range counts, not $r" >&2; exit 2; }
-    echo "== Zeta, $n node(s), 12 keyspaces, $r range(s)"
-    start_zeta "$n" --ranges "$r"
-    # A client sends its requests to the ranges' leaders, at most one node
-    # per range. If the first node leads none, a client also keeps the
+  for r in ${GROUPS:-1 6}; do
+    [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "GROUPS holds group counts, not $r" >&2; exit 2; }
+    echo "== Zeta, $n node(s), 12 keyspaces, $r group(s)"
+    start_zeta "$n" --groups "$r"
+    # A client sends its requests to the groups' leaders, at most one node
+    # per group. If the first node leads none, a client also keeps the
     # connection to it that it asked for the leaders, idle.
-    run_bench zeta "zeta-${n}node-${r}ranges" --url "${url%,}" --keyspaces 12 --nodes $((r < n ? r : n))
+    run_bench zeta "zeta-${n}node-${r}groups" --url "${url%,}" --keyspaces 12 --nodes $((r < n ? r : n))
     stop "${nodes[@]}"
   done
 }
 
 run_zeta1r() { run_ranged 1; }
 run_zeta3r() { run_ranged 3; }
+
+run_zeta3p() {
+  local round p r how nodes=(zeta-n1 zeta-n2 zeta-n3)
+  # A multiple of 24, so that each of 12 ledgers has two equal halves.
+  local RECORDS=${RECORDS_GIVEN:-240000} WORKLOADS=${WORKLOADS_GIVEN:-w7,w7z}
+  for round in $(seq 1 "${ROUNDS:-5}"); do
+    for p in ${PLACEMENTS:-1:together 3:together 3:apart 3:split 6:together 6:apart 6:split 12:together 12:apart 12:split}; do
+      r=${p%%:*} how=${p#*:}
+      echo "== Zeta, 3 nodes, $r group(s), $how, round $round"
+      start_zeta 3 --groups "$r"
+      run_bench zeta "zeta-3node-${r}groups-$how" --url "$ZETA3" --groups "$r" --placement "$how"
+      stop "${nodes[@]}"
+    done
+  done
+}

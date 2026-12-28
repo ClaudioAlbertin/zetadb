@@ -22,10 +22,10 @@ dir=target/extended
 mkdir -p "$dir"
 log="$dir/$(date +%Y%m%d-%H%M%S).log"
 
-core=(cargo test --release --no-fail-fast -p zeta-core --test model_based --test crash --test lsm --test coord
-  --test cross --test changes --test ranges --test snapshot --test read_at)
-replica=(cargo test --release --no-fail-fast -p zeta-replica --test sim --test ranges_sim
-  --test intake_sim)
+core=(cargo test --release --no-fail-fast -p zeta-core --test model_based --test crash --test lsm --test ordered
+  --test changes --test groups --test snapshot --test read_at)
+replica=(cargo test --release --no-fail-fast -p zeta-replica --test sim --test groups_sim
+  --test intake_sim --test order_sim --test order_raft_sim)
 tests() {
   local rc=0
   "${core[@]}" "$@" || rc=$?

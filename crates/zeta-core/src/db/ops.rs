@@ -23,26 +23,31 @@ use super::expiry::expired;
 pub(crate) struct Counters {
     /// The last version assigned.
     pub version: u64,
-    /// No record of the range expires before this (R-API-9), except ones
-    /// held locked past their expiry; some may expire later than it says.
+    /// How much later the next one is: 0 if all of a transaction's writes
+    /// get one version, that of its place in the order.
+    pub step: u64,
+    /// No record of the group expires before this (R-API-9); some may
+    /// expire later than it says.
     pub next_expiry_ms: u64,
-    /// Whether there may be such locked records before it.
-    pub expiry_passed_locked: bool,
     /// Expired records this commit deleted.
     pub expired: u64,
+    /// Whether an operation came across an expired record and deleted it.
+    pub met_expired: bool,
+    /// Nobody holds the unique keys that are claimed, but for what this commit
+    /// itself writes: no need to look.
+    pub unheld: bool,
 }
 
 /// A well-formed transaction within one write. Storage errors are `Err`;
 /// everything else is an outcome, and an aborted one leaves writes in `w`
 /// for the caller to discard.
-/// `ts` and `feed`: as for [`apply`].
+/// `ts`: as for [`apply`].
 pub(crate) fn txn_in(
     w: &mut WriteView,
     cat: &Catalog,
     txn: &Txn,
     n: &mut Counters,
     ts: u64,
-    feed: bool,
 ) -> Result<TxnOutcome> {
     let fatal = |e: &Error| matches!(e, Error::Storage(_) | Error::Corruption(_));
     let refused = |part| {
@@ -82,7 +87,7 @@ pub(crate) fn txn_in(
         if let WriteOp::Put { value, .. } = op {
             writable += value.len();
         }
-        match apply(w, cat, op, n, ts, feed) {
+        match apply(w, cat, op, n, ts) {
             Ok(o) => outcomes.push(o),
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => return Ok(TxnOutcome::Aborted(vec![(TxnPart::Op(i), e)])),
@@ -170,16 +175,13 @@ fn resolve_keys(ks: &KeyspaceDef, pk_enc: &[u8], keys: &[IndexKey]) -> Result<Ke
 /// Apply one op inside a write transaction. All validation happens before
 /// the first mutation, so a failed op leaves no trace, except that expired
 /// records in its way may be deleted (R-API-9). `ts` is the
-/// timestamp of the log entry. `feed`: whether to record the change at it
-/// in the keyspace's change feed (R-CDC-1); not in a cross-range prepare,
-/// whose resolve records it at the transaction's own.
+/// timestamp it happens at.
 pub(super) fn apply(
     w: &mut WriteView,
     cat: &Catalog,
     op: &WriteOp,
     n: &mut Counters,
     ts: u64,
-    feed: bool,
 ) -> Result<WriteOutcome> {
     let ks = cat.get(op.keyspace())?;
     let (pk, cond) = match op {
@@ -218,10 +220,11 @@ pub(super) fn apply(
         Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
         None => Ok((None, None)),
     })??;
-    let feed_ts = (feed && ks.changes).then_some(ts);
+    let feed_ts = ks.changes.then_some(ts);
     // An expired record is not there (R-API-9): delete it for good.
     if let Some(r) = current.take_if(|r| expired(r.expires_at_ms, ts)) {
         let at = current_ts.take().flatten();
+        n.met_expired = true;
         delete_record(w, ks, &pk_enc, &r, at, feed_ts, n)?;
     }
     let current_version = current.as_ref().map(|r| r.version);
@@ -263,8 +266,8 @@ pub(super) fn apply(
             if let Some(c) = &feed {
                 note_change(w, ks.id, &pk_enc, c, true)?;
             }
-            move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
-            n.version += 1;
+            move_expiry(w, ks, &pk_enc, old_expiry, new_expiry, n)?;
+            n.version += n.step;
             w.insert(
                 &rkey,
                 &StoredRecord {
@@ -288,7 +291,7 @@ pub(super) fn apply(
                 if let Some(c) = &feed {
                     note_change(w, ks.id, &pk_enc, c, true)?;
                 }
-                move_expiry(w, ks.id, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
+                move_expiry(w, ks, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
                 w.insert(&rkey, &cur.encode())?;
             }
             return Ok(WriteOutcome::Written {
@@ -328,8 +331,8 @@ pub(super) fn apply(
     if let Some(c) = &feed {
         note_change(w, ks.id, &pk_enc, c, true)?;
     }
-    move_expiry(w, ks.id, &pk_enc, old_expiry, new_expiry, n)?;
-    n.version += 1;
+    move_expiry(w, ks, &pk_enc, old_expiry, new_expiry, n)?;
+    n.version += n.step;
     w.insert(
         &rkey,
         &StoredRecord {
@@ -344,7 +347,7 @@ pub(super) fn apply(
 }
 
 /// Delete a record, `current`, with its index entries. `current_ts` is the
-/// commit timestamp of its version, `None` if this commit wrote it;
+/// commit timestamp of its version, `None` or `feed` if this commit wrote it;
 /// `feed` the timestamp to record the deletion at in the change feed.
 pub(super) fn delete_record(
     w: &mut WriteView,
@@ -357,11 +360,11 @@ pub(super) fn delete_record(
 ) -> Result<()> {
     let rkey = layout::record_key(ks.id, pk_enc);
     update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
-    move_expiry(w, ks.id, pk_enc, current.expires_at_ms, None, n)?;
+    move_expiry(w, ks, pk_enc, current.expires_at_ms, None, n)?;
     if let Some(ts) = feed {
-        if current_ts.is_none() && w.base().get(&rkey)?.is_none() {
-            // Created by this commit and gone again: nothing changed, so
-            // the feed stays as the commit found it.
+        if current_ts.is_none_or(|t| t == ts) && w.get_found(&rkey)?.is_none() {
+            // Created by this write and gone again: nothing changed, so
+            // the feed stays as the write found it.
             unnote_change(w, ks.id, pk_enc, ts)?;
         } else {
             let prev = Some(current_ts.unwrap_or(ts));
@@ -374,7 +377,7 @@ pub(super) fn delete_record(
 /// Move the record's entry in the index of expiries (R-API-9).
 fn move_expiry(
     w: &mut WriteView,
-    ks: u32,
+    ks: &KeyspaceDef,
     pk_enc: &[u8],
     old: Option<u64>,
     new: Option<u64>,
@@ -384,11 +387,12 @@ fn move_expiry(
         return Ok(());
     }
     if let Some(t) = old {
-        w.remove(&layout::expiry_key(ks, t, pk_enc))?;
+        w.remove(&layout::expiry_key(ks.id, t, pk_enc))?;
     }
     if let Some(t) = new {
-        w.insert(&layout::expiry_key(ks, t, pk_enc), &[])?;
+        w.insert(&layout::expiry_key(ks.id, t, pk_enc), &[])?;
         n.next_expiry_ms = n.next_expiry_ms.min(t);
+        ks.first_expiry.note(t);
     }
     Ok(())
 }
@@ -409,16 +413,18 @@ fn claim_unique_keys<'a>(
         if !idx.unique {
             continue;
         }
-        let Some(owner) = w.get(&layout::unique_entry_key(ks.id, *id, key))? else {
+        let entry = layout::unique_entry_key(ks.id, *id, key);
+        if n.unheld && !w.wrote(&entry) {
+            continue;
+        }
+        let Some(owner) = w.get(&entry)? else {
             continue;
         };
         if owner == pk_enc {
             continue;
         }
         let rkey = layout::record_key(ks.id, &owner);
-        // Untracked: a refusal does not depend on whether the owner is
-        // locked, and the deletion below looks at that.
-        let stored = w.get_untracked(&rkey)?;
+        let stored = w.get(&rkey)?;
         let expiry = stored.map(|b| StoredRecord::decode_expiry(&b));
         if !expired(expiry.transpose()?.flatten(), ts) {
             return Err(Error::UniqueViolation {
@@ -430,6 +436,7 @@ fn claim_unique_keys<'a>(
                 b.map(|(at, b)| StoredRecord::decode(b).map(|r| (r, at)))
             })?
             .expect("invariant: read just above")?;
+        n.met_expired = true;
         delete_record(w, ks, &owner, &r, at, feed, n)?;
     }
     Ok(())

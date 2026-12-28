@@ -29,11 +29,12 @@ const (
 	maxPause   = 200 * time.Millisecond
 )
 
-// session is a client session in one range, and the sequence numbers in
+// session is a client session of one keyspace, and the sequence numbers in
 // flight in it. The client's lock guards it.
 type session struct {
-	id   [16]byte
-	next uint64
+	keyspace string
+	id       [16]byte
+	next     uint64
 	// oldest is the oldest number in flight, or next if there is none. A
 	// new number is never sessionWindow or more past it, so its reply slot
 	// is never reused while it may be retried.
@@ -84,36 +85,35 @@ func (s *shared) release(h seqHeld) {
 }
 
 // expire forgets an expired session; the next write registers a new one.
-func (s *shared) expire(rng uint32, x *session) {
+func (s *shared) expire(x *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.sessions[rng] == x {
-		delete(s.sessions, rng)
+	if s.sessions[x.keyspace] == x {
+		delete(s.sessions, x.keyspace)
 	}
 	x.wakeLocked()
 }
 
-// tryTakeSeq returns another number in the range's session, if one is free
-// now.
-func (s *shared) tryTakeSeq(rng uint32) (seqHeld, bool) {
+// tryTakeSeq returns a number in the keyspace's session, if one is free now.
+func (s *shared) tryTakeSeq(keyspace string) (seqHeld, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if x := s.sessions[rng]; x != nil {
+	if x := s.sessions[keyspace]; x != nil {
 		return x.takeLocked()
 	}
 	return seqHeld{}, false
 }
 
-// takeSeq returns a number in the range's session, registering one first if
-// there is none.
-func (c *Client) takeSeq(ctx context.Context, rng uint32, deadline time.Time) (seqHeld, error) {
+// takeSeq returns a number in the keyspace's session, registering one with its
+// group first if there is none.
+func (c *Client) takeSeq(ctx context.Context, keyspace string, group uint32, deadline time.Time) (seqHeld, error) {
 	s := c.shared
 	for {
 		s.mu.Lock()
-		x := s.sessions[rng]
+		x := s.sessions[keyspace]
 		if x == nil {
 			s.mu.Unlock()
-			if err := c.register(ctx, rng, deadline); err != nil {
+			if err := c.register(ctx, keyspace, group, deadline); err != nil {
 				return seqHeld{}, err
 			}
 			continue
@@ -135,38 +135,38 @@ func (c *Client) takeSeq(ctx context.Context, rng uint32, deadline time.Time) (s
 	}
 }
 
-func (c *Client) register(ctx context.Context, rng uint32, deadline time.Time) error {
+func (c *Client) register(ctx context.Context, keyspace string, group uint32, deadline time.Time) error {
 	s := c.shared
-	// One registration at a time per range; a range that elects a leader
-	// holds up no other range's.
+	// One registration at a time per keyspace; a group that elects a leader
+	// holds up no other group's.
 	s.mu.Lock()
-	if s.sessions[rng] != nil {
+	if s.sessions[keyspace] != nil {
 		s.mu.Unlock()
 		return nil
 	}
-	if other := s.registering[rng]; other != nil {
+	if other := s.registering[keyspace]; other != nil {
 		s.mu.Unlock()
 		// Then look again, and register if that one failed.
 		return c.waitFor(ctx, other, deadline)
 	}
 	done := make(chan struct{})
-	s.registering[rng] = done
+	s.registering[keyspace] = done
 	s.mu.Unlock()
 
-	x := &session{}
+	x := &session{keyspace: keyspace}
 	rand.Read(x.id[:]) // It never fails.
 	req := &pb.Request{Op: &pb.Request_RegisterSession{RegisterSession: &pb.RegisterSessionRequest{
-		Session: x.id[:], Range: rng,
+		Session: x.id[:], Keyspace: keyspace,
 	}}}
 	// Registering is idempotent, so it is retried freely. Whether it
 	// happened or not, the caller's write did not.
-	_, err := c.send(ctx, req, rng, deadline, new(bool))
+	_, err := c.send(ctx, req, group, deadline, new(bool))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.registering, rng)
+	delete(s.registering, keyspace)
 	close(done)
 	if err == nil {
-		s.sessions[rng] = x
+		s.sessions[keyspace] = x
 	} else if errors.Is(err, ErrUnknownOutcome) {
 		return c.dueTo(ctx, deadline, c.notRun(ctx))
 	}
@@ -186,91 +186,90 @@ func (c *Client) waitFor(ctx context.Context, ch <-chan struct{}, deadline time.
 	return c.notRun(ctx)
 }
 
-// callInSession sends a write of keyspace in the client session (R-API-6):
-// retried until it is answered or the deadline passes, and executed at most
+// callInSession sends a write or a transaction in the client session of
+// keyspace, the first that it names (R-API-6): retried until it is answered or the deadline passes, and executed at most
 // once.
 func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Request, deadline time.Time) (*pb.Response, error) {
-	rng, err := c.rangeOf(ctx, deadline, keyspace)
+	group, err := c.groupOf(ctx, deadline, keyspace)
 	if err != nil {
 		return nil, err
 	}
 	pause := firstPause
 	for {
-		h, err := c.takeSeq(ctx, rng, deadline)
+		h, err := c.takeSeq(ctx, keyspace, group, deadline)
 		if err != nil {
 			return nil, err
 		}
 		req.Origin = h.origin()
 		maybeExecuted := false
-		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
+		resp, err := c.send(ctx, req, group, deadline, &maybeExecuted)
 		c.shared.release(h)
 		if !errors.Is(err, errSessionExpired) {
 			return resp, err
 		}
-		c.shared.expire(rng, h.s)
+		c.shared.expire(h.s)
 		if maybeExecuted {
 			return nil, expiredUnanswered()
 		}
 		// Never executed: send it again in a new session.
-		if rng, err = c.rangeAgain(ctx, keyspace, &pause, deadline); err != nil {
+		if group, err = c.groupAgain(ctx, keyspace, &pause, deadline); err != nil {
 			return nil, err
 		}
 	}
 }
 
-// rangeAgain returns the range of a write to keyspace that a session was
+// groupAgain returns the group of a write to keyspace that a session was
 // refused for, after a growing pause (R-LAT-4). If no node knew the keyspace,
-// the write went to the meta range, and was refused where the keyspace is,
-// which has no such session: look it up again, or every new session would be
-// refused too (R-PART-6).
-func (c *Client) rangeAgain(ctx context.Context, keyspace string, pause *time.Duration, deadline time.Time) (uint32, error) {
+// it is looked up again (R-PART-6).
+func (c *Client) groupAgain(ctx context.Context, keyspace string, pause *time.Duration, deadline time.Time) (uint32, error) {
 	c.pause(ctx, min(*pause, time.Until(deadline)))
 	*pause = min(2**pause, maxPause)
-	return c.rangeOf(ctx, deadline, keyspace)
+	return c.groupOf(ctx, deadline, keyspace)
 }
 
 // batchedWrite is a write of a batch that has no answer yet.
 type batchedWrite struct {
 	// at is its place in the caller's list.
-	at  int
-	req *pb.Request
-	seq seqHeld
+	at       int
+	keyspace string
+	req      *pb.Request
+	seq      seqHeld
 	// maybeExecuted: an earlier send may have applied it.
 	maybeExecuted bool
 }
 
-// writeBatchIn sends writes, all of range rng, or all of one keyspace whose
-// range is not known yet, as batches in its session,
-// and puts each one's result in out. Each batch takes as many sequence
-// numbers as are free and writes as fit in a request, at least one, so
+// writeBatchIn sends writes, all of group group, or all of one keyspace whose
+// group is not known yet, as batches, each write in its keyspace's session,
+// and puts each one's result in out. Each batch takes as many writes as there
+// are free sequence numbers for and as fit in a request, at least one, so
 // concurrent batches never wait on each other's (R-API-6, R-API-8). Each
 // write is retried, and fails, as one sent alone would be. After an error,
 // the writes without a result in out never ran. ops is the caller's list.
-func (c *Client) writeBatchIn(ctx context.Context, rng uint32, ops []WriteOp, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
+func (c *Client) writeBatchIn(ctx context.Context, group uint32, ops []WriteOp, rest []*batchedWrite, out []*BatchResult, deadline time.Time) error {
 	pause := firstPause
 	for len(rest) > 0 {
-		h, err := c.takeSeq(ctx, rng, deadline)
+		h, err := c.takeSeq(ctx, ops[rest[0].at].keyspace, group, deadline)
 		if err != nil {
 			return err
 		}
 		n, size := 0, 0
-		for ok := true; ok; h, ok = c.shared.tryTakeSeq(rng) {
+		for ok := true; ok; h, ok = c.shared.tryTakeSeq(ops[rest[n].at].keyspace) {
 			rest[n].seq = h
 			rest[n].req.Origin = h.origin()
 			size += proto.Size(rest[n].req)
 			n++
-			if n == len(rest) || size+proto.Size(rest[n].req) > maxBatchBytes {
+			if n == len(rest) || n == sessionWindow || size+proto.Size(rest[n].req) > maxBatchBytes {
 				break
 			}
 		}
 		batch := rest[:n]
-		expired := c.sendBatch(ctx, rng, batch, out, deadline)
+		expired := c.sendBatch(ctx, group, batch, out, deadline)
 		for _, w := range batch {
 			c.shared.release(w.seq)
 		}
 		rest = append(rest[n:], expired...)
 		if len(expired) > 0 {
-			if rng, err = c.rangeAgain(ctx, ops[rest[0].at].keyspace, &pause, deadline); err != nil {
+			if group, err = c.groupAgain(ctx, ops[rest[0].at].keyspace, &pause, deadline); err != nil {
 				return err
 			}
 		}
@@ -280,18 +279,41 @@ func (c *Client) writeBatchIn(ctx context.Context, rng uint32, ops []WriteOp, re
 
 // sendBatch sends one batch until each write has its result, except those
 // it returns: their session expired before they ran.
-func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrite, out []*BatchResult, deadline time.Time) (expired []*batchedWrite) {
+func (c *Client) sendBatch(ctx context.Context, group uint32, batch []*batchedWrite, out []*BatchResult, deadline time.Time) (expired []*batchedWrite) {
 	// Writes without an answer yet go again, with the same origins, after a
 	// growing pause (R-LAT-4).
 	pause := firstPause
-	for {
+	// Whether some are for another group than the others, as a shard moved.
+	moved := false
+	for len(batch) > 0 {
+		var next []*batchedWrite
+		if moved {
+			// What is in another group than the first goes next.
+			known := group
+			at := func(w *batchedWrite) uint32 {
+				if g, ok := c.shared.placement(w.keyspace); ok {
+					return g
+				}
+				return known
+			}
+			group = at(batch[0])
+			var now []*batchedWrite
+			for _, w := range batch {
+				if at(w) == group {
+					now = append(now, w)
+				} else {
+					next = append(next, w)
+				}
+			}
+			batch = now
+		}
 		reqs := make([]*pb.Request, len(batch))
 		for i, w := range batch {
 			reqs[i] = w.req
 		}
 		req := &pb.Request{Op: &pb.Request_Batch{Batch: &pb.BatchRequest{Ops: reqs}}}
 		maybeExecuted := false
-		resp, err := c.send(ctx, req, rng, deadline, &maybeExecuted)
+		resp, err := c.send(ctx, req, group, deadline, &maybeExecuted)
 		results := resp.GetBatch().GetResults()
 		if err == nil && len(results) != len(batch) {
 			err = unexpectedAnswer()
@@ -309,7 +331,8 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 					out[w.at].Err = final
 				}
 			}
-			return expired
+			batch = next
+			continue
 		}
 		late := time.Until(deadline) <= pause
 		var again []*batchedWrite
@@ -327,7 +350,7 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 			var final error = e
 			switch e.kind {
 			case errSessionExpired:
-				c.shared.expire(rng, w.seq.s)
+				c.shared.expire(w.seq.s)
 				if !w.maybeExecuted {
 					expired = append(expired, w)
 					continue
@@ -339,7 +362,13 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 						w.maybeExecuted = true
 					}
 					if e.kind == errNotLeader {
-						c.shared.setLeader(rng, e.Message)
+						its := group
+						if g := results[i].GetError().Group; g != nil {
+							its = *g
+							moved = moved || its != group
+							c.shared.place(w.keyspace, its)
+						}
+						c.shared.setLeader(its, e.Message)
 					}
 					again = append(again, w)
 					continue
@@ -362,11 +391,11 @@ func (c *Client) sendBatch(ctx context.Context, rng uint32, batch []*batchedWrit
 			}
 			out[w.at] = &BatchResult{Err: final}
 		}
-		if len(again) == 0 {
-			return expired
+		if len(again) > 0 {
+			c.pause(ctx, pause)
+			pause = min(2*pause, maxPause)
 		}
-		batch = again
-		c.pause(ctx, pause)
-		pause = min(2*pause, maxPause)
+		batch = append(next, again...)
 	}
+	return expired
 }

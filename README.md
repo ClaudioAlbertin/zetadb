@@ -184,13 +184,13 @@ on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 
 ## How it works
 
-- **Replication.** Data is divided into ranges, and each range is a Raft group
+- **Replication.** Data is divided among groups, each a Raft group
   with its own leader. The Raft log is also the write-ahead log, so a
   write is logged once, and many writes share each sync.
 - **Reads.** A leader answers strong reads from a lease, without a network round
   trip.
 - **Transactions.** Commit timestamps come from hybrid logical clocks, so
-  transactions across ranges need neither special clocks nor a timestamp
+  transactions across groups need neither special clocks nor a timestamp
   service.
 - **Storage.** Zeta has its own LSM engine. It keeps multiple versions of a
   record for consistent snapshots, and large values in separate blob files, so
@@ -207,7 +207,7 @@ on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 
 | Works today | Not there yet |
 |---|---|
-| Replication and automatic failover | Ranges that split by themselves |
+| Replication and automatic failover | Splitting one keyspace over several groups |
 | More nodes than copies: data spreads again as nodes come and go | Backups and point-in-time recovery |
 | Transactions across any keys | Authentication and TLS: use a private network only |
 | Secondary indexes, records that expire | Clients outside the cluster's Kubernetes namespace |
@@ -216,9 +216,8 @@ on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 | Go and Rust clients | |
 | Helm chart, metrics, logs and traces | |
 
-Data is divided into ranges, each kept on three nodes unless you choose another
-number. Until ranges split, how many there are is fixed when a cluster is
-created. [ROADMAP.md](ROADMAP.md) has the stages and where each one stands.
+Data is divided among groups, each kept on three nodes unless you choose another
+number. There is one group for each node at first, and you can change how many while the cluster runs. [ROADMAP.md](ROADMAP.md) has the stages and where each one stands.
 
 ## Development
 

@@ -182,10 +182,9 @@ message GetManyRequest {
   repeated Tuple pks = 2;
 }
 
-// Many single writes of one range, each with its own result (R-API-8):
+// Many single writes of one group, each with its own result (R-API-8):
 // each item is a request of its own, with its own origin, holding a put,
-// add_keys, remove_keys, delete, increment or set_ttl. At most 1024,
-// as many as a session has numbers for.
+// add_keys, remove_keys, delete, increment or set_ttl. At most 1024.
 message BatchRequest {
   repeated Request ops = 1;
 }
@@ -312,119 +311,40 @@ message Request {
     BatchRequest batch = 27;
     DeleteRangeRequest delete_range = 28;
     SetTtlRequest set_ttl = 29;
-    // Between nodes only.
-    CrossRequest cross = 23;
+    ShardsRequest shards = 30;
   }
 }
 
-// Between nodes only: one step of a cross-range transaction at one of its
-// ranges (R-TXN-6). `id` (16 bytes) names one attempt of the transaction.
-message CrossRequest {
-  uint32 range = 1;
-  bytes id = 2;
-  oneof step {
-    CrossPrepare prepare = 3;
-    CrossResolve resolve = 4;
-    CrossRecover recover = 5;
-    CrossForget forget = 6;
-  }
-  // Only wait, for a while, until the prepare would meet no lock, and do not
-  // run it. The transaction holds nothing yet, so it may wait for any other.
-  bool only_wait = 7;
-}
-
-// Check the range's part and lock every key it reads or writes. The anchor
-// decides the outcome; there, `participants` lists every range taking part.
-// `age` orders transactions for wait-die.
-message CrossPrepare {
-  uint32 anchor = 1;
-  uint64 age = 2;
-  TxnRequest part = 3;
-  repeated uint32 participants = 4;
-}
-
-// Apply the part, or drop it; `at` is the sender's clock in milliseconds.
-message CrossResolve {
-  bool commit = 1;
-  uint64 at = 2;
-  // A commit's timestamp: the highest of the parts' prepare timestamps.
-  fixed64 ts = 3;
-}
-
-// For recovery: what the range knows; if it has not prepared, it never will.
-message CrossRecover {
-  uint64 at = 1;
-}
-
-// Forget decided transactions.
-message CrossForget {
-  repeated bytes ids = 1;
-}
-
-message CrossResponse {
-  oneof outcome {
-    CrossPrepared prepared = 1;
-    // A condition or an operation of the part failed.
-    TxnResponse aborted = 2;
-    CrossLocked locked = 3;
-    CrossDecided decided = 4;
-    Empty done = 5;
-  }
-}
-
-message CrossPrepared {
-  repeated WriteResult results = 1;
-  repeated uint32 participants = 2;
-  // The prepare's commit timestamp.
-  fixed64 ts = 3;
-  // The first expiry among the records the part found, in milliseconds
-  // since the Unix epoch; unset: none expires. A transaction that would
-  // commit at or after it aborts (SPEC R-API-9).
-  optional uint64 until_ms = 4;
-}
-
-message CrossLocked {
-  uint32 anchor = 1;
-  bytes id = 2;
-  uint64 age = 3;
-}
-
-message CrossDecided {
-  bool committed = 1;
-  repeated WriteResult results = 2;
-  // The transaction's commit timestamp, if it committed.
-  fixed64 ts = 3;
-}
-
-// How the cluster's keyspaces are split into ranges, and which node leads
+// How the cluster's keyspaces are split into groups, and which node leads
 // each, as far as the answering node knows. Answered with `topology`.
 message TopologyRequest {
-  // Keyspaces whose ranges to report, at most 64.
+  // Keyspaces whose groups to report, at most 64.
   repeated string keyspaces = 1;
 }
 
 message TopologyResponse {
-  // The cluster's ranges, the meta range (range 0) included, fixed when
-  // it was created. A keyspace lives wholly in one of the others, which
-  // the meta range chose when the keyspace was created (R-PART-6). A request about a keyspace goes to
-  // its range's leader; a transaction to its anchor's (R-TXN-6). A
-  // schema change goes to the meta range.
-  uint32 ranges = 1;
-  // Each range's leader's client address; empty if unknown.
+  // How many groups the node knows of, the meta group (group 0) included.
+  // More may begin (R-PART-5). A keyspace lives wholly in one of the others, which
+  // the meta group chose when the keyspace was created, and where it stays
+  // until it is moved (`shards`, R-PART-8). A request about a keyspace goes
+  // to its group's leader; a transaction to that of the first keyspace it
+  // names. A schema change goes to the meta group.
+  uint32 groups = 1;
+  // Each group's leader's client address; empty if unknown.
   repeated string leaders = 2;
-  // The requested keyspaces' ranges, in the order asked, as far as the
+  // The requested keyspaces' groups, in the order asked, as far as the
   // node knows them.
   repeated Placement placements = 3;
   // The largest request this node takes from a client, in bytes of the
   // frame's body. It closes the connection on a larger one, so a client
   // checks before it sends.
   uint64 max_request_bytes = 4;
-  // Whether this node leads each range. A range's requests are its
+  // Whether this node leads each group. A group's requests are its
   // leader's to refuse: too large for another node, one may still go to
   // the leader. With a keyspace it does not know, the node first makes
-  // sure that it still leads the meta range, and says no if it cannot.
+  // sure that it still leads the meta group, and says no if it cannot.
   repeated bool leads = 5;
-  // The nodes that hold each range, to which reads that need not be strong,
+  // The nodes that hold each group, to which reads that need not be strong,
   // scans and change feeds best go. Any other node passes them on.
   repeated Holders holders = 6;
 }
@@ -437,20 +357,20 @@ message Holders {
 message Placement {
   string keyspace = 1;
   // Unset: the node knows no such keyspace (yet). From the node that
-  // leads the meta range (`leads`), it means that there is none.
-  optional uint32 range = 2;
+  // leads the meta group (`leads`), it means that there is none.
+  optional uint32 group = 2;
 }
 
 // The cluster's nodes (R-REPL-4b), answered with `nodes`: list them,
 // remove nodes from the cluster for good, admit removed ones again, or
-// remove every node of a zone (R-HA-5). Goes to the meta range's leader.
+// remove every node of a zone (R-HA-5). Goes to the meta group's leader.
 message NodesRequest {
   enum Action {
     // List the nodes; changes nothing.
     LIST = 0;
     // Remove the nodes `slots` names: their replicas go to other nodes, and
     // then they are out, for good. Refused if the nodes left would not hold a
-    // live majority of the cluster or of those that vote in the meta range.
+    // live majority of the cluster or of those that vote in the meta group.
     REMOVE = 1;
     // Admit the removed nodes `slots` names again.
     ADMIT = 2;
@@ -458,22 +378,28 @@ message NodesRequest {
     EVACUATE = 3;
     // Between nodes only: node `slots[0]` runs in zone `zone`.
     ZONE = 4;
-    // Keep `replication_factor` replicas of each range from now on, or one on
+    // Keep `replication_factor` replicas of each group from now on, or one on
     // every node if there are fewer nodes. Replicas are added or taken out one
     // after the other.
     REPLICATE = 5;
+    // Keep the keyspaces in `groups` groups from now on (R-PART-5): those that
+    // are missing begin, and what is in any after them goes to these.
+    GROUPS = 6;
   }
   Action action = 1;
   repeated uint64 slots = 2;
   string zone = 3;
   uint32 replication_factor = 4;
+  uint32 groups = 5;
 }
 
 message NodesResponse {
-  // Every node the meta range's leader knows, by slot.
+  // Every node the meta group's leader knows, by slot.
   repeated Node nodes = 1;
-  // On how many nodes each range is to be; 0 while the cluster is forming.
+  // On how many nodes each group is to be; 0 while the cluster is forming.
   uint32 replication_factor = 2;
+  // In how many groups the keyspaces are, or are to be; 0 likewise.
+  uint32 groups = 3;
 }
 
 message Node {
@@ -485,14 +411,111 @@ message Node {
   // Removed from the cluster: it is leaving while `replicas` is not 0 or
   // `member` is set, and out after.
   bool removed = 4;
-  // It has a replica of the meta range, as every node of the cluster does
+  // It has a replica of the meta group, as every node of the cluster does
   // once it has joined.
   bool member = 5;
-  // The meta range's leader heard from it recently.
+  // The meta group's leader heard from it recently.
   bool live = 6;
-  // How many replicas of the other ranges it has, those on their way in or
+  // How many replicas of the other groups it has, those on their way in or
   // out included (R-PART-7).
   uint32 replicas = 7;
+}
+
+// The shards, each of which holds a keyspace, and the groups that have them
+// (R-PART-8), answered with `shards`: move one, or list them. Goes to the meta
+// group's leader.
+message ShardsRequest {
+  // Move a shard to another group, and answer once it is there. To a group on
+  // other nodes its data is copied first, which takes as long as it takes,
+  // while the shard is used. UNAVAILABLE if it is not there by the deadline: it
+  // goes on.
+  MoveShard move = 1;
+  // List those of the keyspaces that come after this one by name, 1,000 at
+  // most. Not with `move`, which is answered with that shard.
+  string after = 2;
+  // Say instead what the shards are used for, and which moves would help: with
+  // `report` only. NODE is what one node counted, for another one to add up.
+  ShardUse use = 3;
+}
+
+enum ShardUse {
+  SHARD_USE_UNSPECIFIED = 0;
+  CLUSTER = 1;
+  NODE = 2;
+}
+
+message MoveShard {
+  string keyspace = 1;
+  uint32 group = 2;
+}
+
+message ShardsResponse {
+  repeated Shard shards = 1;
+  // There are more, after the last of these.
+  bool more = 2;
+  ShardReport report = 3;
+}
+
+// What the shards are used for (R-OBS-7), counted from one request in 16, over
+// the last ten to twenty minutes or since a node started. All rates are per
+// second.
+message ShardReport {
+  uint64 over_ms = 1;
+  // The keyspaces that transactions use together, most used first, 100 at most.
+  repeated Together together = 2;
+  repeated GroupUse groups = 3;
+  // Moves of one shard that would save work, or take it off the group that has
+  // the most: ten at most, the best first. Each supposes that nothing
+  // else moves.
+  repeated ShardAdvice moves = 4;
+  // Requests on too many keyspaces, or combinations of them, to count each. They
+  // are in none of the other figures.
+  double other = 5;
+  // The nodes that did not say what they counted, by slot.
+  repeated uint64 silent = 6;
+}
+
+message Together {
+  repeated string keyspaces = 1;
+  double reads = 2;
+  double writes = 3;
+  // Those that have them now. The transactions cross if there are several.
+  repeated uint32 groups = 4;
+}
+
+message GroupUse {
+  uint32 group = 1;
+  double reads = 2;
+  // Writes and transactions, and those of them that cross to other groups.
+  double writes = 3;
+  double crossing = 4;
+  // Its part of the work that writes make for all groups, 0 to 1. One that
+  // crosses counts twice in each of its groups.
+  double work = 5;
+}
+
+message ShardAdvice {
+  string keyspace = 1;
+  uint32 from = 2;
+  uint32 to = 3;
+  // Transactions that cross groups in the whole cluster, now and after it.
+  double crossing = 4;
+  double crossing_after = 5;
+  // The work that writes make for all groups after it, where 1 is what it is
+  // now.
+  double work_after = 6;
+  // How much of that the group with the most has, now and after it.
+  double busiest = 7;
+  double busiest_after = 8;
+}
+
+message Shard {
+  string keyspace = 1;
+  // The group that has it, or had it last if it is just changing hands.
+  uint32 group = 2;
+  // Where it is to end up, while it is on its way. To get to a group on other
+  // nodes, it is in a spare group for a while.
+  optional uint32 moving_to = 3;
 }
 
 // A request's place in its client session (R-API-6).
@@ -501,12 +524,13 @@ message Origin {
   uint64 seq = 2;
 }
 
-// Register a client session in one range; idempotent. Answered with `ok`.
-// Each range keeps its own sessions: a client registers one in every range
-// it writes to (R-API-6).
+// Register a client session for a keyspace; idempotent. Answered with `ok`.
+// Each keyspace has its own sessions: a client registers one in every keyspace
+// it writes to. A transaction is sent in one of the first keyspace it names,
+// that of its first condition or else of its first operation (R-API-6).
 message RegisterSessionRequest {
   bytes session = 1; // 16 bytes, big-endian
-  uint32 range = 2;
+  string keyspace = 2;
 }
 
 message Record {
@@ -604,20 +628,14 @@ enum ErrorCode {
   // Register a new session (R-API-6).
   SESSION_EXPIRED = 15;
   OUT_OF_RANGE = 16;
-  // A cross-range transaction gave way to an older one and did nothing;
-  // retrying is safe (R-TXN-6).
-  CONFLICT = 17;
-  // Between nodes only: a key is locked by a cross-range transaction;
-  // `message` is its anchor range, id and age.
-  LOCKED = 18;
   // A read at a timestamp older than the history kept (R-CONS-2).
-  SNAPSHOT_EXPIRED = 19;
+  SNAPSHOT_EXPIRED = 17;
   // Between nodes only: a read at a timestamp this replica has not
   // resolved yet; `message` is the timestamp it has resolved (R-CONS-4).
-  NOT_RESOLVED = 20;
+  NOT_RESOLVED = 18;
   // A change feed cursor or start older than the deletions kept: subscribe
   // again from the beginning (R-CDC-5).
-  CURSOR_EXPIRED = 21;
+  CURSOR_EXPIRED = 19;
 }
 
 message Error {
@@ -631,6 +649,9 @@ message Error {
   // OVERLOADED only: about how long to wait before retrying, when the
   // server can tell (R-LAT-2).
   optional uint32 retry_after_ms = 6;
+  // NOT_LEADER only: the group that the request is for, as the node knows. A
+  // client that sent it to another one remembers where the keyspace is now.
+  optional uint32 group = 7;
 }
 
 // Between nodes only: the time a node took for a request, and how much of it
@@ -643,7 +664,7 @@ message Timing {
   uint64 apply_us = 5;
   uint64 read_us = 6;
   uint64 lease_us = 7;
-  uint64 lock_us = 8;
+  uint64 order_us = 8;
   uint64 resolve_us = 9;
   uint64 install_us = 10;
   uint64 network_us = 11;
@@ -661,7 +682,7 @@ message Span {
   // Since the node took the request.
   uint64 start_us = 2;
   uint64 took_us = 3;
-  optional uint32 range = 4;
+  optional uint32 group = 4;
   // Where it sent the request, if it did.
   string sent_to = 5;
   // The node that ran it, if that is another one; 0 if not.
@@ -671,7 +692,7 @@ message Span {
 
 message Response {
   // A read's snapshot timestamp; a write's or transaction's commit
-  // timestamp, or a later one of its range; 0 if none (R-CONS-4).
+  // timestamp, or a later one of its group; 0 if none (R-CONS-4).
   fixed64 ts = 9;
   // The id of the request answered. Set only on the response a frame
   // carries, not on those inside it.
@@ -686,12 +707,12 @@ message Response {
     ScanResponse scan = 5;
     TxnResponse txn = 6;
     TopologyResponse topology = 7;
-    CrossResponse cross = 8;
     ChangesResponse changes = 10;
     NodesResponse nodes = 11;
     GetManyResponse get_many = 12;
     BatchResponse batch = 13;
     DeleteRangeResponse delete_range = 14;
+    ShardsResponse shards = 17;
   }
 }
 

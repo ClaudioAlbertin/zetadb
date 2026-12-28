@@ -1,12 +1,12 @@
 //! Writing new runs: a compaction's, and those built from sorted entries,
 //! such as a snapshot's.
 
-use std::collections::HashSet;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::Result;
+use crate::map::Set;
 use crate::vfs::Vfs;
 
 use super::memtable::Memtable;
@@ -48,7 +48,7 @@ pub struct Splitter<'a> {
     pub(super) blob_num: Option<u64>,
     /// Blob files mostly garbage: values pointed into them are copied to
     /// this output's own blob file (compactions).
-    pub(super) relocate: HashSet<u64>,
+    pub(super) relocate: Set<u64>,
     /// Bytes of values this output may still relocate: one output file's
     /// worth, which bounds the work of one compaction (R-LAT-3).
     pub(super) budget: u64,
@@ -65,6 +65,7 @@ pub struct RunSink {
     pub(super) done: Vec<Arc<Run>>,
     pub(super) created: Vec<u64>,
     pub(super) last: Option<Vec<u8>>,
+    pub(super) last_ts: u64,
     /// Whether to cut runs at the engine's file size.
     pub(super) split: bool,
 }
@@ -242,7 +243,7 @@ impl Compaction<'_> {
         } else {
             // Collect blob files at least half garbage: copy the values the
             // inputs still point to into this output's own blob file.
-            let relocate: HashSet<u64> = {
+            let relocate: Set<u64> = {
                 let live = blob_live(&lsm.version());
                 let files = lsm.blob_files.lock().expect("blob files lock poisoned");
                 self.inputs
@@ -261,7 +262,7 @@ impl Compaction<'_> {
                 .map(|r| RunCursor::new(r, Bound::Unbounded, Bound::Unbounded, false, None))
                 .collect();
             let mut merge = Merge::new(cursors, false, true)?;
-            let mut keep = Retain::new(lsm.horizon(), bottom);
+            let mut keep = Retain::new(lsm.horizons(), bottom);
             lsm.write_runs(lsm.file_bytes(), false, relocate, |s| {
                 while let Some(r) = merge.next_raw(|k, ts, v| {
                     if keep.keep(k, ts, v == Raw::Delete) {

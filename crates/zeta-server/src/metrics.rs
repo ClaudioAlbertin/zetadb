@@ -1,5 +1,5 @@
 //! What a node counts and measures (R-OBS-1): latency by operation, errors
-//! by operation and code, and each range's replication state.
+//! by operation and code, and each group's replication state.
 //! [`crate::prometheus`] renders it.
 //!
 //! Recording costs a few relaxed atomic adds and no allocation (R-EXEC-2).
@@ -34,13 +34,13 @@ pub const OPS: [&str; 21] = [
     "register_session",
     "increment",
     "topology",
-    "cross",
     "changes",
     "nodes",
     "get_many",
     "batch",
     "delete_range",
     "set_ttl",
+    "shards",
     "invalid",
 ];
 
@@ -60,13 +60,13 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::RegisterSession(_)) => 10,
         Some(Op::Increment(_)) => 11,
         Some(Op::Topology(_)) => 12,
-        Some(Op::Cross(_)) => 13,
-        Some(Op::Changes(_)) => 14,
-        Some(Op::Nodes(_)) => 15,
-        Some(Op::GetMany(_)) => 16,
-        Some(Op::Batch(_)) => 17,
-        Some(Op::DeleteRange(_)) => 18,
-        Some(Op::SetTtl(_)) => 19,
+        Some(Op::Changes(_)) => 13,
+        Some(Op::Nodes(_)) => 14,
+        Some(Op::GetMany(_)) => 15,
+        Some(Op::Batch(_)) => 16,
+        Some(Op::DeleteRange(_)) => 17,
+        Some(Op::SetTtl(_)) => 18,
+        Some(Op::Shards(_)) => 19,
         None => INVALID,
     }
 }
@@ -75,7 +75,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
 pub const INVALID: usize = OPS.len() - 1;
 
 /// Error codes, the `code` label, indexed by the wire's `ErrorCode`.
-const CODES: [&str; 22] = [
+const CODES: [&str; 20] = [
     "unspecified",
     "keyspace_not_found",
     "index_not_found",
@@ -93,8 +93,6 @@ const CODES: [&str; 22] = [
     "not_leader",
     "session_expired",
     "out_of_range",
-    "conflict",
-    "locked",
     "snapshot_expired",
     "not_resolved",
     "cursor_expired",
@@ -325,11 +323,11 @@ pub enum Refused {
     Pacing,
     /// Its most change feed pages are being read.
     FeedReads,
-    /// Too much waits to be sent to the range's leader.
+    /// Too much waits to be sent to the group's leader.
     Forwarding,
     /// Too much is in the log that a majority does not hold yet.
     Replication,
-    /// Its most transactions across ranges are under way.
+    /// Its most transactions across groups are under way.
     Transactions,
 }
 
@@ -404,12 +402,12 @@ pub struct Gauges {
     refusing: [Limiter; REFUSED.len()],
     dropped: [AtomicU64; DROPPED.len()],
     pub traffic: Sharded<Traffic>,
-    /// Requests sent on to the leader of their range.
+    /// Requests sent on to the leader of their group.
     pub forwarded: AtomicU64,
     /// Times a connection was not read further until one of its requests
     /// was answered.
     pub conn_waits: AtomicU64,
-    /// Attempts at cross-range transactions started again.
+    /// Attempts at transactions across groups started again.
     pub cross_retries: AtomicU64,
 }
 
@@ -460,14 +458,16 @@ impl Gauges {
     }
 }
 
-/// A range's replication state as its replica thread last published it,
+/// A group's replication state as its replica thread last published it,
 /// for the admin endpoint.
 #[derive(Default)]
-pub struct RangeStatus {
+pub struct GroupStatus {
     /// When this node, as leader, last served a `session` or `bounded`
-    /// read as a strong one because the range was not resolved far
+    /// read as a strong one because the group was not resolved far
     /// enough, in milliseconds of wall time; 0 if never (E-0154).
     pub stale_reads_at: AtomicU64,
+    /// For strong reads of the group, once it is ordered, that do not go through its thread.
+    pub order_reads: std::sync::OnceLock<std::sync::Arc<zeta_replica::order::Reads>>,
     pub term: AtomicU64,
     pub commit: AtomicU64,
     pub applied: AtomicU64,
@@ -477,7 +477,7 @@ pub struct RangeStatus {
     /// (R-PART-6).
     pub catalog: AtomicU64,
     /// Bytes of its entries this node's log holds, and snapshots of the
-    /// range it installed since it started. Updated once a tick.
+    /// group it installed since it started. Updated once a tick.
     pub log_bytes: AtomicU64,
     pub snapshots_installed: AtomicU64,
     /// The highest commit index a leader's append or heartbeat carried.
@@ -485,16 +485,16 @@ pub struct RangeStatus {
     /// When the first append or heartbeat arrived, in nanoseconds on the
     /// server's clock, plus one; 0 if none has.
     pub contact_since: AtomicU64,
-    /// 1 once this node's replica is a voter of the range, or a learner of
-    /// the meta range, and the only one of its slot (E-0114).
+    /// 1 once this node's replica is a voter of the group, or a learner of
+    /// the meta group, and the only one of its slot (E-0114).
     pub member: AtomicU64,
-    /// The version of its placement that the range has carried out, as this
+    /// The version of its placement that the group has carried out, as this
     /// node last knew as its leader, 0 if it has not (R-PART-7).
     pub placed: AtomicU64,
-    /// The range's voters and learners as this node knows them, updated
+    /// The group's voters and learners as this node knows them, updated
     /// when they change.
     pub members: std::sync::Mutex<(Vec<u64>, Vec<u64>)>,
-    /// While this node leads the range: the members it heard from
+    /// While this node leads the group: the members it heard from
     /// recently, itself included. Updated once a tick.
     pub live: std::sync::Mutex<Vec<u64>>,
 }

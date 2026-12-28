@@ -224,7 +224,7 @@ fn a_consumer_holds_the_database_state_at_each_watermark() {
             for c in &mut consumers {
                 for _ in 0..rng.range(0, 4) {
                     // Now and then a round ending below the resolved
-                    // timestamp, as one of several ranges would.
+                    // timestamp, as one of several groups would.
                     let upto = rng
                         .chance(1, 3)
                         .then(|| rng.range(c.floor, db.resolved_ts().unwrap() + 1));
@@ -429,7 +429,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
         .cursor;
     let u64_at = |c: &[u8], i: usize| u64::from_be_bytes(c[i..i + 8].try_into().unwrap());
     let set = |c: &mut Vec<u8>, i: usize, v: u64| c[i..i + 8].copy_from_slice(&v.to_be_bytes());
-    let (upto, after_ts) = (u64_at(&mid, 13), u64_at(&mid, 29 + 10));
+    let (upto, after_ts) = (u64_at(&mid, 13), u64_at(&mid, 29 + 6));
     assert!(
         after_ts <= upto && u64_at(&mid, 21) == upto,
         "a bootstrap's quiet is its W"
@@ -486,7 +486,7 @@ fn a_feed_read_checks_its_keyspace_and_cursor() {
     let page = ask(resolved - 1).unwrap();
     assert_eq!(page.watermark, Some(resolved - 1));
     assert_eq!(page.resolved, resolved);
-    // A start the range has not resolved gets no watermark (R-CDC-3).
+    // A start the group has not resolved gets no watermark (R-CDC-3).
     let resolved = db.resolved_ts().unwrap();
     for t in [resolved + 1, u64::MAX] {
         match db.changes(&req("a", ChangesFrom::Timestamp(t))) {
@@ -560,82 +560,6 @@ fn a_record_created_and_deleted_in_one_commit_is_no_change() {
     let t1 = commit(vec![put, del], 4_000);
     db.check_changes().unwrap();
     let page = feed(ChangesFrom::Timestamp(t0));
-    let got: Vec<_> = page
-        .changes
-        .iter()
-        .map(|c| (c.ts, c.record.is_none()))
-        .collect();
-    assert_eq!(
-        got,
-        vec![(deleted, true)],
-        "the deletion stays at {deleted}"
-    );
-    assert_eq!(page.watermark, Some(t1));
-}
-
-/// The same holds for a cross-range transaction's part, indexed when it
-/// is resolved.
-// spec: R-CDC-1, R-CDC-2, R-TXN-10
-#[test]
-fn a_part_that_creates_and_deletes_a_record_is_no_change() {
-    let db = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();
-    setup(&db, &mut Model::new());
-    let pk = zeta_core::tuple![7u64];
-    let put = WriteOp::Put {
-        keyspace: "a".into(),
-        pk: pk.clone(),
-        value: b"v".to_vec(),
-        keys: None,
-        cond: None,
-        ttl_ms: None,
-    };
-    let del = WriteOp::Delete {
-        keyspace: "a".into(),
-        pk,
-        cond: None,
-    };
-    let mut at = db.applied_index();
-    let mut apply = |stamp: u64, op: BatchOp| {
-        at += 1;
-        db.stamp_next(stamp);
-        db.apply_batch_from_at(&[op], &[], Some(at)).unwrap();
-        db.commit_ts()
-    };
-    let t0 = apply(100, BatchOp::Write(put.clone()));
-    let deleted = apply(200, BatchOp::Write(del.clone()));
-    apply(
-        300,
-        BatchOp::Cross(CrossOp::Prepare {
-            id: 5,
-            anchor: 1,
-            age: 1,
-            part: Txn {
-                conditions: Vec::new(),
-                ops: vec![put, del],
-            },
-            participants: Vec::new(),
-        }),
-    );
-    let t1 = apply(
-        400,
-        BatchOp::Cross(CrossOp::Resolve {
-            id: 5,
-            commit: true,
-            at: 0,
-            ts: 350,
-        }),
-    );
-    db.check_changes().unwrap();
-    let page = db
-        .changes(&ChangesRequest {
-            keyspace: "a".into(),
-            start: Bound::Unbounded,
-            end: Bound::Unbounded,
-            from: ChangesFrom::Timestamp(t0),
-            limit: 100,
-            upto: None,
-        })
-        .unwrap();
     let got: Vec<_> = page
         .changes
         .iter()

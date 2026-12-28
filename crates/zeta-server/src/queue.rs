@@ -5,16 +5,17 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak, mpsc as smpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc as smpsc};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{BatchOp, Error, IndexDef};
+use zeta_core::{Error, IndexDef};
 use zeta_proto::{ipb, pb};
 use zeta_replica::Reply;
-use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
+use zeta_replica::intake::{self, Admission, Limit, NotSent, Reserved, Shell};
+use zeta_replica::order::{Message, Names};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 
 use crate::ctx::Ctx;
@@ -34,7 +35,11 @@ const SMALL_REQUEST: usize = 64;
 
 /// A client request counted against the node's limit (`Ctx::requests`),
 /// released when the request ends, even by a panic.
-pub(crate) struct Working(Arc<Ctx>);
+pub(crate) struct Working {
+    ctx: Arc<Ctx>,
+    /// What it holds of the budget for the bytes of writes.
+    bytes: usize,
+}
 
 impl Working {
     pub(crate) fn take(ctx: &Arc<Ctx>) -> Option<Working> {
@@ -42,18 +47,52 @@ impl Working {
             ctx.requests.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        Some(Working(ctx.clone()))
+        let ctx = ctx.clone();
+        Some(Working { ctx, bytes: 0 })
+    }
+
+    pub(crate) fn ctx(&self) -> &Arc<Ctx> {
+        &self.ctx
+    }
+
+    /// Hold this until the request ends.
+    pub(crate) fn hold(&mut self, bytes: Reserved<'_>) {
+        self.bytes += bytes.keep();
+    }
+
+    /// Give back what it held of the budget, before it is admitted again.
+    pub(crate) fn let_go(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes > 0 {
+            self.ctx.admission.give_back(bytes);
+        }
     }
 }
 
 impl Drop for Working {
     fn drop(&mut self) {
-        self.0.requests.fetch_sub(1, Ordering::AcqRel);
+        self.ctx.requests.fetch_sub(1, Ordering::AcqRel);
+        self.let_go();
     }
 }
 
 /// Where a request's result goes.
 pub(crate) type ReplyTx = oneshot::Sender<Answer>;
+
+/// How many requests a thread outside the runtime wakes itself.
+const WAKE_HERE: usize = 2;
+
+/// Answer waiting requests from a thread outside the runtime. To wake one from
+/// there takes a lock that all of the runtime's threads share, so more than a
+/// few are left to a task: it wakes them from inside, mostly without that lock.
+/// `all` is what one log entry or one pass over a group has answers to.
+pub(crate) fn answer_all<T: Send + 'static>(all: Vec<T>, answer: impl Fn(T) + Send + 'static) {
+    if all.len() <= WAKE_HERE {
+        all.into_iter().for_each(answer);
+    } else {
+        tokio::spawn(async move { all.into_iter().for_each(answer) });
+    }
+}
 
 /// A replica thread's answer to a request.
 pub(crate) struct Answer {
@@ -137,29 +176,79 @@ impl Drop for Waiting {
     }
 }
 
+/// Whether a transaction is still to be run once a replica thread gets to it.
+pub(crate) struct Turn {
+    deadline: Instant,
+    /// When a thread took a part of it; `None` if it was given up before.
+    taken: OnceLock<Option<Instant>>,
+}
+
+impl Turn {
+    pub(crate) fn new(deadline: Instant) -> Arc<Turn> {
+        Arc::new(Turn {
+            deadline,
+            taken: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Whether the thread that has it now may run it: past its deadline it is
+    /// dropped (R-API-3).
+    pub(crate) fn take(&self) -> bool {
+        let now = Instant::now();
+        let now = (now < self.deadline).then_some(now);
+        now.is_some() && self.taken.get_or_init(|| now).is_some()
+    }
+
+    /// Nobody waits for it any more. Whether no thread took any of it, nor will.
+    pub(crate) fn give_up(&self) -> bool {
+        self.taken.get_or_init(|| None).is_none()
+    }
+
+    pub(crate) fn taken(&self) -> Option<Instant> {
+        self.taken.get().copied().flatten()
+    }
+}
+
 /// Input for the replica thread. Everything but the node-wide ones names
-/// its range.
+/// its group.
 pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
-    Write(intake::Write, ReplyTx),
     CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
     CreateIndex(u32, String, IndexDef, ReplyTx),
-    /// Register a client session (R-API-6).
-    RegisterSession(u32, u128, ReplyTx),
-    /// Change the meta range's table of nodes (R-REPL-4b).
+    /// Register a client session of a shard (R-API-6).
+    RegisterSession(u32, u32, u128, ReplyTx),
+    /// Change the meta group's table of nodes (R-REPL-4b).
     Nodes(u32, pb::NodesRequest, ReplyTx),
+    /// Have the shard of a keyspace go to this other group.
+    SendShard(u32, String, u32, ReplyTx),
     Read(u32, oneshot::Sender<Result<(), Error>>),
+    /// For the ordered group.
+    Order(u32, Vec<Message>),
+    /// The same of a part of a transaction, from where a client sent it.
+    Part(u32, Message, Arc<Turn>),
+    /// When a strong read of an ordered group may read, of these records or,
+    /// with none given, of all: as of which timestamp.
+    OrderRead(
+        u32,
+        Option<Names>,
+        Option<u64>,
+        oneshot::Sender<Result<u64, Error>>,
+    ),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
     Kill,
     /// A wake-up ([`Wakers`]): log writes became durable, or there is a schema
-    /// change to install.
+    /// change to install, or a group gave another one a shard.
     Persisted,
 }
 
-/// The replica threads' input queues; range `r` is driven by thread
+/// The replica threads' input queues; group `r` is driven by thread
 /// `r % len` (R-PERF-4).
 #[derive(Clone)]
 pub(crate) struct Router(pub(crate) Vec<smpsc::SyncSender<Input>>);
@@ -170,7 +259,7 @@ impl Router {
     #[allow(clippy::result_large_err)]
     pub(crate) fn try_send(&self, i: Input) -> Result<(), smpsc::TrySendError<Input>> {
         let n = self.0.len() as u32;
-        match i.range() {
+        match i.group() {
             Some(r) => self.0[(r % n) as usize].try_send(i),
             None => {
                 // Node-wide inputs go to every thread.
@@ -229,6 +318,15 @@ impl Wakers {
         self.wake(|i, awaited| i == 0 || awaited.reached(done));
     }
 
+    /// Send it to the thread of its group. Dropped if that is full.
+    pub(crate) fn send(&self, i: Input) {
+        if let Some(q) = self.queues.upgrade()
+            && let Some(r) = i.group()
+        {
+            let _ = q[r as usize % q.len()].try_send(i);
+        }
+    }
+
     pub(crate) fn wake_all(&self) {
         self.wake(|_, _| true);
     }
@@ -261,14 +359,15 @@ impl Wakers {
 }
 
 impl Input {
-    fn range(&self) -> Option<u32> {
+    fn group(&self) -> Option<u32> {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
-            Input::Write(w, _) => Some(w.range),
+            Input::Order(r, _) | Input::Part(r, ..) | Input::OrderRead(r, ..) => Some(*r),
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)
             | Input::RegisterSession(r, ..)
             | Input::Nodes(r, ..)
+            | Input::SendShard(r, ..)
             | Input::Read(r, _) => Some(*r),
             Input::Shutdown(_) | Input::Kill | Input::Persisted => None,
         }
@@ -277,13 +376,16 @@ impl Input {
     /// What a client request was charged on admission; None for the rest.
     pub(crate) fn admitted_bytes(&self) -> Option<usize> {
         match self {
-            Input::Write(w, _) => Some(w.bytes),
             Input::CreateKeyspace(..)
             | Input::CreateIndex(..)
             | Input::RegisterSession(..)
             | Input::Nodes(..)
+            | Input::SendShard(..)
+            | Input::OrderRead(..)
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)
+            | Input::Order(..)
+            | Input::Part(..)
             | Input::Peer(..)
             | Input::Shutdown(_)
             | Input::Kill
@@ -307,8 +409,8 @@ impl Shell for Ctx {
         trace::wait(Stage::Pacing, self.sleep_until(at))
     }
 
-    fn leads(&self, range: u32) -> bool {
-        Ctx::leads(self, range)
+    fn leads(&self, group: u32) -> bool {
+        Ctx::leads(self, group)
     }
 
     fn debt(&self) -> Debt {
@@ -341,37 +443,6 @@ impl Shell for Ctx {
         };
         self.gauges.refuse(why, retry_after_ms)
     }
-
-    fn send(&self, w: intake::Write) -> Result<Waiting, NotSent> {
-        Waiting::after(|reply| send(self, Input::Write(w, reply)))
-    }
-}
-
-/// Run a write of `bytes` on this node's replica of `range`, once storage
-/// can take it ([`intake::enqueue`]).
-pub(crate) async fn write(
-    ctx: &Ctx,
-    range: u32,
-    op: BatchOp,
-    origin: Option<zeta_core::Origin>,
-    bytes: usize,
-    deadline: Instant,
-) -> Result<Reply, Error> {
-    let queued = enqueue(ctx, range, op, origin, bytes, deadline).await?;
-    outcome(ctx, queued, deadline).await
-}
-
-/// The first half of [`write`]: whatever is queued for `range` after this
-/// lands behind it in the log. The second is [`outcome`].
-pub(crate) async fn enqueue(
-    ctx: &Ctx,
-    range: u32,
-    op: BatchOp,
-    origin: Option<zeta_core::Origin>,
-    bytes: usize,
-    deadline: Instant,
-) -> Result<Waiting, Error> {
-    intake::enqueue(ctx, range, op, origin, bytes, ctx.since_epoch(deadline)).await
 }
 
 /// Wait for the result of what was queued ([`intake::outcome`]).
@@ -418,6 +489,23 @@ fn send(ctx: &Ctx, i: Input) -> Result<(), NotSent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transaction that waited for a thread until its deadline is not run,
+    /// and whoever sent it learns that for sure, unless a thread has it.
+    // spec: R-API-3, R-API-5
+    #[test]
+    fn nothing_is_run_past_its_deadline() {
+        let late = Turn::new(Instant::now());
+        assert!(!late.take());
+        assert!(late.give_up() && late.taken().is_none());
+        let soon = || Turn::new(Instant::now() + Duration::from_secs(60));
+        let turn = soon();
+        assert!(turn.take() && turn.take());
+        assert!(!turn.give_up() && turn.taken().is_some());
+        let turn = soon();
+        assert!(turn.give_up());
+        assert!(!turn.take());
+    }
 
     /// A log write that became durable wakes the threads that wait for it and
     /// the one that maintains the store; a schema change wakes them all; and
@@ -551,7 +639,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             data: dir.clone(),
             tick: Duration::from_millis(10),
-            ranges: 1,
+            groups: 1,
             ..crate::Config::default()
         };
         // A run for each 256 KiB written.

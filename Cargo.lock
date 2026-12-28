@@ -3861,7 +3861,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "foldhash 0.2.0",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3879,6 +3881,7 @@ name = "zeta-replica"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "foldhash 0.2.0",
  "prost 0.14.6",
  "raft",
  "slog",

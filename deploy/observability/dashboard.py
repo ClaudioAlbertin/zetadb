@@ -13,7 +13,7 @@ What keeps it easy to read:
   description says the rest in a sentence or two.
 - The percentiles of a latency share a chart. Where it is split further, the
   one chosen at the top is shown.
-- A node, range, operation or stage has the same color on every chart.
+- A node, group, operation or stage has the same color on every chart.
 - Of the numbers at the top, those that say whether Zeta is well are green, or
   orange and red when it is not.
 """
@@ -55,14 +55,14 @@ def colored(*names):
     return {n: PALETTE[i] if i < len(PALETTE) else GRAY for i, n in enumerate(names)}
 
 
-OPERATIONS = colored("get", "put", "scan", "txn", "cross", "get_many", "batch", "changes")
+OPERATIONS = colored("get", "put", "scan", "txn", "get_many", "batch", "changes")
 STAGES = colored(
-    "commit", "queue", "read", "apply", "lock", "network", "pacing", "lease", "resolve", "install"
+    "commit", "queue", "read", "apply", "order", "network", "pacing", "lease", "resolve", "install"
 )
 # Errors that say what the data is, or where to ask next: nothing went wrong
 # (crates/zeta-server/src/export.rs).
 EXPECTED = (
-    "already_exists|not_found|condition_failed|unique_violation|conflict|"
+    "already_exists|not_found|condition_failed|unique_violation|"
     "not_leader|not_resolved"
 )
 
@@ -163,7 +163,7 @@ def number(title, expr, unit="short", steps=None, color=None):
 
 def chart(title, about, queries, unit="short", colors=None, top=None, first=None, stack=False):
     """Lines over time. `queries` are (expression, legend) pairs. With `first`,
-    each is a node or range, and that number gets the first color. `stack` is
+    each is a node or group, and that number gets the first color. `stack` is
     for parts whose sum says something."""
 
     def fixed(matcher, options, color):
@@ -273,7 +273,7 @@ def logs(title, about, query):
         title,
         about,
         LOKI,
-        [{"expr": query + READABLE, "queryType": "range"}],
+        [{"expr": query + READABLE, "queryType": "group"}],
         12,
         7,
         options={
@@ -291,9 +291,9 @@ def nodes(title, about, expr, unit="short", top=None):
     chart(title, about, [(expr, "{{instance}}")], unit, top=top, first=1)
 
 
-def ranges(title, about, expr, unit="short"):
-    """A line for each range, on the node where the value is highest."""
-    chart(title, about, [(f"max by (range) ({expr})", "range {{range}}")], unit, first=0)
+def groups(title, about, expr, unit="short"):
+    """A line for each group, on the node where the value is highest."""
+    chart(title, about, [(f"max by (group) ({expr})", "group {{group}}")], unit, first=0)
 
 
 REQUESTS = "zeta_request_duration_seconds"
@@ -303,7 +303,7 @@ UNEXPECTED = f'code!~"{EXPECTED}"'
 DATA_DIR = 'dir="data"'
 REFUSED_WHOLE = 'reason=~"connections|requests"'
 # Those that carry data. The others are rare, and part of starting a client.
-DATA = 'op!~"create_keyspace|create_index|register_session|topology|nodes"'
+DATA = 'op!~"create_keyspace|create_index|register_session|topology|nodes|shards"'
 
 # Requests of clients. One sent on to another node, whole or in steps, counts
 # there too, and one refused at the door as if it had taken no time.
@@ -334,14 +334,14 @@ number(
     steps=(1, 2),
 )
 number(
-    "Ranges Down",
+    "Groups Down",
     # Of all nodes, as any may know its leader.
-    'sum(1 - max by (range) (zeta_range_has_leader{job="$job"}))',
+    'sum(1 - max by (group) (zeta_group_has_leader{job="$job"}))',
     steps=(None, 1),
 )
 number(
     "Replicas Down",
-    f"sum({of('zeta_range_voters')} - {of('zeta_range_live_voters')})",
+    f"sum({of('zeta_group_voters')} - {of('zeta_group_live_voters')})",
     steps=(1, None),
 )
 number(
@@ -354,8 +354,7 @@ number(
 row("Requests")
 chart(
     "Throughput",
-    "By operation, on every node that worked on them. `cross` is a step of a transaction, sent to "
-    "the node that leads its range.",
+    "By operation, on every node that worked on them.",
     [(f"sum by (op) ({rate(REQUESTS + '_count', DATA)}) > 0", "{{op}}")],
     RATE,
     OPERATIONS,
@@ -468,18 +467,18 @@ nodes(
 row("Replication")
 nodes(
     "Leaders",
-    "Ranges led. They carry most of the load, so they should be spread evenly.",
-    f"sum by (instance) ({of('zeta_range_is_leader')})",
+    "Groups led. They carry most of the load, so they should be spread evenly.",
+    f"sum by (instance) ({of('zeta_group_is_leader')})",
 )
-ranges(
+groups(
     "Elections",
     "Expected after a restart; a problem if they keep coming.",
-    f"changes({of('zeta_range_term')}[$__rate_interval])",
+    f"changes({of('zeta_group_term')}[$__rate_interval])",
 )
 nodes(
     "Apply Lag",
-    "Entries committed but not applied, in the worst range.",
-    f"max by (instance) ({of('zeta_range_commit_index')} - {of('zeta_range_applied_index')})",
+    "Entries committed but not applied, in the worst group.",
+    f"max by (instance) ({of('zeta_group_commit_index')} - {of('zeta_group_applied_index')})",
 )
 nodes(
     "Forwarded",
@@ -525,7 +524,7 @@ nodes(
 nodes(
     "WAL Size",
     "Kept for replicas that are behind, and for a restart.",
-    f"sum by (instance) ({of('zeta_range_log_bytes')})",
+    f"sum by (instance) ({of('zeta_group_log_bytes')})",
     "bytes",
 )
 nodes(
@@ -543,28 +542,20 @@ nodes(
 row("Transactions & CDC")
 chart(
     "Txn Retries",
-    "Across ranges: after a conflict, or to recover one whose outcome was unknown.",
-    [
-        (f"sum({rate('zeta_cross_retries_total')})", "conflict"),
-        (f"sum({rate('zeta_cross_recoveries_total')})", "recovery"),
-    ],
+    "Across groups: started again, as a group had too much waiting, or heard nothing from another in time.",
+    [(f"sum({rate('zeta_cross_retries_total')})", "retries")],
     RATE,
 )
-ranges(
-    "Locks Held",
-    "Keys locked by transactions across ranges. Near 0 between bursts.",
-    of("zeta_range_cross_locks"),
-)
-ranges(
+groups(
     "CDC Lag",
     "Of change feeds and follower reads behind the clock. Normally up to a second.",
-    of("zeta_range_resolved_lag_seconds"),
+    of("zeta_group_resolved_lag_seconds"),
     "s",
 )
-ranges(
+groups(
     "TTL Expirations",
     "Records deleted on one replica. All delete the same.",
-    rate("zeta_range_expired_records_total"),
+    rate("zeta_group_expired_records_total"),
     RATE,
 )
 

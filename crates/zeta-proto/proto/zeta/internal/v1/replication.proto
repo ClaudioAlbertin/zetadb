@@ -18,35 +18,78 @@ message Command {
     // written before.
     zeta.v1.TxnRequest txn = 4;
     // Register a client session (R-API-6).
-    zeta.v1.RegisterSessionRequest register_session = 5;
-    // Nothing but a commit timestamp: an idle range's leader proposes one
-    // so that the range's resolved timestamp keeps up with its clock
+    RegisterSession register_session = 5;
+    // Nothing but a commit timestamp: an idle group's leader proposes one
+    // so that the group's resolved timestamp keeps up with its clock
     // (R-TXN-10).
     Advance advance = 6;
-    // Keyspace definitions from the meta range's directory, for this
-    // range's catalog (R-PART-6).
+    // Keyspace definitions from the meta group's directory, for this
+    // group's catalog (R-PART-6).
     InstallCatalog install_catalog = 7;
-    // A change to the meta range's table of nodes (R-REPL-4b).
+    // A change to the meta group's table of nodes (R-REPL-4b).
     NodeChange nodes = 8;
-    // A change to the meta range's table of placements (R-PART-7).
+    // A change to the meta group's table of placements (R-PART-7).
     PlacementChange placement = 9;
+    // Of an ordered group (zeta_replica::order).
+    Order order = 14;
+    // A shard passes from an ordered group to another, in the log of the one
+    // that gives it, that of the one that takes it over, and that of the meta
+    // group, whose directory follows (zeta_core::db::shard).
+    ShardMove give = 15;
+    ShardMove take = 16;
+    ShardMove moved = 17;
+    // To the meta group: a keyspace is to move to another group.
+    SendShard send = 18;
   }
   // The transaction's place in its client session, if sent in one.
-  zeta.v1.Origin origin = 10;
+  Origin origin = 10;
   // The leader's HLC when it proposed the entry. Its commit timestamp is
   // this, or one above the previous entry's if that is higher (R-TXN-10).
   uint64 ts = 11;
-  // For create_keyspace, which only the meta range applies: the cluster's
-  // range count, to place the keyspace in one of them (R-PART-6).
-  uint32 ranges = 12;
+  // For create_keyspace, which only the meta group applies: the cluster's
+  // group count, to place the keyspace in one of them (R-PART-6).
+  uint32 groups = 12;
   // How long the change feed keeps delete markers, as the proposing
   // leader was configured; 0 means the default day (R-CDC-5). Every
   // replica purges by the entry's value, so all keep the same markers.
   uint64 cdc_retention_ms = 13;
 }
 
+// Where a request was sent: zeta.v1.Origin, and the shard that keeps the
+// session.
+message Origin {
+  uint32 shard = 1;
+  bytes session = 2; // 16 bytes, big-endian
+  uint64 seq = 3;
+}
+
+message SendShard {
+  string keyspace = 1;
+  // The group that it is to end up in.
+  uint32 to = 2;
+  // Instead: the next one on its way there.
+  uint32 via = 3;
+}
+
+message ShardMove {
+  uint32 shard = 1;
+  // How many times it was given, this one included.
+  uint32 term = 2;
+  // The group that gets it.
+  uint32 to = 3;
+  // For take: the group that gave it, and a timestamp above all that anybody
+  // read there.
+  uint32 from = 4;
+  uint64 ts = 5;
+}
+
+message RegisterSession {
+  uint32 shard = 1;
+  bytes session = 2; // 16 bytes, big-endian
+}
+
 // Install keyspace definitions, and record that the catalog matches the
-// meta range's directory at `version`. Applies only if the range has
+// meta group's directory at `version`. Applies only if the group has
 // applied exactly `after` installs before it (Db::install_catalog_at).
 message InstallCatalog {
   uint64 version = 1;
@@ -70,18 +113,20 @@ message NodeChange {
   string zone = 3;
 }
 
-// Change where ranges are to be (Db::change_placement_at), planned against
+// Change where groups are to be (Db::change_placement_at), planned against
 // the table's version `after`.
 message PlacementChange {
   uint64 after = 1;
   // The new replication factor; 0 keeps it.
   uint32 factor = 2;
-  repeated RangePlacement ranges = 3;
+  repeated GroupPlacement groups = 3;
+  // How many groups shards belong in from now on; 0 keeps it.
+  uint32 in_use = 4;
 }
 
-message RangePlacement {
-  uint32 range = 1;
-  // The replicas the range is to have; none says that it has them, and that
+message GroupPlacement {
+  uint32 group = 1;
+  // The replicas the group is to have; none says that it has them, and that
   // those leaving are out.
   repeated PlacedReplica replicas = 2;
 }
@@ -93,7 +138,7 @@ message PlacedReplica {
   uint64 node = 2;
 }
 
-// An entry that only moves the range's commit timestamp up to its stamp.
+// An entry that only moves the group's commit timestamp up to its stamp.
 message Advance {}
 
 // Writes and transactions from one or more clients, applied in order in
@@ -112,12 +157,10 @@ message WriteOp {
     zeta.v1.IncrementRequest increment = 6;
     // A whole transaction (R-TXN-1).
     zeta.v1.TxnRequest txn = 7;
-    // A step of a cross-range transaction (R-TXN-6). Its `range` is unused.
-    zeta.v1.CrossRequest cross = 8;
     zeta.v1.SetTtlRequest set_ttl = 9;
   }
   // The op's place in its client session, if sent in one (R-API-6).
-  zeta.v1.Origin origin = 5;
+  Origin origin = 5;
 }
 
 // A frame as nodes send it (SPEC R-WIRE-1). It extends the public
@@ -139,52 +182,51 @@ message NodeFrame {
   }
 }
 
-// A message from one replica of a range to another.
+// A message from one replica of a group to another.
 message ReplicaMessage {
-  // The range it is for. Small, so a varint.
-  uint32 range = 1;
-  // The sender's HLC (R-TXN-7): 48-bit milliseconds << 16 | 16-bit
+  // The group it is for. Small, so a varint.
+  uint32 group = 1;
+  // The sender's HLC (R-TXN-7): 44-bit milliseconds << 20 | 20-bit
   // logical counter. Always large, so fixed width.
   fixed64 hlc = 2;
   oneof kind {
     // A Raft message: an eraftpb.Message encoded by raft-rs.
     bytes raft = 3;
     PeerMessage peer = 4;
-    // For the whole node; `range` is unused.
+    // For the whole node; `group` is unused.
     Leads leads = 5;
     NodeDebt debt = 6;
+    // For ordered group `group`, or for the requests of the node it is sent to.
+    OrderMessages order = 7;
   }
 }
 
-// Which ranges the sender leads, sent to every node on each change and
+// Which groups the sender leads, sent to every node on each change and
 // once a second, so that nodes without a replica of them know too.
 message Leads {
-  repeated Led ranges = 1;
+  repeated Led groups = 1;
 }
 
 message Led {
-  uint32 range = 1;
+  uint32 group = 1;
   // The leading node's slot.
   uint64 node = 2;
-  // Of two announcements for a range, the one of the later term counts.
+  // Of two announcements for a group, the one of the later term counts.
   uint64 term = 3;
-  // The directory version whose keyspaces the range has installed
+  // The directory version whose keyspaces the group has installed
   // (R-PART-6).
   uint64 catalog_version = 4;
-  // The slots of the nodes that hold the range: its voters', but not one
+  // The slots of the nodes that hold the group: its voters', but not one
   // that lost its data and is copying it again.
   repeated uint64 holders = 5;
-  // The version of its placement that the range has carried out (R-PART-7),
+  // The version of its placement that the group has carried out (R-PART-7),
   // 0 if it has not yet.
   uint64 placed = 6;
 }
 
-// The first frame a node sends on a connection to a peer. The peer accepts
-// replica frames on it only if the cluster shapes match: nodes with
-// different range counts would place keyspaces in different ranges.
-message PeerHello {
-  uint32 ranges = 1;
-}
+// The first frame a node sends on a connection to a peer, which tells it from
+// a client: only then does the peer take replica frames.
+message PeerHello {}
 
 // Sent on a connection of its own, answered with a PeerProbeReply, which
 // ends the exchange (E-0114). A node whose data is empty asks every peer
@@ -194,12 +236,11 @@ message PeerProbe {
   // The asking node's slot and its replica id (0 while it has none).
   uint64 slot = 1;
   uint64 id = 2;
-  // The asker waits to be added to the cluster's ranges.
+  // The asker waits to be added to the cluster's groups.
   bool joining = 3;
-  uint32 ranges = 4;
   // Where peers reach the asker: a node added to a grown cluster is not
   // among the peers the others started with.
-  string addr = 5;
+  string addr = 4;
 }
 
 message PeerProbeReply {
@@ -207,7 +248,7 @@ message PeerProbeReply {
     STATE_UNSPECIFIED = 0;
     // No data, and no decision yet.
     STATE_EMPTY = 1;
-    // Founding the cluster, which has not formed yet: its first ranges
+    // Founding the cluster, which has not formed yet: its first groups
     // have committed nothing.
     STATE_FOUNDING = 2;
     // A member of a cluster that has formed: a node with empty data must
@@ -220,14 +261,14 @@ message PeerProbeReply {
   // founded with (STATE_FOUNDING), or would found with (STATE_EMPTY). A
   // node founds only with peers that agree on them.
   repeated uint64 founders = 3;
-  // Set only by the meta range's leader: the asker's slot is removed from
+  // Set only by the meta group's leader: the asker's slot is removed from
   // the cluster (R-REPL-4b). A node removed while it was down learns it
   // this way, since nothing replicates to it any more.
   bool removed = 4;
-  // The replication factor and the range count it is founded with, on which
+  // The replication factor and the group count it is founded with, on which
   // founders must agree too: with the slots, they say who votes where.
   uint32 replication_factor = 5;
-  uint32 ranges = 6;
+  uint32 groups = 6;
 }
 
 // What Zeta's replicas exchange besides Raft's own messages. A snapshot is
@@ -245,9 +286,9 @@ message PeerMessage {
   }
 }
 
-// How far node `node`'s storage is behind, for the nodes that lead a range it
+// How far node `node`'s storage is behind, for the nodes that lead a group it
 // holds, so that they pace writes by what a quorum absorbs (R-LAT-4). One for
-// all of its ranges, which share its storage.
+// all of its groups, which share its storage.
 message NodeDebt {
   uint64 node = 1;
   uint32 frozen = 2;
@@ -259,13 +300,15 @@ message NodeDebt {
   uint32 max_log_unsynced = 6;
 }
 
-// Ask for the entries after key `after` (from the start if unset).
+// Ask for the entries after the version `after_ts` of key `after` (from the
+// start if unset).
 message SnapshotFetch {
   optional bytes after = 1;
+  uint64 after_ts = 2;
 }
 
-// The answer to a fetch: the entries after `after` (as asked), the last key
-// they hold, and whether the snapshot ends here. `gone` says the sender no
+// The answer to a fetch: the entries after `after` (as asked), the last one's
+// key and timestamp, and whether the snapshot ends here. `gone` says the sender no
 // longer holds that state; the receiver waits for a new snapshot.
 message SnapshotChunk {
   optional bytes after = 1;
@@ -273,4 +316,163 @@ message SnapshotChunk {
   optional bytes last = 3;
   bool done = 4;
   bool gone = 5;
+  uint64 after_ts = 6;
+  uint64 last_ts = 7;
+}
+
+// What an ordered group logs (zeta_replica::order).
+message Order {
+  // The first one: from here on the group is ordered. No entries with it.
+  bool begin = 1;
+  repeated OrderEntry entries = 2;
+}
+
+message OrderEntry {
+  oneof entry {
+    OrderPart part = 1;
+    OrderId refused = 2;
+    OrderOutcomes outcomes = 3;
+    uint64 closed = 4;
+    uint64 reserved = 5;
+    uint64 too_old = 6;
+    OrderIds forgotten = 7;
+    OrderReply reply = 8;
+  }
+}
+
+message OrderId {
+  fixed64 birth = 1;
+  fixed64 nonce = 2;
+}
+
+message OrderIds {
+  repeated OrderId ids = 1;
+}
+
+message OrderPlace {
+  fixed64 ts = 1;
+  uint32 group = 2;
+}
+
+message OrderPart {
+  OrderId id = 1;
+  OrderPlace place = 2;
+  repeated uint32 groups = 3;
+  // A zeta.v1.TxnRequest, encoded once where the request came in.
+  bytes part = 4;
+  // For the first group only.
+  Origin origin = 5;
+  // With an origin, if there are several groups: what each has of the whole.
+  repeated OrderShare shares = 6;
+}
+
+// Where a part's conditions and operations sit in the whole transaction.
+message OrderShare {
+  repeated uint32 conditions = 1;
+  repeated uint32 ops = 2;
+}
+
+// What to answer a request of a session with when it comes again. The first
+// group of a transaction logs it as the outcome.
+message OrderReply {
+  OrderId id = 1;
+  Origin origin = 2;
+  zeta.v1.TxnResponse outcome = 3;
+}
+
+message OrderOutcomes {
+  repeated OrderId happened = 1;
+  repeated OrderId not = 2;
+}
+
+message OrderAnswer {
+  uint32 group = 1;
+  // Both unset if it never happened, whatever its own conditions say.
+  OrderPlace place = 2;
+  zeta.v1.TxnResponse outcome = 3;
+}
+
+// What a replica of an ordered group keeps of a transaction in its log, by
+// id (layout::ORDER_INDEX).
+message OrderRow {
+  // While it waits.
+  OrderPart part = 1;
+  // What the groups said; once finished, only what this one did.
+  repeated OrderAnswer answers = 2;
+  repeated uint32 groups = 3;
+  bool decided = 4;
+  bool happened = 5;
+  bool logged = 6;
+  bool forgotten = 7;
+  // What failed in the part as it was logged. The part above is then only what
+  // may fail before that.
+  OrderAnswer unfit = 8;
+  // Once finished, the reply that is yet to be logged. Without an id.
+  OrderReply reply = 9;
+}
+
+// How far its log is.
+message OrderMarks {
+  uint64 top = 1;
+  uint64 closed = 2;
+  uint64 reserved = 3;
+  uint64 too_old = 4;
+}
+
+message OrderMessages {
+  repeated OrderMessage messages = 1;
+  bool to_client = 2;
+  // Of a part from where a client sent the transaction: how long the client
+  // still waits. After that it is dropped, unless it was logged (R-API-3).
+  optional uint64 left_ms = 3;
+}
+
+message OrderMessage {
+  oneof message {
+    OrderPart part = 1;
+    OrderReplied replied = 2;
+    OrderTime time = 3;
+    OrderAnswered answer = 4;
+    OrderAsk ask = 5;
+    OrderId gone = 6;
+    OrderFrom may = 7;
+    OrderFrom done = 8;
+    OrderId overloaded = 9;
+    OrderFrom not_yet = 10;
+    // A shard is to move, or does (replica.rs, "moves").
+    ShardMove move = 11;
+    ShardMove take = 12;
+    ShardMove taken = 13;
+    ShardMove moved = 14;
+  }
+}
+
+message OrderReplied {
+  OrderId id = 1;
+  zeta.v1.TxnResponse outcome = 2;
+  zeta.v1.Error error = 3;
+  fixed64 ts = 4;
+}
+
+message OrderTime {
+  OrderId id = 1;
+  uint32 from = 2;
+  OrderPlace place = 3;
+  bool logged = 4;
+}
+
+message OrderAnswered {
+  OrderId id = 1;
+  OrderAnswer answer = 2;
+}
+
+message OrderAsk {
+  OrderId id = 1;
+  uint32 from = 2;
+  bool refuse = 3;
+}
+
+message OrderFrom {
+  OrderId id = 1;
+  uint32 from = 2;
 }

@@ -1,7 +1,7 @@
-//! The meta range's table of nodes (R-REPL-4b): for each node, by its
+//! The meta group's table of nodes (R-REPL-4b): for each node, by its
 //! slot, whether it was removed from the cluster and the zone it last
-//! reported. Range leaders read it to take a removed node's replicas out
-//! of their ranges and never to add one back; an evacuation (R-HA-5)
+//! reported. Group leaders read it to take a removed node's replicas out
+//! of their groups and never to add one back; an evacuation (R-HA-5)
 //! finds a zone's nodes in it, including nodes that are down.
 
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use super::{Db, record_applied};
 /// What the cluster knows of one node.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeInfo {
-    /// Removed from the cluster: no range keeps or adds a replica of it
+    /// Removed from the cluster: no group keeps or adds a replica of it
     /// until it is admitted again.
     pub removed: bool,
     /// The zone it last reported (R-K8S-3); empty if none.
@@ -64,10 +64,10 @@ pub const MAX_ZONE_BYTES: usize = 128;
 /// The table of nodes, by slot.
 pub type Nodes = BTreeMap<u64, NodeInfo>;
 
-/// The table of nodes in `store`, if range `sys` is the meta range.
+/// The table of nodes in `store`, if group `sys` is the meta group.
 pub(super) fn load_nodes(sys: u32, store: &Lsm) -> Result<Nodes> {
     let mut out = BTreeMap::new();
-    if sys != layout::system_ks(layout::META_RANGE) {
+    if sys != layout::system_ks(layout::META_GROUP) {
         return Ok(out);
     }
     {
@@ -93,13 +93,13 @@ pub(super) fn load_nodes(sys: u32, store: &Lsm) -> Result<Nodes> {
 }
 
 impl Db {
-    /// In the meta range: the table of nodes, by slot; empty elsewhere.
+    /// In the meta group: the table of nodes, by slot; empty elsewhere.
     pub fn nodes(&self) -> Arc<Nodes> {
         // Invariant: no code panics while holding this lock.
         self.nodes.read().expect("nodes lock poisoned").clone()
     }
 
-    /// In the meta range: the slots removed from the cluster.
+    /// In the meta group: the slots removed from the cluster.
     pub fn removed_nodes(&self) -> std::collections::BTreeSet<u64> {
         self.nodes()
             .iter()
@@ -108,7 +108,7 @@ impl Db {
             .collect()
     }
 
-    /// In the meta range: the removed slots that no range has a replica on
+    /// In the meta group: the removed slots that no group has a replica on
     /// any more, nor is to have one (R-REPL-4b). They may leave for good.
     pub fn nodes_out(&self) -> std::collections::BTreeSet<u64> {
         let mut removed = self.removed_nodes();
@@ -119,13 +119,13 @@ impl Db {
         removed
     }
 
-    /// In the meta range: apply `change` to the table of nodes, as the
+    /// In the meta group: apply `change` to the table of nodes, as the
     /// command at log index `at`. Removing a removed node or admitting a
     /// present one changes nothing; so does recording the zone it has.
     pub fn change_nodes_at(&self, change: &NodeChange, at: Option<u64>) -> Result<()> {
-        if self.sys != layout::system_ks(layout::META_RANGE) {
+        if self.sys != layout::system_ks(layout::META_GROUP) {
             return Err(Error::InvalidArgument(
-                "the table of nodes is in the meta range".into(),
+                "the table of nodes is in the meta group".into(),
             ));
         }
         let slots = match change {

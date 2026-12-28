@@ -28,8 +28,8 @@ fn single_node_config() -> Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         data: temp_path(),
         tick: Duration::from_millis(10),
-        // One besides the meta range: enough unless a test needs more.
-        ranges: 1,
+        // One besides the meta group: enough unless a test needs more.
+        groups: 1,
         ..Config::default()
     }
 }
@@ -325,8 +325,8 @@ fn node_config(id: u64, peers: &BTreeMap<u64, String>, data: &std::path::Path) -
         peers: peers.clone(),
         data: data.join(format!("n{id}")),
         tick: Duration::from_millis(10),
-        // One besides the meta range: enough unless a test needs more.
-        ranges: 1,
+        // One besides the meta group: enough unless a test needs more.
+        groups: 1,
         ..Config::default()
     }
 }
@@ -339,10 +339,10 @@ fn three_peers() -> (BTreeMap<u64, String>, std::path::PathBuf) {
     (peers, temp_path())
 }
 
-/// The range the first keyspace goes to: the lowest besides the meta range.
+/// The group the first keyspace goes to: the lowest besides the meta group.
 const FIRST: u32 = 1;
 
-/// The leader of the first keyspace's range once it has settled on the node
+/// The leader of the first keyspace's group once it has settled on the node
 /// it prefers (R-PART-5), so that it does not move during a test. For a
 /// cluster of three, all up.
 async fn wait_for_settled_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
@@ -356,26 +356,26 @@ async fn wait_for_settled_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     panic!("the leader never settled on node {preferred}");
 }
 
-/// The leader of the first keyspace's range.
+/// The leader of the first keyspace's group.
 async fn wait_for_leader(nodes: &BTreeMap<u64, Server>) -> u64 {
     wait_for_leader_of(nodes, FIRST).await
 }
 
-/// The leader of `range`, once it has one. A candidate and then its voter
+/// The leader of `group`, once it has one. A candidate and then its voter
 /// sync to disk before a vote counts, and elections here time out after 100
 /// to 200 ms: while a busy machine's syncs take about that long, hardly any
 /// succeeds. So this waits far longer than an election takes, for such a
 /// spell to pass.
-async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, range: u32) -> u64 {
+async fn wait_for_leader_of(nodes: &BTreeMap<u64, Server>, group: u32) -> u64 {
     for _ in 0..3000 {
         for (id, s) in nodes {
-            if s.leader_of(range) == *id {
+            if s.leader_of(group) == *id {
                 return *id;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("no leader elected for range {range}");
+    panic!("no leader elected for group {group}");
 }
 
 /// Start a node right after killing it. A kill stops the old node's
@@ -617,7 +617,7 @@ async fn a_node_knows_how_much_its_deletions_take() {
 async fn a_request_needs_a_deadline() {
     use zeta_proto::pb;
     let (server, c) = start().await;
-    // The client tries again until the range has a leader. The raw request
+    // The client tries again until the group has a leader. The raw request
     // below does not.
     let missing = c.get("k", &tuple![1u64]).await;
     assert_eq!(missing.unwrap_err(), Error::KeyspaceNotFound("k".into()));
@@ -676,11 +676,16 @@ async fn malformed_transactions_are_refused() {
     ));
 }
 
+fn in_session(session: u128, seq: u64) -> Option<zeta_proto::pb::Origin> {
+    let session = zeta_proto::session_to_pb(session);
+    Some(zeta_proto::pb::Origin { session, seq })
+}
+
 /// One request over a raw connection, as a client that controls its own
 /// session and sequence numbers would send it.
 async fn raw_call(
     addr: std::net::SocketAddr,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -689,7 +694,7 @@ async fn raw_call(
 
 async fn raw_call_on(
     s: &mut tokio::net::TcpStream,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     raw_call_flags(s, origin, op, false).await
@@ -697,14 +702,14 @@ async fn raw_call_on(
 
 async fn raw_call_flags(
     s: &mut tokio::net::TcpStream,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
     no_forward: bool,
 ) -> zeta_proto::pb::Response {
-    use zeta_proto::{self as wire, pb};
+    use zeta_proto::pb;
     let req = pb::Request {
         timeout_ms: 5000,
-        origin: origin.map(wire::origin_to_pb),
+        origin,
         op: Some(op),
         ..Default::default()
     };
@@ -761,7 +766,7 @@ async fn a_retried_write_is_applied_once() {
             ttl_ms: None,
         })
     };
-    let unregistered = raw_call(server.addr, Some(Origin { session, seq: 0 }), put(1)).await;
+    let unregistered = raw_call(server.addr, in_session(session, 0), put(1)).await;
     let Some(pb::response::Result::Error(e)) = unregistered.result else {
         panic!("{unregistered:?}");
     };
@@ -769,7 +774,7 @@ async fn a_retried_write_is_applied_once() {
     assert_eq!(c.get("k", &tuple![1u64]).await.unwrap(), None);
 
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-        range: FIRST,
+        keyspace: "k".into(),
         session: wire::session_to_pb(session),
     });
     for _ in 0..2 {
@@ -779,11 +784,11 @@ async fn a_retried_write_is_applied_once() {
             "{r:?}"
         );
     }
-    let o = Some(Origin { session, seq: 7 });
-    let first = raw_call(server.addr, o, put(1)).await;
-    let retry = raw_call(server.addr, o, put(2)).await;
+    let o = in_session(session, 7);
+    let first = raw_call(server.addr, o.clone(), put(1)).await;
+    let retry = raw_call(server.addr, o.clone(), put(2)).await;
     assert!(matches!(first.result, Some(pb::response::Result::Write(_))));
-    // The answer, with the range's timestamp then: no earlier (R-CONS-6).
+    // The answer, with the group's timestamp then: no earlier (R-CONS-6).
     assert_eq!(
         first.result, retry.result,
         "the retry gets the first answer"
@@ -792,7 +797,7 @@ async fn a_retried_write_is_applied_once() {
     let rec = c.get("k", &tuple![1u64]).await.unwrap().unwrap();
     assert_eq!(rec.value, vec![1]);
     // The next sequence number is a new request.
-    let next = raw_call(server.addr, Some(Origin { session, seq: 8 }), put(3)).await;
+    let next = raw_call(server.addr, in_session(session, 8), put(3)).await;
     assert_ne!(next, first);
     assert_eq!(
         c.get("k", &tuple![1u64]).await.unwrap().unwrap().value,
@@ -899,7 +904,7 @@ async fn a_client_recovers_from_an_evicted_session() {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             for i in 0..per {
                 let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-                    range: 0,
+                    keyspace: "k".into(),
                     session: wire::session_to_pb((1 << 100) + t * per + i),
                 });
                 let r = raw_call_on(&mut s, None, op).await;
@@ -1137,52 +1142,86 @@ impl zeta_core::linearize::Model for Register {
 // spec: R-VER-3, R-HA-1, R-API-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_cluster_history_is_linearizable() {
-    real_cluster_history(1, 0, &["r"]).await;
+    real_cluster_history(1, 0, &["r"], false).await;
 }
 
-/// The same with four ranges and keyspaces in three of them: each range
-/// elects its own leader, and clients follow each range's leader and keep
+/// The same with four groups and keyspaces in three of them: each group
+/// elects its own leader, and clients follow each group's leader and keep
 /// a session in each.
 // spec: R-VER-3, R-HA-1, R-API-6, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_cluster_of_ranges_history_is_linearizable() {
-    let names = three_keyspaces_in_three_ranges();
+async fn a_real_cluster_of_groups_history_is_linearizable() {
+    let names = three_keyspaces_in_three_groups();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    real_cluster_history(3, 0, &names).await;
+    real_cluster_history(3, 0, &names, false).await;
 }
 
-/// The same with two replica threads, each driving two of the ranges, so
-/// threads apply ranges concurrently and also interleave several of their
+/// The same while the keyspaces' shards move from group to group.
+// spec: R-VER-3, R-HA-1, R-API-6, R-PART-8
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_cluster_whose_shards_move_is_linearizable() {
+    let names = three_keyspaces_in_three_groups();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    real_cluster_history(3, 0, &names, true).await;
+}
+
+/// Move the shards of `names` between groups 1 to `groups`, one after the
+/// other, until `stop`. Returns how many arrived.
+fn keep_moving(
+    c: Client,
+    names: Vec<String>,
+    groups: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<u32> {
+    tokio::spawn(async move {
+        let (mut i, mut moved, mut longest) = (0, 0, Duration::ZERO);
+        while !stop.load(Ordering::Relaxed) {
+            i += 1;
+            let to = 1 + (i * 7 / 3) as u32 % groups;
+            let began = std::time::Instant::now();
+            if c.move_shard(&names[i % names.len()], to).await.is_ok() {
+                moved += 1;
+                longest = longest.max(began.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("{moved} of {i} moves done, the longest in {longest:?}");
+        moved
+    })
+}
+
+/// The same with two replica threads, each driving two of the groups, so
+/// threads apply groups concurrently and also interleave several of their
 /// own (R-PERF-4).
 // spec: R-VER-3, R-HA-1, R-PART-5, R-PERF-4
 #[tokio::test(flavor = "multi_thread")]
-async fn ranges_on_shared_replica_threads_stay_linearizable() {
-    let names = three_keyspaces_in_three_ranges();
+async fn groups_on_shared_replica_threads_stay_linearizable() {
+    let names = three_keyspaces_in_three_groups();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    real_cluster_history(3, 2, &names).await;
+    real_cluster_history(3, 2, &names, false).await;
 }
 
 /// A register: its keyspace and key.
 type RegKey = (String, u64);
 type RegHistOp = zeta_core::linearize::Op<RegOp, Option<u64>>;
 
-/// Each range's leader, once every range has one.
-async fn range_leaders(nodes: &BTreeMap<u64, Server>, ranges: u32) -> Vec<u64> {
+/// Each group's leader, once every group has one.
+async fn group_leaders(nodes: &BTreeMap<u64, Server>, groups: u32) -> Vec<u64> {
     let mut v = Vec::new();
-    for r in 0..ranges {
+    for r in 0..groups {
         v.push(wait_for_leader_of(nodes, r).await);
     }
     v
 }
 
-/// Three keyspace names. Created in a cluster of at least three ranges
-/// that holds no other keyspaces, they land in three different ranges:
-/// the meta range places each in the range with the fewest (R-PART-6).
-fn three_keyspaces_in_three_ranges() -> Vec<String> {
+/// Three keyspace names. Created in a cluster of at least three groups
+/// that holds no other keyspaces, they land in three different groups:
+/// the meta group places each in the group with the fewest (R-PART-6).
+fn three_keyspaces_in_three_groups() -> Vec<String> {
     (0..3).map(|i| format!("ks{i}")).collect()
 }
 
-/// The range node `addr` says keyspace `ks` lives in.
+/// The group node `addr` says keyspace `ks` lives in.
 async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
     use zeta_proto::pb;
     // This node may still have to learn of the keyspace.
@@ -1192,8 +1231,8 @@ async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
         });
         match raw_call(addr, None, op).await.result {
             Some(pb::response::Result::Topology(t)) => {
-                if let Some(range) = t.placements[0].range {
-                    return range;
+                if let Some(group) = t.placements[0].group {
+                    return group;
                 }
             }
             r => panic!("{r:?}"),
@@ -1203,7 +1242,7 @@ async fn placed(addr: std::net::SocketAddr, ks: &str) -> u32 {
     panic!("{ks} is not placed")
 }
 
-async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
+async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str], moves: bool) {
     use zeta_core::linearize::{Op, Verdict, check};
     const KEYS: u64 = 3;
     let data = temp_path();
@@ -1211,7 +1250,7 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let config = |id| Config {
-        ranges,
+        groups,
         replica_threads: threads,
         ..node_config(id, &peers, &data)
     };
@@ -1288,22 +1327,26 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
             h
         }));
     }
-    // Three failovers: kill a range's leader (each round another range),
+    let mover = moves.then(|| keep_moving(admin, keyspaces.clone(), groups, stop.clone()));
+    // Three failovers: kill a group's leader (each round another group),
     // and restart it once a new one leads, so that every round has a
     // quorum and writes in flight.
     for round in 0..3u32 {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let range = round % (ranges + 1);
-        let leaders: Vec<u64> = range_leaders(&nodes, ranges + 1).await;
-        eprintln!("round {round}: range leaders {leaders:?}");
-        let leader = leaders[range as usize];
+        let group = round % (groups + 1);
+        let leaders: Vec<u64> = group_leaders(&nodes, groups + 1).await;
+        eprintln!("round {round}: group leaders {leaders:?}");
+        let leader = leaders[group as usize];
         nodes.remove(&leader).unwrap().kill();
-        wait_for_leader_of(&nodes, range).await;
+        wait_for_leader_of(&nodes, group).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         nodes.insert(leader, Server::start(config(leader)).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.store(true, Ordering::Relaxed);
+    if let Some(m) = mover {
+        assert!(m.await.unwrap() > 0, "no shard ever moved");
+    }
     let mut by_key: BTreeMap<RegKey, Vec<RegHistOp>> = BTreeMap::new();
     for t in tasks {
         for (k, op) in t.await.unwrap() {
@@ -1341,15 +1384,15 @@ async fn real_cluster_history(ranges: u32, threads: u32, keyspaces: &[&str]) {
     );
 }
 
-/// A transaction may span ranges (R-TXN-6), all or nothing, and a node
-/// refuses data written with another range count.
+/// A transaction may span groups (R-TXN-6), all or nothing. The settings say
+/// only how many groups the cluster is founded with.
 // spec: R-PART-5, R-TXN-1, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
-async fn transactions_span_ranges_and_ranges_are_fixed() {
+async fn transactions_span_groups() {
     use zeta_proto::{self as wire, pb};
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     let cfg = Config {
-        ranges: 3,
+        groups: 3,
         ..single_node_config()
     };
     let data = cfg.data.clone();
@@ -1379,10 +1422,10 @@ async fn transactions_span_ranges_and_ranges_are_fixed() {
         ops: vec![put(&names[0], 3), put(&names[1], 3)],
     };
     let zeta_core::TxnOutcome::Committed(results) = c.txn(&across).await.unwrap() else {
-        panic!("a transaction across two ranges commits");
+        panic!("a transaction across two groups commits");
     };
     assert_eq!(results.len(), 2);
-    // One that fails a condition in one range does nothing in either.
+    // One that fails a condition in one group does nothing in either.
     let refused = zeta_core::Txn {
         conditions: vec![zeta_core::TxnCondition {
             keyspace: names[1].clone(),
@@ -1412,25 +1455,14 @@ async fn transactions_span_ranges_and_ranges_are_fixed() {
         assert_eq!(got, want, "{ks}");
     }
     server.stop().await;
-    for ranges in [1, 2] {
-        let other = Config {
-            ranges,
-            data: data.clone(),
-            ..single_node_config()
-        };
-        assert!(matches!(
-            Server::start(other).await,
-            Err(zeta_core::Error::InvalidArgument(_))
-        ));
-    }
-    // The same count reopens the data.
     let again = Server::start(Config {
-        ranges: 3,
+        groups: 1,
         data,
         ..single_node_config()
     })
     .await
     .unwrap();
+    assert_eq!(again.groups(), 3);
     let c = Client::connect(again.addr).await.unwrap();
     assert_eq!(
         c.get(&names[0], &tuple![1u64])
@@ -1441,65 +1473,17 @@ async fn transactions_span_ranges_and_ranges_are_fixed() {
     );
 }
 
-/// Data is opened only with the range count it was created with, and not
-/// without a record of it; a fresh volume, or a first start that crashed
-/// before recording its count, has none yet.
-// spec: R-PART-5, R-STOR-2
-#[tokio::test(flavor = "multi_thread")]
-async fn a_range_count_is_recorded_once() {
-    let old = single_node_config();
-    let server = Server::start(old.clone()).await.unwrap();
-    let c = Client::connect(server.addr).await.unwrap();
-    c.create_keyspace("k", &[]).await.unwrap();
-    c.put("k", tuple![1u64], vec![1]).await.unwrap();
-    server.stop().await;
-    let four = |data: &std::path::Path| Config {
-        ranges: 3,
-        data: data.to_path_buf(),
-        ..single_node_config()
-    };
-    assert!(matches!(
-        Server::start(four(&old.data)).await,
-        Err(Error::InvalidArgument(_))
-    ));
-    let again = Server::start(old.clone()).await.unwrap();
-    let c = Client::connect(again.addr).await.unwrap();
-    assert_eq!(
-        c.get("k", &tuple![1u64]).await.unwrap().map(|r| r.value),
-        Some(vec![1])
-    );
-    again.stop().await;
-    std::fs::remove_file(old.data.join("RANGES")).unwrap();
-    assert!(matches!(
-        Server::start(old.clone()).await,
-        Err(Error::Corruption(_))
-    ));
-
-    // A fresh volume's root, after a first start that died mid-write.
-    let fresh = temp_path();
-    std::fs::create_dir_all(fresh.join("lost+found")).unwrap();
-    std::fs::write(fresh.join("RANGES.tmp"), "").unwrap();
-    let server = Server::start(four(&fresh)).await.unwrap();
-    server.stop().await;
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("RANGES"))
-            .unwrap()
-            .trim(),
-        "3"
-    );
-}
-
 /// `raw_call`, retried on `NOT_LEADER`: the request was not executed, and
 /// the node asked will know the new leader shortly (an election, or a
 /// leader moved by balancing). A simple client's only duty (R-WIRE-2).
 async fn raw_call_retrying(
     addr: std::net::SocketAddr,
-    origin: Option<Origin>,
+    origin: Option<zeta_proto::pb::Origin>,
     op: zeta_proto::pb::request::Op,
 ) -> zeta_proto::pb::Response {
     use zeta_proto::pb;
     for _ in 0..100 {
-        let r = raw_call(addr, origin, op.clone()).await;
+        let r = raw_call(addr, origin.clone(), op.clone()).await;
         match &r.result {
             Some(pb::response::Result::Error(e)) if e.code == pb::ErrorCode::NotLeader as i32 => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1510,7 +1494,7 @@ async fn raw_call_retrying(
     panic!("no leader for 2 s");
 }
 
-/// The nodes holding each range, as the node says (R-WIRE-2).
+/// The nodes holding each group, as the node says (R-WIRE-2).
 async fn holders(addr: std::net::SocketAddr) -> Vec<Vec<u64>> {
     use zeta_proto::pb;
     let ask = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
@@ -1521,7 +1505,7 @@ async fn holders(addr: std::net::SocketAddr) -> Vec<Vec<u64>> {
     t.holders.into_iter().map(|h| h.slots).collect()
 }
 
-/// Wait until the node says that these nodes hold each range.
+/// Wait until the node says that these nodes hold each group.
 async fn wait_for_holders(addr: std::net::SocketAddr, want: &[Vec<u64>]) {
     let mut held = Vec::new();
     for _ in 0..500 {
@@ -1535,11 +1519,11 @@ async fn wait_for_holders(addr: std::net::SocketAddr, want: &[Vec<u64>]) {
 }
 
 /// A client that does not follow leaders is served by any node: each
-/// forwards a request to its range's leader once. One that asks for
+/// forwards a request to its group's leader once. One that asks for
 /// redirects gets them.
 // spec: R-WIRE-2, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
-async fn any_node_forwards_to_the_range_leader() {
+async fn any_node_forwards_to_the_group_leader() {
     use zeta_proto::{self as wire, pb};
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
@@ -1548,20 +1532,20 @@ async fn any_node_forwards_to_the_range_leader() {
     let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
-            ranges: 3,
+            groups: 3,
             ..node_config(id, &peers, &data)
         };
         starts.push((id, cfg));
     }
     let nodes = start_nodes(starts).await;
-    let leaders = range_leaders(&nodes, 4).await;
-    let names = three_keyspaces_in_three_ranges();
+    let leaders = group_leaders(&nodes, 4).await;
+    let names = three_keyspaces_in_three_groups();
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
     // Each keyspace is created through a node that does not lead the
-    // meta range, where schema changes go (R-PART-6).
+    // meta group, where schema changes go (R-PART-6).
     for ks in &names {
-        let range = zeta_core::layout::META_RANGE;
-        let other = (1..=3).find(|id| *id != leaders[range as usize]).unwrap();
+        let group = zeta_core::layout::META_GROUP;
+        let other = (1..=3).find(|id| *id != leaders[group as usize]).unwrap();
         let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: ks.clone(),
             indexes: vec![],
@@ -1573,7 +1557,7 @@ async fn any_node_forwards_to_the_range_leader() {
             "{r:?}"
         );
     }
-    // Every node takes writes and strong reads for every range.
+    // Every node takes writes and strong reads for every group.
     for (i, ks) in names.iter().enumerate() {
         for id in 1..=3u64 {
             let v = vec![i as u8, id as u8];
@@ -1658,18 +1642,18 @@ async fn any_node_forwards_to_the_range_leader() {
             }
         }
     }
-    // Every node learns from the leaders which nodes hold each range.
+    // Every node learns from the leaders which nodes hold each group.
     for id in 1..=3 {
         wait_for_holders(addr(id), &vec![vec![1, 2, 3]; 4]).await;
     }
     // Asking for a redirect gets one, naming the leader. Leaders move
-    // until each range has its preferred one (R-PART-3), node r mod 3 + 1;
+    // until each group has its preferred one (R-PART-3), node r mod 3 + 1;
     // wait for that, and for another node to know it.
-    let range = placed(addr(1), &names[0]).await;
-    let leader = 1 + u64::from(range) % 3;
+    let group = placed(addr(1), &names[0]).await;
+    let leader = 1 + u64::from(group) % 3;
     let other = (1..=3).find(|id| *id != leader).unwrap();
     for _ in 0..500 {
-        if nodes[&leader].leader_of(range) == leader && nodes[&other].leader_of(range) == leader {
+        if nodes[&leader].leader_of(group) == leader && nodes[&other].leader_of(group) == leader {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1691,42 +1675,10 @@ async fn any_node_forwards_to_the_range_leader() {
     );
 }
 
-/// A node started with another range count is refused by its peers, and
-/// refuses them: it would place keyspaces in other ranges. The others,
-/// a quorum, run without it. (Nodes that would found a cluster together wait
-/// until they agree.)
-// spec: R-PART-5, R-WIRE-1
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_with_another_range_count_is_kept_out() {
-    let data = temp_path();
-    let peers: BTreeMap<u64, String> = (1..=3)
-        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
-        .collect();
-    let cfg = |id, ranges| Config {
-        ranges,
-        ..node_config(id, &peers, &data)
-    };
-    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id, 3))).collect()).await;
-    range_leaders(&nodes, 4).await;
-    nodes.remove(&3).unwrap().kill();
-    std::fs::remove_dir_all(data.join("n3")).unwrap();
-    let other = start_again(|| cfg(3, 2)).await;
-    let leaders = range_leaders(&nodes, 4).await;
-    assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
-    // Long enough for many heartbeats: node 3 hears none of them.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    for r in 0..2 {
-        assert_eq!(other.leader_of(r), 0, "node 3 learned range {r}'s leader");
-    }
-    let c = Client::connect(peers[&1].parse().unwrap()).await.unwrap();
-    c.create_keyspace("k", &[]).await.unwrap();
-    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
-}
-
 /// Nodes that found a cluster wait until each has recorded that it does,
 /// before any votes: here nodes 1 and 2 did, and the others start late, with
 /// a node more than those two counted on. They go by what is recorded, and
-/// the new node joins. Were the late ones to join, a range on two of them
+/// the new node joins. Were the late ones to join, a group on two of them
 /// could never elect a leader. No node starts with another replication
 /// factor than the cluster's.
 // spec: R-REPL-4a, R-K8S-6, R-HA-1
@@ -1739,7 +1691,7 @@ async fn founders_that_start_late_still_found_the_cluster() {
     let cfg = |id: u64, of: u64| {
         let of = peers.range(..=of).map(|(k, v)| (*k, v.clone())).collect();
         Config {
-            ranges: 5,
+            groups: 5,
             ..node_config(id, &of, &data)
         }
     };
@@ -1747,7 +1699,7 @@ async fn founders_that_start_late_still_found_the_cluster() {
     for id in [1, 2] {
         let dir = data.join(format!("n{id}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let text = format!("{id}\nreplicas 3\nfounders 1 2 3 4 5\n");
+        let text = format!("{id}\nreplicas 3\ngroups 6\nfounders 1 2 3 4 5\n");
         std::fs::write(dir.join("NODE"), text).unwrap();
         start_soon(&mut starts, id, cfg(id, 5));
     }
@@ -1758,7 +1710,7 @@ async fn founders_that_start_late_still_found_the_cluster() {
         start_soon(&mut starts, id, cfg(id, 6));
     }
     let mut nodes = started(starts).await;
-    range_leaders(&nodes, 6).await;
+    group_leaders(&nodes, 6).await;
     for (id, n) in &nodes {
         let founded = n.id() == *id;
         assert_eq!(founded, *id != 6, "node {id}: {}", n.id());
@@ -1791,7 +1743,7 @@ async fn the_replication_factor_changes() {
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 5,
+        groups: 5,
         ..node_config(id, &peers, &data)
     };
     let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
@@ -1806,7 +1758,7 @@ async fn the_replication_factor_changes() {
         c.set_replication_factor(factor).await.unwrap();
         assert_eq!(c.replication_factor().await.unwrap(), factor);
         let even = |n: &[Node]| n.iter().all(|n| n.replicas == each);
-        let done = wait_nodes(&c, "every range has its replicas", even);
+        let done = wait_nodes(&c, "every group has its replicas", even);
         let writes = async {
             write_range(&c, written, written + 200).await;
             written += 200;
@@ -1828,18 +1780,18 @@ async fn the_replication_factor_changes() {
     panic!("{:?}", c.replication_factor().await);
 }
 
-/// Losing a node that leads some ranges and follows others, by a crash and
-/// then by a graceful stop, leaves every range writable, and no
-/// acknowledged write in any range is lost.
+/// Losing a node that leads some groups and follows others, by a crash and
+/// then by a graceful stop, leaves every group writable, and no
+/// acknowledged write in any group is lost.
 // spec: R-PART-5, R-HA-3, R-HA-4, R-API-5
 #[tokio::test(flavor = "multi_thread")]
-async fn ranges_survive_losing_their_leaders() {
+async fn groups_survive_losing_their_leaders() {
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 3,
+        groups: 3,
         ..node_config(id, &peers, &data)
     };
     let mut starts = Vec::new();
@@ -1847,7 +1799,7 @@ async fn ranges_survive_losing_their_leaders() {
         starts.push((id, cfg(id)));
     }
     let mut nodes = start_nodes(starts).await;
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     for ks in &names {
@@ -1874,8 +1826,8 @@ async fn ranges_survive_losing_their_leaders() {
     };
     write(0, 100).await;
 
-    // Crash the node that leads the most ranges.
-    let leaders = range_leaders(&nodes, 4).await;
+    // Crash the node that leads the most groups.
+    let leaders = group_leaders(&nodes, 4).await;
     let busiest = (1..=3u64)
         .max_by_key(|id| leaders.iter().filter(|l| *l == id).count())
         .unwrap();
@@ -1887,20 +1839,20 @@ async fn ranges_survive_losing_their_leaders() {
     // so a hand-off to a peer right after its restart needs an election.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Stop a node that leads a range gracefully: it hands its ranges off,
+    // Stop a node that leads a group gracefully: it hands its groups off,
     // and returns early only once it leads none. Waiting out its time
     // limit (3 s) means a hand-off failed.
-    let leaders = range_leaders(&nodes, 4).await;
-    let range = placed(peers[&1].parse().unwrap(), &names[0]).await;
-    let leaving = leaders[range as usize];
+    let leaders = group_leaders(&nodes, 4).await;
+    let group = placed(peers[&1].parse().unwrap(), &names[0]).await;
+    let leaving = leaders[group as usize];
     let started = std::time::Instant::now();
     nodes.remove(&leaving).unwrap().stop().await;
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "the stop took {:?}: a range was not handed off",
+        "the stop took {:?}: a group was not handed off",
         started.elapsed()
     );
-    range_leaders(&nodes, 4).await;
+    group_leaders(&nodes, 4).await;
     write(300, 400).await;
 
     for ks in &names {
@@ -1915,23 +1867,22 @@ async fn ranges_survive_losing_their_leaders() {
     }
 }
 
-/// Transfers between accounts in different ranges keep the total, while
-/// the node leading the most ranges crashes and comes back (R-TXN-6). A
-/// crashed coordinator's transactions are recovered by whoever meets
-/// their locks, so every account stays readable.
+/// Transfers between accounts in different groups keep the total, while
+/// the node leading the most groups crashes and comes back (R-TXN-6).
+/// The groups finish what it had begun, so every account stays readable.
 // spec: R-TXN-6, R-TXN-1, R-HA-1
 #[tokio::test(flavor = "multi_thread")]
-async fn transfers_across_ranges_keep_the_total_through_a_crash() {
+async fn transfers_across_groups_keep_the_total_through_a_crash() {
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 3,
+        groups: 3,
         ..node_config(id, &peers, &data)
     };
     let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     const ACCOUNTS: u64 = 10;
@@ -1982,7 +1933,7 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
         }));
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let leaders = range_leaders(&nodes, 4).await;
+    let leaders = group_leaders(&nodes, 4).await;
     let busiest = (1..=3u64)
         .max_by_key(|id| leaders.iter().filter(|l| *l == id).count())
         .unwrap();
@@ -2015,7 +1966,7 @@ async fn transfers_across_ranges_keep_the_total_through_a_crash() {
 }
 
 /// A session write retried through other nodes, each forwarding it to the
-/// range's leader, is applied once: the retry gets the first answer.
+/// group's leader, is applied once: the retry gets the first answer.
 // spec: R-WIRE-2, R-API-6, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forwarded_retry_is_applied_once() {
@@ -2027,15 +1978,15 @@ async fn a_forwarded_retry_is_applied_once() {
     let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
-            ranges: 3,
+            groups: 3,
             ..node_config(id, &peers, &data)
         };
         starts.push((id, cfg));
     }
     let nodes = start_nodes(starts).await;
-    range_leaders(&nodes, 4).await;
+    group_leaders(&nodes, 4).await;
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    let ks = three_keyspaces_in_three_ranges().swap_remove(1);
+    let ks = three_keyspaces_in_three_groups().swap_remove(1);
     let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
         name: ks.clone(),
         indexes: vec![],
@@ -2046,10 +1997,9 @@ async fn a_forwarded_retry_is_applied_once() {
         matches!(r.result, Some(pb::response::Result::Ok(_))),
         "{r:?}"
     );
-    let range = placed(addr(1), &ks).await;
     let session = 0x5eed_u128;
     let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-        range,
+        keyspace: ks.clone(),
         session: wire::session_to_pb(session),
     });
     let r = raw_call_retrying(addr(2), None, register).await;
@@ -2067,15 +2017,15 @@ async fn a_forwarded_retry_is_applied_once() {
             ttl_ms: None,
         })
     };
-    let o = Some(Origin { session, seq: 7 });
+    let o = in_session(session, 7);
     // Sent through every node in turn: whichever leads, the others forward.
-    let first = raw_call_retrying(addr(1), o, put(1)).await;
+    let first = raw_call_retrying(addr(1), o.clone(), put(1)).await;
     assert!(
         matches!(first.result, Some(pb::response::Result::Write(_))),
         "{first:?}"
     );
     for id in [2, 3] {
-        let retry = raw_call_retrying(addr(id), o, put(id as u8)).await;
+        let retry = raw_call_retrying(addr(id), o.clone(), put(id as u8)).await;
         assert_eq!(
             first.result, retry.result,
             "the retry through node {id} gets the first answer"
@@ -2093,37 +2043,130 @@ async fn a_forwarded_retry_is_applied_once() {
     assert_eq!(g.record.map(|r| r.value.to_vec()), Some(vec![1]));
 }
 
-/// Sessions are per range: evicting a client's session in one range
-/// leaves its others alone, and the client registers again only where it
-/// must; its writes everywhere go through.
-// spec: R-API-6, R-PART-5
+/// A transaction across groups, sent again in its session through any node, gets
+/// its first answer, whether it was applied or not, and does not run again. A
+/// session that its first keyspace does not know is refused, and nothing of the
+/// transaction is applied in any group.
+// spec: R-API-5, R-API-6, R-TXN-4, R-PART-5
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_evicted_in_one_range_leaves_the_others() {
+async fn a_transaction_across_groups_sent_again_gets_its_first_answer() {
     use zeta_proto::{self as wire, pb};
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         ..single_node_config()
     })
     .await
     .unwrap();
     let c = Client::connect(server.addr).await.unwrap();
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
+    let (a, b) = (&names[1], &names[0]);
+    for ks in [a, b] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let add = |ks: &str, delta| WriteOp::Add {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        delta,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = |delta, least: Option<Vec<u8>>| {
+        let there = |value| TxnCondition {
+            keyspace: b.clone(),
+            target: Target::Pk(tuple![value]),
+            cond: Condition::Exists,
+        };
+        pb::request::Op::Txn(wire::txn_to_pb(&Txn {
+            conditions: least
+                .into_iter()
+                .flatten()
+                .map(u64::from)
+                .map(there)
+                .collect(),
+            ops: vec![add(a, delta), add(b, delta), add(a, 1)],
+        }))
+    };
+    let session = 0x5eed_u128;
+    let error = |r: pb::Response| match r.result {
+        Some(pb::response::Result::Error(e)) => wire::error_from_pb(e),
+        r => panic!("{r:?}"),
+    };
+    let r = raw_call(server.addr, in_session(session, 0), txn(1, None)).await;
+    assert_eq!(error(r), Error::SessionExpired);
+    for ks in [a, b] {
+        assert_eq!(c.get(ks, &tuple![1u64]).await.unwrap(), None);
+        let register = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
+            session: wire::session_to_pb(session),
+            keyspace: ks.clone(),
+        });
+        let r = raw_call(server.addr, None, register).await;
+        assert!(
+            matches!(r.result, Some(pb::response::Result::Ok(_))),
+            "{r:?}"
+        );
+    }
+    let first = raw_call(server.addr, in_session(session, 7), txn(5, None)).await;
+    let Some(pb::response::Result::Txn(t)) = &first.result else {
+        panic!("{first:?}");
+    };
+    assert!(t.committed && t.results.len() == 3, "{t:?}");
+    for delta in [6, 7] {
+        let again = raw_call(server.addr, in_session(session, 7), txn(delta, None)).await;
+        assert_eq!(again.result, first.result);
+    }
+    // One that is not applied: what it requires of either comes later. Its first
+    // keyspace is the other one, which has a session of its own.
+    let needs = Some(vec![2, 3]);
+    let first = raw_call(server.addr, in_session(session, 7), txn(100, needs.clone())).await;
+    let Some(pb::response::Result::Txn(t)) = &first.result else {
+        panic!("{first:?}");
+    };
+    assert!(!t.committed && t.failed.len() == 2, "{t:?}");
+    for i in [2u64, 3] {
+        c.put(b, tuple![i], []).await.unwrap();
+    }
+    let again = raw_call(server.addr, in_session(session, 7), txn(100, needs.clone())).await;
+    assert_eq!(again.result, first.result);
+    let next = raw_call(server.addr, in_session(session, 8), txn(100, needs)).await;
+    assert!(matches!(&next.result, Some(pb::response::Result::Txn(t)) if t.committed));
+    for (ks, sum) in [(a, 107), (b, 105)] {
+        let v = c.get(ks, &tuple![1u64]).await.unwrap().unwrap().value;
+        assert_eq!(decode_number(&v), Some(sum), "{ks}");
+    }
+}
+
+/// Sessions are per keyspace: evicting a client's session of one leaves its
+/// others alone, and the client registers again only where it must; its writes
+/// everywhere go through.
+// spec: R-API-6, R-PART-5
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_evicted_in_one_keyspace_leaves_the_others() {
+    use zeta_proto::{self as wire, pb};
+    let server = Server::start(Config {
+        groups: 3,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    let names = three_keyspaces_in_three_groups();
     let (a, b) = (&names[0], &names[1]);
     for ks in [a, b] {
         c.create_keyspace(ks, &[]).await.unwrap();
         c.put(ks, tuple![0u64], [0]).await.unwrap();
     }
-    // Fill range a's session table with others, evicting the client's.
-    let range = placed(server.addr, a).await;
+    // Fill keyspace a's session table with others, evicting the client's.
     let mut tasks = Vec::new();
     let per = zeta_core::limits::MAX_SESSIONS as u128 / 64;
     for t in 0..64u128 {
-        let addr = server.addr;
+        let (addr, ks) = (server.addr, a.clone());
         tasks.push(tokio::spawn(async move {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             for i in 0..per {
                 let op = pb::request::Op::RegisterSession(pb::RegisterSessionRequest {
-                    range,
+                    keyspace: ks.clone(),
                     session: wire::session_to_pb((1 << 100) + t * per + i),
                 });
                 let r = raw_call_on(&mut s, None, op).await;
@@ -2166,7 +2209,7 @@ async fn admin_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 
 /// The admin endpoint of a three-node cluster: liveness answers at once,
 /// readiness once a leader is known and the node has caught up, metrics
-/// count requests by operation, and the status page names each range's
+/// count requests by operation, and the status page names each group's
 /// leader.
 // spec: R-WIRE-3, R-K8S-5, R-OBS-1, R-OBS-3
 #[tokio::test(flavor = "multi_thread")]
@@ -2178,7 +2221,7 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
-            ranges: 2,
+            groups: 2,
             admin: Some("127.0.0.1:0".parse().unwrap()),
             ..node_config(id, &peers, &data)
         };
@@ -2205,16 +2248,16 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     c.create_keyspace("k", &[]).await.unwrap();
     write_range(&c, 0, 10).await;
     assert!(c.get("missing", &tuple![1u64]).await.is_err());
-    // The client sends each request to its range's leader, so add up
+    // The client sends each request to its group's leader, so add up
     // what the three nodes counted.
     let mut metrics = Vec::new();
     for n in nodes.values() {
         let (code, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
         assert_eq!(code, 200);
-        // 0 for a moment if a range's leadership moves meanwhile.
+        // 0 for a moment if a group's leadership moves meanwhile.
         assert!(m.contains("\nzeta_ready "), "{m}");
-        assert!(m.contains("zeta_range_has_leader{range=\"1\"}"), "{m}");
-        // Queues, background work, pacing and how far each range's
+        assert!(m.contains("zeta_group_has_leader{group=\"1\"}"), "{m}");
+        // Queues, background work, pacing and how far each group's
         // resolved timestamp trails the clock (R-OBS-1).
         for series in [
             "\nzeta_queued_requests ",
@@ -2224,7 +2267,7 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             "\nzeta_storage_cache_hits_total ",
             "\nzeta_disk_free_bytes{dir=\"log\"} ",
             "\nzeta_storage_background_workers 3\n",
-            "zeta_range_resolved_lag_seconds{range=\"1\"} ",
+            "zeta_group_resolved_lag_seconds{group=\"1\"} ",
         ] {
             assert!(m.contains(series), "{series} missing from {m}");
         }
@@ -2238,7 +2281,7 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
             .map(|v| v.trim().parse::<u64>().unwrap())
             .sum()
     };
-    // Each range's leader, and only it, says how many replicas vote and
+    // Each group's leader, and only it, says how many replicas vote and
     // how many of those it hears from. A change of leader takes a moment.
     let mut voters = Vec::new();
     for _ in 0..500 {
@@ -2246,7 +2289,7 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
         for n in nodes.values() {
             let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
             let of = |l: &str| {
-                l.starts_with("zeta_range_voters") || l.starts_with("zeta_range_live_voters")
+                l.starts_with("zeta_group_voters") || l.starts_with("zeta_group_live_voters")
             };
             voters.extend(m.lines().filter(|l| of(l)).map(str::to_string));
         }
@@ -2259,20 +2302,20 @@ async fn the_admin_endpoint_reports_health_readiness_and_metrics() {
     assert_eq!(
         voters,
         [
-            "zeta_range_live_voters{range=\"0\"} 3",
-            "zeta_range_live_voters{range=\"1\"} 3",
-            "zeta_range_live_voters{range=\"2\"} 3",
-            "zeta_range_voters{range=\"0\"} 3",
-            "zeta_range_voters{range=\"1\"} 3",
-            "zeta_range_voters{range=\"2\"} 3",
+            "zeta_group_live_voters{group=\"0\"} 3",
+            "zeta_group_live_voters{group=\"1\"} 3",
+            "zeta_group_live_voters{group=\"2\"} 3",
+            "zeta_group_voters{group=\"0\"} 3",
+            "zeta_group_voters{group=\"1\"} 3",
+            "zeta_group_voters{group=\"2\"} 3",
         ]
     );
-    // At least the ten puts: one sent to a node that just lost its range's
+    // At least the ten puts: one sent to a node that just lost its group's
     // leadership is answered `NOT_LEADER` and sent again.
     let puts = total("zeta_request_duration_seconds_count{op=\"put\"}");
-    // Each write waited for a thread, a majority and its turn to be applied
-    // (R-OBS-4), and the client's trip to the node is not among the stages.
-    for stage in ["queue", "commit", "apply"] {
+    // Each write waited for a thread and for a majority (R-OBS-4), and the client's trip to the node is not among the stages.
+    // To be applied is part of the commit.
+    for stage in ["queue", "commit"] {
         let series = format!("zeta_request_stage_duration_seconds_count{{stage=\"{stage}\"}}");
         assert!(total(&series) >= 10, "{stage}: {metrics:?}");
     }
@@ -2383,7 +2426,7 @@ async fn metrics_are_well_formed_and_documented() {
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
 const METRIC_LABELS: [&str; 15] = [
-    "code", "dir", "le", "level", "link", "node", "op", "peer", "range", "reason", "stage",
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "group", "reason", "stage",
     "thread", "version", "work", "zone",
 ];
 
@@ -2413,7 +2456,7 @@ async fn a_node_behind_is_not_ready_until_it_catches_up() {
         write_range(&c, i * 100, (i + 1) * 100).await;
     }
     let (_, page) = admin_get(nodes[&leader].admin_addr.unwrap(), "/metrics").await;
-    let committed = metric(&page, "zeta_range_commit_index{range=\"0\"}");
+    let committed = metric(&page, "zeta_group_commit_index{group=\"0\"}");
 
     let late = Server::start(cfg(behind)).await.unwrap();
     let admin = late.admin_addr.unwrap();
@@ -2421,7 +2464,7 @@ async fn a_node_behind_is_not_ready_until_it_catches_up() {
     for _ in 0..1000 {
         if admin_get(admin, "/readyz").await.0 == 200 {
             let (_, page) = admin_get(admin, "/metrics").await;
-            let applied = metric(&page, "zeta_range_applied_index{range=\"0\"}");
+            let applied = metric(&page, "zeta_group_applied_index{group=\"0\"}");
             assert!(applied >= committed, "ready at {applied} of {committed}");
             became_ready = true;
             break;
@@ -2461,7 +2504,7 @@ async fn check_values(c: &Client, to: u64) {
 }
 
 /// A node whose data was lost comes back as a new replica of its slot: it
-/// joins every range as a learner, is made a voter once caught up, and the
+/// joins every group as a learner, is made a voter once caught up, and the
 /// replica it replaces is removed. Only then is it ready; afterwards the
 /// cluster survives losing another node, which it would not if the lost
 /// replica still counted towards each quorum.
@@ -2473,7 +2516,7 @@ async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 2,
+        groups: 2,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, &peers, &data)
     };
@@ -2494,10 +2537,10 @@ async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
     let back = Server::start(cfg(3)).await.unwrap();
     assert_eq!(zeta_server::slot_of(back.id()), 3);
     assert_ne!(back.id(), 3, "a node with lost data is a new replica");
-    // Ready only once the lost replica is out of every range.
+    // Ready only once the lost replica is out of every group.
     let status = wait_ready(&back, "the rejoined node").await;
-    // Each line of the members table: the range, then its members.
-    let members = status.split("range  voters  (learners)\n").nth(1).unwrap();
+    // Each line of the members table: the group, then its members.
+    let members = status.split("group  voters  (learners)\n").nth(1).unwrap();
     let ids: Vec<&str> = members
         .split("\n\n")
         .next()
@@ -2540,8 +2583,9 @@ async fn a_cluster_grows_by_a_node() {
         .collect();
     let three: BTreeMap<u64, String> = peers.range(1..=3).map(|(k, v)| (*k, v.clone())).collect();
     let cfg = |id, peers: &BTreeMap<u64, String>| Config {
-        ranges: 2,
-        // Room for the fourth node in every range.
+        // As many as there are founders. The fourth learns of them.
+        groups: 0,
+        // Room for the fourth node in every group.
         replication_factor: 4,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, peers, &data)
@@ -2556,6 +2600,8 @@ async fn a_cluster_grows_by_a_node() {
     assert_eq!(zeta_server::slot_of(fourth.id()), 4);
     wait_ready(&fourth, "the added node").await;
     nodes.insert(4, fourth);
+    let counts: Vec<u32> = nodes.values().map(Server::groups).collect();
+    assert_eq!(counts, [3; 4]);
 
     // Four voters: losing one leaves a quorum of three.
     nodes.remove(&1).unwrap().kill();
@@ -2564,13 +2610,46 @@ async fn a_cluster_grows_by_a_node() {
     check_values(&c, 400).await;
 }
 
-/// Five nodes with three replicas of each range: every node serves every
+/// A node on its own has one group unless told otherwise, and keeps to that as
+/// it becomes a cluster: neither it nor the one that joins needs to be told.
+// spec: R-PART-5, R-REPL-4a
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_node_becomes_a_cluster() {
+    let data = temp_path();
+    let two: BTreeMap<u64, String> = (1..=2)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let one = two.range(..=1).map(|(k, v)| (*k, v.clone())).collect();
+    let cfg = |id, peers: &BTreeMap<u64, String>| Config {
+        groups: 0,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, peers, &data)
+    };
+    let alone = Server::start(cfg(1, &one)).await.unwrap();
+    assert_eq!(alone.groups(), 1);
+    let c = Client::connect(alone.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 100).await;
+    alone.stop().await;
+
+    let first = start_again(|| cfg(1, &two)).await;
+    let second = Server::start(cfg(2, &two)).await.unwrap();
+    wait_ready(&second, "the added node").await;
+    assert_eq!((first.groups(), second.groups()), (1, 1));
+    let c = Client::connect(second.addr).await.unwrap();
+    write_range(&c, 100, 200).await;
+    check_values(&c, 200).await;
+    first.kill();
+    second.kill();
+}
+
+/// Five nodes with three replicas of each group: every node serves every
 /// request, whatever it holds; losing a node loses nothing, nor does losing
-/// its disk; and a node that is added when every range has its replicas
+/// its disk; and a node that is added when every group has its replicas
 /// serves without any.
 // spec: R-HA-1, R-PART-6, R-REPL-4a, R-WIRE-2, R-CONS-3, R-K8S-5
 #[tokio::test(flavor = "multi_thread")]
-async fn ranges_are_on_some_of_the_nodes() {
+async fn groups_are_on_some_of_the_nodes() {
     use zeta_client::raw::ReadMode;
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=6)
@@ -2578,7 +2657,7 @@ async fn ranges_are_on_some_of_the_nodes() {
         .collect();
     let five: BTreeMap<u64, String> = peers.range(1..=5).map(|(k, v)| (*k, v.clone())).collect();
     let cfg = |id, peers: &BTreeMap<u64, String>| Config {
-        ranges: 5,
+        groups: 5,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, peers, &data)
     };
@@ -2597,18 +2676,18 @@ async fn ranges_are_on_some_of_the_nodes() {
     for n in nodes.values() {
         wait_for_holders(n.addr, &founded).await;
     }
-    // Only its own ranges show in a node's metrics.
+    // Only its own groups show in a node's metrics.
     let (_, page) = admin_get(nodes[&1].admin_addr.unwrap(), "/metrics").await;
     let shown = |name: &str| -> Vec<String> {
         let of = page.lines().filter(|l| l.starts_with(name));
         of.map(|l| l[name.len()..].to_string()).collect()
     };
-    assert_eq!(shown("zeta_range_has_leader{").len(), 6, "{page}");
-    let applied = shown("zeta_range_applied_index{range=");
-    let ranges: Vec<&str> = applied.iter().map(|l| &l[1..2]).collect();
-    assert_eq!(ranges, ["0", "3", "4", "5"], "{page}");
+    assert_eq!(shown("zeta_group_has_leader{").len(), 6, "{page}");
+    let applied = shown("zeta_group_applied_index{group=");
+    let groups: Vec<&str> = applied.iter().map(|l| &l[1..2]).collect();
+    assert_eq!(groups, ["0", "3", "4", "5"], "{page}");
 
-    // A keyspace in each range.
+    // A keyspace in each group.
     let ks = |i: usize| format!("k{i}");
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds[..5]).await.unwrap();
@@ -2617,7 +2696,7 @@ async fn ranges_are_on_some_of_the_nodes() {
     }
     let mut round = 0u64;
     // Through each node alone: a write, a strong and a session read and a
-    // scan in every range, and a transaction across all of them.
+    // scan in every group, and a transaction across all of them.
     let mut serve = async |nodes: &BTreeMap<u64, Server>, what: &str| {
         for (id, n) in nodes {
             round += 1;
@@ -2670,8 +2749,8 @@ async fn ranges_are_on_some_of_the_nodes() {
     nodes.insert(2, start_again(|| cfg(2, &five)).await);
     wait_ready(&nodes[&2], "the restarted node").await;
 
-    // Two nodes down, and range 1 with them: one alone of its three cannot
-    // go on. A node removed then stays until it is back and the range has
+    // Two nodes down, and group 1 with them: one alone of its three cannot
+    // go on. A node removed then stays until it is back and the group has
     // another in its place.
     for id in [2, 3] {
         nodes.remove(&id).unwrap().kill();
@@ -2679,13 +2758,13 @@ async fn ranges_are_on_some_of_the_nodes() {
     let down = |n: &[Node]| n.iter().filter(|n| !n.live).count() == 2;
     wait_nodes(&c, "two nodes are down", down).await;
     c.remove_nodes(&[2]).await.unwrap();
-    let n = wait_nodes(&c, "all but the stuck ranges left node 2", |n| {
+    let n = wait_nodes(&c, "all but the stuck groups left node 2", |n| {
         n.iter().any(|n| n.slot == 2 && n.replicas == 2 && !n.live)
     })
     .await;
     assert!(n.iter().any(|n| n.slot == 2 && n.member), "{n:?}");
-    let moving = async |n: &Server, ranges: &str| {
-        let line = format!("zeta_moving_ranges {ranges}\n");
+    let moving = async |n: &Server, groups: &str| {
+        let line = format!("zeta_moving_groups {groups}\n");
         let mut page = String::new();
         for _ in 0..500 {
             page = admin_get(n.admin_addr.unwrap(), "/metrics").await.1;
@@ -2694,7 +2773,7 @@ async fn ranges_are_on_some_of_the_nodes() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("not {ranges} moving: {page}");
+        panic!("not {groups} moving: {page}");
     };
     moving(&nodes[&4], "2").await;
     for id in [2, 3] {
@@ -2708,7 +2787,7 @@ async fn ranges_are_on_some_of_the_nodes() {
     };
     wait_nodes(&c, "node 2 is out", out(2)).await;
     nodes.remove(&2).unwrap().kill();
-    // Who holds the ranges, as their leaders say once a second: each is on so
+    // Who holds the groups, as their leaders say once a second: each is on so
     // many nodes, and all of them on these only.
     let on = async |n: &Server, factor: usize, nodes: &[u64]| {
         let mut held = Vec::new();
@@ -2737,7 +2816,7 @@ async fn ranges_are_on_some_of_the_nodes() {
 
     // A removal can be taken back while the node still has replicas; one that
     // is not ends with the node out, though it is up. Down to fewer nodes than
-    // the factor, the ranges are on those that are left.
+    // the factor, the groups are on those that are left.
     c.remove_nodes(&[3]).await.unwrap();
     c.admit_nodes(&[3]).await.unwrap();
     wait_nodes(&c, "node 3 stays", even).await;
@@ -2768,7 +2847,7 @@ async fn wait_nodes(c: &Client, what: &str, is: impl Fn(&[Node]) -> bool) -> Vec
     panic!("never: {what}: {last:?}");
 }
 
-/// Nodes of three zones: every range has a replica in each, and every node as
+/// Nodes of three zones: every group has a replica in each, and every node as
 /// many as the others.
 // spec: R-PART-7, R-HA-5
 #[tokio::test(flavor = "multi_thread")]
@@ -2780,7 +2859,7 @@ async fn replicas_spread_over_the_zones() {
     // Where they are founded, two of three are in one zone.
     let zone = |id: u64| ["a", "b", "c"][(id as usize - 1) / 2];
     let cfg = |id| Config {
-        ranges: 4,
+        groups: 4,
         zone: Some(zone(id).into()),
         ..node_config(id, &peers, &data)
     };
@@ -2841,7 +2920,7 @@ async fn reads_in_every_mode() {
             .collect(),
     )
     .await;
-    // Another would hand the range over midway, and the redirects below
+    // Another would hand the group over midway, and the redirects below
     // would name a stale one.
     let leader = wait_for_settled_leader(&nodes).await;
     let seeds: Vec<String> = peers.values().cloned().collect();
@@ -3005,24 +3084,35 @@ async fn reads_in_every_mode() {
     }
 }
 
-/// A subscription to keyspaces in several ranges, served by any replica,
+/// A subscription to keyspaces in several groups, served by any replica,
 /// holds the database's state at every watermark, across them all: with
-/// cross-range transfers running, its balances always add up. Resumed
+/// cross-group transfers running, its balances always add up. Resumed
 /// from any event's cursor, it carries on (R-CDC-1..4, R-CDC-6).
 // spec: R-CDC-1, R-CDC-2, R-CDC-3, R-CDC-4, R-CDC-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_holds_the_state_at_each_watermark() {
+    subscription(false).await;
+}
+
+/// The same while the shards move from group to group.
+// spec: R-CDC-1, R-CDC-3, R-PART-8, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_goes_on_while_shards_move() {
+    subscription(true).await;
+}
+
+async fn subscription(moves: bool) {
     use zeta_client::{Change, Event, SubscribeFrom};
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 3,
+        groups: 3,
         ..node_config(id, &peers, &data)
     };
     let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     const ACCOUNTS: u64 = 10;
@@ -3069,6 +3159,7 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
             }
         }));
     }
+    let mover = moves.then(|| keep_moving(c.clone(), names.clone(), 3, stop.clone()));
     let keyspaces: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     let subscribe = |from| {
         let sub = c.api().subscribe(keyspaces.iter().copied(), from);
@@ -3080,7 +3171,8 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     let mut resumed = false;
     let mut events = 0u64;
     let started = std::time::Instant::now();
-    while watermarks.len() < 12 {
+    // Long enough for several moves, too.
+    while watermarks.len() < 12 || moves && started.elapsed() < Duration::from_secs(1) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "watermarks keep coming"
@@ -3123,6 +3215,9 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    if let Some(m) = mover {
+        assert!(m.await.unwrap() > 3, "shards moved");
+    }
     for t in tasks {
         t.await.unwrap();
     }
@@ -3166,12 +3261,381 @@ async fn a_subscription_holds_the_state_at_each_watermark() {
     }
 }
 
-/// The meta range places each new keyspace in the range with the fewest,
+/// Keyspaces that transactions use together but that lie apart are in the
+/// report, with the move that brings them together.
+// spec: R-OBS-7
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_names_the_move_that_helps() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        groups: 3,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    for ks in ["accounts", "transfers", "other"] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let add = |ks: &str| WriteOp::Add {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        delta: 1,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = Txn {
+        conditions: vec![],
+        ops: vec![add("accounts"), add("transfers")],
+    };
+    for _ in 0..1_000 {
+        let r = c.txn(&txn).await.unwrap();
+        assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+    }
+    // Each write of a batch counts once, though a batch is a request too.
+    for i in 0..40u64 {
+        let put = |k| WriteOp::Put {
+            keyspace: "other".into(),
+            pk: tuple![i, k],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        let all: Vec<_> = (0..100u64).map(put).collect();
+        for r in c.batch(&all).await {
+            r.unwrap();
+        }
+    }
+    let r = c.shard_report().await.unwrap();
+    assert!(r.silent.is_empty(), "{r:?}");
+    let [t] = &r.together[..] else {
+        panic!("{r:?}");
+    };
+    assert_eq!((t.keyspaces.len(), t.groups.len()), (2, 2), "{r:?}");
+    let writes: f64 = r.groups.iter().map(|g| g.writes).sum();
+    // A transaction is in both of its groups' figures. 4,000 of the others.
+    let others = writes / t.transactions - 2.0;
+    assert!((2.5..6.5).contains(&others), "{r:?}");
+    let best = &r.moves[0];
+    assert!(best.crossing > 0.0 && best.crossing_after == 0.0, "{r:?}");
+    c.move_shard(&best.keyspace, best.to).await.unwrap();
+    let r = c.shard_report().await.unwrap();
+    assert_eq!(r.together[0].groups, [best.to]);
+    assert!(r.moves.iter().all(|m| m.crossing_after == 0.0), "{r:?}");
+
+    // One node is gone: the report says so.
+    nodes.remove(&3).unwrap().kill();
+    let r = c.with_timeout(Duration::from_secs(20)).shard_report().await;
+    assert_eq!(r.unwrap().silent, [3]);
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// An operator moves a keyspace to another group, and every client finds it
+/// there, also one that learned where it was before.
+// spec: R-PART-8, R-WIRE-2, R-API-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_is_moved_and_clients_find_it() {
+    use zeta_client::raw::ReadMode;
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        groups: 3,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let names = three_keyspaces_in_three_groups();
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    let old = Client::connect_cluster(&seeds).await.unwrap();
+    let put = |ks: &str, k: u64| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![k],
+        value: k.to_be_bytes().to_vec(),
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+        old.write(&put(ks, 0)).await.unwrap();
+    }
+    let ts = old.session_ts();
+    let at = |shards: &[zeta_client::Shard], ks: &str| {
+        shards.iter().find(|s| s.keyspace == ks).unwrap().group
+    };
+    let before = c.shards().await.unwrap();
+    assert_eq!(before.len(), 3);
+    let (a, b) = (&names[0], &names[1]);
+    let to = at(&before, b);
+    assert_ne!(at(&before, a), to);
+    c.move_shard(a, to).await.unwrap();
+    c.move_shard(a, to).await.unwrap(); // It is there.
+    let after = c.shards().await.unwrap();
+    assert_eq!(at(&after, a), to);
+    assert!(after.iter().all(|s| s.moving_to.is_none()));
+
+    // All kinds of requests of a client that has not heard of it.
+    assert!(old.get(a, &tuple![0u64]).await.unwrap().is_some());
+    let stale = old.with_read_mode(ReadMode::AsOf(ts));
+    assert!(stale.get(a, &tuple![0u64]).await.unwrap().is_some());
+    c.move_shard(a, at(&before, a)).await.unwrap();
+    let batch: Vec<_> = (1..=60).map(|k| put(&names[k as usize % 3], k)).collect();
+    assert!(old.batch(&batch).await.iter().all(Result::is_ok));
+    c.move_shard(b, at(&before, &names[2])).await.unwrap();
+    let txn = Txn {
+        conditions: vec![],
+        ops: names.iter().map(|ks| put(ks, 100)).collect(),
+    };
+    let r = old.txn(&txn).await.unwrap();
+    assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+    old.create_index(
+        b,
+        &IndexDef {
+            name: "i".into(),
+            unique: true,
+        },
+    )
+    .await
+    .unwrap();
+    let all = std::ops::Bound::Unbounded;
+    let deleted = old.delete_range(b, all.clone(), all).await.unwrap();
+    assert_eq!(deleted, 22);
+
+    // An index can be used once it is there, wherever the shard is by then.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let moves = async {
+        let mut n = 0;
+        while !done.load(Ordering::Relaxed) {
+            n += 1;
+            let to = at(&before, &names[n % 3]);
+            c.move_shard(b, to).await.unwrap();
+        }
+        n
+    };
+    let indexes = async {
+        for i in 0..40 {
+            let name = format!("i{i}");
+            let def = IndexDef {
+                name: name.clone(),
+                unique: true,
+            };
+            old.create_index(b, &def).await.unwrap();
+            let got = old.get_by(b, &name, &tuple![1u64]).await;
+            assert_eq!(got, Ok(None), "{name}");
+        }
+        done.store(true, Ordering::Relaxed);
+    };
+    // Every write is done once, wherever the shard is, and holds nothing of
+    // the budget once it is.
+    let writes = async {
+        let mut n = 1_000;
+        while !done.load(Ordering::Relaxed) {
+            n += 50;
+            let batch: Vec<_> = (n..n + 50).map(|k| put(b, k)).collect();
+            for r in old.batch(&batch).await {
+                r.unwrap();
+            }
+        }
+    };
+    let (moved, (), ()) = tokio::join!(moves, indexes, writes);
+    for n in nodes.values() {
+        for held in ["zeta_waiting_bytes", "zeta_requests"] {
+            let mut left = 1;
+            for _ in 0..500 {
+                let (_, page) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+                left = metric(&page, held);
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(left, 0, "{held}");
+        }
+    }
+    assert!(moved > 10, "{moved} moves");
+    c.move_shard(b, at(&before, &names[2])).await.unwrap();
+
+    // What cannot be.
+    let bad = |r: Result<(), zeta_core::Error>| {
+        assert!(
+            matches!(r, Err(zeta_core::Error::InvalidArgument(_))),
+            "{r:?}"
+        );
+    };
+    bad(c.move_shard(a, 0).await);
+    bad(c.move_shard(a, 9).await);
+    let missing = c.move_shard("nowhere", 1).await;
+    assert!(matches!(
+        missing,
+        Err(zeta_core::Error::KeyspaceNotFound(_))
+    ));
+
+    // With a node down it stays where it is, and serves on. It goes once the
+    // node is back, though nobody asks again.
+    let down = *nodes.keys().next().unwrap();
+    nodes.remove(&down).unwrap().kill();
+    group_leaders(&nodes, 4).await;
+    let from = at(&c.shards().await.unwrap(), a);
+    let to = 1 + from % 3;
+    let r = c
+        .with_timeout(Duration::from_secs(8))
+        .move_shard(a, to)
+        .await;
+    assert!(r.is_err(), "moved with a node down");
+    old.write(&put(a, 7)).await.unwrap();
+    nodes.insert(down, Server::start(cfg(down)).await.unwrap());
+    wait_shards(&c, |s| at(s, a) == to).await;
+    assert!(old.get(a, &tuple![7u64]).await.unwrap().is_some());
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// The shards, once none is on its way and `is` says they are where they are to
+/// be.
+async fn wait_shards(c: &Client, is: impl Fn(&[zeta_client::Shard]) -> bool) {
+    let mut last = Err(Error::DeadlineExceeded);
+    for _ in 0..6000 {
+        last = c.shards().await;
+        if let Ok(s) = &last
+            && s.iter().all(|s| s.moving_to.is_none())
+            && is(s)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("shards never get there: {last:?}");
+}
+
+/// A cluster gets more nodes and as many groups, its keyspaces spread to them,
+/// and all of it shrinks again, while it is used: through a restart of every
+/// node, and by clients that know only the groups there were.
+// spec: R-PART-5, R-PART-7, R-PART-8, R-API-5, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_follow_the_number_of_nodes() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id: u64| {
+        // As few as were there when it was added.
+        let of = peers.range(..=id.max(1)).map(|(k, v)| (*k, v.clone()));
+        Config {
+            groups: 0,
+            admin: Some("127.0.0.1:0".parse().unwrap()),
+            ..node_config(id, &of.collect(), &data)
+        }
+    };
+    let mut nodes = BTreeMap::from([(1, Server::start(cfg(1)).await.unwrap())]);
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    let c = c.with_timeout(Duration::from_secs(30));
+    let names: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    assert_eq!(c.groups().await.unwrap(), 1);
+    // Every round adds one to a record of each, in one transaction.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (c, names, stop) = (c.clone(), names.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut n = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                let add = |ks: &String| WriteOp::Add {
+                    keyspace: ks.clone(),
+                    pk: tuple![1u64],
+                    delta: 1,
+                    min: None,
+                    max: None,
+                    cond: None,
+                    ttl_ms: None,
+                };
+                let txn = Txn {
+                    ops: names.iter().map(add).collect(),
+                    ..Txn::default()
+                };
+                let done = c.txn(&txn).await.unwrap();
+                assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
+                n += 1;
+            }
+            n
+        })
+    };
+    for id in 2..=5 {
+        let n = Server::start(cfg(id)).await.unwrap();
+        wait_ready(&n, "an added node").await;
+        nodes.insert(id, n);
+    }
+    c.set_groups(5).await.unwrap();
+    assert_eq!(c.groups().await.unwrap(), 5);
+    let spread = |n: &[Node]| n.len() == 5 && n.iter().all(|n| n.replicas == 3);
+    wait_nodes(&c, "every node has three replicas", spread).await;
+    // To groups on other nodes too.
+    for (i, ks) in names.iter().enumerate() {
+        c.move_shard(ks, i as u32 + 1).await.unwrap();
+    }
+    let apart = |s: &[zeta_client::Shard]| (1..).zip(s).all(|(g, s)| s.group == g);
+    wait_shards(&c, apart).await;
+
+    // A restarted node opens the groups that its data names.
+    for id in 1..=5 {
+        nodes.remove(&id).unwrap().stop().await;
+        nodes.insert(id, start_again(|| cfg(id)).await);
+        wait_ready(&nodes[&id], "a restarted node").await;
+    }
+    wait_shards(&c, apart).await;
+
+    c.set_groups(2).await.unwrap();
+    let two = |s: &[zeta_client::Shard]| s.iter().all(|s| s.group <= 2);
+    wait_shards(&c, two).await;
+    for id in [5, 4] {
+        c.remove_nodes(&[id]).await.unwrap();
+        let out = |n: &[Node]| {
+            n.iter()
+                .any(|n| n.slot == id && !n.member && n.replicas == 0)
+        };
+        wait_nodes(&c, "a node is out", out).await;
+        nodes.remove(&id).unwrap().kill();
+    }
+    // The groups that were emptied are used again.
+    c.set_groups(3).await.unwrap();
+    c.move_shard(&names[0], 3).await.unwrap();
+    for n in [0, 5000] {
+        let r = c.set_groups(n).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let n = writer.await.unwrap();
+    assert!(n > 100, "{n} rounds");
+    let old = Client::connect(nodes[&2].addr).await.unwrap();
+    for ks in &names {
+        let got = old.get(ks, &tuple![1u64]).await.unwrap().unwrap();
+        assert_eq!(got.value, n.to_le_bytes(), "{ks}");
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// The meta group places each new keyspace in the group with the fewest,
 /// whichever node the request reaches, and a keyspace or an index is in
-/// place in its range as soon as its creation is answered.
+/// place in its group as soon as its creation is answered.
 // spec: R-PART-6
 #[tokio::test(flavor = "multi_thread")]
-async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
+async fn the_meta_group_places_keyspaces_and_their_groups_install_them() {
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=3)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
@@ -3179,16 +3643,16 @@ async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
     let mut starts = Vec::new();
     for id in 1..=3 {
         let cfg = Config {
-            ranges: 3,
+            groups: 3,
             ..node_config(id, &peers, &data)
         };
         starts.push((id, cfg));
     }
     let nodes = start_nodes(starts).await;
-    range_leaders(&nodes, 4).await;
+    group_leaders(&nodes, 4).await;
     let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
     // A client per node, each knowing only its own: creation goes through
-    // whichever node it reaches, and is forwarded to the meta range.
+    // whichever node it reaches, and is forwarded to the meta group.
     let mut clients = Vec::new();
     for id in 1..=3u64 {
         clients.push(Client::connect(addr(id)).await.unwrap());
@@ -3203,13 +3667,13 @@ async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
         let rec = other.get(ks, &tuple![1u64]).await.unwrap().unwrap();
         assert_eq!(rec.value, vec![i as u8]);
     }
-    // Spread over the three ranges, none in the meta range, and every node
+    // Spread over the three groups, none in the meta group, and every node
     // agrees once it has caught up.
-    let mut per_range = [0; 4];
+    let mut per_group = [0; 4];
     for ks in &names {
-        per_range[placed(addr(1), ks).await as usize] += 1;
+        per_group[placed(addr(1), ks).await as usize] += 1;
     }
-    assert_eq!(per_range, [0, 3, 3, 2]);
+    assert_eq!(per_group, [0, 3, 3, 2]);
     for ks in &names {
         let at = placed(addr(1), ks).await;
         for id in 2..=3 {
@@ -3220,7 +3684,7 @@ async fn the_meta_range_places_keyspaces_and_their_ranges_install_them() {
                 });
                 if let Some(pb::response::Result::Topology(t)) =
                     raw_call(addr(id), None, op).await.result
-                    && t.placements[0].range == Some(at)
+                    && t.placements[0].group == Some(at)
                 {
                     break;
                 }
@@ -3312,7 +3776,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         .collect();
     let zone = |id: u64| ["a", "a", "b", "c"][id as usize - 1].to_string();
     let cfg = |id| Config {
-        ranges: 2,
+        groups: 2,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some(zone(id)),
         replication_factor: 4,
@@ -3337,7 +3801,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
             panic!("never: {what}: {:?}", c.nodes().await);
         }
     };
-    // Live as the meta range's leader sees them, whichever node is asked.
+    // Live as the meta group's leader sees them, whichever node is asked.
     let n = wait("every node reported its zone and is live", |n| {
         n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member && n.live)
     })
@@ -3363,7 +3827,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     .await;
     refused(c.remove_nodes(&[1, 2]).await, "not a majority");
 
-    // Its zone is evacuated though it is down, once the ranges it led have
+    // Its zone is evacuated though it is down, once the groups it led have
     // other leaders: until then most of their nodes could be down.
     let mut n = c.evacuate_zone("c").await;
     for _ in 0..1000 {
@@ -3383,9 +3847,9 @@ async fn nodes_are_removed_evacuated_and_admitted() {
     write_range(&c, 200, 300).await;
 
     // Down when it was removed, it starts on its old data, learns of the
-    // removal from the meta range's leader, and marks its data (T-070).
+    // removal from the meta group's leader, and marks its data (T-070).
     c.create_keyspace("later", &[]).await.unwrap();
-    // In a range that the meta range's leader does not lead: that one can
+    // In a group that the meta group's leader does not lead: that one can
     // only say where it is.
     let at = placed(nodes[&1].addr, "later").await;
     for i in 0.. {
@@ -3393,7 +3857,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         if meta != wait_for_leader_of(&nodes, at).await {
             break;
         }
-        assert!(i < 1000, "one node goes on leading both ranges");
+        assert!(i < 1000, "one node goes on leading both groups");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let ghost = start_again(|| cfg(4)).await;
@@ -3547,7 +4011,7 @@ async fn a_node_admitted_late_is_in_or_out() {
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
         .collect();
     let cfg = |id| Config {
-        ranges: 1,
+        groups: 1,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..node_config(id, &peers, &data)
     };
@@ -3560,7 +4024,7 @@ async fn a_node_admitted_late_is_in_or_out() {
         n.len() == 5 && n.iter().all(|n| n.member && n.live)
     })
     .await;
-    // One without a replica of the only range: it is out as soon as the removal
+    // One without a replica of the only group: it is out as soon as the removal
     // applies.
     let slot = n.iter().find(|n| n.replicas == 0).unwrap().slot;
     let (mut stayed, mut went) = (0, 0);
@@ -3665,13 +4129,13 @@ async fn a_paged_scan_holds_its_snapshot() {
     assert_eq!(held().await, 1);
 }
 
-/// An idle range is advanced about once a second, so a follower could
+/// An idle group is advanced about once a second, so a follower could
 /// not serve a `bounded` read of 50 ms. Once its leader serves such a
-/// read as a strong one, it advances the range every 200 ms instead
+/// read as a strong one, it advances the group every 200 ms instead
 /// (E-0154).
 // spec: R-CONS-3, R-CONS-5, R-TXN-10
 #[tokio::test(flavor = "multi_thread")]
-async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
+async fn bounded_reads_at_the_leader_keep_an_idle_group_fresher() {
     let server = Server::start(Config {
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
@@ -3690,7 +4154,7 @@ async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
             let (_, m) = admin_get(admin, "/metrics").await;
             let lag: f64 = m
                 .lines()
-                .find_map(|l| l.strip_prefix("zeta_range_resolved_lag_seconds{range=\"1\"} "))
+                .find_map(|l| l.strip_prefix("zeta_group_resolved_lag_seconds{group=\"1\"} "))
                 .unwrap()
                 .parse()
                 .unwrap();
@@ -3702,7 +4166,7 @@ async fn bounded_reads_at_the_leader_keep_an_idle_range_fresher() {
     let idle = max_lag(2_500).await;
     assert!(
         idle > 0.7,
-        "idle, the range trails by up to a second: {idle}"
+        "idle, the group trails by up to a second: {idle}"
     );
     let bounded = c.with_read_mode(zeta_client::raw::ReadMode::Bounded(Duration::from_millis(
         50,
@@ -3909,13 +4373,13 @@ async fn load(c: &Client, ops: impl Iterator<Item = WriteOp>) {
     }
 }
 
-/// Independent writes in one request per range, each with its own
+/// Independent writes in one request per group, each with its own
 /// result; many of them; deleting a prefix in steps (R-API-8).
 // spec: R-API-8, R-API-4
 #[tokio::test(flavor = "multi_thread")]
 async fn batched_writes_load_and_range_deletes() {
     let server = Server::start(Config {
-        ranges: 2,
+        groups: 2,
         ..single_node_config()
     })
     .await
@@ -4025,7 +4489,7 @@ async fn batched_writes_load_and_range_deletes() {
             .unwrap()
             .is_some()
     );
-    // A range across groups 0 and 1, and the record (1) written first,
+    // A group across groups 0 and 1, and the record (1) written first,
     // then nothing left to delete there.
     assert_eq!(
         c.delete_range("a", Included(tuple![0u64]), Excluded(tuple![2u64]))
@@ -4585,11 +5049,11 @@ async fn a_clean_stop_with_ack_memory_is_recorded_once() {
             Err(e) => panic!("the forgetful node never served again: {e}"),
         }
     }
-    // Recovery ends on a tick (10 ms here) once each range has a leader.
+    // Recovery ends on a tick (10 ms here) once each group has a leader.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
     assert!(
-        m.lines().any(|l| l == "zeta_recovering_ranges 0"),
+        m.lines().any(|l| l == "zeta_recovering_groups 0"),
         "the metric shows the recovery over:\n{m}"
     );
     server.stop().await;
@@ -4774,7 +5238,7 @@ async fn the_maximum_value_size_is_a_setting() {
         }
         for r in [
             txn(vec![put(ks, 1, max, Some(max))]),
-            // Across ranges, where there are two.
+            // Across groups, where there are two.
             txn(vec![put(ks, 4, max, None), put(other, 4, max, None)]),
         ] {
             let r = c.txn(&r).await.unwrap();
@@ -4810,11 +5274,11 @@ async fn the_maximum_value_size_is_a_setting() {
     c.create_keyspace("k", &[]).await.unwrap();
     check(&c, "k", "k", DEFAULT_MAX_VALUE_BYTES).await;
 
-    // Larger than any fixed frame or buffer, over two ranges; then lower,
+    // Larger than any fixed frame or buffer, over two groups; then lower,
     // on the same data.
     const LARGE: usize = 16 << 20;
     let mut cfg = Config {
-        ranges: 2,
+        groups: 2,
         max_value_bytes: LARGE,
         ..single_node_config()
     };
@@ -4916,10 +5380,10 @@ async fn the_maximum_key_size_is_a_setting() {
     c.create_keyspace("k", &index).await.unwrap();
     check(&c, "k", "k", DEFAULT_MAX_KEY_BYTES).await;
 
-    // As long as the format holds, over two ranges; then lower, on the
+    // As long as the format holds, over two groups; then lower, on the
     // same data.
     let mut cfg = Config {
-        ranges: 2,
+        groups: 2,
         max_key_bytes: MAX_KEY_BYTES,
         ..single_node_config()
     };
@@ -5089,7 +5553,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
         let Some(pb::response::Result::Topology(t)) = r.result else {
             panic!("{:?}", r.result);
         };
-        assert_eq!(t.leads.len(), t.ranges as usize);
+        assert_eq!(t.leads.len(), t.groups as usize);
         assert_eq!(t.leads[FIRST as usize], id == leader);
     }
     for (_, n) in nodes {
@@ -5114,7 +5578,7 @@ async fn a_forwarded_request_may_be_over_the_leaders_limit() {
         .await
         .unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
-    // Not node 2: once it is back, the range's leadership returns to it
+    // Not node 2: once it is back, the group's leadership returns to it
     // (R-PART-3), and it would take the large value itself.
     let high = if leader == 3 { 1 } else { 3 };
     nodes.remove(&high).unwrap().stop().await;
@@ -5280,14 +5744,20 @@ async fn malformed_frames_close_the_connection() {
     assert!(closes_after(&mut connect().await, &garbage).await);
     // A replica message before any hello.
     let replica = node_frame(Body::Replica(ipb::ReplicaMessage {
-        range: 0,
+        group: 0,
         hlc: 1,
         kind: Some(ipb::replica_message::Kind::Raft(bytes::Bytes::new())),
     }));
     assert!(closes_after(&mut connect().await, &replica).await);
-    // A hello with another range count.
-    let hello = node_frame(Body::Hello(ipb::PeerHello { ranges: 9999 }));
-    assert!(closes_after(&mut connect().await, &hello).await);
+    // One for a group that no cluster has.
+    let hello = node_frame(Body::Hello(ipb::PeerHello {}));
+    let replica = node_frame(Body::Replica(ipb::ReplicaMessage {
+        group: 1 << 16,
+        hlc: 1,
+        kind: Some(ipb::replica_message::Kind::Raft(bytes::Bytes::new())),
+    }));
+    let frames = [hello, replica].concat();
+    assert!(closes_after(&mut connect().await, &frames).await);
     // The server still serves.
     c.create_keyspace("k", &[]).await.unwrap();
 }
@@ -5432,8 +5902,8 @@ async fn peers_are_served_past_the_client_connection_limit() {
         })
         .collect();
     let mut nodes = start_nodes(starts).await;
-    // Schema changes go to the meta range.
-    let leader = wait_for_leader_of(&nodes, zeta_core::layout::META_RANGE).await;
+    // Schema changes go to the meta group.
+    let leader = wait_for_leader_of(&nodes, zeta_core::layout::META_GROUP).await;
     let mut held = tokio::net::TcpStream::connect(nodes[&leader].addr)
         .await
         .unwrap();
@@ -5575,7 +6045,7 @@ fn logged() -> &'static std::sync::Mutex<Vec<u8>> {
 
 /// A slow request can be explained from the logs alone: the node it was
 /// sent to and the one that ran it each say where its time went, under the
-/// trace id its client gave it. Here it waits for a transaction's lock. The
+/// trace id its client gave it. Here it waits for a majority. The
 /// time a node spent is told to other nodes only.
 // spec: R-OBS-5
 #[tokio::test(flavor = "multi_thread")]
@@ -5583,14 +6053,32 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     use zeta_proto::pb;
     logged();
     let (peers, data) = three_peers();
-    let starts = (1..=3)
-        .map(|id| (id, node_config(id, &peers, &data)))
+    // Every way from one node to another is a link of its own.
+    let mut links = BTreeMap::<u64, Vec<_>>::new();
+    let mut starts = Vec::new();
+    for from in 1..=3 {
+        let mut seen = peers.clone();
+        for (_, addr) in seen.iter_mut().filter(|(to, _)| **to != from) {
+            let (link, cut) = breakable_link(addr.clone()).await;
+            *addr = link;
+            links.entry(from).or_default().push(cut);
+        }
+        let cfg = Config {
+            // No election while a request waits.
+            tick: Duration::from_millis(100),
+            ..node_config(from, &seen, &data)
+        };
+        starts.push((from, cfg));
+    }
+    let seen: BTreeMap<u64, _> = starts
+        .iter()
+        .map(|(id, c)| (*id, c.peers.clone()))
         .collect();
     let nodes = start_nodes(starts).await;
     let c = Client::connect(nodes[&1].addr).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
-    let range = placed(nodes[&1].addr, "k").await;
-    assert_eq!(range, FIRST);
+    let group = placed(nodes[&1].addr, "k").await;
+    assert_eq!(group, FIRST);
     // One that moved would leave the request on a single node.
     let leader = wait_for_settled_leader(&nodes).await;
     let put = |value: Vec<u8>| WriteOp::Put {
@@ -5601,28 +6089,12 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
         cond: None,
         ttl_ms: None,
     };
-    // Prepared, and never resolved while this test runs. A write meets its
-    // lock once it is committed, then waits in line. Its age is ahead, or it
-    // would be taken for abandoned after ten seconds.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let prepare = CrossOp::Prepare {
-        id: 77,
-        anchor: range,
-        age: now.as_millis() as u64 + 120_000,
-        part: Txn {
-            conditions: vec![],
-            ops: vec![put(vec![1])],
-        },
-        participants: vec![range],
+    // Its followers send to the leader, and hear nothing from it.
+    let cut = |all: bool| {
+        for link in &links[&leader] {
+            link.send_replace(all);
+        }
     };
-    let op = pb::request::Op::Cross(zeta_proto::cross_to_pb(&prepare, range));
-    let r = raw_call(nodes[&leader].addr, None, op).await;
-    assert!(
-        matches!(r.result, Some(pb::response::Result::Cross(_))),
-        "{r:?}"
-    );
 
     // Each node logs one slow request a second. Tries further apart than that
     // are logged by both, whatever each logged before; closer together, the
@@ -5638,22 +6110,20 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     let mut s = tokio::net::TcpStream::connect(nodes[&follower].addr)
         .await
         .unwrap();
-    // Large, as a stage of less than 0.1 ms is left out of the log line, and
-    // the commit of a small value can be that fast.
-    let large = put(vec![2; 512 << 10]);
     let (mut n, mut found) = (0u8, Vec::<String>::new());
-    // On a busy machine, the deadline may pass before the write meets the lock.
-    while found.len() < 2 || !found.iter().all(|l| l.contains("lock ")) {
+    // On a busy machine, the deadline may pass before the write is proposed.
+    while found.len() < 2 || !found.iter().all(|l| l.contains("commit ")) {
         assert!(n < 10, "{found:?}");
         n += 1;
         let req = pb::Request {
-            // Less than after which a waiter has the holder recovered.
             timeout_ms: 150,
             trace: [vec![n; 24], vec![0]].concat().into(),
-            op: Some(zeta_proto::write_op_to_pb(&large)),
+            op: Some(zeta_proto::write_op_to_pb(&put(vec![2]))),
             ..Default::default()
         };
+        cut(true);
         let r = raw_request(&mut s, &req, false).await;
+        cut(false);
         assert!(r.timing.is_none(), "{r:?}");
         // A node logs a request after it has answered it.
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -5670,16 +6140,14 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
             (field(l, "op"), field(l, "keyspace")),
             ("put".into(), "k".into())
         );
-        assert!(l.contains(&format!("\"range\":{range},")), "{l}");
+        assert!(l.contains(&format!("\"group\":{group},")), "{l}");
         assert!(!field(l, "error").is_empty(), "{l}");
     }
-    assert_eq!(field(sent, "sent_to"), peers[&leader]);
-    for stage in ["commit ", "lock "] {
-        assert!(field(ran, "stages").contains(stage), "{ran}");
-        assert!(field(sent, "there").contains(stage), "{sent}");
-        // What the other node spent is not this one's.
-        assert!(!field(sent, "stages").contains(stage), "{sent}");
-    }
+    assert_eq!(field(sent, "sent_to"), seen[&follower][&leader]);
+    assert!(field(ran, "stages").contains("commit "), "{ran}");
+    assert!(field(sent, "there").contains("commit "), "{sent}");
+    // What the other node spent is not this one's.
+    assert!(!field(sent, "stages").contains("commit "), "{sent}");
 
     // The client library sends an id too. Its first write also opens a
     // session, which is not to take part of the time. Should that be slow, it
@@ -5692,7 +6160,7 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
     c.write(&other).await.unwrap();
     let c = c.with_timeout(Duration::from_millis(150));
     let (mut n, mut found) = (0u8, Vec::<String>::new());
-    while !found.iter().any(|l| l.contains("lock ")) {
+    while !found.iter().any(|l| l.contains("commit ")) {
         assert!(n < 10, "{found:?}");
         n += 1;
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -5700,7 +6168,9 @@ async fn a_slow_request_is_explained_on_every_node_it_ran_on() {
             trace_id: [0xa0 + n; 16],
             ..Default::default()
         };
+        cut(true);
         let r = c.with_trace(trace).write(&put(vec![3])).await;
+        cut(false);
         assert!(r.is_err(), "{r:?}");
         // The node may log it a little later.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5805,8 +6275,8 @@ async fn a_request_is_part_of_the_applications_trace() {
     let mut nodes = start_nodes((1..=3).map(|id| (id, config(id))).collect()).await;
     let c = Client::connect(nodes[&1].addr).await.unwrap();
     c.create_keyspace("k", &[]).await.unwrap();
-    let range = placed(nodes[&1].addr, "k").await;
-    let leader = wait_for_leader_of(&nodes, range).await;
+    let group = placed(nodes[&1].addr, "k").await;
+    let leader = wait_for_leader_of(&nodes, group).await;
     let follower = *nodes.keys().find(|id| **id != leader).unwrap();
     let put = |trace: u8, sampled: u8| pb::Request {
         timeout_ms: 5_000,
@@ -5855,7 +6325,7 @@ async fn a_request_is_part_of_the_applications_trace() {
     let (root, forward, run) = (find("put k"), find("forward"), find("run"));
     assert_eq!(root.parent_span_id, [1; 8]);
     assert_eq!(number(root, "zeta.node"), follower);
-    assert_eq!(number(root, "zeta.range"), u64::from(range));
+    assert_eq!(number(root, "zeta.group"), u64::from(group));
     assert_eq!(number(run, "zeta.node"), leader);
     for (outer, inner) in [(root, forward), (forward, run), (run, find("commit"))] {
         assert_eq!(inner.parent_span_id, outer.span_id, "{spans:?}");
@@ -6060,14 +6530,14 @@ async fn an_outage_of_a_node_is_logged_once() {
     assert_eq!(lines("\"level\":\"WARN\""), 2);
 }
 
-/// Transactions across ranges slow down with storage as other writes do:
+/// Transactions across groups slow down with storage as other writes do:
 /// with memtables that fill faster than they are flushed, some wait.
 // spec: R-LAT-4, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
-async fn cross_range_transactions_are_paced() {
-    let names = three_keyspaces_in_three_ranges();
+async fn cross_group_transactions_are_paced() {
+    let names = three_keyspaces_in_three_groups();
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         db: DbOptions {
             memtable_bytes: 16 << 10,
             max_frozen: 1,
@@ -6115,115 +6585,83 @@ async fn cross_range_transactions_are_paced() {
     panic!("no transaction was ever paced");
 }
 
-/// Cross-range transactions abandoned with a part prepared (a coordinator
-/// that gave up while overloaded never resolved them) are recovered by
-/// the range's leader in the background, without waiting for a request to
-/// meet their locks; and a request that meets the lock of one long dead
-/// recovers it at once rather than waiting on it first. Neither aborted
-/// transaction takes effect.
-// spec: R-TXN-6, R-LAT-3
+// spec: R-TXN-8, R-PART-6
 #[tokio::test(flavor = "multi_thread")]
-async fn abandoned_cross_range_transactions_are_recovered() {
-    use zeta_core::{CrossOp, Txn};
-    use zeta_proto::{self as wire, pb};
-    let names = three_keyspaces_in_three_ranges();
+async fn a_transaction_across_groups_says_all_that_failed() {
+    use zeta_core::{Condition, Target, Txn, TxnCondition, TxnPart};
+    let names = three_keyspaces_in_three_groups();
     let server = Server::start(Config {
-        ranges: 3,
-        admin: Some("127.0.0.1:0".parse().unwrap()),
+        groups: 3,
         ..single_node_config()
     })
     .await
     .unwrap();
-    let admin = server.admin_addr.unwrap();
     let c = Client::connect(server.addr).await.unwrap();
-    for ks in &names {
+    let mut versions = Vec::new();
+    for ks in &names[..2] {
         c.create_keyspace(ks, &[]).await.unwrap();
+        versions.push(c.put(ks, tuple![1u64], vec![1]).await.unwrap());
     }
-    let (anchor, held) = (
-        placed(server.addr, &names[0]).await,
-        placed(server.addr, &names[1]).await,
-    );
-    assert_ne!(anchor, held);
-    let minute_ago = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-        - 60_000;
-    // A part prepared in one range, whose anchor never heard of it.
-    let abandon = |id: u128, pk: u64| {
-        let part = Txn {
-            conditions: vec![],
-            ops: vec![WriteOp::Put {
-                keyspace: names[1].clone(),
-                pk: tuple![pk],
-                value: vec![9],
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            }],
-        };
-        let op = CrossOp::Prepare {
-            id,
-            anchor,
-            age: minute_ago,
-            part,
-            participants: vec![],
-        };
-        async move {
-            let r = raw_call(
-                server.addr,
-                None,
-                pb::request::Op::Cross(wire::cross_to_pb(&op, held)),
-            )
-            .await;
-            assert!(
-                matches!(r.result, Some(pb::response::Result::Cross(_))),
-                "{r:?}"
-            );
-        }
+    let absent = |ks: &str| TxnCondition {
+        keyspace: ks.into(),
+        target: Target::Pk(tuple![1u64]),
+        cond: Condition::NotExists,
     };
-    let locks = || async {
-        let (_, m) = admin_get(admin, "/metrics").await;
-        let line = format!("zeta_range_cross_locks{{range=\"{held}\"}} ");
-        m.lines()
-            .find_map(|l| l.strip_prefix(&line))
-            .unwrap_or_else(|| panic!("no {line}in\n{m}"))
-            .parse::<u64>()
-            .unwrap()
+    let put = |ks: &str, keys| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![2u64],
+        value: vec![2],
+        keys,
+        cond: None,
+        ttl_ms: None,
     };
-
-    abandon(1 << 100, 1).await;
-    abandon((1 << 100) + 1, 2).await;
-    assert!(locks().await > 0);
-    let t0 = std::time::Instant::now();
-    while locks().await > 0 {
-        assert!(t0.elapsed() < Duration::from_secs(10), "never recovered");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let failed = |i: usize| {
+        let e = Error::ConditionFailed {
+            current_version: Some(versions[i]),
+        };
+        (TxnPart::Condition(i), e)
+    };
+    // Something names a keyspace that is nowhere, or an index that is not
+    // there: the conditions that do not hold are told all the same.
+    let index = Some(vec![IndexKey::new("nowhere", tuple![1u64])]);
+    for last in [put("nowhere", None), put(&names[1], index)] {
+        let t = Txn {
+            conditions: names[..2].iter().map(|ks| absent(ks)).collect(),
+            ops: vec![put(&names[0], None), last],
+        };
+        let o = c.txn(&t).await.unwrap();
+        assert_eq!(o, TxnOutcome::Aborted(vec![failed(0), failed(1)]));
+        let t = Txn {
+            conditions: Vec::new(),
+            ..t
+        };
+        let o = c.txn(&t).await.unwrap();
+        let TxnOutcome::Aborted(f) = o else {
+            panic!("{o:?}");
+        };
+        assert!(
+            matches!(
+                f[..],
+                [(
+                    TxnPart::Op(1),
+                    Error::KeyspaceNotFound(_) | Error::IndexNotFound(_)
+                )]
+            ),
+            "{f:?}"
+        );
+        assert_eq!(c.get(&names[0], &tuple![2u64]).await.unwrap(), None);
     }
-    for pk in [1u64, 2] {
-        assert!(c.get(&names[1], &tuple![pk]).await.unwrap().is_none());
-    }
-
-    abandon((1 << 100) + 2, 3).await;
-    let t0 = std::time::Instant::now();
-    assert!(c.get(&names[1], &tuple![3u64]).await.unwrap().is_none());
-    assert!(
-        t0.elapsed() < Duration::from_millis(150),
-        "a read waited {:?} on a lock long abandoned",
-        t0.elapsed()
-    );
 }
 
-/// A step of a cross-range transaction refused as overloaded did not run:
-/// the coordinator tries it again rather than taking its outcome for
-/// unknown, so a burst on a node with a tiny queue commits every
-/// transaction and leaves no locks behind for the background sweep.
+/// A group that has no room for its part of a transaction says so or loses it,
+/// and is sent it again: a burst on a node with a tiny queue commits every
+/// transaction.
 // spec: R-TXN-6, R-LAT-2
 #[tokio::test(flavor = "multi_thread")]
-async fn cross_range_steps_refused_as_overloaded_are_retried() {
-    let names = three_keyspaces_in_three_ranges();
+async fn parts_of_transactions_that_find_a_full_queue_are_sent_again() {
+    let names = three_keyspaces_in_three_groups();
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         input_queue: 4,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         ..single_node_config()
@@ -6269,33 +6707,11 @@ async fn cross_range_steps_refused_as_overloaded_are_retried() {
             "{r:?}"
         );
     }
-    // Resolves finish in the background: give them a moment, far less
-    // than the sweep's 10 s.
-    let t0 = std::time::Instant::now();
-    loop {
-        let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
-        let held: u64 = m
-            .lines()
-            .filter_map(|l| l.strip_prefix("zeta_range_cross_locks{"))
-            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
-            .sum();
-        if held == 0 {
-            break;
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "{held} locks left behind"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     for i in 0..64u64 {
         for ks in &names[..2] {
             assert!(c.get(ks, &tuple![i]).await.unwrap().is_some(), "{ks} {i}");
         }
     }
-    // Nothing was taken for an unknown outcome, so nothing recovered.
-    let (_, m) = admin_get(server.admin_addr.unwrap(), "/metrics").await;
-    assert!(m.contains("\nzeta_cross_recoveries_total 0\n"), "{m}");
 }
 
 /// `raw_read`, sent again while the node asked has no leader to name: a
@@ -6319,18 +6735,18 @@ async fn read_retrying(
     panic!("no leader for 4 s");
 }
 
-/// What each follower of `range` serves for a read in `mode` that it must
+/// What each follower of `group` serves for a read in `mode` that it must
 /// not forward: sent again until it answers rather than redirecting, which
 /// it does once it has resolved enough (R-CONS-3, R-CONS-5).
 async fn follower_reads(
     nodes: &BTreeMap<u64, Server>,
     peers: &BTreeMap<u64, String>,
-    range: u32,
+    group: u32,
     mode: zeta_proto::pb::read_mode::Mode,
     op: zeta_proto::pb::request::Op,
 ) -> Vec<Option<Vec<u8>>> {
     use zeta_proto::pb;
-    let leader = nodes[&1].leader_of(range);
+    let leader = nodes[&1].leader_of(group);
     let mut out = Vec::new();
     for id in peers.keys().filter(|id| **id != leader) {
         let addr = peers[id].parse::<std::net::SocketAddr>().unwrap();
@@ -6349,7 +6765,7 @@ async fn follower_reads(
     out
 }
 
-/// Three nodes with four ranges, the three keyspaces `ks0..ks2` in three
+/// Three nodes with four groups, the three keyspaces `ks0..ks2` in three
 /// of them, and a cluster client.
 async fn read_cluster() -> (
     BTreeMap<u64, Server>,
@@ -6377,7 +6793,7 @@ async fn read_cluster_with(
         (1..=3)
             .map(|id| {
                 let cfg = Config {
-                    ranges: 3,
+                    groups: 3,
                     admin: Some("127.0.0.1:0".parse().unwrap()),
                     db: db.clone(),
                     ..node_config(id, &peers, &data)
@@ -6387,11 +6803,11 @@ async fn read_cluster_with(
             .collect(),
     )
     .await;
-    // Every node knows every range's leader, so a redirect names one.
+    // Every node knows every group's leader, so a redirect names one.
     // The preferred leaders are settled by then (R-PART-5).
     let mut settled = false;
     for _ in 0..1500 {
-        let leaders = range_leaders(&nodes, 4).await;
+        let leaders = group_leaders(&nodes, 4).await;
         if (0..4).all(|r| {
             nodes
                 .values()
@@ -6402,8 +6818,8 @@ async fn read_cluster_with(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(settled, "the nodes never agreed on the ranges' leaders");
-    let names = three_keyspaces_in_three_ranges();
+    assert!(settled, "the nodes never agreed on the groups' leaders");
+    let names = three_keyspaces_in_three_groups();
     let seeds: Vec<String> = peers.values().cloned().collect();
     let c = Client::connect_cluster(&seeds).await.unwrap();
     for ks in &names {
@@ -6429,20 +6845,13 @@ fn get_op(ks: &str, pk: u64) -> zeta_proto::pb::request::Op {
     })
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
 /// A `session` read, from any replica, sees every write the session made,
-/// including a transaction across two ranges: both of its writes, whichever
+/// including a transaction across two groups: both of its writes, whichever
 /// node serves each. (A node's timestamp is not checked: a leader serving
 /// the read as strong reports its last commit's.)
 // spec: R-CONS-4, R-CONS-6, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
-async fn session_reads_see_a_cross_range_transaction() {
+async fn session_reads_see_a_cross_group_transaction() {
     use zeta_client::raw::ReadMode;
     use zeta_proto::pb;
     let (nodes, peers, names, c) = read_cluster().await;
@@ -6456,19 +6865,28 @@ async fn session_reads_see_a_cross_range_transaction() {
         cond: None,
         ttl_ms: None,
     };
-    let mut last = 0;
+    let (mut last, mut written) = (0, 0);
     for i in 1..=40u64 {
         let t = zeta_core::Txn {
             conditions: vec![],
             ops: vec![put(&names[0], i), put(&names[1], i)],
         };
-        assert!(matches!(
-            c.txn(&t).await.unwrap(),
-            zeta_core::TxnOutcome::Committed(_)
-        ));
+        let zeta_core::TxnOutcome::Committed(did) = c.txn(&t).await.unwrap() else {
+            panic!("write {i} has no condition");
+        };
+        // The client's timestamp may already be later than the write: that
+        // of an idle group is behind the clock, which the answer to creating a
+        // keyspace went by.
         let ts = c.session_ts();
-        assert!(ts > last, "a transaction's timestamp is reported");
-        last = ts;
+        for o in did {
+            let zeta_core::WriteOutcome::Written { version } = o else {
+                panic!("write {i}: {o:?}");
+            };
+            assert!(version > last, "write {i} is not after the last");
+            assert!(ts >= version, "write {i}'s timestamp is reported");
+            written = version;
+        }
+        last = written;
         let want = Some(i.to_be_bytes().to_vec());
         for ks in &names[..2] {
             let r = session.get(ks, &tuple![1u64]).await.unwrap();
@@ -6490,11 +6908,11 @@ async fn session_reads_see_a_cross_range_transaction() {
     // Each follower, which must serve it itself, has the last write too.
     let want = Some(40u64.to_be_bytes().to_vec());
     for ks in &names[..2] {
-        let range = placed(addr(1), ks).await;
+        let group = placed(addr(1), ks).await;
         let got = follower_reads(
             &nodes,
             &peers,
-            range,
+            group,
             pb::read_mode::Mode::Session(last),
             get_op(ks, 1),
         )
@@ -6542,7 +6960,7 @@ async fn a_bounded_read_keeps_its_bound() {
             i
         })
     };
-    let range = placed(addr(1), &names[0]).await;
+    let group = placed(addr(1), &names[0]).await;
     let (mut reads, mut follower_reads) = (0, 0);
     let t0 = std::time::Instant::now();
     while t0.elapsed() < Duration::from_secs(3) {
@@ -6588,7 +7006,7 @@ async fn a_bounded_read_keeps_its_bound() {
                 if let Some(due) = due {
                     assert!(v >= due, "node {id} served {v}, but {due} is too old");
                 }
-                if nodes[&id].leader_of(range) != id {
+                if nodes[&id].leader_of(group) != id {
                     follower_reads += 1;
                 }
             }
@@ -6742,321 +7160,6 @@ async fn scan_pages_across_nodes_are_one_snapshot() {
     }
 }
 
-/// How far a cross-range transaction got before its coordinator died.
-#[derive(Clone, Copy, PartialEq)]
-enum Died {
-    /// One range prepared its part, and the anchor never heard of it.
-    BeforeTheAnchor,
-    /// The anchor prepared its part, and the other range never heard of it.
-    AtTheAnchor,
-    /// Every range prepared its part, the anchor included, and none was told
-    /// the outcome.
-    Undecided,
-    /// The anchor committed, and the other range was not told.
-    Decided,
-}
-
-/// A read in any mode, sent to each of the three nodes (which serves it or
-/// forwards it to the leader), that meets the lock of a cross-range
-/// transaction whose outcome is decided but not yet applied in its range
-/// recovers it: it sees the transaction in both ranges, never half of it,
-/// and never fails. Each case checks that the lock is still held when the
-/// reads arrive, and that recoveries happened.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_recover_a_locked_cross_range_transaction() {
-    reads_recover_a_transaction(Died::Decided).await;
-}
-
-/// The same with the outcome undecided at the anchor: every range had
-/// prepared, so the first read to meet a lock commits it.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_commit_a_transaction_prepared_everywhere() {
-    reads_recover_a_transaction(Died::Undecided).await;
-}
-
-/// The same with an anchor that never prepared: the first read to meet the
-/// lock aborts it, and no read sees it in either range.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_abort_a_transaction_its_anchor_never_saw() {
-    reads_recover_a_transaction(Died::BeforeTheAnchor).await;
-}
-
-/// The same with a range that never prepared, while the anchor did.
-// spec: R-TXN-6, R-CONS-4, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn reads_in_every_mode_abort_a_transaction_only_its_anchor_saw() {
-    reads_recover_a_transaction(Died::AtTheAnchor).await;
-}
-
-async fn reads_recover_a_transaction(died: Died) {
-    use zeta_core::{CrossOp, CrossOutcome, Txn};
-    use zeta_proto::{self as wire, pb};
-    let (nodes, peers, names, _c) = read_cluster().await;
-    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    let (anchor, held) = (
-        placed(addr(1), &names[0]).await,
-        placed(addr(1), &names[1]).await,
-    );
-    assert_ne!(anchor, held);
-    let value = |pk: u64| (pk * 3).to_be_bytes().to_vec();
-    let step = |op: CrossOp, range: u32| async move {
-        let r = raw_call_retrying(
-            addr(1),
-            None,
-            pb::request::Op::Cross(wire::cross_to_pb(&op, range)),
-        )
-        .await;
-        let Some(pb::response::Result::Cross(c)) = r.result else {
-            panic!("{r:?}")
-        };
-        wire::cross_outcome_from_pb(c).unwrap()
-    };
-    let admin_sum = |series: String| {
-        let nodes = &nodes;
-        async move {
-            let mut sum = 0u64;
-            for s in nodes.values() {
-                let (_, m) = admin_get(s.admin_addr.unwrap(), "/metrics").await;
-                sum += m
-                    .lines()
-                    .find_map(|l| l.strip_prefix(&series))
-                    .unwrap_or_else(|| panic!("no {series}in\n{m}"))
-                    .parse::<u64>()
-                    .unwrap();
-            }
-            sum
-        }
-    };
-    let cross_locks =
-        |range: u32| admin_sum(format!("zeta_range_cross_locks{{range=\"{range}\"}} "));
-    let mut pk = 0;
-    let committed = matches!(died, Died::Undecided | Died::Decided);
-    let locked = if died == Died::AtTheAnchor {
-        anchor
-    } else {
-        held
-    };
-    // Each case locks a fresh key in `locked`, leaves the transaction as
-    // `died` says, and reads it in one mode at one node.
-    for mode in ["strong", "session", "bounded", "as_of"] {
-        for node in 1..=3u64 {
-            pk += 1;
-            let id = (1u128 << 100) + pk as u128;
-            let part = |ks: &String| Txn {
-                conditions: vec![],
-                ops: vec![WriteOp::Put {
-                    keyspace: ks.clone(),
-                    pk: tuple![pk],
-                    value: value(pk),
-                    keys: None,
-                    cond: None,
-                    ttl_ms: None,
-                }],
-            };
-            let age = now_ms();
-            let mut commit_ts = 0;
-            for (range, ks, participants) in [
-                (held, &names[1], vec![]),
-                (anchor, &names[0], vec![anchor, held]),
-            ] {
-                let asked = match died {
-                    Died::BeforeTheAnchor => range == held,
-                    Died::AtTheAnchor => range == anchor,
-                    Died::Undecided | Died::Decided => true,
-                };
-                if !asked {
-                    continue;
-                }
-                let prepare = CrossOp::Prepare {
-                    id,
-                    anchor,
-                    age,
-                    part: part(ks),
-                    participants,
-                };
-                let CrossOutcome::Prepared { ts, .. } = step(prepare, range).await else {
-                    panic!("prepare at range {range}")
-                };
-                commit_ts = commit_ts.max(ts);
-            }
-            if died == Died::Decided {
-                step(
-                    CrossOp::Resolve {
-                        id,
-                        commit: true,
-                        at: now_ms(),
-                        ts: commit_ts,
-                    },
-                    anchor,
-                )
-                .await;
-            }
-            // Past a bounded read's bound, so it must include the commit.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(
-                cross_locks(locked).await > 0,
-                "the lock was gone before the reads ({mode}, node {node})"
-            );
-            for ks in &names[..2] {
-                let op = get_op(ks, pk);
-                let r = match mode {
-                    "strong" => {
-                        // A follower redirects a strong read (R-WIRE-2).
-                        let mut to = addr(node);
-                        let mut r = raw_call(to, None, op.clone()).await;
-                        for _ in 0..100 {
-                            let Some(pb::response::Result::Error(e)) = &r.result else {
-                                break;
-                            };
-                            if e.code != pb::ErrorCode::NotLeader as i32 {
-                                break;
-                            }
-                            to = e.message.parse().unwrap_or(to);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            r = raw_call(to, None, op.clone()).await;
-                        }
-                        r
-                    }
-                    "session" => {
-                        read_retrying(
-                            addr(node),
-                            pb::read_mode::Mode::Session(commit_ts),
-                            op,
-                            false,
-                        )
-                        .await
-                    }
-                    "bounded" => {
-                        read_retrying(addr(node), pb::read_mode::Mode::BoundedMs(50), op, false)
-                            .await
-                    }
-                    _ => {
-                        read_retrying(addr(node), pb::read_mode::Mode::AsOf(commit_ts), op, false)
-                            .await
-                    }
-                };
-                assert_eq!(
-                    got_value(&r),
-                    committed.then(|| value(pk)),
-                    "{mode} read of {ks} at node {node}"
-                );
-            }
-        }
-    }
-    let t0 = std::time::Instant::now();
-    while cross_locks(anchor).await + cross_locks(held).await > 0 {
-        assert!(t0.elapsed() < Duration::from_secs(5), "locks left behind");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let recoveries = admin_sum("zeta_cross_recoveries_total ".into()).await;
-    assert!(recoveries >= pk, "{recoveries} recoveries for {pk} locks");
-    for (_, n) in nodes {
-        n.kill();
-    }
-}
-
-/// A lock left behind holds its range's resolved timestamp back until it is
-/// recovered, here for longer than the history is kept. The leader then has
-/// no snapshot left that it could serve a `session` or `bounded` read from,
-/// though the range is resolved far enough for it, and serves it as a strong
-/// one: whichever node is asked, it does not fail with `SnapshotExpired`, as
-/// a read at exactly such a timestamp must.
-// spec: R-CONS-2, R-CONS-5
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_whose_snapshot_expired_at_the_leader_is_served_as_a_strong_one() {
-    use zeta_core::{CrossOp, Txn};
-    use zeta_proto::{self as wire, pb};
-    let (nodes, peers, names, c) = read_cluster_with(zeta_core::DbOptions {
-        // As short as it can be.
-        history_ms: 10_000,
-        ..Default::default()
-    })
-    .await;
-    let addr = |id: u64| peers[&id].parse::<std::net::SocketAddr>().unwrap();
-    let (anchor, held) = (
-        placed(addr(1), &names[0]).await,
-        placed(addr(1), &names[1]).await,
-    );
-    let put = |i: u64| c.put(&names[1], tuple![1u64], i.to_be_bytes().to_vec());
-    put(0).await.unwrap();
-    let before = c.session_ts();
-    let prepare = CrossOp::Prepare {
-        id: 1 << 100,
-        anchor,
-        // Nobody takes it for abandoned before the test is over, and no
-        // read here meets its lock.
-        age: now_ms() + 600_000,
-        part: Txn {
-            conditions: vec![],
-            ops: vec![WriteOp::Put {
-                keyspace: names[1].clone(),
-                pk: tuple![2u64],
-                value: vec![9],
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            }],
-        },
-        participants: vec![],
-    };
-    let op = pb::request::Op::Cross(wire::cross_to_pb(&prepare, held));
-    let r = raw_call_retrying(addr(1), None, op).await;
-    let Some(pb::response::Result::Cross(o)) = r.result else {
-        panic!("{r:?}")
-    };
-    let zeta_core::CrossOutcome::Prepared { ts, .. } = wire::cross_outcome_from_pb(o).unwrap()
-    else {
-        panic!("not prepared")
-    };
-    // Where the lock holds the range's resolved timestamp. Commits move
-    // the start of the history past it, on each replica as it applies them.
-    let as_of = |id: u64, no_forward| {
-        let mode = pb::read_mode::Mode::AsOf(ts - 1);
-        raw_read(addr(id), mode, get_op(&names[1], 1), no_forward)
-    };
-    let served = |r: &pb::Response| matches!(r.result, Some(pb::response::Result::Get(_)));
-    let expired = |r: &pb::Response| {
-        matches!(&r.result, Some(pb::response::Result::Error(e))
-            if e.code == pb::ErrorCode::SnapshotExpired as i32)
-    };
-    let t0 = std::time::Instant::now();
-    let mut last = 0;
-    // A follower without the snapshot redirects; only the leader fails.
-    while served(&as_of(1, true).await)
-        || served(&as_of(2, true).await)
-        || served(&as_of(3, true).await)
-        || !expired(&as_of(1, false).await)
-    {
-        assert!(
-            t0.elapsed() < Duration::from_secs(40),
-            "the snapshot never expired"
-        );
-        last += 1;
-        put(last).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    for id in 1..=3 {
-        for mode in [
-            pb::read_mode::Mode::Session(before),
-            pb::read_mode::Mode::BoundedMs(60_000),
-        ] {
-            let r = read_retrying(addr(id), mode, get_op(&names[1], 1), false).await;
-            assert_eq!(
-                got_value(&r),
-                Some(last.to_be_bytes().to_vec()),
-                "{mode:?} at node {id}"
-            );
-        }
-        assert!(expired(&as_of(id, false).await), "node {id}");
-    }
-    for (_, n) in nodes {
-        n.kill();
-    }
-}
-
 /// Pass connections made to the address returned on to `to`, until the
 /// flag returned is set: then it closes those it has and any new one, as if
 /// the network between them were gone. Clearing the flag repairs it.
@@ -7164,7 +7267,7 @@ async fn a_lagging_follower_never_serves_older_data_than_asked_for() {
 /// Records with a time to live, through the client: read back with their
 /// expiry, gone after it with their index entries, their keys free again,
 /// and reported as deleted by a change feed. The same for one written by a
-/// transaction across ranges.
+/// transaction across groups.
 // spec: R-API-9, R-CDC-2
 #[tokio::test(flavor = "multi_thread")]
 async fn records_expire() {
@@ -7172,13 +7275,13 @@ async fn records_expire() {
     // Long enough for a slow machine to read the records back in.
     const TTL: Duration = Duration::from_millis(2_000);
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         ..single_node_config()
     })
     .await
     .unwrap();
     let c = Client::connect(server.addr).await.unwrap();
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     for name in &names {
         c.create_keyspace(name, &[IndexDef::new("token", true)])
             .await
@@ -7403,19 +7506,19 @@ async fn an_index_can_be_added_at_every_start() {
 }
 
 /// A write can depend on a record's exact value: alone, in a batch, and in
-/// a transaction within a range or across two, by primary or unique key.
+/// a transaction within a group or across two, by primary or unique key.
 /// The expected value may be as long as a value can be.
 // spec: R-API-1, R-API-8, R-TXN-1, R-TXN-8, R-DATA-8
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_can_depend_on_a_value() {
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         ..single_node_config()
     })
     .await
     .unwrap();
     let c = Client::connect(server.addr).await.unwrap();
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     for name in &names {
         c.create_keyspace(name, &[IndexDef::new("ref", true)])
             .await
@@ -7500,7 +7603,7 @@ async fn a_write_can_depend_on_a_value() {
 }
 
 /// A time to live changes on its own: by the client's call, in a batch, and
-/// in a transaction within a range or across two. The change feed reports
+/// in a transaction within a group or across two. The change feed reports
 /// each change, under the version the record had.
 // spec: R-API-10, R-API-8, R-TXN-1, R-CDC-2
 #[tokio::test(flavor = "multi_thread")]
@@ -7508,13 +7611,13 @@ async fn a_time_to_live_changes_on_its_own() {
     use zeta_client::{Change, Event, SubscribeFrom};
     const HOUR: Duration = Duration::from_secs(3600);
     let server = Server::start(Config {
-        ranges: 3,
+        groups: 3,
         ..single_node_config()
     })
     .await
     .unwrap();
     let c = Client::connect(server.addr).await.unwrap();
-    let names = three_keyspaces_in_three_ranges();
+    let names = three_keyspaces_in_three_groups();
     for name in &names {
         c.create_keyspace(name, &[]).await.unwrap();
     }
@@ -7594,7 +7697,7 @@ async fn a_time_to_live_changes_on_its_own() {
 }
 
 /// Once the server's clock has reached a record's expiry, no read finds it
-/// and no condition or unique key stands in the way, though the range is
+/// and no condition or unique key stands in the way, though the group is
 /// idle and nothing has deleted the record.
 // spec: R-API-9, R-CONS-1
 #[tokio::test(flavor = "multi_thread")]
@@ -7685,7 +7788,7 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
 
     // As of the moment they expire, a page's worth of expired records is
     // stored, however slow the machine. One transaction writes them all, so
-    // they expire at once. The range is idle from then on, so its next
+    // they expire at once. The group is idle from then on, so its next
     // entry, the first that can delete any, comes a second later (R-TXN-10):
     // the time to live must be shorter.
     const SHORT: Duration = Duration::from_millis(500);
@@ -7710,7 +7813,10 @@ async fn scans_and_range_deletes_pass_over_expired_records() {
     let expiry = expiry.expect("the records were gone each time");
     tokio::time::sleep(SHORT).await;
     let then = c.with_read_mode(ReadMode::AsOf(hlc::from_millis(expiry)));
-    assert_eq!(page_sizes(&then, ks, 10).await, [0, 2]);
+    let pages = page_sizes(&then, ks, 10).await;
+    // They may be deleted already: as of the moment they expired, not of the
+    // group's next entry.
+    assert!(pages == [0, 2] || pages == [2], "{pages:?}");
 
     // A range delete, which reads the latest state, while the leader deletes
     // the expired records a thousand at a time. It most likely meets a page

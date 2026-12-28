@@ -2,7 +2,7 @@
 /bench/engines/target
 /bench/logwrite/target
 *.redb
-/bench-results/tmp
+/bench-results/
 .DS_Store
 /.claude/worktrees/
 /.claude/settings.local.json

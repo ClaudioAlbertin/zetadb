@@ -468,10 +468,6 @@ impl Client {
     /// Returns each operation's outcome. An aborted transaction fails with
     /// [`Error::Aborted`], which says which parts failed; nothing was
     /// applied.
-    ///
-    /// One whose keyspaces lie in several ranges is not sent again once it
-    /// may have run, as it could then be applied twice: if its answer is
-    /// lost, it fails with [`Error::UnknownOutcome`] at once.
     pub fn txn(&self) -> Txn {
         Txn {
             raw: self.raw.clone(),

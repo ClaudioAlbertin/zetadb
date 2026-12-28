@@ -29,7 +29,7 @@ func main() {
 
 func tour(ctx context.Context, addr string) error {
 	// --- Connecting -------------------------------------------------------
-	// Any nodes of the cluster; the client finds each range's leader.
+	// Any nodes of the cluster; the client finds each group's leader.
 	db, err := zeta.Connect(ctx, addr)
 	if err != nil {
 		return err
@@ -109,7 +109,7 @@ func tour(ctx context.Context, addr string) error {
 	fmt.Println("widgets left:", left)
 
 	// --- A transaction ------------------------------------------------------------
-	// All or nothing, across keyspaces and ranges: place an order if the user
+	// All or nothing, across keyspaces and groups: place an order if the user
 	// exists and stock lasts.
 	_, err = db.Txn(ctx,
 		zeta.Require("users", alice, zeta.IfExists()),

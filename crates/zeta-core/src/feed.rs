@@ -1,6 +1,6 @@
 //! Reading a keyspace's change feed (R-CDC-1..4, E-0131).
 //!
-//! A round reads, as of the range's resolved timestamp `W`, every feed
+//! A round reads, as of the group's resolved timestamp `W`, every feed
 //! entry committed after the cursor's timestamp `c` and at or before `W`,
 //! with each record's state at `W`, and ends with the watermark `W`. A
 //! record changed again after `W` still has its entry at or below `W` in
@@ -24,6 +24,7 @@ use crate::db::{Db, read_record};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::{EMPTY_ENTRY_BYTES, MAX_SCAN_BYTES};
+use crate::lsm::WriteView;
 use crate::tuple::Tuple;
 use crate::types::{Change, ChangesFrom, ChangesPage, ChangesRequest, Record, in_bounds};
 
@@ -310,7 +311,7 @@ impl Db {
 
 /// How long delete markers are kept (R-CDC-5).
 pub const CDC_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-/// Feed entries a range visits at least in the purge that starts about once
+/// Feed entries a group visits at least in the purge that starts about once
 /// a second (R-LAT-3). While that leaves some, each entry goes on with
 /// at least twice what it added, so the purge keeps up with any rate of
 /// deletions.
@@ -340,13 +341,12 @@ pub(crate) fn purge_due(prev: u64, ts: u64) -> bool {
 }
 
 /// Remove, within this commit, delete markers at or below `cutoff` from
-/// the feeds of range `sys`'s keyspaces, visiting at most `budget` feed
+/// the feeds of a group's keyspaces, visiting at most `budget` feed
 /// entries (R-CDC-5). Each keyspace goes on from where its last purge
 /// stopped, so live records' entries are passed once. Whether that was all
 /// there is to purge.
 pub(crate) fn purge_markers(
-    w: &mut crate::lsm::WriteView,
-    sys: u32,
+    w: &mut WriteView,
     cat: &crate::catalog::Catalog,
     cutoff: u64,
     mut budget: usize,
@@ -354,11 +354,10 @@ pub(crate) fn purge_markers(
     if cutoff == 0 {
         return Ok(true);
     }
-    let range = layout::range_of(sys);
     let mut ids: Vec<u32> = cat
         .by_name
         .values()
-        .filter(|d| d.changes && layout::range_of(d.id) == range)
+        .filter(|d| d.changes)
         .map(|d| d.id)
         .collect();
     ids.sort_unstable();
@@ -407,7 +406,7 @@ pub(crate) fn purge_markers(
                 Ok(true)
             })?;
         // Nothing to visit: leave `E` where it is, sound and unwritten,
-        // so an idle range adds no write a second per keyspace.
+        // so an idle group adds no write a second per keyspace.
         if seen.is_empty() {
             continue;
         }
@@ -421,7 +420,7 @@ pub(crate) fn purge_markers(
             // A write in this commit may have re-created the record and
             // taken its marker already.
             let dk = layout::deleted_key(ks, pk);
-            if w.get_untracked(&dk)?.as_deref() == Some(&ts.to_be_bytes()[..]) {
+            if w.get(&dk)?.as_deref() == Some(&ts.to_be_bytes()[..]) {
                 w.remove(&dk)?;
             }
         }
@@ -451,24 +450,40 @@ pub(crate) fn marker_minute(marker: &[u8]) -> Result<u64> {
 
 pub const MINUTE_MS: u64 = 60_000;
 
-/// At the end of a commit: note how much the delete markers it added and
-/// removed take, by the minute (R-CDC-5).
-pub(crate) fn count_markers(w: &mut crate::lsm::WriteView, sys: u32) -> Result<()> {
-    let mut change = std::collections::BTreeMap::<u64, i64>::new();
-    for (k, new) in w.writes_under(&layout::prefix(sys, layout::DELETED_INDEX)) {
-        let size = marker_size(k) as i64;
-        if let Some(old) = w.base().get(k)? {
-            *change.entry(marker_minute(&old)?).or_default() -= size;
-        }
-        if let Some(new) = new {
-            *change.entry(marker_minute(new)?).or_default() += size;
+/// How much more or less delete markers take, by keyspace and minute.
+pub(crate) type MarkerSizes = std::collections::BTreeMap<(u32, u64), i64>;
+
+/// Add what the delete markers written so far take, and what those removed
+/// took.
+pub(crate) fn count_markers(w: &WriteView, change: &mut MarkerSizes) -> Result<()> {
+    for ks in w.shards() {
+        for (k, new) in w.writes_under(&layout::prefix(ks, layout::DELETED_INDEX)) {
+            let size = marker_size(k) as i64;
+            if let Some(old) = w.base().get(k)? {
+                *change.entry((ks, marker_minute(&old)?)).or_default() -= size;
+            }
+            if let Some(new) = new {
+                *change.entry((ks, marker_minute(new)?)).or_default() += size;
+            }
         }
     }
-    for (minute, by) in change {
+    Ok(())
+}
+
+/// At the end of a commit: note how much the delete markers it added and
+/// removed take (R-CDC-5).
+pub(crate) fn note_markers(w: &mut WriteView) -> Result<()> {
+    let mut change = MarkerSizes::new();
+    count_markers(w, &mut change)?;
+    store_markers(w, change)
+}
+
+pub(crate) fn store_markers(w: &mut WriteView, change: MarkerSizes) -> Result<()> {
+    for ((ks, minute), by) in change {
         if by == 0 {
             continue;
         }
-        let key = layout::marker_size_key(sys, minute);
+        let key = layout::marker_size_key(ks, minute);
         let had = w.base().get(&key)?.map_or(Ok(0), |v| marker_bytes(&v))?;
         // Every marker was counted when it was added, unless by a version
         // before this was: a size to go by must not stop the replica.
@@ -492,8 +507,8 @@ pub(crate) fn marker_bytes(v: &[u8]) -> Result<u64> {
 fn prefix_end(p: &[u8]) -> Vec<u8> {
     match layout::prefix_range(p).1 {
         Bound::Excluded(e) => e,
-        // Invariant: a change prefix starts with a system keyspace id
-        // below the last, so it has a successor.
+        // Invariant: a shard's number is below the last, so it has a
+        // successor.
         _ => unreachable!("a change prefix has a successor"),
     }
 }

@@ -99,91 +99,6 @@ pub struct Txn {
 pub enum BatchOp {
     Write(WriteOp),
     Txn(Txn),
-    Cross(CrossOp),
-}
-
-/// One attempt of a transaction across ranges (R-TXN-6). The older one is
-/// the lesser.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Holder {
-    pub age: u64,
-    pub id: u128,
-    pub anchor: u32,
-}
-
-impl From<Holder> for CrossOutcome {
-    fn from(Holder { age, id, anchor }: Holder) -> Self {
-        CrossOutcome::Locked { anchor, id, age }
-    }
-}
-
-/// A storage key that a transaction across ranges has locked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldLock {
-    pub key: Vec<u8>,
-    pub holder: Holder,
-}
-
-/// One step of a cross-range transaction at one of its ranges (R-TXN-6).
-/// `id` names one attempt of the transaction.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CrossOp {
-    /// Check this range's part of the transaction and lock every key it
-    /// reads or writes. `anchor` is the range that decides the outcome;
-    /// there, `participants` lists every range taking part. `age` orders
-    /// transactions for wait-die.
-    Prepare {
-        id: u128,
-        anchor: u32,
-        age: u64,
-        part: Txn,
-        participants: Vec<u32>,
-    },
-    /// Apply the part (`commit`) or drop it, and remember the outcome.
-    /// `at` is the proposer's clock in milliseconds, for forgetting it. A
-    /// commit writes the part at `ts`, the transaction's commit timestamp:
-    /// the highest of its parts' prepare timestamps (R-TXN-10).
-    Resolve {
-        id: u128,
-        commit: bool,
-        at: u64,
-        ts: u64,
-    },
-    /// For recovery: what this range knows of the transaction. If it has
-    /// not prepared, it never will: it is aborted here.
-    Recover { id: u128, at: u64 },
-    /// Forget decided transactions.
-    Forget { ids: Vec<u128> },
-}
-
-/// What became of a [`CrossOp`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CrossOutcome {
-    /// Prepared, or was already: the part's outcomes, with their versions.
-    /// At the anchor, `participants` as prepared. `ts` is the prepare's
-    /// commit timestamp. `until_ms` is the first expiry among the records
-    /// the part found, `u64::MAX` if none expires: a transaction that
-    /// would commit at or after it aborts (R-API-9).
-    Prepared {
-        outcomes: Vec<WriteOutcome>,
-        participants: Vec<u32>,
-        ts: u64,
-        until_ms: u64,
-    },
-    /// A condition or an operation of the part failed; nothing was locked.
-    Aborted(Vec<(TxnPart, Error)>),
-    /// A key is locked by another transaction; nothing was locked.
-    Locked { anchor: u32, id: u128, age: u64 },
-    /// Decided here already: committed, with the part's outcomes and the
-    /// transaction's commit timestamp `ts`, or aborted (resolved, refused
-    /// by a recovery, or never prepared; `ts` is 0).
-    Decided {
-        committed: bool,
-        outcomes: Vec<WriteOutcome>,
-        ts: u64,
-    },
-    /// Done (resolve, forget).
-    Done,
 }
 
 /// What became of a [`BatchOp`].
@@ -191,7 +106,6 @@ pub enum CrossOutcome {
 pub enum BatchResult {
     Write(Result<WriteOutcome, Error>),
     Txn(Result<TxnOutcome, Error>),
-    Cross(Result<CrossOutcome, Error>),
 }
 
 /// Which part of a transaction failed.
@@ -201,10 +115,12 @@ pub enum TxnPart {
     Op(usize),
 }
 
-/// A request's place in its client's session (R-API-6): the session's id
+/// A request's place in its client's session (R-API-6): the shard that keeps
+/// the session, that of the first keyspace the request names, the session's id
 /// and the request's sequence number in it. A retry carries the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Origin {
+    pub shard: u32,
     pub session: u128,
     pub seq: u64,
 }
@@ -331,6 +247,28 @@ pub fn apply_add(
     }
 }
 
+/// So that whoever has one in something else can lend it.
+impl AsRef<Txn> for Txn {
+    fn as_ref(&self) -> &Txn {
+        self
+    }
+}
+
+impl Txn {
+    /// The keyspaces it names, some perhaps more than once.
+    pub fn keyspaces(&self) -> impl Iterator<Item = &str> {
+        let conditions = self.conditions.iter().map(|c| c.keyspace.as_str());
+        conditions.chain(self.ops.iter().map(WriteOp::keyspace))
+    }
+
+    /// About how long the values in it are, to write or to compare.
+    pub fn values_len(&self) -> usize {
+        let ops = self.ops.iter().map(WriteOp::longest_value);
+        let conditions = self.conditions.iter().map(|c| c.cond.value_len());
+        ops.chain(conditions).sum()
+    }
+}
+
 impl WriteOp {
     pub fn keyspace(&self) -> &str {
         match self {
@@ -340,6 +278,27 @@ impl WriteOp {
             | WriteOp::Delete { keyspace, .. }
             | WriteOp::Add { keyspace, .. }
             | WriteOp::SetTtl { keyspace, .. } => keyspace,
+        }
+    }
+
+    /// The record it names.
+    pub fn pk(&self) -> &Tuple {
+        match self {
+            WriteOp::Put { pk, .. }
+            | WriteOp::AddKeys { pk, .. }
+            | WriteOp::RemoveKeys { pk, .. }
+            | WriteOp::Delete { pk, .. }
+            | WriteOp::Add { pk, .. }
+            | WriteOp::SetTtl { pk, .. } => pk,
+        }
+    }
+
+    /// The index keys it names.
+    pub fn index_keys(&self) -> &[IndexKey] {
+        match self {
+            WriteOp::Put { keys, .. } => keys.as_deref().unwrap_or_default(),
+            WriteOp::AddKeys { keys, .. } | WriteOp::RemoveKeys { keys, .. } => keys,
+            WriteOp::Delete { .. } | WriteOp::Add { .. } | WriteOp::SetTtl { .. } => &[],
         }
     }
 
@@ -492,9 +451,9 @@ pub struct ChangesRequest {
     /// Feed entries to visit at most; a page may hold fewer changes.
     pub limit: u32,
     /// Where a round that starts with this page ends: its watermark. At
-    /// most the range's resolved timestamp; unset, that timestamp; below
+    /// most the group's resolved timestamp; unset, that timestamp; below
     /// the history kept, the oldest timestamp kept instead. A
-    /// consumer of several ranges ends their rounds at one timestamp, so
+    /// consumer of several groups ends their rounds at one timestamp, so
     /// that its state is exact there across all of them (R-CDC-3). A
     /// round under way keeps its own.
     pub upto: Option<u64>,

@@ -23,7 +23,7 @@ const LEAST_RETENTION_MS: u64 = 60_000;
 /// Keep change feeds' delete markers within `--cdc-retention-size`
 /// (R-CDC-5): while all those on this node take more, its leaders propose
 /// as short a retention as leaves the newest that fit. A replica goes by
-/// what its leader's node finds, which may hold other ranges (T-119).
+/// what its leader's node finds, which may hold other groups (T-119).
 pub(crate) async fn limit_deletions(ctx: Arc<Ctx>) {
     let configured = ctx.cfg.retention_ms();
     let mut said = false;
@@ -54,10 +54,10 @@ pub(crate) async fn limit_deletions(ctx: Arc<Ctx>) {
     }
 }
 
-/// How much the deletions of each minute take, in all of the node's ranges.
+/// How much the deletions of each minute take, in all of the node's groups.
 fn deletion_sizes(ctx: &Ctx) -> BTreeMap<u64, u64> {
     let mut sizes = BTreeMap::<u64, u64>::new();
-    for db in &ctx.dbs {
+    for db in ctx.dbs.iter() {
         match db.marker_sizes() {
             Ok(s) => s
                 .into_iter()
@@ -92,14 +92,13 @@ fn fitting_ms(sizes: &BTreeMap<u64, u64>, most: u64, now: u64) -> u64 {
 const REMOVAL_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Ask every peer, now and then, whether this node is out of the cluster for
-/// good (R-REPL-4b). Only the meta range's leader says so. Told it is, the node
+/// good (R-REPL-4b). Only the meta group's leader says so. Told it is, the node
 /// says nothing to the others any more, marks its data, and stops being ready.
 pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
     let ask = ipb::PeerProbe {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: false,
-        ranges: ctx.cfg.all_ranges(),
         addr: String::new(),
     };
     loop {
@@ -114,7 +113,7 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
             .flatten()
             .any(|r| r.removed);
         if told && !ctx.removed.load(Ordering::Acquire) {
-            tracing::warn!("the meta range's leader says this node was removed from the cluster");
+            tracing::warn!("the meta group's leader says this node was removed from the cluster");
             // Silent first: nothing may count on data that is marked. If the
             // node stops before that, it asks again when it starts.
             ctx.removed.store(true, Ordering::Release);
@@ -123,7 +122,7 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
             }
             return;
         }
-        // Sooner if it is only a matter of leaving the meta range.
+        // Sooner if it is only a matter of leaving the meta group.
         let soon = ctx.is_out(ctx.cfg.id);
         tokio::time::sleep(if soon {
             Duration::from_secs(1)
@@ -143,7 +142,7 @@ const ZONE_REPORT_EVERY: Duration = Duration::from_secs(10);
 pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
     let mut pause = Duration::from_secs(1);
     loop {
-        let held = ctx.dbs[layout::META_RANGE as usize]
+        let held = ctx.dbs[layout::META_GROUP as usize]
             .nodes()
             .get(&ctx.cfg.id)
             .map(|n| n.zone.clone());
@@ -163,10 +162,7 @@ pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             // Until the cluster has formed, this fails: try again soon.
-            if run(&ctx, req, false, deadline, None, &mut None)
-                .await
-                .is_ok()
-            {
+            if run(&ctx, req, false, deadline).await.is_ok() {
                 pause = ZONE_REPORT_EVERY;
             }
         }

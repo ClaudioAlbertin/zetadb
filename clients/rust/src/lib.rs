@@ -12,10 +12,10 @@
 //! ```
 //!
 //! A [`Client`] holds one multiplexed connection to each node it talks to.
-//! It finds the node that leads the range holding each keyspace, follows the
+//! It finds the node that leads the group holding each keyspace, follows the
 //! cluster through failovers, and retries what is safe to retry: a write is
 //! numbered in a session, so that a retry after a lost answer is never
-//! applied twice (except for a transaction across ranges).
+//! applied twice.
 //!
 //! Reads and writes are builders, to which options are added: awaiting one runs
 //! it, and nothing happens before. Dropping a future stops waiting for its call, but does not undo a
@@ -38,7 +38,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-pub use admin::{Admin, Node};
+pub use admin::{Admin, GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
 pub use batch::{Batch, BatchOp, BatchOutcome};
 pub use error::{DeleteError, Error, TxnFailure, TxnPart};
 pub use reads::{Get, GetMany, Scan, ScanCursor, ScanItem, ScanPage, WithTs};

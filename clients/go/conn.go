@@ -73,6 +73,9 @@ type callError struct {
 	// healthy: nothing says the connection is broken, because the server
 	// answered, or because the caller gave up early.
 	healthy bool
+	// group is the one that the request is for, if the server says that it is
+	// not to be answered there.
+	group *uint32
 }
 
 func openConn(addr string) (*conn, error) {
@@ -219,9 +222,9 @@ func (c *conn) removeLocked(id uint64) {
 // the connection on a larger one (R-WIRE-1), failing whatever else waits
 // there. Every node takes defaultRequestBytes; for more, it is asked. Its
 // settings may differ from the other nodes', so only the leader of the
-// request's range rng refuses for good: another node redirects to it, as it
+// request's group group refuses for good: another node redirects to it, as it
 // would have with a smaller request.
-func (c *conn) takes(ctx context.Context, size uint64, rng uint32, timeout time.Duration) *callError {
+func (c *conn) takes(ctx context.Context, size uint64, group uint32, timeout time.Duration) *callError {
 	if size <= defaultRequestBytes || size <= c.maxRequest.Load() {
 		return nil
 	}
@@ -238,12 +241,12 @@ func (c *conn) takes(ctx context.Context, size uint64, rng uint32, timeout time.
 	if size <= t.MaxRequestBytes {
 		return nil
 	}
-	if int(rng) < len(t.Leads) && t.Leads[rng] {
+	if int(group) < len(t.Leads) && t.Leads[group] {
 		return &callError{err: overLimit("request size"), healthy: true}
 	}
 	leader := ""
-	if int(rng) < len(t.Leaders) {
-		leader = t.Leaders[rng]
+	if int(group) < len(t.Leaders) {
+		leader = t.Leaders[group]
 	}
 	return &callError{err: &Error{kind: errNotLeader, Message: leader}, healthy: true}
 }
@@ -315,7 +318,7 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	case nil:
 		return nil, &callError{err: unavailable("empty response"), sent: true}
 	case *pb.Response_Error:
-		return nil, &callError{err: errorFromPB(r.Error), sent: true, healthy: true}
+		return nil, &callError{err: errorFromPB(r.Error), sent: true, healthy: true, group: r.Error.Group}
 	}
 	return resp, nil
 }

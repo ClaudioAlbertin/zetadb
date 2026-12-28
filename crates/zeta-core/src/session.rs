@@ -2,23 +2,29 @@
 //!
 //! A session is a client-chosen 128-bit id, registered once. Every write
 //! sent in it carries a sequence number; the reply to sequence number `s`
-//! is kept in slot `s mod SESSION_WINDOW`, together with `s`, in the same
-//! commit as the write's effects. A retry finds its reply there instead of
-//! executing again.
+//! is kept in slot `s mod SESSION_WINDOW`, together with `s`. A retry finds its
+//! reply there instead of executing again. It becomes durable together with
+//! the write's effects: the meta group commits both at once, the others keep
+//! it in memory until then ([`Unstored`]).
 //!
-//! The replicated state holds, per session, a header with the session
+//! Each shard has sessions of its own, which stay with it whichever group
+//! owns it. Its state holds, per session, a header with the session
 //! clock's value when it was last used, and its reply slots (see
 //! [`crate::layout`]). The clock counts every registration and every
-//! request in a session, so eviction of the least recently used session is
-//! the same on every replica. [`Sessions`] is an in-memory index of the
-//! headers, rebuilt from them when the database opens.
+//! request in a session of the shard, so eviction of the least recently used
+//! session is the same on every replica. [`Sessions`] is an in-memory index of
+//! the headers, rebuilt from them when the database opens.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{RwLock, RwLockReadGuard};
 
 use crate::error::{Error, Result};
+use crate::layout;
 use crate::limits::limit_name;
+use crate::lsm::Late;
+use crate::map::Map;
 use crate::tuple::{Component, Tuple};
-use crate::types::{HeldLock, Holder, Origin, TxnOutcome, TxnPart, WriteOutcome};
+use crate::types::{Origin, TxnOutcome, TxnPart, WriteOutcome};
 
 /// A reply kept for a retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,17 +73,162 @@ pub fn slot(seq: u64) -> u16 {
     (seq % crate::limits::SESSION_WINDOW) as u16
 }
 
-/// The sessions the database knows, by when each was last used.
+/// What the engine does not have yet of the sessions of a group's shards: the
+/// replies of the latest requests, and which sessions they used. The log has
+/// those requests until the engine's state becomes durable, so it is stored only
+/// then ([`Aside`]), or before the state goes elsewhere: each reply once at
+/// most, and none that a later one replaced before.
+#[derive(Default)]
+pub struct Unstored {
+    /// By shard and session.
+    sessions: BTreeMap<(u32, u128), Held>,
+    /// See [`Unstored::bytes`].
+    bytes: usize,
+}
+
+/// About what an entry takes in memory besides its reply.
+const ENTRY_BYTES: usize = 64;
+
+/// That of one session.
+#[derive(Default)]
+struct Held {
+    /// The clock's value when it was last used, if it was.
+    used: Option<u64>,
+    /// Encoded replies by slot, each with its request's number.
+    replies: Map<u16, (u64, Vec<u8>)>,
+}
+
+impl Unstored {
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// What it has of a session, which is counted from now on.
+    fn of(&mut self, shard: u32, session: u128) -> &mut Held {
+        let bytes = &mut self.bytes;
+        self.sessions.entry((shard, session)).or_insert_with(|| {
+            *bytes += ENTRY_BYTES;
+            Held::default()
+        })
+    }
+
+    /// Note that a session was used when the clock was at `clock`.
+    pub fn used(&mut self, shard: u32, session: u128, clock: u64) {
+        self.of(shard, session).used = Some(clock);
+    }
+
+    /// The engine has when a session was last used.
+    pub fn use_stored(&mut self, shard: u32, session: u128) {
+        if let Some(of) = self.sessions.get_mut(&(shard, session)) {
+            of.used = None;
+        }
+    }
+
+    /// The number and the reply in the slot of `o`.
+    pub fn get(&self, o: Origin) -> Option<&(u64, Vec<u8>)> {
+        let of = self.sessions.get(&(o.shard, o.session))?;
+        of.replies.get(&slot(o.seq))
+    }
+
+    /// Put a reply in its slot.
+    pub fn put(&mut self, o: Origin, reply: Vec<u8>) {
+        self.bytes += ENTRY_BYTES + reply.len();
+        let of = self.of(o.shard, o.session);
+        let before = of.replies.insert(slot(o.seq), (o.seq, reply));
+        self.bytes -= before.map_or(0, |(_, r)| ENTRY_BYTES + r.len());
+    }
+
+    /// The highest number that has a reply.
+    pub fn newest(&self, shard: u32, session: u128) -> Option<u64> {
+        let of = self.sessions.get(&(shard, session))?;
+        of.replies.values().map(|(seq, _)| *seq).max()
+    }
+
+    /// Forget a session.
+    pub fn remove(&mut self, shard: u32, session: u128) {
+        let Some(of) = self.sessions.remove(&(shard, session)) else {
+            return;
+        };
+        let replies = of.replies.values().map(|(_, r)| ENTRY_BYTES + r.len());
+        self.bytes -= ENTRY_BYTES + replies.sum::<usize>();
+    }
+
+    /// Pass each entry to `add`, as key and value.
+    pub fn each(&self, add: &mut dyn FnMut(&[u8], &[u8])) {
+        for ((shard, id), of) in &self.sessions {
+            if let Some(used) = of.used {
+                add(&layout::session_key(*shard, *id), &encode_header(used));
+            }
+            for (slot, (_, reply)) in &of.replies {
+                add(&layout::reply_key(*shard, *id, *slot), reply);
+            }
+        }
+    }
+}
+
+/// The same once the memtable it belongs to is frozen, whose flush stores it.
+/// Empty once the engine has it.
+pub struct Aside {
+    ts: u64,
+    all: RwLock<Unstored>,
+}
+
+impl Aside {
+    pub fn new(ts: u64, all: Unstored) -> Aside {
+        let all = RwLock::new(all);
+        Aside { ts, all }
+    }
+
+    pub fn get(&self) -> RwLockReadGuard<'_, Unstored> {
+        // Invariant: no code panics while holding this lock.
+        self.all.read().expect("aside lock poisoned")
+    }
+}
+
+impl Late for Aside {
+    fn ts(&self) -> u64 {
+        self.ts
+    }
+
+    fn each(&self, add: &mut dyn FnMut(&[u8], &[u8])) {
+        self.get().each(add);
+    }
+
+    fn done(&self) {
+        let all = std::mem::take(&mut *self.all.write().expect("aside lock poisoned"));
+        // Freed once nobody can wait for it any more.
+        drop(all);
+    }
+}
+
+/// The sessions of a shard, by when each was last used.
 #[derive(Clone, Debug, Default)]
 pub struct Sessions {
     /// The session clock: bumped by every registration and every request in
-    /// a session.
-    pub clock: u64,
+    /// a session. The session used last is never evicted, so its header has
+    /// the clock.
+    clock: u64,
     last_used: BTreeMap<u128, u64>,
     by_use: BTreeSet<(u64, u128)>,
 }
 
 impl Sessions {
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Another request came in a session: returns the clock as of then. Follow
+    /// it with [`Sessions::touch`].
+    pub fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
     pub fn contains(&self, id: u128) -> bool {
         self.last_used.contains_key(&id)
     }
@@ -96,6 +247,7 @@ impl Sessions {
             self.by_use.remove(&(old, id));
         }
         self.by_use.insert((at, id));
+        self.clock = self.clock.max(at);
     }
 
     pub fn remove(&mut self, id: u128) {
@@ -265,15 +417,6 @@ fn error(c: &mut Vec<Component>, e: &Error) {
             c.push(Component::U64(16));
             c.push(Component::I64(*value));
         }
-        Error::Locked(HeldLock { key, holder }) => {
-            c.push(Component::U64(17));
-            c.push(Component::Bytes(key.clone()));
-            c.push(Component::U64(holder.anchor as u64));
-            c.push(Component::U64((holder.id >> 64) as u64));
-            c.push(Component::U64(holder.id as u64));
-            c.push(Component::U64(holder.age));
-        }
-        Error::Conflict => c.push(Component::U64(18)),
         Error::SnapshotExpired => c.push(Component::U64(19)),
         Error::CursorExpired => c.push(Component::U64(21)),
         Error::NotResolved { resolved } => {
@@ -367,18 +510,6 @@ impl Reader {
             },
             15 => Error::SessionExpired,
             16 => Error::OutOfRange { value: self.i64()? },
-            17 => Error::Locked(HeldLock {
-                key: match self.0.next() {
-                    Some(Component::Bytes(k)) => k,
-                    _ => return Err(bad()),
-                },
-                holder: Holder {
-                    anchor: u32::try_from(self.u64()?).map_err(|_| bad())?,
-                    id: ((self.u64()? as u128) << 64) | self.u64()? as u128,
-                    age: self.u64()?,
-                },
-            }),
-            18 => Error::Conflict,
             19 => Error::SnapshotExpired,
             21 => Error::CursorExpired,
             20 => Error::NotResolved {
@@ -423,15 +554,6 @@ mod tests {
             },
             Error::SessionExpired,
             Error::OutOfRange { value: i64::MIN },
-            Error::Locked(HeldLock {
-                key: vec![0, 1, 255],
-                holder: Holder {
-                    anchor: 3,
-                    id: u128::MAX - 5,
-                    age: 9,
-                },
-            }),
-            Error::Conflict,
         ];
         let mut replies = vec![
             Remembered::Write(Ok(WriteOutcome::Written { version: 3 })),
@@ -474,7 +596,11 @@ mod tests {
     // spec: R-API-6
     #[test]
     fn admission() {
-        let o = Origin { session: 7, seq: 5 };
+        let o = Origin {
+            shard: 1,
+            session: 7,
+            seq: 5,
+        };
         let r = Remembered::Write(Ok(WriteOutcome::Deleted { existed: true }));
         let slot = |seq| encode_reply(seq, &r);
         assert_eq!(

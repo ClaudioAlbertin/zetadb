@@ -20,7 +20,7 @@ each section links there. Every type and function is described in the
 - [Read modes](#read-modes)
 - [Change feeds](#change-feeds)
 - [Bulk operations](#bulk-operations)
-- [Managing nodes](#managing-nodes)
+- [Managing the cluster](#managing-the-cluster)
 - [Errors](#errors)
 - [Where it differs from the Rust client](#where-it-differs-from-the-rust-client)
 
@@ -447,10 +447,12 @@ several batches. A `GetMany` that takes longer
 than the history is kept fails with `ErrSnapshotExpired`. See
 [Bulk operations](client-rust.md#bulk-operations).
 
-## Managing nodes
+## Managing the cluster
 
 `db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes`, `EvacuateZone`,
-`ReplicationFactor` and `SetReplicationFactor`, which do what [Managing nodes](client-rust.md#managing-nodes) describes.
+`ReplicationFactor`, `SetReplicationFactor`, `Groups`, `SetGroups`, `Shards`, `ShardReport` and
+`MoveShard`, which do
+what [Managing the cluster](client-rust.md#managing-the-cluster) describes.
 
 ## Errors
 
@@ -481,11 +483,6 @@ When the context ends a call:
 
 `errors.Is(err, context.Canceled)`, or `context.DeadlineExceeded` when it was
 the context's deadline that passed, holds in all four.
-
-As in Rust, a transaction across ranges, which one over several keyspaces
-usually is, is given at most 8 seconds once it runs, and is not sent again
-once it may have run: it then fails with `ErrUnknownOutcome`. Read before
-trying again.
 
 After `Close`, calls fail with `ErrClosed`.
 

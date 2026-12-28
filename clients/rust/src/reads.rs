@@ -104,7 +104,7 @@ impl Get {
     /// ```
     ///
     /// What was read is at most as old as that says, but for clock skew, and can
-    /// be current: a strong read has the time of the last commit in its range,
+    /// be current: a strong read has the time of the last commit in its group,
     /// usually up to about a second ago if nothing is written there. So can a
     /// `Bounded` one, even if that is further back than its bound.
     pub fn with_ts(self) -> WithTs<Get> {

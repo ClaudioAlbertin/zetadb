@@ -3,7 +3,7 @@
 //! Names follow its conventions: a `zeta_` prefix, base units (seconds,
 //! bytes), `_total` for what only grows, and nothing an average or a
 //! quantile was already taken of, so that nodes can be added up. A label
-//! has few values, known in advance: an operation, a reason, a range. Keys,
+//! has few values, known in advance: an operation, a reason, a group. Keys,
 //! keyspaces, sessions and clients are never one, as there is no limit to
 //! how many there are.
 
@@ -20,7 +20,7 @@ use zeta_core::{hlc, layout};
 use crate::admin::readiness;
 use crate::ctx::Ctx;
 use crate::export;
-use crate::metrics::{BOUNDS_NS, LINKS, RangeStatus, Totals, Traffic};
+use crate::metrics::{BOUNDS_NS, GroupStatus, LINKS, Totals, Traffic};
 use crate::process;
 use crate::vfs::Disk;
 
@@ -156,7 +156,7 @@ fn millis(ms: u64) -> f64 {
     ms as f64 / 1e3
 }
 
-/// Seconds from timestamp `ts` to `wall_ms`. None for 0, which a range has
+/// Seconds from timestamp `ts` to `wall_ms`. None for 0, which a group has
 /// until its first commit: not a lag, let alone one since 1970.
 fn since(wall_ms: u64, ts: u64) -> Option<f64> {
     (ts > 0).then(|| millis(wall_ms.saturating_sub(hlc::millis(ts))))
@@ -170,7 +170,7 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     limits(ctx, &mut page);
     work(ctx, &mut page);
     network(ctx, &mut page);
-    ranges(ctx, &mut page);
+    groups(ctx, &mut page);
     disks(ctx, &mut page);
     storage(ctx, &mut page);
     page.finish()
@@ -195,15 +195,15 @@ fn node(ctx: &Ctx, page: &mut Page) {
         readiness(ctx).is_ok(),
     );
     page.gauge(
-        "zeta_recovering_ranges",
-        "With --ack memory, this node's ranges still recovering from an unclean stop; \
+        "zeta_recovering_groups",
+        "With --ack memory, this node's groups still recovering from an unclean stop; \
          the node is not ready until it is 0 (R-STOR-3).",
-        ctx.recovering_ranges(),
+        ctx.recovering_groups(),
     );
-    let meta = &ctx.dbs[layout::META_RANGE as usize];
+    let meta = &ctx.dbs[layout::META_GROUP as usize];
     page.gauge(
-        "zeta_moving_ranges",
-        "Ranges with a replica on its way to another node, as this node last heard (R-PART-7).",
+        "zeta_moving_groups",
+        "Groups with a replica on its way to another node, as this node last heard (R-PART-7).",
         meta.placement().moving(),
     );
     page.gauge(
@@ -293,8 +293,8 @@ fn limits(ctx: &Ctx, page: &mut Page) {
     );
     page.counter(
         "zeta_connection_waits_total",
-        "Times a connection had its most requests in hand (--max-requests-per-connection), \
-         and was not read further until one was answered.",
+        "Times a connection had its most requests in hand or answers to be sent \
+         (--max-requests-per-connection), and was not read further until one was sent.",
         g.conn_waits.load(Ordering::Relaxed),
     );
 }
@@ -324,8 +324,7 @@ fn network(ctx: &Ctx, page: &mut Page) {
     }
     page.counter(
         "zeta_forwarded_requests_total",
-        "Requests, and steps of cross-range transactions, that this node sent on to the \
-         leader of their range.",
+        "Requests that this node sent on to the leader of their group.",
         g.forwarded.load(relaxed),
     );
     let mut links: BTreeMap<u64, _> = (ctx.peers.iter())
@@ -334,7 +333,7 @@ fn network(ctx: &Ctx, page: &mut Page) {
     let learned = ctx.book.snapshot();
     links.extend(learned.into_iter().map(|(slot, (_, p))| (slot, p.up)));
     // A node taken out for good is not missing.
-    let removed = ctx.dbs[layout::META_RANGE as usize].removed_nodes();
+    let removed = ctx.dbs[layout::META_GROUP as usize].removed_nodes();
     links.retain(|slot, _| !removed.contains(slot));
     let name = "zeta_peer_connected";
     page.family(
@@ -369,7 +368,7 @@ fn work(ctx: &Ctx, page: &mut Page) {
         "zeta_replica_thread_busy_seconds_total",
         Counter,
         "Time each replica thread spent working: at one second per second, it is what \
-         holds up the writes of its ranges.",
+         holds up the writes of its groups.",
     );
     for (t, busy) in g.replica_busy_ns.iter().enumerate() {
         let busy = seconds(busy.load(Ordering::Relaxed));
@@ -377,16 +376,9 @@ fn work(ctx: &Ctx, page: &mut Page) {
     }
     page.counter(
         "zeta_cross_retries_total",
-        "Cross-range transactions started again, as each gave way to an older one that \
-         wanted the same keys (R-TXN-6).",
+        "Transactions across groups started again, as one of the groups had no place for \
+         them in time (R-TXN-6).",
         g.cross_retries.load(Ordering::Relaxed),
-    );
-    page.counter(
-        "zeta_cross_recoveries_total",
-        "Recoveries of cross-range transactions this node started: for a step whose \
-         outcome was unknown, a transaction one gave way to, or a lock whose holder \
-         seemed gone (R-TXN-6).",
-        ctx.cross_recoveries.load(Ordering::Relaxed),
     );
     let exporter = ctx.exporter.as_ref();
     page.counter(
@@ -407,22 +399,21 @@ fn work(ctx: &Ctx, page: &mut Page) {
     }
 }
 
-/// A metric of each range: its name, its kind, what it says and how to read
+/// A metric of each group: its name, its kind, what it says and how to read
 /// it, where there is something to read.
-type RangeMetric<'a> = (
+type GroupMetric<'a> = (
     &'static str,
     MetricType,
     &'static str,
     &'a dyn Fn(usize) -> Option<Value>,
 );
 
-/// The state of each range this node holds, and who leads the others. The
-/// number of ranges is fixed when the cluster is created, so a series for each
-/// is affordable.
-fn ranges(ctx: &Ctx, page: &mut Page) {
-    let wall_ms = crate::cross::now_ms();
+/// The state of each group this node holds, and who leads the others. A cluster
+/// has few groups, about as many as nodes, so a series for each is affordable.
+fn groups(ctx: &Ctx, page: &mut Page) {
+    let wall_ms = crate::now_ms();
     let leads = |r: usize| ctx.leads(r as u32);
-    let status = |r: usize, get: fn(&RangeStatus) -> &AtomicU64| {
+    let status = |r: usize, get: fn(&GroupStatus) -> &AtomicU64| {
         Some(get(&ctx.status[r]).load(Ordering::Relaxed).into())
     };
     let lag = |at_ms: u64| Some(millis(wall_ms.saturating_sub(at_ms)).into());
@@ -445,107 +436,100 @@ fn ranges(ctx: &Ctx, page: &mut Page) {
             known => Some(known),
         }
     };
-    let metrics: [RangeMetric<'_>; 14] = [
+    let metrics: [GroupMetric<'_>; 13] = [
         (
-            "zeta_range_has_leader",
+            "zeta_group_has_leader",
             Gauge,
-            "Whether this node knows a leader of the range. Without one it takes no writes.",
+            "Whether this node knows a leader of the group. Without one it takes no writes.",
             &|r| flag(ctx.leader(r as u32) != 0),
         ),
         (
-            "zeta_range_is_leader",
+            "zeta_group_is_leader",
             Gauge,
-            "Whether this node leads the range.",
+            "Whether this node leads the group.",
             &|r| flag(leads(r)),
         ),
         (
-            "zeta_range_term",
+            "zeta_group_term",
             Gauge,
-            "The range's Raft term: each election raises it.",
+            "The group's Raft term: each election raises it.",
             &|r| status(r, |s| &s.term),
         ),
         (
-            "zeta_range_last_index",
+            "zeta_group_last_index",
             Gauge,
-            "The last entry in this node's log of the range.",
+            "The last entry in this node's log of the group.",
             &|r| status(r, |s| &s.last_index),
         ),
         (
-            "zeta_range_commit_index",
+            "zeta_group_commit_index",
             Gauge,
-            "The last entry of the range this node knows a majority holds.",
+            "The last entry of the group this node knows a majority holds.",
             &|r| status(r, |s| &s.commit),
         ),
         (
-            "zeta_range_applied_index",
+            "zeta_group_applied_index",
             Gauge,
-            "The last entry of the range this node has applied.",
+            "The last entry of the group this node has applied.",
             &|r| status(r, |s| &s.applied),
         ),
         (
-            "zeta_range_voters",
+            "zeta_group_voters",
             Gauge,
-            "On the node that leads the range, how many replicas vote.",
+            "On the node that leads the group, how many replicas vote.",
             &|r| Some(led(r)?.0.into()),
         ),
         (
-            "zeta_range_live_voters",
+            "zeta_group_live_voters",
             Gauge,
             "How many of those the leader has heard from lately, itself included. Without a \
-             majority the range takes no writes.",
+             majority the group takes no writes.",
             &|r| Some(led(r)?.1.into()),
         ),
         (
-            "zeta_range_log_bytes",
+            "zeta_group_log_bytes",
             Gauge,
-            "Entries of the range that this node's log holds, for replicas that are behind \
+            "Entries of the group that this node's log holds, for replicas that are behind \
              and for a restart.",
             &|r| status(r, |s| &s.log_bytes),
         ),
         (
-            "zeta_range_snapshots_installed_total",
+            "zeta_group_snapshots_installed_total",
             Counter,
-            "Times this node was so far behind, or so new, that it was sent the whole range \
+            "Times this node was so far behind, or so new, that it was sent the whole group \
              instead of the entries it lacked.",
             &|r| status(r, |s| &s.snapshots_installed),
         ),
         (
-            "zeta_range_expired_records_total",
+            "zeta_group_expired_records_total",
             Counter,
             "Expired records this node has deleted (R-API-9). Every replica deletes the same.",
             &|r| Some(ctx.dbs[r].expired_records().into()),
         ),
         (
-            "zeta_range_resolved_lag_seconds",
+            "zeta_group_resolved_lag_seconds",
             Gauge,
-            "How far the range's resolved timestamp trails this node's clock: how stale a \
+            "How far the group's resolved timestamp trails this node's clock: how stale a \
              change feed or a read of it here can be (R-CDC-3).",
             &|r| since(wall_ms, ctx.dbs[r].resolved_ts().ok()?).map(Value::from),
         ),
         (
-            "zeta_range_expiry_lag_seconds",
+            "zeta_group_expiry_lag_seconds",
             Gauge,
-            "How long the range's earliest expired record has waited to be deleted; 0 if \
+            "How long the group's earliest expired record has waited to be deleted; 0 if \
              none does (R-API-9).",
             &|r| lag(ctx.dbs[r].next_expiry_ms()),
-        ),
-        (
-            "zeta_range_cross_locks",
-            Gauge,
-            "Keys locked for cross-range transactions not yet resolved (R-TXN-6). A count \
-             that stays up means abandoned transactions.",
-            &|r| Some(ctx.dbs[r].lock_count().into()),
         ),
     ];
     for (name, kind, help, get) in metrics {
         page.family(name, kind, help);
-        for r in 0..ctx.dbs.len() {
-            // The rest says nothing of a range that is only on other nodes.
-            if name != "zeta_range_has_leader" && !ctx.is_member(r as u32) {
+        for r in 0..ctx.dbs.count() as usize {
+            // The rest says nothing of a group that is only on other nodes.
+            if name != "zeta_group_has_leader" && !ctx.is_member(r as u32) {
                 continue;
             }
             if let Some(v) = get(r) {
-                page.sample(&[("range", &r)], v);
+                page.sample(&[("group", &r)], v);
             }
         }
     }
@@ -604,8 +588,8 @@ fn storage(ctx: &Ctx, page: &mut Page) {
          can take from this node (R-STOR-3). 0 unless --ack memory.",
         ctx.log.unsynced_bytes(),
     );
-    // One engine holds every range.
-    let Some(db) = ctx.dbs.first() else { return };
+    // One engine holds every group.
+    let Some(db) = ctx.dbs.get(0) else { return };
     let engine = db.engine();
     let debt = ctx.storage_debt();
     page.gauge(
@@ -737,7 +721,7 @@ mod tests {
 
     // spec: R-OBS-1
     #[test]
-    fn a_range_without_a_commit_has_no_lag() {
+    fn a_group_without_a_commit_has_no_lag() {
         let wall_ms = 1_800_000_000_000;
         let ts = hlc::from_millis(wall_ms - 1_500);
         assert_eq!(since(wall_ms, ts), Some(1.5));

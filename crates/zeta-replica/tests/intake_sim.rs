@@ -36,7 +36,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::vfs::SimVfs;
 use zeta_core::*;
 use zeta_proto::ipb;
-use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell};
+use zeta_replica::intake::{self, Admission, Limit, NotSent, Shell, Unordered};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::founding_members;
 use zeta_replica::raft::prelude::Message;
@@ -44,7 +44,7 @@ use zeta_replica::store::Store;
 use zeta_replica::*;
 
 const NODES: u64 = 3;
-const RANGE: u32 = 0;
+const GROUP: u32 = 0;
 const KS: &str = "k";
 const MS: u64 = 1_000_000;
 const TICK: u64 = 10 * MS;
@@ -216,8 +216,8 @@ impl Shell for Seen {
         self.sleep_until(at)
     }
 
-    fn leads(&self, range: u32) -> bool {
-        assert_eq!(range, RANGE);
+    fn leads(&self, group: u32) -> bool {
+        assert_eq!(group, GROUP);
         self.host.leads.load(Ordering::Relaxed)
     }
 
@@ -244,7 +244,9 @@ impl Shell for Seen {
         assert_eq!(retry_after_ms.is_some(), limit == Limit::Pacing);
         Error::Overloaded { retry_after_ms }
     }
+}
 
+impl Unordered for Seen {
     fn send(&self, w: intake::Write) -> Result<Answer, NotSent> {
         assert_eq!(w.deadline, self.deadline, "not its client's deadline");
         let mut queue = self.host.queue.lock().unwrap();
@@ -278,8 +280,6 @@ struct Task {
     node: usize,
     bytes: usize,
     deadline: u64,
-    /// It carries no data, and pacing lets it pass.
-    unpaced: bool,
     run: Pin<Box<dyn Future<Output = Outcome> + Send>>,
     woken: Arc<Woken>,
     told: Arc<Told>,
@@ -337,7 +337,7 @@ fn config(id: u64, seed: u64, wall: &Arc<AtomicU64>) -> ReplicaConfig {
     let wall = wall.clone();
     ReplicaConfig {
         id,
-        members: Default::default(), // The range's own.
+        members: Default::default(), // The group's own.
         db: DbOptions {
             memtable_bytes: 32 << 10,
             max_frozen: 2,
@@ -364,12 +364,12 @@ impl Sim {
         let clock = Arc::new(Clock::default());
         let wall = Arc::new(AtomicU64::new(1_000_000));
         let slots = (1..=NODES).collect();
-        let ranges = [(RANGE, founding_members(RANGE, &slots, NODES as usize))];
+        let groups = [(GROUP, founding_members(GROUP, &slots, NODES as usize))];
         let nodes = (1..=NODES).map(|id| {
             let vfs = Arc::new(SimVfs::new());
             let writer = Arc::new(QueueWriter::default());
             let cfg = config(id, seed, &wall);
-            let store = Store::open(&cfg, &ranges, vfs.clone(), vfs, writer.clone());
+            let store = Store::open(&cfg, &groups, vfs.clone(), vfs, writer.clone());
             Node {
                 host: Arc::new(Host {
                     clock: clock.clone(),
@@ -420,7 +420,7 @@ impl Sim {
         for i in 0..5_000 {
             self.step();
             let ready = |n: &Node| {
-                let x = n.store.as_ref().unwrap().replica(RANGE).unwrap();
+                let x = n.store.as_ref().unwrap().replica(GROUP).unwrap();
                 x.db().catalog().by_name.contains_key(KS)
             };
             if self.nodes.iter().all(ready) {
@@ -431,7 +431,7 @@ impl Sim {
             {
                 let store = self.nodes[n].store.as_ref().unwrap();
                 let p = Proposal::CreateKeyspace(0, KS.into(), Vec::new(), false, 1);
-                store.replica(RANGE).unwrap().propose(p);
+                store.replica(GROUP).unwrap().propose(p);
             }
         }
         panic!("seed {}: no keyspace", self.seed);
@@ -457,7 +457,7 @@ impl Sim {
             && let Some(n) = self.leader()
             && let Some(store) = &self.nodes[n].store
         {
-            let mut x = store.replica(RANGE).unwrap();
+            let mut x = store.replica(GROUP).unwrap();
             if let Some(to) = x.transfer_target() {
                 x.transfer_leader(to);
             }
@@ -487,23 +487,16 @@ impl Sim {
         };
         let key = self.fates.len() as u64;
         self.fates.push(Fate::Absent);
-        let unpaced = self.rng.chance(1, 20);
         let value = vec![7; self.rng.range(0, MAX_VALUE) as usize];
-        let (op, bytes) = if unpaced {
-            let nothing = CrossOp::Forget { ids: Vec::new() };
-            (BatchOp::Cross(nothing), 64)
-        } else {
-            let bytes = 64 + value.len();
-            let put = WriteOp::Put {
-                keyspace: KS.into(),
-                pk: tuple![key],
-                value,
-                keys: None,
-                cond: None,
-                ttl_ms: None,
-            };
-            (BatchOp::Write(put), bytes)
-        };
+        let bytes = 64 + value.len();
+        let op = BatchOp::Write(WriteOp::Put {
+            keyspace: KS.into(),
+            pk: tuple![key],
+            value,
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
         let longest = *self.rng.choose(&[10, 60, 400]);
         let deadline = self.clock.now() + self.rng.range(MS, longest * MS);
         let told = Arc::new(Told::default());
@@ -517,9 +510,8 @@ impl Sim {
             node,
             bytes,
             deadline,
-            unpaced,
             run: Box::pin(async move {
-                let queued = intake::enqueue(&shell, RANGE, op, None, bytes, deadline).await?;
+                let queued = intake::enqueue(&shell, GROUP, op, None, bytes, deadline).await?;
                 intake::outcome(&shell, queued, deadline).await
             }),
             woken: Arc::new(Woken(AtomicBool::new(true))),
@@ -542,7 +534,7 @@ impl Sim {
                 // Its client went away: whatever it held must come back.
                 let t = self.tasks.remove(at);
                 // Before it was queued, nothing can have carried it out.
-                if t.polled && t.turn.is_none() && !t.unpaced {
+                if t.polled && t.turn.is_none() {
                     self.fates[t.key as usize] = Fate::Unknown;
                 }
                 let what = match (t.polled, t.turn) {
@@ -573,7 +565,7 @@ impl Sim {
         let first = !std::mem::replace(&mut t.polled, true);
         let was_paced = t.turn.is_some();
         if let Some(turn) = host.turn.lock().unwrap().take() {
-            assert!(first && !t.unpaced, "seed {seed}: {} waits a turn", t.key);
+            assert!(first, "seed {seed}: {} waits a turn", t.key);
             let leads = host.leads.load(Ordering::Relaxed);
             assert!(leads, "seed {seed}: a follower paces {}", t.key);
             let (wait, left) = (turn - now, t.deadline.saturating_sub(now));
@@ -625,9 +617,7 @@ impl Sim {
                 "{ctx}: gave up early"
             );
         }
-        if !t.unpaced {
-            self.fates[t.key as usize] = fate;
-        }
+        self.fates[t.key as usize] = fate;
     }
 
     /// A pass of node `i`'s replica thread, as the server's.
@@ -653,7 +643,7 @@ impl Sim {
             self.next_token += 1;
         }
         *n.host.queue.lock().unwrap() = Some(VecDeque::new());
-        let mut x = store.replica_mut(RANGE).unwrap();
+        let mut x = store.replica_mut(GROUP).unwrap();
         if !batch.is_empty() {
             x.propose(Proposal::Write(batch));
         }
@@ -693,7 +683,7 @@ impl Sim {
             let Some(store) = &self.nodes[to].store else {
                 continue;
             };
-            let mut x = store.replica(RANGE).unwrap();
+            let mut x = store.replica(GROUP).unwrap();
             match m {
                 NetMsg::Raft(m) => x.step(m),
                 NetMsg::Peer(m) => x.step_peer(m),
@@ -710,7 +700,7 @@ impl Sim {
             let (Some(store), Some(own)) = (&n.store, own) else {
                 continue;
             };
-            let mut x = store.replica(RANGE).unwrap();
+            let mut x = store.replica(GROUP).unwrap();
             x.tick();
             let quorum = x.quorum_debt(|id| debts[id as usize - 1]);
             let worst = quorum.filter(|q| q.pressure() > own.pressure());
@@ -782,7 +772,7 @@ impl Sim {
         let mut unknown = [0; 2];
         let live = self.nodes.iter().enumerate();
         for (i, store) in live.filter_map(|(i, n)| Some((i, n.store.as_ref()?))) {
-            let x = store.replica(RANGE).unwrap();
+            let x = store.replica(GROUP).unwrap();
             for (key, fate) in self.fates.iter().enumerate() {
                 let stored = x.db().get(KS, &tuple![key as u64]).unwrap().is_some();
                 match fate {

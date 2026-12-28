@@ -34,7 +34,7 @@ use crate::net::decode_node_frame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Held back, or tried again, until storage or a queue keeps up
-    /// (R-LAT-4), or enough transactions across ranges are done (R-TXN-6).
+    /// (R-LAT-4), or enough transactions across groups are done (R-TXN-6).
     Pacing,
     /// Until a replica thread takes it.
     Queue,
@@ -47,12 +47,13 @@ pub(crate) enum Stage {
     /// Until this node is sure that it still leads, for a strong read
     /// without a lease (R-HA-2).
     Lease,
-    /// Until a cross-range transaction lets go of a key (R-TXN-6).
-    Lock,
+    /// Until the transactions that come before a strong read, and concern
+    /// what it reads, are decided (R-TXN-6).
+    Order,
     /// Until the timestamp asked for is resolved (R-CONS-5): the reader
     /// asked for that.
     Resolve,
-    /// Until a new keyspace is known to its range (R-PART-6).
+    /// Until a new keyspace is known to its group (R-PART-6).
     Install,
     /// The way to another node and back, without what that node spent.
     Network,
@@ -60,7 +61,7 @@ pub(crate) enum Stage {
 
 /// The `stage` label of each [`Stage`], in its order.
 pub(crate) const STAGES: [&str; 10] = [
-    "pacing", "queue", "commit", "apply", "read", "lease", "lock", "resolve", "install", "network",
+    "pacing", "queue", "commit", "apply", "read", "lease", "order", "resolve", "install", "network",
 ];
 
 /// Nanoseconds spent in each stage.
@@ -98,7 +99,7 @@ impl Spent {
             apply_us,
             read_us,
             lease_us,
-            lock_us,
+            order_us,
             resolve_us,
             install_us,
             network_us,
@@ -111,7 +112,7 @@ impl Spent {
             apply_us,
             read_us,
             lease_us,
-            lock_us,
+            order_us,
             resolve_us,
             install_us,
             network_us,
@@ -127,7 +128,7 @@ impl Spent {
             t.apply_us,
             t.read_us,
             t.lease_us,
-            t.lock_us,
+            t.order_us,
             t.resolve_us,
             t.install_us,
             t.network_us,
@@ -213,7 +214,7 @@ pub(crate) struct Span {
     pub(crate) name: Cow<'static, str>,
     pub(crate) start: Instant,
     pub(crate) took: Duration,
-    pub(crate) range: Option<u32>,
+    pub(crate) group: Option<u32>,
     /// Where the request was sent, if it was.
     pub(crate) sent_to: Option<String>,
     /// The node that ran it, if that is another one.
@@ -227,7 +228,7 @@ impl Span {
             name: name.into(),
             start,
             took,
-            range: None,
+            group: None,
             sent_to: None,
             node: None,
             within: Vec::new(),
@@ -244,7 +245,7 @@ impl Span {
             name: self.name.to_string(),
             start_us: self.start.saturating_duration_since(began).as_micros() as u64,
             took_us: self.took.as_micros() as u64,
-            range: self.range,
+            group: self.group,
             sent_to: self.sent_to.clone().unwrap_or_default(),
             node: self.node.unwrap_or(0),
             within: self.within.iter().map(|s| s.to_wire(began)).collect(),
@@ -258,7 +259,7 @@ impl Span {
             name: s.name.clone().into(),
             start: began + Duration::from_micros(s.start_us),
             took: Duration::from_micros(s.took_us),
-            range: s.range,
+            group: s.group,
             sent_to: (!s.sent_to.is_empty()).then(|| s.sent_to.clone()),
             node: (s.node != 0).then_some(s.node),
             within: s.within.iter().map(|s| Span::from_wire(s, began)).collect(),
@@ -315,7 +316,7 @@ pub(crate) struct Finished {
     /// Those and its slowest part's.
     path: Spent,
     there: Option<There>,
-    /// The range that gave no answer in time, if one did not.
+    /// The group that gave no answer in time, if one did not.
     pub(crate) unanswered: Option<u32>,
     pub(crate) began: Instant,
     ended: Instant,
@@ -323,6 +324,34 @@ pub(crate) struct Finished {
 }
 
 impl Finished {
+    /// One that no task ran, so that it has no timeline: it spent its time in
+    /// these stages.
+    pub(crate) fn of(
+        trace: Trace,
+        began: Instant,
+        ended: Instant,
+        stages: impl IntoIterator<Item = (Stage, Instant, Duration)>,
+    ) -> Finished {
+        let (mut spent, mut spans) = (Spent::default(), Spans::default());
+        for (stage, start, took) in stages {
+            spent.add(stage, took);
+            if trace.keep && !took.is_zero() {
+                spans.push(Span::new(STAGES[stage as usize], start, took));
+            }
+        }
+        Finished {
+            trace,
+            took: ended.saturating_duration_since(began),
+            spent,
+            path: spent,
+            there: None,
+            unanswered: None,
+            began,
+            ended,
+            spans,
+        }
+    }
+
     /// How long it took, but for waiting until the timestamp it asked for was
     /// resolved, here or where it was sent on to.
     fn busy(&self) -> Duration {
@@ -422,14 +451,24 @@ tokio::task_local! {
     static TIMELINE: Timeline;
 }
 
-/// Run a request, or a part of one that runs beside others, with a timeline
-/// of its own, and count its stages.
+/// Run a part of a request that runs beside others, with a timeline of its
+/// own, and count its stages.
 pub(crate) async fn follow<T>(
     metrics: &Metrics,
     trace: Trace,
     f: impl Future<Output = T>,
 ) -> (T, Finished) {
-    let start = Instant::now();
+    follow_from(Instant::now(), metrics, trace, f).await
+}
+
+/// The same of a whole request, which began at `start`. This holds `f` more
+/// than once, so a large one is pinned elsewhere.
+pub(crate) async fn follow_from<T>(
+    start: Instant,
+    metrics: &Metrics,
+    trace: Trace,
+    f: impl Future<Output = T>,
+) -> (T, Finished) {
     let timeline = Timeline {
         trace: Cell::new(trace),
         spent: Cell::default(),
@@ -449,13 +488,13 @@ pub(crate) async fn follow<T>(
 
 /// A part of the request at hand has ended: keep it if the request waited
 /// for it, as the slowest so far or as one that came after the slowest. It
-/// did `what`, in `range` if that is known.
-pub(crate) fn part_done(what: &'static str, range: Option<u32>, mut part: Finished) {
+/// did `what`, in `group` if that is known.
+pub(crate) fn part_done(what: &'static str, group: Option<u32>, mut part: Finished) {
     let _ = TIMELINE.try_with(|t| {
         let spans = std::mem::take(&mut part.spans);
         t.spans.borrow_mut().left_out += spans.left_out;
         t.keep(|| Span {
-            range,
+            group,
             within: spans.list,
             ..Span::new(what, part.began, part.took)
         });
@@ -532,9 +571,9 @@ pub(crate) fn answered_by(addr: &str, start: Instant, timing: Option<&pb::Timing
     });
 }
 
-/// The deadline of the request at hand passed while it waited for `range`.
-pub(crate) fn unanswered(range: u32) {
-    let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(range)));
+/// The deadline of the request at hand passed while it waited for `group`.
+pub(crate) fn unanswered(group: u32) {
+    let _ = TIMELINE.try_with(|t| t.unanswered.set(Some(group)));
 }
 
 /// What the request at hand is part of; it is given an id if it has none.
@@ -565,22 +604,22 @@ fn new_id() -> u128 {
 /// write takes across zones, and about when people notice.
 const SLOW: Duration = Duration::from_millis(100);
 
-/// The keyspace and the range of the request that came in the frame `raw`,
+/// The keyspace and the group of the request that came in the frame `raw`,
 /// as far as it has them. A name that is too long to be one is cut short, as
 /// a client may send any.
 pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
     let keyspace = RefCell::new(None);
-    let range = match decode_node_frame(raw.clone()) {
-        Some(Body::Request(req)) => req.op.as_ref().and_then(|op| {
+    let group = match decode_node_frame(raw.clone()) {
+        Some(Body::Request(req)) => req.op.as_ref().map(|op| {
             let locate = |k: &str| {
                 keyspace.replace(Some(k.chars().take(256).collect()));
                 ctx.locate(k)
             };
-            wire::request_range(op, ctx.cfg.all_ranges(), locate).ok()
+            wire::request_group(op, ctx.dbs.count(), locate)
         }),
         _ => None,
     };
-    (keyspace.take(), range)
+    (keyspace.take(), group)
 }
 
 /// Log, at DEBUG, a request that was slow, though not one that only waited for the
@@ -601,7 +640,7 @@ pub(crate) fn log_if_slow(
     let Some(skipped) = ctx.slow_log.allow() else {
         return;
     };
-    let (keyspace, range) = target(ctx, raw);
+    let (keyspace, group) = target(ctx, raw);
     let trace = (r.trace.id != 0).then(|| format!("{:032x}", r.trace.id));
     let there = r.there.as_ref();
     // What the other node took is explained by its own stages.
@@ -612,13 +651,13 @@ pub(crate) fn log_if_slow(
     tracing::debug!(
         op = metrics::OPS[op.min(metrics::INVALID)],
         keyspace,
-        range,
+        group,
         ms = ms(r.took),
         stages = r.path.describe(here),
         sent_to = there.map(|t| t.addr.as_str()),
         there_ms = there.map(|t| ms(t.took)),
         there = there.map(|t| t.spent.describe(t.took)),
-        no_answer_from_range = r.unanswered,
+        no_answer_from_group = r.unanswered,
         error = code.map(metrics::code_name),
         trace,
         from = %from,
@@ -703,12 +742,12 @@ mod tests {
             let ((_, a), (_, b)) = tokio::join!(part(Stage::Queue, 5), part(Stage::Commit, 30));
             part_done("prepare", Some(1), a);
             part_done("prepare", Some(2), b);
-            part_done("recover", Some(2), part(Stage::Lock, 10).await.1);
+            part_done("forget", Some(2), part(Stage::Order, 10).await.1);
             unanswered(3);
         })
         .await;
         let all: Vec<_> = r.path.stages().map(|(i, d)| (STAGES[i], d)).collect();
-        assert_eq!(all, [("commit", 30 * MS), ("lock", 10 * MS)]);
+        assert_eq!(all, [("commit", 30 * MS), ("order", 10 * MS)]);
         assert_eq!(r.unanswered, Some(3));
     }
 
@@ -831,7 +870,7 @@ mod tests {
         })
         .await;
         assert_eq!(r.spans.list.len(), Spans::MOST / 2);
-        assert_eq!(r.spans.list.last().unwrap().range, Some(1_000));
+        assert_eq!(r.spans.list.last().unwrap().group, Some(1_000));
         assert_eq!(r.spans.left_out, 2 * (1_000 - Spans::MOST / 2));
     }
 }

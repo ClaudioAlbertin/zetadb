@@ -57,7 +57,7 @@
 #
 # Targets: every one of run.sh's, by name (not `all`). On one database server: zeta1, zeta1r,
 # postgres, mariadb, redis, tikv, fdb and scylla1; on three: zeta3,
-# zeta3r, zeta3mem, pgsync, galera3, tikv3 and scylla3.
+# zeta3r, zeta3p, zeta3mem, pgsync, galera3, tikv3 and scylla3.
 #
 # Before each target every server's fsync latency is measured, and across
 # it the share of CPU time that the host gave to others (steal). They go to
@@ -75,7 +75,7 @@ DO_CLIENT_SIZE=${DO_CLIENT_SIZE:-s-4vcpu-8gb}
 # DigitalOcean's Docker image: Ubuntu 24.04 with Docker installed.
 IMAGE=docker-20-04
 SINGLE_TARGETS="zeta1 zeta1r postgres mariadb redis tikv fdb scylla1"
-MULTI_TARGETS="zeta3 zeta3r zeta3mem pgsync galera3 tikv3 scylla3"
+MULTI_TARGETS="zeta3 zeta3r zeta3p zeta3mem pgsync galera3 tikv3 scylla3"
 # Without debug information (scripts/build-linux.sh): the same code,
 # a fifth of the upload.
 BIN_AMD64="$PWD/target/linux-amd64/stripped"

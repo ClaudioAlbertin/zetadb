@@ -1,7 +1,7 @@
 //! Hybrid logical clocks (R-TXN-7, R-TXN-10).
 //!
-//! A timestamp is a `u64`: wall-clock milliseconds in the high 48 bits and a
-//! logical counter in the low 16. A node keeps one clock for all its ranges.
+//! A timestamp is a `u64`: wall-clock milliseconds in the high 44 bits and a
+//! logical counter in the low 20. A node keeps one clock for all its groups.
 //! Its physical time is read through a function the caller supplies (the
 //! server the system clock, the simulator its own), so the clock is as
 //! deterministic as that function (R-EXEC-3).
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bits of a timestamp that count logical ticks.
-pub const LOGICAL_BITS: u32 = 16;
+pub const LOGICAL_BITS: u32 = 20;
 
 /// How far ahead of this node's physical clock a timestamp from another
 /// node may be (R-TXN-7): further ahead, it is refused, so that one bad
@@ -31,7 +31,7 @@ pub fn millis(ts: u64) -> u64 {
 /// A source of wall-clock milliseconds.
 pub type Physical = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// A node's hybrid logical clock. Shared by reference between its ranges.
+/// A node's hybrid logical clock. Shared by reference between its groups.
 pub struct Hlc {
     last: AtomicU64,
     physical: Physical,

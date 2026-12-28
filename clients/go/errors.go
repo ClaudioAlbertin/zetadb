@@ -45,9 +45,6 @@ var (
 	ErrCorruption = errors.New("corruption")
 	// ErrOutOfRange: an increment would leave its bounds; nothing changed.
 	ErrOutOfRange = errors.New("increment out of range")
-	// ErrConflict: a transaction gave way to another one and did nothing;
-	// retrying is safe.
-	ErrConflict = errors.New("conflict with another transaction")
 	// ErrSnapshotExpired: a read at a timestamp older than the history
 	// kept.
 	ErrSnapshotExpired = errors.New("snapshot expired")
@@ -59,7 +56,6 @@ var (
 	// reach the application.
 	errNotLeader      = errors.New("not the leader")
 	errSessionExpired = errors.New("session expired")
-	errLocked         = errors.New("locked by a transaction")
 	errNotResolved    = errors.New("timestamp not resolved yet")
 )
 
@@ -257,8 +253,6 @@ var errorKinds = map[pb.ErrorCode]error{
 	pb.ErrorCode_NOT_LEADER:         errNotLeader,
 	pb.ErrorCode_SESSION_EXPIRED:    errSessionExpired,
 	pb.ErrorCode_OUT_OF_RANGE:       ErrOutOfRange,
-	pb.ErrorCode_CONFLICT:           ErrConflict,
-	pb.ErrorCode_LOCKED:             errLocked,
 	pb.ErrorCode_SNAPSHOT_EXPIRED:   ErrSnapshotExpired,
 	pb.ErrorCode_NOT_RESOLVED:       errNotResolved,
 	pb.ErrorCode_CURSOR_EXPIRED:     ErrCursorExpired,

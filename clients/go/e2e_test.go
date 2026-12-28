@@ -36,8 +36,8 @@ type cluster struct {
 	args  [][]string // of each node, to start it again
 }
 
-// start runs a cluster of n nodes with this many ranges, for the test.
-func start(t *testing.T, n, ranges int) *cluster {
+// start runs a cluster of n nodes with this many groups, for the test.
+func start(t *testing.T, n, groups int) *cluster {
 	t.Helper()
 	bin := os.Getenv("ZETA_SERVER")
 	if bin == "" {
@@ -51,7 +51,7 @@ func start(t *testing.T, n, ranges int) *cluster {
 	}
 	for i, addr := range cl.addrs {
 		args := []string{"--listen", addr, "--data", filepath.Join(t.TempDir(), "data"),
-			"--admin", "off", "--ranges", fmt.Sprint(ranges),
+			"--admin", "off", "--groups", fmt.Sprint(groups),
 		}
 		if n > 1 {
 			args = append(args, "--id", fmt.Sprint(i+1), "--peers", strings.Join(peers, ","))
@@ -91,6 +91,45 @@ func must[T any](v T, err error) func(*testing.T) T {
 		require.NoError(t, err)
 		return v
 	}
+}
+
+// A shard moves to another group while it is written to, and every client finds
+// it there. The Rust client's test of the same is
+// `a_shard_is_moved_and_clients_find_it`.
+// spec: R-PART-8, R-WIRE-2
+func TestAShardIsMoved(t *testing.T) {
+	t.Parallel()
+	cl := start(t, 3, 3)
+	c, other, ctx := cl.connect(t), cl.connect(t), t.Context()
+	names := []string{"a", "b", "c"}
+	for _, ks := range names {
+		require.NoError(t, c.CreateKeyspace(ctx, ks))
+		must(other.Increment(ctx, ks, zeta.Key(1), 1))(t)
+	}
+	shards := must(c.Admin().Shards(ctx))(t)
+	require.Len(t, shards, 3)
+	require.NotEqual(t, shards[0].Group, shards[1].Group)
+	for i := range 30 {
+		require.NoError(t, c.Admin().MoveShard(ctx, "a", shards[(i+1)%3].Group))
+		var ops []zeta.BatchOp
+		var parts []zeta.TxnPart
+		for _, ks := range names {
+			ops = append(ops, zeta.IncrementOp(ks, zeta.Key(1), 1))
+			parts = append(parts, zeta.IncrementOp(ks, zeta.Key(1), 1))
+		}
+		for _, r := range other.Batch(ctx, ops...) {
+			require.NoError(t, r.Err)
+		}
+		must(other.Txn(ctx, parts...))(t)
+	}
+	for _, ks := range names {
+		require.Equal(t, int64(62), must(other.Increment(ctx, ks, zeta.Key(1), 1))(t))
+	}
+	require.ErrorIs(t, c.Admin().MoveShard(ctx, "nowhere", 1), zeta.ErrKeyspaceNotFound)
+	require.ErrorIs(t, c.Admin().MoveShard(ctx, "a", 0), zeta.ErrInvalidArgument)
+	now := must(c.Admin().Shards(ctx))(t)
+	require.Equal(t, shards[0].Group, now[0].Group)
+	require.Nil(t, now[0].MovingTo)
 }
 
 // spec: R-API-1, R-API-2, R-API-7, R-API-9, R-DATA-4, R-DATA-9
@@ -365,7 +404,7 @@ func TestIfValue(t *testing.T) {
 func TestTransactions(t *testing.T) {
 	t.Parallel()
 	c, ctx := start(t, 1, 3).connect(t), t.Context()
-	ks := []string{"a", "b", "c", "d"} // Spread over the ranges.
+	ks := []string{"a", "b", "c", "d"} // Spread over the groups.
 	for _, k := range ks {
 		require.NoError(t, c.CreateKeyspace(ctx, k, zeta.UniqueIndex("u")))
 	}
@@ -698,7 +737,7 @@ func TestBatchFailover(t *testing.T) {
 	t.Parallel()
 	cl := start(t, 3, 3)
 	c, ctx := cl.connect(t), t.Context()
-	// In a range each, which three nodes lead between them.
+	// In a group each, which three nodes lead between them.
 	ks := []string{"a", "b", "c"}
 	for _, k := range ks {
 		require.NoError(t, c.CreateKeyspace(ctx, k))

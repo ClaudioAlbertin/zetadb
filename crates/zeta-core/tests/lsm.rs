@@ -436,8 +436,8 @@ fn versions_spanning_blocks_read_at_every_timestamp() {
     }
 }
 
-/// A commit's writes may carry a lower timestamp of their own, as a
-/// cross-range part does: each is read from its own timestamp on, through
+/// A commit's writes may carry a lower timestamp of their own, as an
+/// ordered group's do: each is read from its own timestamp on, through
 /// a flush.
 // spec: R-STOR-4, R-TXN-10
 #[test]
@@ -495,6 +495,7 @@ fn a_held_memtable_is_not_durable_before_its_hold_returns() {
                 false => Err(Error::Storage("not yet".into())),
             }
         }),
+        Vec::new(),
     );
     assert!(lsm.background_work().is_err());
     assert_eq!((lsm.durable_tag(), lsm.frozen()), (1, 1));
@@ -514,9 +515,8 @@ fn a_held_memtable_is_not_durable_before_its_hold_returns() {
 }
 
 /// A write rolled back to a savepoint leaves an earlier write of the same
-/// key at the timestamp it had: a cross-range part, resolved in a batch
-/// whose later write of the key fails, stays at its transaction's
-/// timestamp. Regression: the rollback restored the value only, and the
+/// key at the timestamp it had: a transaction in a batch with a later one
+/// that fails on the same key stays at its own timestamp. Regression: the rollback restored the value only, and the
 /// part committed at the batch's timestamp.
 // spec: R-TXN-10, R-CDC-1
 #[test]
@@ -1294,7 +1294,7 @@ fn memtables_count_everything_they_hold() {
 }
 
 /// A range snapshot install waits for merges in progress without holding
-/// up writers meanwhile: other ranges share the engine (T-029).
+/// up writers meanwhile: other groups share the engine (T-029).
 // spec: R-LAT-1, R-STOR-5
 #[test]
 fn a_range_install_waiting_for_a_merge_lets_writes_through() {
@@ -1314,7 +1314,7 @@ fn a_range_install_waiting_for_a_merge_lets_writes_through() {
     let mut sink = lsm.range_sink();
     lsm.sink_put(&mut sink, b"z1", 0, b"v").unwrap();
     let installer = lsm.clone();
-    let install = std::thread::spawn(move || installer.install_range(b"z", None, sink));
+    let install = std::thread::spawn(move || installer.install_range(&[(b"z", None)], sink));
     std::thread::sleep(Duration::from_millis(100));
     let (tx, rx) = mpsc::channel();
     let writer = lsm.clone();
@@ -1886,4 +1886,184 @@ fn the_engine_counts_its_work() {
     fill(6);
     lsm.make_room().unwrap();
     assert_eq!(lsm.stats().write_stalls, 1);
+}
+
+/// Groups that share an engine commit at once. A reader sees each commit
+/// whole or not at all, never loses one it saw, and finds in one group all
+/// that came before what it sees in another, also while memtables freeze.
+// spec: R-PERF-4, R-TXN-1
+#[test]
+fn groups_commit_at_once() {
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const GROUPS: u16 = 4;
+    const KEYS: u8 = 24;
+    const COMMITS: u64 = 4_000;
+    let opts = LsmOptions {
+        memtable_bytes: 256 << 10,
+        ..LsmOptions::default()
+    };
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "t", opts).unwrap();
+    let key = |r: u16, i: u8| [&r.to_be_bytes()[..], &[i]].concat();
+    // Shared while a commit is built, as the node does it.
+    let building = RwLock::new(());
+    let done = AtomicBool::new(false);
+    let latest: Vec<_> = (0..GROUPS).map(|_| AtomicU64::new(0)).collect();
+    std::thread::scope(|s| {
+        let writers: Vec<_> = (0..GROUPS)
+            .map(|r| {
+                let (lsm, building, latest) = (&lsm, &building, &latest);
+                s.spawn(move || {
+                    for n in 1..=COMMITS {
+                        let _b = building.read().unwrap();
+                        let write = |w: &mut zeta_core::lsm::WriteView| {
+                            (0..KEYS).try_for_each(|i| w.insert(&key(r, i), &n.to_be_bytes()))
+                        };
+                        lsm.write_disjoint(n, write).unwrap();
+                        latest[usize::from(r)].store(n, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            s.spawn(|| {
+                let mut seen = [0; GROUPS as usize];
+                while !done.load(Ordering::SeqCst) {
+                    let least: Vec<_> = latest.iter().map(|l| l.load(Ordering::SeqCst)).collect();
+                    let view = lsm.read();
+                    for r in 0..GROUPS {
+                        let at = |i| {
+                            let v = view.get(&key(r, i)).unwrap();
+                            v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))
+                        };
+                        let n = at(0);
+                        assert!((1..KEYS).all(|i| at(i) == n), "group {r} has part of {n}");
+                        let had = seen[usize::from(r)].max(least[usize::from(r)]);
+                        assert!(n >= had, "group {r} went back from {had} to {n}");
+                        seen[usize::from(r)] = n;
+                    }
+                    // The same state in one scan over all of them.
+                    let mut all = Vec::new();
+                    view.scan(Bound::Unbounded, Bound::Unbounded, false, |k, v| {
+                        all.push((k.to_vec(), u64::from_be_bytes(v.try_into().unwrap())));
+                        Ok(true)
+                    })
+                    .unwrap();
+                    assert!(all.is_sorted_by(|a, b| a.0 < b.0));
+                    for (k, n) in all {
+                        let r = usize::from(u16::from_be_bytes([k[0], k[1]]));
+                        assert_eq!(n, seen[r], "the scan at {k:?}");
+                    }
+                }
+            });
+        }
+        s.spawn(|| {
+            let mut tag = 0;
+            while !done.load(Ordering::SeqCst) {
+                if lsm.active_bytes() > lsm.memtable_bytes() {
+                    let _b = building.write().unwrap();
+                    tag += 1;
+                    lsm.freeze(tag);
+                }
+                lsm.background_work().unwrap();
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+}
+
+/// A group's state is replaced while others read. Whoever sees a commit that
+/// came after sees the new state too.
+// spec: R-STOR-5, R-CONS-1
+#[test]
+fn a_commit_is_not_seen_without_the_state_it_followed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "t", LsmOptions::default()).unwrap();
+    let [state, after, end] = [[0, 1, 0], [0, 1, 1], [0, 2, 0]];
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let view = lsm.read();
+                    let at = |k: &[u8]| {
+                        let v = view.get(k).unwrap();
+                        v.map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap()))
+                    };
+                    let (after, state) = (at(&after), at(&state));
+                    assert!(state >= after, "{after} came after {state}");
+                }
+            });
+        }
+        for n in 1..=6_000u64 {
+            let mut sink = lsm.range_sink();
+            lsm.sink_put(&mut sink, &state, n, &n.to_be_bytes())
+                .unwrap();
+            lsm.install_range(&[(&state, Some(&end))], sink).unwrap();
+            lsm.write_disjoint(n, |w| w.insert(&after, &n.to_be_bytes()))
+                .unwrap();
+            lsm.freeze(n);
+            while lsm.background_work().unwrap() {}
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+}
+
+/// Flushes that overlap add the late entries of an older memtable before those
+/// of a newer one: whoever has them looks for the newest first, and has to find
+/// it in one of the two places.
+// spec: R-API-6
+#[test]
+fn late_entries_are_added_oldest_first() {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+    use zeta_core::lsm::Late;
+    struct Entry {
+        n: u64,
+        begun: Sender<u64>,
+        go: Option<Mutex<Receiver<()>>>,
+        done: Arc<Mutex<Vec<u64>>>,
+    }
+    impl Late for Entry {
+        fn ts(&self) -> u64 {
+            self.n
+        }
+        fn each(&self, add: &mut dyn FnMut(&[u8], &[u8])) {
+            self.begun.send(self.n).unwrap();
+            if let Some(go) = &self.go {
+                go.lock().unwrap().recv().unwrap();
+            }
+            add(b"late", &self.n.to_be_bytes());
+        }
+        fn done(&self) {
+            self.done.lock().unwrap().push(self.n);
+        }
+    }
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", LsmOptions::default()).unwrap();
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let (begun, begins) = channel();
+    let (go, wait) = channel();
+    let mut wait = Some(Mutex::new(wait));
+    for n in 1..=2 {
+        lsm.write(|w| w.insert(b"a", b"1")).unwrap();
+        let (begun, done, go) = (begun.clone(), done.clone(), wait.take());
+        let late = Entry { n, begun, go, done };
+        lsm.freeze_until(n, Arc::new(|| Ok(())), vec![Arc::new(late)]);
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| lsm.background_work().unwrap());
+        assert_eq!(begins.recv().unwrap(), 1);
+        // The first flush is at it. The second must wait for it.
+        s.spawn(|| lsm.background_work().unwrap());
+        let early = begins.recv_timeout(Duration::from_millis(200));
+        go.send(()).unwrap();
+        assert!(early.is_err(), "the newer one was added first");
+    });
+    assert_eq!(*done.lock().unwrap(), [1, 2]);
+    let late = lsm.read().get(b"late").unwrap();
+    assert_eq!(late, Some(2u64.to_be_bytes().to_vec()));
 }

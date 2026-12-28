@@ -1,4 +1,4 @@
-//! Where a request goes: the range that holds its keyspace, the node that
+//! Where a request goes: the group that holds its keyspace, the node that
 //! leads it, and trying again elsewhere.
 
 use std::sync::atomic::Ordering;
@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
-use zeta_core::{Error, Origin};
+use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
 use super::conn::{CONNECT_TIMEOUT, CallError, Conn};
 use super::{Client, ReadMode};
 
 impl Client {
-    /// Ask the next seed how many ranges the cluster has, and who leads
+    /// Ask the next seed how many groups the cluster has, and who leads
     /// them.
     pub(super) async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None, Instant::now() + CONNECT_TIMEOUT).await?;
@@ -28,25 +28,25 @@ impl Client {
                 return Err(e.err);
             }
         };
-        if t.ranges == 0 || t.ranges > zeta_core::layout::MAX_RANGES {
+        if t.groups == 0 || t.groups > zeta_core::layout::MAX_GROUPS {
             return Err(unavailable(format!(
-                "a topology of {} ranges cannot be right",
-                t.ranges
+                "a topology of {} groups cannot be right",
+                t.groups
             )));
         }
-        let leaders = (0..t.ranges as usize)
+        let leaders = (0..t.groups as usize)
             .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
             .collect();
         *self.shared.leaders.lock().expect("client lock") = leaders;
         self.learn_holders(t.holders);
-        self.shared.ranges.store(t.ranges, Ordering::Relaxed);
+        self.shared.groups.store(t.groups, Ordering::Relaxed);
         Ok(())
     }
 
-    /// The range a request goes to. A keyspace this client has not met
-    /// yet is looked up first; one no node knows goes to the meta range,
+    /// The group a request goes to. A keyspace this client has not met
+    /// yet is looked up first; one no node knows goes to the meta group,
     /// which answers for it (R-PART-6).
-    pub(super) async fn range(
+    pub(super) async fn group(
         &self,
         op: &pb::request::Op,
         deadline: Instant,
@@ -54,12 +54,14 @@ impl Client {
         if let Some(ks) = wire::request_keyspace(op) {
             self.locate(ks, deadline).await?;
         }
-        wire::request_range(op, self.shared.ranges.load(Ordering::Relaxed), |k| {
-            self.placement(k)
-        })
+        Ok(wire::request_group(
+            op,
+            self.shared.groups.load(Ordering::Relaxed),
+            |k| self.placement(k),
+        ))
     }
 
-    /// The range that holds `keyspace`, looked up if this client has not
+    /// The group that holds `keyspace`, looked up if this client has not
     /// met it yet; `None` if no node knows it.
     async fn locate(&self, keyspace: &str, deadline: Instant) -> Result<Option<u32>, Error> {
         if let Some(r) = self.placement(keyspace) {
@@ -67,23 +69,6 @@ impl Client {
         }
         self.look_up(keyspace, deadline).await?;
         Ok(self.placement(keyspace))
-    }
-
-    /// Whether a transaction's keyspaces lie in several ranges, or may.
-    async fn crosses_ranges(&self, t: &pb::TxnRequest, deadline: Instant) -> Result<bool, Error> {
-        let names: std::collections::BTreeSet<&str> = wire::txn_keyspaces(t).collect();
-        if names.len() < 2 {
-            return Ok(false);
-        }
-        let mut before = None;
-        for name in names {
-            let at = self.locate(name, deadline).await?;
-            if at.is_none() || before.is_some_and(|b| b != at) {
-                return Ok(true);
-            }
-            before = Some(at);
-        }
-        Ok(false)
     }
 
     pub(super) fn placement(&self, keyspace: &str) -> Option<u32> {
@@ -95,8 +80,27 @@ impl Client {
             .copied()
     }
 
-    /// Ask a node which range holds `keyspace`. If the node does not
-    /// know, the request goes to the meta range, which knows it if any node
+    /// Note that `keyspace` is in `group`, as a node said. It may be one that
+    /// began since this client last asked how many there are.
+    pub(super) fn place(&self, keyspace: &str, group: u32) {
+        if group >= zeta_core::layout::MAX_GROUPS {
+            return;
+        }
+        if group >= self.shared.groups.load(Ordering::Relaxed) {
+            let mut leaders = self.shared.leaders.lock().expect("client lock");
+            let count = leaders.len().max(group as usize + 1);
+            leaders.resize(count, None);
+            self.shared.groups.fetch_max(group + 1, Ordering::Relaxed);
+        }
+        let mut p = self.shared.placements.lock().expect("client lock");
+        if p.len() >= MAX_PLACEMENTS {
+            p.clear();
+        }
+        p.insert(keyspace.into(), group);
+    }
+
+    /// Ask a node which group holds `keyspace`. If the node does not
+    /// know, the request goes to the meta group, which knows it if any node
     /// does. A node that cannot be asked is an error, so that the request
     /// is not answered `KEYSPACE_NOT_FOUND` for a keyspace that exists. It
     /// is tried again until the deadline, as the request itself would be.
@@ -115,14 +119,9 @@ impl Client {
             // A failed connection moves on to the next seed.
             tokio::time::sleep(RETRY_PAUSE).await;
         };
-        let ranges = self.shared.ranges.load(Ordering::Relaxed);
-        let mut p = self.shared.placements.lock().expect("client lock");
-        for pl in t.placements {
-            if let Some(r) = pl.range.filter(|r| *r < ranges) {
-                if p.len() >= MAX_PLACEMENTS {
-                    p.clear();
-                }
-                p.insert(pl.keyspace, r);
+        for p in t.placements {
+            if let Some(g) = p.group {
+                self.place(&p.keyspace, g);
             }
         }
         Ok(())
@@ -134,7 +133,7 @@ impl Client {
         deadline: Instant,
     ) -> Result<pb::TopologyResponse, Error> {
         let c = self
-            .conn(zeta_core::layout::META_RANGE, None, deadline)
+            .conn(zeta_core::layout::META_GROUP, None, deadline)
             .await?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -153,10 +152,10 @@ impl Client {
         }
     }
 
-    /// A connection for `range`: to `to` (a leader hint), else to the
-    /// range's known leader, else to any node already connected, else to
+    /// A connection for `group`: to `to` (a leader hint), else to the
+    /// group's known leader, else to any node already connected, else to
     /// the next seed.
-    async fn conn(&self, range: u32, to: Option<String>, deadline: Instant) -> Result<Conn, Error> {
+    async fn conn(&self, group: u32, to: Option<String>, deadline: Instant) -> Result<Conn, Error> {
         // Of a connection given up on: forget the node, as after any failure.
         let silent: Vec<Conn> = {
             let conns = self.shared.conns.lock().expect("client lock");
@@ -168,7 +167,7 @@ impl Client {
                 .leaders
                 .lock()
                 .expect("client lock")
-                .get(range as usize)
+                .get(group as usize)
                 .cloned()
                 .flatten()
         });
@@ -232,14 +231,14 @@ impl Client {
         }
     }
 
-    /// Note a range's leader as a node reported it.
-    pub(super) fn set_leader(&self, range: u32, leader: Option<String>) {
+    /// Note a group's leader as a node reported it.
+    pub(super) fn set_leader(&self, group: u32, leader: Option<String>) {
         if let Some(l) = self
             .shared
             .leaders
             .lock()
             .expect("client lock")
-            .get_mut(range as usize)
+            .get_mut(group as usize)
         {
             *l = leader;
         }
@@ -256,20 +255,15 @@ impl Client {
     ) -> Result<(pb::response::Result, u64), Error> {
         use pb::request::Op;
         let deadline = self.deadline();
-        let range = self.range(&op, deadline).await?;
+        let group = self.group(&op, deadline).await?;
         match op {
-            // The server does not know such a transaction again (T-059), so
-            // it is not sent again once it may have run.
-            Op::Txn(ref t) if self.crosses_ranges(t, deadline).await? => {
-                self.send(op, range, None, deadline, &mut false).await
-            }
             Op::Put(_)
             | Op::AddKeys(_)
             | Op::RemoveKeys(_)
             | Op::Delete(_)
             | Op::Increment(_)
             | Op::SetTtl(_)
-            | Op::Txn(_) => self.call_in_session(op, range, deadline).await,
+            | Op::Txn(_) => self.call_in_session(op, group, deadline).await,
             Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) => {
                 use pb::read_mode::Mode;
                 let mode = match self.read_mode {
@@ -282,12 +276,12 @@ impl Client {
                 };
                 let read = mode.map(|m| pb::ReadMode { mode: Some(m) });
                 let spread = read.is_some();
-                self.send_read(op, range, read, spread, deadline).await
+                self.send_read(op, group, read, spread, deadline).await
             }
             // Any replica serves a change feed (R-CDC-6).
-            Op::Changes(_) => self.send_read(op, range, None, true, deadline).await,
+            Op::Changes(_) => self.send_read(op, group, None, true, deadline).await,
             // The idempotent admin requests (SPEC §3.1).
-            _ => self.send(op, range, None, deadline, &mut false).await,
+            _ => self.send(op, group, None, deadline, &mut false).await,
         }
     }
 
@@ -300,12 +294,12 @@ impl Client {
     pub(super) async fn send(
         &self,
         op: pb::request::Op,
-        range: u32,
-        origin: Option<Origin>,
+        group: u32,
+        origin: Option<pb::Origin>,
         deadline: Instant,
         maybe_executed: &mut bool,
     ) -> Result<(pb::response::Result, u64), Error> {
-        self.send_to(op, range, origin, None, None, deadline, maybe_executed)
+        self.send_to(op, group, origin, None, None, deadline, maybe_executed)
             .await
     }
 
@@ -316,17 +310,17 @@ impl Client {
     async fn send_read(
         &self,
         op: pb::request::Op,
-        range: u32,
+        group: u32,
         read: Option<pb::ReadMode>,
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
-        let to = spread.then(|| self.pick_node(&op, range));
-        self.send_to(op, range, None, read, to, deadline, &mut false)
+        let to = spread.then(|| self.pick_node(&op, group));
+        self.send_to(op, group, None, read, to, deadline, &mut false)
             .await
     }
 
-    /// A node for a read that any replica of `range` may serve: a live one
+    /// A node for a read that any replica of `group` may serve: a live one
     /// holding it in the client's zone, else any live one holding it, in turn.
     /// If none is known to hold it, any live node, which passes the read on; a
     /// seed until they have been listed. Lists them again now and then, while
@@ -336,7 +330,7 @@ impl Client {
     /// for: the node that served the first page holds the snapshot's history
     /// while the scan runs (E-0152). Another node coming or going does not
     /// change which.
-    fn pick_node(&self, op: &pb::request::Op, range: u32) -> String {
+    fn pick_node(&self, op: &pb::request::Op, group: u32) -> String {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
         let now = Instant::now();
         if nodes.due <= now {
@@ -344,8 +338,8 @@ impl Client {
             let c = self.with_timeout(LIST_NODES_EVERY);
             tokio::spawn(async move { c.list_nodes().await });
         }
-        let holders = nodes.holders.get(range as usize).map(|h| &h.slots);
-        // The best nodes there are: holding the range and near, only holding
+        let holders = nodes.holders.get(group as usize).map(|h| &h.slots);
+        // The best nodes there are: holding the group and near, only holding
         // it, only near, any.
         let mut kinds: [Vec<&String>; 4] = Default::default();
         for n in &nodes.list {
@@ -395,7 +389,7 @@ impl Client {
         }
     }
 
-    /// Take in which nodes hold each range. Of a range the node asked could
+    /// Take in which nodes hold each group. Of a group the node asked could
     /// not tell, what was known stands.
     fn learn_holders(&self, mut holders: Vec<pb::Holders>) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
@@ -411,8 +405,8 @@ impl Client {
     async fn send_to(
         &self,
         op: pb::request::Op,
-        range: u32,
-        origin: Option<Origin>,
+        mut group: u32,
+        origin: Option<pb::Origin>,
         mode: Option<pb::ReadMode>,
         to: Option<String>,
         deadline: Instant,
@@ -422,11 +416,12 @@ impl Client {
         let read = match &op {
             Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) | Op::Changes(_) => true,
             Op::Nodes(n) => n.action == pb::nodes_request::Action::List as i32,
+            Op::Shards(s) => s.r#move.is_none(),
             _ => false,
         };
         // A batch's writes each carry an origin, a range delete's step only
-        // deletes what is there, and creating what exists already succeeds:
-        // safe to send again (R-API-4, R-API-8).
+        // deletes what is there, and creating what exists or moving what is
+        // there already succeeds: safe to send again (R-API-4, R-API-8).
         let retry_after_send = read
             || origin.is_some()
             || matches!(
@@ -436,6 +431,7 @@ impl Client {
                     | Op::DeleteRange(_)
                     | Op::CreateKeyspace(_)
                     | Op::CreateIndex(_)
+                    | Op::Shards(_)
             );
         // With room for what a request holds besides its operation.
         let size = op.encoded_len() + 128;
@@ -448,7 +444,7 @@ impl Client {
             }
         };
         loop {
-            let c = match self.conn(range, hint.take(), deadline).await {
+            let c = match self.conn(group, hint.take(), deadline).await {
                 Ok(c) => c,
                 Err(e) => {
                     if Instant::now() + RETRY_PAUSE >= deadline {
@@ -463,14 +459,14 @@ impl Client {
             if left.is_zero() {
                 return Err(gave_up(*maybe_executed));
             }
-            let called = match c.takes(size, range, left).await {
+            let called = match c.takes(size, group, left).await {
                 Ok(()) => {
                     // What asking left of it.
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(gave_up(*maybe_executed));
                     }
-                    c.call(op.clone(), origin, mode, self.trace.clone(), left)
+                    c.call(op.clone(), origin.clone(), mode, self.trace.clone(), left)
                         .await
                 }
                 Err(e) => Err(e),
@@ -482,17 +478,30 @@ impl Client {
                 }
                 Err(CallError {
                     err: Error::NotLeader { leader },
+                    group: at,
                     ..
                 }) => {
+                    if let Some(at) = at.filter(|at| *at != group) {
+                        // What it is about went there. All of a batch did.
+                        let one = std::slice::from_ref(&op);
+                        let all: Vec<_> = match &op {
+                            Op::Batch(b) => b.ops.iter().filter_map(|r| r.op.as_ref()).collect(),
+                            _ => one.iter().collect(),
+                        };
+                        for k in all.into_iter().filter_map(wire::request_keyspace) {
+                            self.place(k, at);
+                        }
+                        group = at;
+                    }
                     hint = leader.filter(|l| *l != c.addr);
-                    // The node is healthy; it just does not lead this range.
-                    self.set_leader(range, hint.clone());
+                    // The node is healthy; it just does not lead this group.
+                    self.set_leader(group, hint.clone());
                     if hint.is_none() {
                         // An election or a leadership hand-off is in
                         // progress, or this node is cut off or stopping:
                         // give it a moment, then ask the next seed. A
                         // stopping node keeps answering this way, so its
-                        // connection is closed; the other ranges it leads
+                        // connection is closed; the other groups it leads
                         // keep their hints, and only reconnect.
                         self.drop_conn(&c);
                         tokio::time::sleep(RETRY_PAUSE).await;
@@ -504,6 +513,7 @@ impl Client {
                     sent,
                     answered,
                     err: Error::Unavailable(m),
+                    ..
                 }) => {
                     if !answered {
                         self.forget(&c);
@@ -603,11 +613,11 @@ mod tests {
         pb::response::Result::Error(wire::error_to_pb(&Error::NotLeader { leader }))
     }
 
-    /// A redirect is followed and remembered for its range alone, and so is
+    /// A redirect is followed and remembered for its group alone, and so is
     /// a leader that steps down without naming another.
     // spec: R-API-5, R-WIRE-2
     #[tokio::test]
-    async fn a_redirect_is_its_ranges_own() {
+    async fn a_redirect_is_its_groups_own() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let steps_down = Arc::new(AtomicU32::new(0));
         let (seen, step) = (asked.clone(), steps_down.clone());
@@ -647,26 +657,101 @@ mod tests {
         // No one is named, so the seed is asked, which names it again.
         assert_eq!(reached("far").await, ["other", "seed", "other"]);
         assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
-        // A range that does not exist has no leader to note.
+        // A group that does not exist has no leader to note.
         c.set_leader(2, Some(other.clone()));
         assert_eq!(leaders(&c), [seed.clone(), Some(other.clone())]);
         c.set_leader(1, None);
         assert_eq!(leaders(&c), [seed, None]);
     }
 
-    /// A node that cannot be reached leads none of its ranges any more; the
+    /// A keyspace that moved to another group is looked for there from then on,
+    /// and the leaders of both groups stay known. Of a batch, only the writes
+    /// to it go there.
+    // spec: R-PART-8, R-WIRE-2, R-API-8
+    #[tokio::test]
+    async fn a_keyspace_that_moved_is_found() {
+        use pb::request::Op;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let answer = |name: &'static str, asked: Arc<Mutex<Vec<String>>>, other: Option<String>| {
+            move |op: Op| {
+                let one = |op: &Op| match wire::request_keyspace(op).unwrap() {
+                    // They are in group 1, which the other node leads.
+                    k if k.starts_with("moved") && other.is_some() => {
+                        let mut r = not_leader(other.clone());
+                        if let pb::response::Result::Error(e) = &mut r {
+                            e.group = Some(1);
+                        }
+                        r
+                    }
+                    _ => written(),
+                };
+                match &op {
+                    Op::Batch(b) => {
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push(format!("{name} {}", b.ops.len()));
+                        let results = b.ops.iter().map(|r| pb::Response {
+                            result: Some(one(r.op.as_ref().unwrap())),
+                            ..Default::default()
+                        });
+                        pb::response::Result::Batch(pb::BatchResponse {
+                            results: results.collect(),
+                        })
+                    }
+                    op => {
+                        asked.lock().unwrap().push(name.to_string());
+                        one(op)
+                    }
+                }
+            }
+        };
+        let other = fake_server(answer("other", asked.clone(), None)).await;
+        let other = other.to_string();
+        let seed = fake_server(answer("seed", asked.clone(), Some(other.clone()))).await;
+        let c = Client::connect(seed).await.unwrap();
+        for ks in ["moved", "moved", "k"] {
+            c.put(ks, tuple![1], "").await.unwrap();
+        }
+        assert_eq!(*asked.lock().unwrap(), ["seed", "other", "other", "seed"]);
+        assert_eq!(c.placement("moved"), Some(1));
+        assert_eq!(leaders(&c), [Some(seed.to_string()), Some(other)]);
+
+        c.put("k", tuple![1], "").await.unwrap();
+        c.group(&wire::write_op_to_pb(&put("moved too")), c.deadline())
+            .await
+            .unwrap();
+        asked.lock().unwrap().clear();
+        let ops: Vec<_> = ["moved too", "k", "k"].map(put).into();
+        assert!(c.batch(&ops).await.iter().all(Result::is_ok));
+        assert_eq!(*asked.lock().unwrap(), ["seed 3", "other 1"]);
+        assert_eq!(c.placement("moved too"), Some(1));
+    }
+
+    fn put(ks: &str) -> zeta_core::WriteOp {
+        zeta_core::WriteOp::Put {
+            keyspace: ks.into(),
+            pk: tuple![1],
+            value: vec![],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }
+    }
+
+    /// A node that cannot be reached leads none of its groups any more; the
     /// others keep their leaders.
     // spec: R-HA-3, R-WIRE-2
     #[tokio::test]
-    async fn a_lost_node_leads_no_range() {
+    async fn a_lost_node_leads_no_group() {
         // Nothing listens there.
         let gone = "127.0.0.1:1".to_string();
         let lost = gone.clone();
         let addr = fake_node(
             |_| Some(written()),
             move |t| {
-                t.ranges = 4;
-                // Of the last range, it does not say.
+                t.groups = 4;
+                // Of the last group, it does not say.
                 t.leaders.truncate(1);
                 t.leaders.extend([lost.clone(), lost.clone()]);
                 true
@@ -680,8 +765,9 @@ mod tests {
         assert_eq!(leaders(&c), [seed, None, None, None]);
     }
 
-    /// A keyspace that no node knows goes to the meta range, and is looked up
-    /// again the next time; once found, it is not.
+    /// A keyspace that no node knows goes to the meta group, and is looked up
+    /// again the next time; once found, it is not, though its group began after
+    /// the client asked how many there are.
     // spec: R-PART-5, R-PART-6
     #[tokio::test]
     async fn only_a_known_placement_is_remembered() {
@@ -691,11 +777,11 @@ mod tests {
             |_| None,
             move |t| {
                 for p in &mut t.placements {
-                    p.range = match asked.fetch_add(1, Ordering::Relaxed) {
+                    p.group = match asked.fetch_add(1, Ordering::Relaxed) {
                         0 => None,
-                        // No such range.
-                        1 => Some(2),
-                        _ => Some(1),
+                        // No cluster has such a group.
+                        1 => Some(1 << 16),
+                        _ => Some(2),
                     };
                 }
                 true
@@ -707,31 +793,31 @@ mod tests {
             keyspace: "new".into(),
             pk: None,
         });
-        for (range, known, asked) in [(0, None, 1), (0, None, 2), (1, Some(1), 3), (1, Some(1), 3)]
+        for (group, known, asked) in [(0, None, 1), (0, None, 2), (2, Some(2), 3), (2, Some(2), 3)]
         {
-            assert_eq!(c.range(&get, c.deadline()).await, Ok(range));
+            assert_eq!(c.group(&get, c.deadline()).await, Ok(group));
             assert_eq!(c.placement("new"), known);
             assert_eq!(lookups.load(Ordering::Relaxed), asked);
         }
     }
 
-    /// A number of ranges that no cluster can have is not taken in: the
+    /// A number of groups that no cluster can have is not taken in: the
     /// client keeps state for each.
     // spec: R-PART-5
     #[tokio::test]
-    async fn an_impossible_number_of_ranges_is_refused() {
-        for (ranges, ok) in [(0, false), (1 << 16, true), ((1 << 16) + 1, false)] {
+    async fn an_impossible_number_of_groups_is_refused() {
+        for (groups, ok) in [(0, false), (1 << 16, true), ((1 << 16) + 1, false)] {
             let addr = fake_node(
                 |_| None,
                 move |t| {
-                    t.ranges = ranges;
+                    t.groups = groups;
                     true
                 },
             )
             .await;
             match Client::connect(addr).await {
-                Ok(c) => assert!(ok && leaders(&c).len() == ranges as usize, "{ranges}"),
-                Err(e) => assert!(!ok && matches!(e, Error::Unavailable(_)), "{ranges}: {e}"),
+                Ok(c) => assert!(ok && leaders(&c).len() == groups as usize, "{groups}"),
+                Err(e) => assert!(!ok && matches!(e, Error::Unavailable(_)), "{groups}: {e}"),
             }
         }
     }

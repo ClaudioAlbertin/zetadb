@@ -1,4 +1,4 @@
-//! Reads at a commit timestamp (R-STOR-4, R-CONS-3): a range reads exactly
+//! Reads at a commit timestamp (R-STOR-4, R-CONS-3): a group reads exactly
 //! as it was at any timestamp it has resolved and still keeps history for,
 //! and refuses the others.
 

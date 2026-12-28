@@ -1,10 +1,10 @@
-//! The meta range's table of placements (R-PART-7): the replication factor,
-//! and for each range the replicas it is to have and those on their way out.
-//! The meta range's leader decides; each range's leader moves the range's
+//! The meta group's table of placements (R-PART-7): the replication factor,
+//! and for each group the replicas it is to have and those on their way out.
+//! The meta group's leader decides; each group's leader moves the group's
 //! members towards its entry, and each node takes up and deletes replicas by
 //! it. Every node reads its own copy, which may be behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -16,12 +16,12 @@ use super::{Db, record_applied};
 /// The low bits of a replica id that hold its node's slot.
 pub const SLOT_BITS: u32 = 16;
 
-/// A replica of a range on one node.
+/// A replica of a group on one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PlacedReplica {
     /// Its id: the node's slot in the low [`SLOT_BITS`] bits, and above
     /// them the log index of the entry that placed it, 0 for one the cluster
-    /// was founded with. So a slot's later replica of a range always has the
+    /// was founded with. So a slot's later replica of a group always has the
     /// higher id, and none is ever used again.
     pub id: u64,
     /// The node's own id when it was placed. A node that lost its data has
@@ -29,14 +29,14 @@ pub struct PlacedReplica {
     pub node: u64,
 }
 
-/// Where a range is to be.
+/// Where a group is to be.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placed {
-    /// The table's version when these replicas were chosen: the range's
+    /// The table's version when these replicas were chosen: the group's
     /// configuration records the one it follows.
     pub version: u64,
-    /// The latest version that the range has carried out. A replica placed
-    /// since may never have held the range.
+    /// The latest version that the group has carried out. A replica placed
+    /// since may never have held the group.
     pub done: u64,
     /// The replicas it is to have, the preferred leader first.
     pub replicas: Vec<PlacedReplica>,
@@ -45,10 +45,23 @@ pub struct Placed {
 }
 
 impl Placed {
-    /// Whether the replica was placed since the range last carried an entry
+    /// Whether the replica was placed since the group last carried an entry
     /// out.
     pub fn is_new(&self, r: &PlacedReplica) -> bool {
         r.id >> SLOT_BITS > self.done
+    }
+
+    /// The replicas that a group begins with, while it may not have carried
+    /// out any entry: those of its first. Each founds it with all of them as
+    /// members, as the nodes of a new cluster do with its first groups. None
+    /// of them is forgotten until then, whatever becomes of its node.
+    pub fn founders(&self) -> Vec<u64> {
+        if self.done > 0 {
+            return Vec::new();
+        }
+        let born = self.all().map(|r| r.id >> SLOT_BITS).min();
+        let first = self.all().filter(|r| Some(r.id >> SLOT_BITS) == born);
+        first.map(|r| r.id).collect()
     }
 
     /// Every replica named, on its way in or out.
@@ -62,28 +75,44 @@ impl Placed {
 pub struct Placement {
     /// The log index of the entry that last changed it; 0 before the first.
     pub version: u64,
-    /// On how many nodes each range is to be.
+    /// On how many nodes each group is to be.
     pub factor: u32,
-    /// Every range but the meta range, which is on every node.
-    pub ranges: BTreeMap<u32, Placed>,
+    /// Shards belong in the groups 1 to this. Those after them are spare: they
+    /// were emptied, or shards pass through them on their way to other nodes.
+    /// No group ever ends, so a number means the same group for good.
+    pub in_use: u32,
+    /// Every group but the meta group, which is on every node.
+    pub groups: BTreeMap<u32, Placed>,
 }
 
 impl Placement {
     /// How many replicas node `slot` has, on their way in or out included.
     pub fn replicas_on(&self, slot: u64) -> usize {
         let on = |r: &&PlacedReplica| r.id & ((1 << SLOT_BITS) - 1) == slot;
-        let all = self.ranges.values().flat_map(Placed::all);
+        let all = self.groups.values().flat_map(Placed::all);
         all.filter(on).count()
     }
 
-    /// How many ranges have yet to carry out their entry.
+    /// The nodes that `group` has its replicas on, unless some are on their way
+    /// or it has none yet.
+    pub fn settled_on(&self, group: u32) -> Option<BTreeSet<u64>> {
+        let p = self.groups.get(&group).filter(|p| p.done == p.version)?;
+        Some(p.replicas.iter().map(|r| r.node).collect())
+    }
+
+    /// Whether a new shard may go to the group.
+    pub fn takes(&self, group: u32) -> bool {
+        group <= self.in_use && self.groups.get(&group).is_some_and(|p| p.done > 0)
+    }
+
+    /// How many groups have yet to carry out their entry.
     pub fn moving(&self) -> usize {
         let moving = |p: &&Placed| p.done != p.version;
-        self.ranges.values().filter(moving).count()
+        self.groups.values().filter(moving).count()
     }
 }
 
-/// What a change says of one range.
+/// What a change says of one group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     /// It is to have these replicas, the preferred leader first. One with id
@@ -94,17 +123,21 @@ pub enum Place {
     Done,
 }
 
-/// A change to the table. One that places ranges was planned against the
+/// A change to the table. One that places groups was planned against the
 /// table's version `after`, and changes nothing if another came first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementChange {
     pub after: u64,
     /// The new replication factor, if it changes.
     pub factor: Option<u32>,
-    pub ranges: Vec<(u32, Place)>,
+    /// How many groups shards belong in, if that changes.
+    pub in_use: Option<u32>,
+    /// A group that the table does not have yet begins with the replicas
+    /// named, all of them new.
+    pub groups: Vec<(u32, Place)>,
 }
 
-/// The replicas one range may have, on their way in or out. Only a bound: the
+/// The replicas one group may have, on their way in or out. Only a bound: the
 /// factor is far below it.
 const MAX_REPLICAS: usize = 1024;
 
@@ -158,10 +191,10 @@ impl Placed {
             let id = match r.id {
                 0 => slot(r.node) | at << SLOT_BITS,
                 id if first || self.all().any(|h| h == r) => id,
-                _ => return bad("keeps a replica that the range does not have"),
+                _ => return bad("keeps a replica that the group does not have"),
             };
             if r.id == 0 && self.leaving.iter().any(|h| h.node == r.node) {
-                return bad("a node holds a replica of the range that is leaving");
+                return bad("a node holds a replica of the group that is leaving");
             }
             if slot(id) == 0 || slot(id) != slot(r.node) {
                 return bad("a replica's id does not name its node");
@@ -184,7 +217,7 @@ impl Placed {
             && self.replicas.iter().all(|h| replicas.contains(h));
         Ok(Placed {
             version: if same { self.version } else { at },
-            // The founders' ranges are where the first table says.
+            // The founders' groups are where the first table says.
             done: if first { at } else { self.done },
             replicas,
             leaving,
@@ -192,16 +225,17 @@ impl Placed {
     }
 }
 
-/// The table's own entry comes first, under the meta range's number: its
-/// version and the factor.
-fn encode_head(version: u64, factor: u32) -> Vec<u8> {
-    [&version.to_be_bytes()[..], &factor.to_be_bytes()].concat()
+/// The table's own entry comes first, under the meta group's number: its
+/// version, the factor and how many groups are in use.
+fn encode_head(t: &Placement) -> Vec<u8> {
+    let counts = [t.factor.to_be_bytes(), t.in_use.to_be_bytes()].concat();
+    [&t.version.to_be_bytes()[..], &counts].concat()
 }
 
-/// The table in `store`, if range `sys` is the meta range.
+/// The table in `store`, if group `sys` is the meta group.
 pub(super) fn load_placement(sys: u32, store: &Lsm) -> Result<Placement> {
     let mut out = Placement::default();
-    if sys != layout::system_ks(layout::META_RANGE) {
+    if sys != layout::system_ks(layout::META_GROUP) {
         return Ok(out);
     }
     let bad = || Error::Corruption("bad placement table".into());
@@ -212,14 +246,16 @@ pub(super) fn load_placement(sys: u32, store: &Lsm) -> Result<Placement> {
         hi.as_ref().map(Vec::as_slice),
         false,
         |k, v| {
-            let range = k.get(p.len()..).and_then(|s| <[u8; 4]>::try_from(s).ok());
-            let range = u32::from_be_bytes(range.ok_or_else(bad)?);
-            if range == layout::META_RANGE {
-                let (version, factor) = v.split_first_chunk::<8>().ok_or_else(bad)?;
+            let group = k.get(p.len()..).and_then(|s| <[u8; 4]>::try_from(s).ok());
+            let group = u32::from_be_bytes(group.ok_or_else(bad)?);
+            if group == layout::META_GROUP {
+                let (version, rest) = v.split_first_chunk::<8>().ok_or_else(bad)?;
+                let (factor, in_use) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
                 out.version = u64::from_be_bytes(*version);
-                out.factor = u32::from_be_bytes(factor.try_into().map_err(|_| bad())?);
+                out.factor = u32::from_be_bytes(*factor);
+                out.in_use = u32::from_be_bytes(in_use.try_into().map_err(|_| bad())?);
             } else {
-                out.ranges.insert(range, Placed::decode(v)?);
+                out.groups.insert(group, Placed::decode(v)?);
             }
             Ok(true)
         },
@@ -228,7 +264,7 @@ pub(super) fn load_placement(sys: u32, store: &Lsm) -> Result<Placement> {
 }
 
 impl Db {
-    /// In the meta range: the table of placements; empty elsewhere, and
+    /// In the meta group: the table of placements; empty elsewhere, and
     /// before the first change.
     pub fn placement(&self) -> Arc<Placement> {
         // Invariant: no code panics while holding this lock.
@@ -238,20 +274,21 @@ impl Db {
             .clone()
     }
 
-    /// In the meta range: apply `change`, the command at log index `at`. An
+    /// In the meta group: apply `change`, the command at log index `at`. An
     /// error changes nothing. The first change founds the table: it names each
-    /// range's replicas with their ids.
+    /// group's replicas with their ids.
     pub fn change_placement_at(&self, change: &PlacementChange, at: Option<u64>) -> Result<()> {
-        if self.sys != layout::system_ks(layout::META_RANGE) {
+        if self.sys != layout::system_ks(layout::META_GROUP) {
             return Err(Error::InvalidArgument(
-                "the table of placements is in the meta range".into(),
+                "the table of placements is in the meta group".into(),
             ));
         }
         let mut w = self.lock_writer();
         let held = self.placement();
         let nodes = self.nodes();
         let founds = held.version == 0;
-        if change.after != held.version && (founds || !change.ranges.is_empty()) {
+        let busy = self.directory().busy();
+        if change.after != held.version && (founds || !change.groups.is_empty()) {
             return Err(Error::InvalidArgument(
                 "placement: planned against another version".into(),
             ));
@@ -260,17 +297,23 @@ impl Db {
         let mut next = Placement {
             version,
             factor: change.factor.unwrap_or(held.factor),
-            ranges: held.ranges.clone(),
+            in_use: change.in_use.unwrap_or(held.in_use),
+            groups: held.groups.clone(),
         };
         if next.factor == 0 {
             return Err(Error::InvalidArgument("placement: no factor".into()));
         }
-        for (range, place) in &change.ranges {
-            let was = held.ranges.get(range);
+        for (group, place) in &change.groups {
+            let was = held.groups.get(group);
+            if busy.contains(group) && *place != Place::Done {
+                return Err(Error::InvalidArgument(format!(
+                    "placement: a shard moves to or from group {group}"
+                )));
+            }
             let placed = match (place, was) {
-                _ if *range == layout::META_RANGE => None,
-                (Place::On(on), None) if held.version == 0 => {
-                    Some(Placed::default().with(on, version, true)?)
+                _ if *group == layout::META_GROUP => None,
+                (Place::On(on), None) if *group < layout::MAX_GROUPS => {
+                    Some(Placed::default().with(on, version, founds)?)
                 }
                 (Place::On(on), Some(p)) => Some(p.with(on, version, false)?),
                 (Place::Done, Some(p)) => Some(Placed {
@@ -281,7 +324,7 @@ impl Db {
                 _ => None,
             };
             let placed = placed.ok_or_else(|| {
-                Error::InvalidArgument(format!("placement: range {range} is not in the table"))
+                Error::InvalidArgument(format!("placement: group {group} is not in the table"))
             })?;
             // A node that was removed meanwhile may be out already.
             let new = placed
@@ -297,16 +340,22 @@ impl Db {
                     "placement: a new replica on a removed node".into(),
                 ));
             }
-            next.ranges.insert(*range, placed);
+            next.groups.insert(*group, placed);
+        }
+        if next.in_use == 0 || next.in_use >= layout::MAX_GROUPS {
+            return Err(Error::InvalidArgument(format!(
+                "placement: {} groups",
+                next.in_use
+            )));
         }
         let ts = w.next_ts();
         self.store.make_room()?;
         self.commit(ts, |tx| {
-            let head = layout::placement_key(layout::META_RANGE);
-            tx.insert(&head, &encode_head(next.version, next.factor))?;
-            for (range, _) in &change.ranges {
-                let placed = &next.ranges[range];
-                tx.insert(&layout::placement_key(*range), &placed.encode())?;
+            let head = layout::placement_key(layout::META_GROUP);
+            tx.insert(&head, &encode_head(&next))?;
+            for (group, _) in &change.groups {
+                let placed = &next.groups[group];
+                tx.insert(&layout::placement_key(*group), &placed.encode())?;
             }
             record_applied(self.sys, tx, at, ts)
         })?;
