@@ -1,8 +1,7 @@
 //! Records that expire (R-API-9). A record is gone at every timestamp that
 //! has reached its expiry ([`expired`]), which every read and write goes
-//! by. Deleting it follows in the background: an entry starts by deleting
-//! some of the records expired by its own commit timestamp, on every
-//! replica alike, which changes no answer.
+//! by. Deleting it follows in the background, as the resolved timestamp moves
+//! up (`Db::settle`), which changes no answer.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};

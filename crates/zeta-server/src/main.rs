@@ -6,7 +6,7 @@
 //! The admin endpoint (R-WIRE-3) listens on the client port plus 1000
 //! unless `--admin ADDR` or `--admin off` says otherwise. With `--groups` the
 //! cluster is created with that many groups (default: as many as nodes); every
-//! node must then be given the same count, and it cannot change afterwards (R-PART-5).
+//! node must then be given the same count. `zeta groups` changes it later (R-PART-5).
 //! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
 //! first (R-HA-4).
 

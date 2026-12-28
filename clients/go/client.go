@@ -4,7 +4,7 @@
 // finds the node that leads the group holding each keyspace, follows the
 // cluster through failovers, and retries what is safe to retry: a write is
 // numbered in a session, so that a retry after a lost answer is never
-// applied twice (except for a transaction across groups).
+// applied twice.
 //
 // Every call ends with its context. One whose context has no deadline ends
 // after 5 seconds, unless [Client.WithTimeout] sets another time.
@@ -348,8 +348,8 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 	if len(keyspaces) == 0 {
 		return nil, invalid("an empty transaction")
 	}
-	// It goes to its anchor: the keyspace of its first condition, or else of
-	// its first operation (R-TXN-6).
+	// It goes to the group of its first condition, or else of its first
+	// operation (R-PART-5).
 	req := &pb.Request{Op: &pb.Request_Txn{Txn: txn}}
 	resp, err := c.callInSession(ctx, keyspaces[0], req, c.deadline(ctx))
 	if err != nil {
@@ -419,7 +419,7 @@ func (c *Client) writeBatch(ctx context.Context, ops []WriteOp) []BatchResult {
 // [KeyPrefix] or [KeyRange], as in a [Client.Scan].
 //
 // It deletes in steps of at most 1000 records, each with the client's timeout.
-// It is not atomic: a record written into the group behind the steps survives.
+// It is not atomic: a record written into the range behind the steps survives.
 // It returns how many it deleted, too few if a step had to be tried again;
 // after an error, how many before it.
 //

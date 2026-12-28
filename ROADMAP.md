@@ -14,7 +14,7 @@ deterministic simulation, grows with the code from the start.
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
-| 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-18): groups whose number can change, routing, cross-group transactions, the meta group; splits to do |
+| 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-28): groups whose number can change, routing, cross-group transactions, the meta group; splits to do |
 | 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
@@ -31,7 +31,7 @@ In scope:
 - **Data model.** Keyspaces and indexes. Records with a value, a key set and a
   version (R-DATA-1..3, R-DATA-7, R-DATA-9).
 - **Operations.** `put`, `get`, `delete`, `add_keys`, `remove_keys`, `get_by`
-  and `scan` (primary or index; group or prefix; either direction; limit and
+  and `scan` (primary or index; range or prefix; either direction; limit and
   cursor), with conditions (R-API-1), limits (R-DATA-8) and atomic
   single-record writes, including index entries (R-API-2).
 - **Storage.** A provisional storage engine behind a trait, with group commit.
@@ -206,7 +206,7 @@ Still to do:
   zones (E-0263, E-0264). The factor can be changed at any time (E-0266), and a replica takes another's
   place in one step (E-0267).
   A keyspace's data, its shard, can be moved to another group on the same nodes
-  while it is used, by command (E-0321, R-PART-8), on the branch of the experiment.
+  while it is used, by command (E-0321, R-PART-8).
   A new cluster has as many groups as nodes, and `zeta shards report` says which
   transactions cross groups and which moves would help (E-0322, R-OBS-7).
   The number of groups can be changed while a cluster runs, and a shard can move to a group on
@@ -215,16 +215,18 @@ Still to do:
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - One order that all groups agree on before a transaction runs, instead of
-    locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else,
-    on the branch of the experiment (E-0317). Still to do: a lower median within one
+    locks (R-TXN-6, `proposals/ordered-groups.md`): the server uses nothing else
+    (E-0317). Still to do: a lower median within one
     group (E-0316).
   - The `txn` API (R-TXN-1..4): done within one group (E-0073).
   - Idempotent writes through client sessions (R-API-6): done (E-0075), also
     for transactions across groups (E-0320).
   - Atomic increment on values that are 64-bit integers (R-API-7), so a
     transfer is one round trip with no conflicts: done (E-0076).
-  - Global secondary indexes that stay consistent across groups (R-DATA-10).
-- **Reads.** Multi-group strong reads, validated by a second pass (R-TXN-9).
+  - Global secondary indexes that stay consistent across groups (R-DATA-10): to do with splits. Until then a
+    keyspace and its indexes lie in one group.
+- **Reads.** Strong reads across groups (R-TXN-7): to do with splits. Until then no
+  read spans groups (R-TXN-9).
 - **Verification.** Done for the order of transactions: a simulation on Raft and
   the engine runs the agreed order on the reference model and compares all
   that anybody was told or read (E-0309), and a three-node e2e test crashes

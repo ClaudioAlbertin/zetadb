@@ -292,7 +292,7 @@ through. The writes of a batch count one by one.
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
 | `order` | for the transactions before it, on the records it reads, to be decided. A scan, or a read through a unique index, may have to ask about all of its group. |
 | `resolve` | for the timestamp that the read asked for to be reached here. |
-| `install` | for a keyspace just created to reach its group. |
+| `install` | for a keyspace that was just created, or is moving, to reach its group. A `zeta shards move` waits here too. |
 | `network` | for the trip to another node and back, without what that node spent. |
 
 To see which stage takes the time, compare the rates of their sums:
@@ -327,7 +327,7 @@ allows.
 | `queue` | The replica threads do not keep up. |
 | `pacing` | Storage does not keep up, so far that the write would not have finished by its deadline. |
 | `replication` | Too much is waiting for a majority of nodes to store it: the others, or the network to them, do not keep up. |
-| `transactions` | The node runs 1024 transactions across groups at once. Others wait for their turn, but for no more than half of the time they have. |
+| `transactions` | The node runs 1024 transactions across groups at once. Others wait for their turn, but for no more than half of the time they have. Or a group has too many transactions that wait for one another, single writes included. |
 | `forwarding` | Too many requests wait to be sent on to the leader of their group. |
 
 **Where is the bottleneck?**
@@ -361,9 +361,9 @@ allows.
 | `zeta_group_log_bytes{group}` | Entries of the group that this node's log keeps, for replicas that are behind and for a restart. |
 | `zeta_storage_held_snapshots` | Snapshots that running scans hold, whose history the node keeps until each scan finishes or is idle for a minute (`--scan-idle-timeout`). |
 | `zeta_change_feed_deletion_bytes`, `zeta_change_feed_deletion_max_bytes`, `zeta_change_feed_oldest_deletion_seconds` | What the deletions kept for change feeds take, what they may take (with `--cdc-retention-size`), and how old the oldest is. |
-| `zeta_group_expiry_lag_seconds{group}` | How long the group's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the group has no leader. Records that a cross-group transaction holds locked do not count. |
+| `zeta_group_expiry_lag_seconds{group}` | How long the group's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the group has no leader. |
 | `zeta_group_expired_records_total{group}` | Expired records this node deleted. Every replica deletes the same ones. |
-| `zeta_cross_retries_total` | Transactions across groups started again: the groups could not agree on a place for them in time, or a client sent one again while the first copy was still under way. Rare: a steady rise means that groups lose touch with each other. |
+| `zeta_cross_retries_total` | Transactions across groups started again: the groups could not agree on a place for them in time, one of them had too much waiting, or a client sent one again while the first copy was still under way. Rare: a steady rise means that groups lose touch with each other. |
 | `zeta_log_unsynced_bytes` | With `--ack memory`, what this node has acknowledged but not yet made durable, which an unclean stop could take from it. |
 | `zeta_trace_spans_exported_total` | Spans of [traces](#traces) sent to the collector. |
 | `zeta_trace_spans_dropped_total{reason}` | Spans dropped: `queue_full` as 16,384 waited already, `collector` as it could not be reached or refused them, which the log explains. |
@@ -529,7 +529,7 @@ Moves that would help, each on its own:
 
 The figures are estimates from one request in 16 of the last ten to twenty minutes, or
 since the nodes started. A node counts up to 4,096 combinations of up to 16 keyspaces in ten minutes;
-if there are more, the report says how much it left out. The work is that of writes, where a transaction that crosses counts twice in
+if there are more, the report says how much it left out. It also names the nodes that did not answer, whose requests are missing in the figures. The work is that of writes, where a transaction that crosses counts twice in
 each of its groups. Every move is judged alone, so after one, ask again: keyspaces in three
 groups take two moves. A move that gathers much in one group saves work, but that group's
 leader then does what is left: look at both numbers.
@@ -543,7 +543,8 @@ leader then does what is left: look at both numbers.
   milliseconds. None fails because of it.
 - All nodes that hold the two groups have to be up. If one is down or far behind,
   the keyspace stays where it is and in use, and goes on once the node is back.
-- The command waits until the keyspace is there. If its time is up before, it says so, and
+- The command waits up to 5 seconds for the keyspace to be there. If it takes longer, as it
+  may if data is copied, the command ends with `outcome unknown`, and
   the move goes on. `zeta shards` shows where each keyspace is and where it is going. To call a move
   off, stop the command and move the keyspace to the group it came from. While it is carried,
   `zeta shards` shows the group that carries it, so note the first one.

@@ -632,7 +632,7 @@ for ev, err := range sub.Events(ctx) {
     <h4>Replication</h4>
     <div><b>Multi-Raft</b><span>Every range is its own Raft group with its own leader, so leadership spreads over all nodes.</span></div>
     <div><b>Lease reads</b><span>Leaders serve strong reads from a lease, with no network round trip.</span></div>
-    <div><b>No clock service</b><span>Hybrid logical clocks make cross-range transactions serializable without atomic clocks or a timestamp oracle.</span></div>
+    <div><b>No clock service</b><span>Hybrid logical clocks make cross-group transactions serializable without atomic clocks or a timestamp oracle.</span></div>
     <div><b>Follower reads</b><span>Closed timestamps let any fresh-enough copy serve relaxed and point-in-time reads.</span></div>
     <h4>Storage</h4>
     <div><b>Its own LSM engine</b><span>About twice RocksDB's write rate in our tests. Large values live in blob files, so compaction moves keys, not values.</span></div>

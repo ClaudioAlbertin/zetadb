@@ -15,7 +15,7 @@ What keeps it easy to read:
   one chosen at the top is shown.
 - A node, group, operation or stage has the same color on every chart.
 - Of the numbers at the top, those that say whether Zeta is well are green, or
-  ogroup and red when it is not.
+  orange and red when it is not.
 """
 
 import json
@@ -303,7 +303,7 @@ UNEXPECTED = f'code!~"{EXPECTED}"'
 DATA_DIR = 'dir="data"'
 REFUSED_WHOLE = 'reason=~"connections|requests"'
 # Those that carry data. The others are rare, and part of starting a client.
-DATA = 'op!~"create_keyspace|create_index|register_session|topology|nodes"'
+DATA = 'op!~"create_keyspace|create_index|register_session|topology|nodes|shards"'
 
 # Requests of clients. One sent on to another node, whole or in steps, counts
 # there too, and one refused at the door as if it had taken no time.
@@ -542,7 +542,7 @@ nodes(
 row("Transactions & CDC")
 chart(
     "Txn Retries",
-    "Across groups: started again, as a group did not answer in time.",
+    "Across groups: started again, as a group had too much waiting, or heard nothing from another in time.",
     [(f"sum({rate('zeta_cross_retries_total')})", "retries")],
     RATE,
 )

@@ -153,7 +153,7 @@ conflict, the goal order in §1.2 settles it.
   therefore removes all of its index entries without the client listing them.
 - **R-DATA-9** **Keys can be added to or removed from an existing record at any
   time**, without rewriting its value (`add_keys` and `remove_keys`, §3.1).
-  This is how a record becomes findable in new ways: by ID, by tenant group,
+  This is how a record becomes findable in new ways: by ID, by tenant range,
   by external reference, and so on.
 - **R-DATA-10** Index entries are **strongly consistent** with their records.
   A read through an index never sees an entry for a key the record no longer
@@ -188,8 +188,8 @@ conflict, the goal order in §1.2 settles it.
   patterns for any key:
   - **exact** match on the full tuple;
   - **prefix** match on the first k components;
-  - **group** on component k+1 after an exact prefix of k components;
-  - **group** over full tuples (from/to bounds, either inclusive or exclusive);
+  - **range** on component k+1 after an exact prefix of k components;
+  - **range** over full tuples (from/to bounds, either inclusive or exclusive);
   - forward and reverse iteration, with a limit and a resumable cursor.
 - **R-DATA-7** Index definition: `{ name, unique: bool }`. Creating an index
   only changes metadata, so it takes effect immediately. A new index starts
@@ -205,9 +205,9 @@ conflict, the goal order in §1.2 settles it.
   records and groups, and records that a transaction writes together have the
   same. Deletes, expiries, `set_ttl` and failed operations give none.
 
-There is no need to declare which keys are exact and which are group. Every
+There is no need to declare which keys are exact and which are range. Every
 index is ordered and supports both. What the client chooses is the **order of
-components** in a composite key, because that order decides which groups are
+components** in a composite key, because that order decides which ranges are
 contiguous. See E-0002.
 
 ### 2.3 Limits [PROPOSED]
@@ -272,7 +272,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
-| `scan(ks, index_or_primary, group, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
+| `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
 | `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). |
@@ -295,7 +295,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - **Deleting a missing record** succeeds and reports `existed: false`.
   - **Scanning a non-unique index** returns one item per matching index entry,
     ordered by (index key, primary key). A record with several keys in the
-    group appears once for each key.
+    range appears once for each key.
   - **`create_keyspace` and `create_index`** are idempotent when the definition
     is identical, and fail with `AlreadyExists` when it differs.
 - **R-API-1** `cond` is an optional precondition: `version == v`,
@@ -585,10 +585,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `get_many`, also when there is no such record; not with the reads of a
     `batch`. An `as_of` read at it sees the same state. What was read is at
     most as old as its timestamp says, but for clock skew, and can be more
-    recent: a leader that serves a read as a strong one reports its group's
-    last commit, in an idle group usually up to about a second ago
-    (R-TXN-10), or the state it began at if it had to wait (R-TXN-6). That can be further back than a `bounded` read's bound
-    although the data is current.
+    recent: a leader that serves a read as a strong one reports the timestamp
+    it read at, which is about its clock's (R-TXN-7), and the data is current
+    until the read ends.
 
 ### 3.3 Transactions [PROPOSED]
 
@@ -728,7 +727,7 @@ delivers each record's latest state, not necessarily every intermediate
 version.
 
 - **R-CDC-1** `subscribe(keyspaces[], filter?, from)` streams the state of the
-  chosen keyspaces. `filter` can narrow it to a primary-key prefix or group.
+  chosen keyspaces. `filter` can narrow it to a primary-key prefix or range.
   `from` is `beginning` (every live record, then changes), `now`, a
   timestamp, or a cursor. After a cursor, it delivers every record whose
   state changed since, at its latest state; a record changed several times
@@ -1443,12 +1442,14 @@ The system tolerates, with no data loss:
   - **Reads.** A strong read takes a timestamp later than any place that may
     have been acknowledged, and waits for the undecided transactions before it
     on the records it reads. It holds up nobody.
-  - **Refusals.** A group that hears nothing from another one for too long, or
-    has too much waiting, refuses its part. That is logged as well, and
+  - **Refusals.** A group that hears nothing from another one for too long,
+    has too much waiting, or no longer has the keyspace (R-PART-8), refuses its part. That is logged as well, and
     announced once it is committed. Of a part and a refusal, the first in the
     log counts. The transaction then did not happen, and the node that
     coordinates it tries again while the deadline allows. That happens after
-    failures and under overload, never because of another transaction.
+    failures, under overload and as a shard moves, never because of another
+    transaction. A copy of a request that is still under way is refused as
+    well (R-API-6).
   - **Failover.** What is committed is final, and what was only reserved is
     lost and sent again. A new leader reads the waiting transactions from its
     log, asks the other groups for their answers, and comes to the same
@@ -1465,12 +1466,12 @@ The system tolerates, with no data loss:
     them, for at most half of the time they have left, and are then refused
     as overloaded (R-LAT-2). One that waits for a group without a leader has
     no turn meanwhile, so that those between other groups go on (R-HA-3).
-- **R-TXN-9** [PROPOSED] **Multi-group strong reads, for now.** A
-  strong read of keys in several groups reads them all, then reads their
-  versions and expiries again. If none changed, the
-  values all held at one instant between the two passes, and the read returns
-  them. Otherwise it retries, and after a few tries reads as
-  a transaction with conditions only.
+- **R-TXN-9** [PROPOSED] **No read spans groups yet.** A read covers one
+  keyspace, which lies in one group until R-PART-2 divides it. The reads of
+  a `batch` are independent of each other (R-API-8). A transaction of
+  conditions only tests records in several groups at one instant. Once a
+  keyspace can lie in several groups, R-TXN-7 says how a strong read of
+  them works.
 - **R-TXN-7** **Timestamps** [DECIDED]. Every node runs a **hybrid logical
   clock** (HLC), and every message between nodes carries the sender's HLC.
   - **The core invariant.** A leaseholder never serves a read at a timestamp
@@ -1518,6 +1519,9 @@ The system tolerates, with no data loss:
   - **A transaction's** is its place in the order (R-TXN-6), the same on all
     replicas and in all groups it concerns. No two transactions have the
     same.
+  - **The meta group's** entries are not part of the order. Its leader
+    stamps each with its clock, and every replica commits it at the stamp, or
+    just above the last commit if that is higher.
   - **Versions** are commit timestamps too (R-DATA-2).
   - **Resolved timestamp.** The log of a group says up to which time no
     transaction will be logged any more. A replica resolves that time, or the

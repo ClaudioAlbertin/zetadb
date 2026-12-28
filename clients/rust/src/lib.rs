@@ -15,7 +15,7 @@
 //! It finds the node that leads the group holding each keyspace, follows the
 //! cluster through failovers, and retries what is safe to retry: a write is
 //! numbered in a session, so that a retry after a lost answer is never
-//! applied twice (except for a transaction across groups).
+//! applied twice.
 //!
 //! Reads and writes are builders, to which options are added: awaiting one runs
 //! it, and nothing happens before. Dropping a future stops waiting for its call, but does not undo a

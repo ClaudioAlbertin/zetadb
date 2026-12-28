@@ -61,11 +61,11 @@ impl Subscribe {
         self.key_range(with_prefix(prefix))
     }
 
-    /// Only records whose primary keys lie within a group, as in
+    /// Only records whose primary keys lie within a range, as in
     /// [`Scan::key_range`](crate::Scan::key_range).
-    pub fn key_range(mut self, group: impl RangeBounds<Tuple>) -> Self {
-        self.start = group.start_bound().cloned();
-        self.end = group.end_bound().cloned();
+    pub fn key_range(mut self, range: impl RangeBounds<Tuple>) -> Self {
+        self.start = range.start_bound().cloned();
+        self.end = range.end_bound().cloned();
         self
     }
 

@@ -44,7 +44,7 @@ clients, and work without limits.
   lock.
 - **Secondary indexes that are never behind.** A record and its index keys
   change in one atomic write. Unique indexes are enforced.
-- **Explicit access paths.** Every read is by key, by index or over a group of
+- **Explicit access paths.** Every read is by key, by index or over a range of
   either, so its cost is known in advance.
 - **Change feeds.** Follow every change to a keyspace, with watermarks at which
   your copy matches the database exactly.

@@ -579,7 +579,7 @@ pub fn log_op_from_pb(op: ipb::WriteOp) -> Result<WriteOp, Error> {
 }
 
 /// The keyspace whose group a request goes to: its own, or for a
-/// transaction its anchor's, the keyspace of its first condition or else
+/// transaction the one of its first condition or else
 /// of its first operation (R-TXN-6). `None` for a request that names no
 /// keyspace, or a schema change.
 pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {

@@ -214,7 +214,7 @@ This order is what makes tuples useful. Everything that shares a prefix
 sits together, so `key![tenant, order_id]` keeps each tenant's orders
 in one contiguous run, in order, and one scan can fetch them. When you
 design a key, put first what you will look up by, and then what you
-will group over: `(tenant, created_at)` lets you ask for "tenant 42's
+will range over: `(tenant, created_at)` lets you ask for "tenant 42's
 orders from last week", while `(created_at, tenant)` does not.
 
 ### Secondary indexes
@@ -598,12 +598,12 @@ What to scan is one of these; with none of them, it is the whole keyspace:
 | | Scans |
 |---|---|
 | `key_prefix(key![42])` | primary keys that begin with these components |
-| `key_range(start..end)` | primary keys within a group |
+| `key_range(start..end)` | primary keys within a range |
 | `index_prefix("status", key!["open"])` | keys of that index that begin with these components |
 | `index_range("status", start..end)` | keys of that index within a range |
 
 A prefix is made of whole components: `key!["open"]` is a prefix of
-`key!["open", 7]`, but not of `key!["opened"]`. A group is any of Rust's, such
+`key!["open", 7]`, but not of `key!["opened"]`. A range is any of Rust's, such
 as `a..b`, `a..=b`, `a..`, or a pair of `Bound`s. `reverse()` goes from the
 last key to the first, and `limit(n)` ends the scan after `n` records:
 
@@ -648,7 +648,7 @@ A few details:
   is the last.
 - Scanning a non-unique index returns one item per index entry, in
   order of index key, then primary key. A record with several keys in
-  the group appears once for each.
+  the range appears once for each.
 - All pages of one scan read the same snapshot of the database, so the
   scan is consistent even when writes happen between pages: it never
   shows a mix of before and after. `page.ts` is that snapshot's
@@ -813,10 +813,8 @@ let price = then.get("prices", key!["widget"]).await?;
 ```
 
 What was read is at most as old as `ts.time()` says, give or take the
-difference between the clocks, and can be current: a strong read has the time
-of the last commit in its group, usually up to about a second ago if nothing is
-written there, or the time it began if it had to wait for a transaction. So can a `Bounded` one, if the leader had to serve it: then `ts`
-can be further back than the bound, though the data is not. The reads of a
+difference between the clocks. A strong read has about the time at which it ran.
+So has a `Bounded` one that the leader had to serve. The reads of a
 [batch](#bulk-operations) do not report theirs.
 
 A `Timestamp` is a wall-clock time in milliseconds with a counter within the
@@ -1084,7 +1082,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
   1000 records, so other writes are not held up, and returns how many
   it deleted (too few if a step had to be tried again), also in the
   `DeleteError` it fails with. It is not
-  atomic: a record written into the group while it runs may survive, and
+  atomic: a record written into the range while it runs may survive, and
   a reader may see part of the deletion.
 
 ## Managing the cluster
@@ -1103,7 +1101,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
 | `groups()` | In how many groups the keyspaces are, or are to be. |
 | `set_groups(n)` | Changes that. Returns once it is decided: groups that are missing then begin, empty, and the keyspaces of those after the `n`th go to the others. |
-| `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. If the deadline comes first, it fails with `Unavailable`, and the move goes on. When that helps, and how long it takes, is in [running a Zeta cluster](cluster.md#routine-operations). |
+| `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. If the deadline comes first, it fails with `UnknownOutcome`, and the move goes on; `shards()` shows where the keyspace is. When that helps, and how long it takes, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with
@@ -1127,11 +1125,11 @@ groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
-| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across groups under way, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
+| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across groups under way, or a group with too many waiting for one another, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |
-| `SnapshotExpired` | A scan continued after sitting idle over a minute, after an hour in all (both by default), or on another node, or an `AsOf` read further back than history is kept. | Start the scan again; read at a later timestamp. |
+| `SnapshotExpired` | A scan continued after sitting idle over a minute, after an hour in all (both by default), or on another node, or an `AsOf` read further back than history is kept, or from before its keyspace moved to another group. | Start the scan again; read at a later timestamp. |
 | `CursorExpired` | A change feed cursor older than the deletions kept. | Clear the copy and subscribe from `Beginning`. |
 | `Storage`, `Corruption` | A fault on the server. | Report it; the cluster should fail over. |
 

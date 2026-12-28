@@ -257,10 +257,10 @@ pub struct ScanPage {
 }
 
 impl Scan {
-    fn over(mut self, index: Option<String>, group: impl RangeBounds<Tuple>) -> Self {
+    fn over(mut self, index: Option<String>, range: impl RangeBounds<Tuple>) -> Self {
         self.req.index = index;
-        self.req.start = group.start_bound().cloned();
-        self.req.end = group.end_bound().cloned();
+        self.req.start = range.start_bound().cloned();
+        self.req.end = range.end_bound().cloned();
         self.at = At::default();
         self
     }
@@ -272,11 +272,11 @@ impl Scan {
         self.over(None, with_prefix(prefix))
     }
 
-    /// Primary keys within a group, such as `key![42, 1000]..key![42, 2000]`.
+    /// Primary keys within a range, such as `key![42, 1000]..key![42, 2000]`.
     /// An end that is shorter than the keys acts on prefixes: `..=key![42]`
     /// includes `key![42, 7]`.
-    pub fn key_range(self, group: impl RangeBounds<Tuple>) -> Self {
-        self.over(None, group)
+    pub fn key_range(self, range: impl RangeBounds<Tuple>) -> Self {
+        self.over(None, range)
     }
 
     /// Keys of an index that begin with these components, as in
@@ -285,9 +285,9 @@ impl Scan {
         self.over(Some(index.into()), with_prefix(prefix))
     }
 
-    /// Keys of an index within a group, as in [`Scan::key_range`].
-    pub fn index_range(self, index: impl Into<String>, group: impl RangeBounds<Tuple>) -> Self {
-        self.over(Some(index.into()), group)
+    /// Keys of an index within a range, as in [`Scan::key_range`].
+    pub fn index_range(self, index: impl Into<String>, range: impl RangeBounds<Tuple>) -> Self {
+        self.over(Some(index.into()), range)
     }
 
     /// From the last key to the first.

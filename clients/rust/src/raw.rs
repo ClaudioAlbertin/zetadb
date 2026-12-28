@@ -703,7 +703,7 @@ impl Client {
     /// Delete every record of `keyspace` whose primary key falls within
     /// `start` and `end`, with the prefix semantics of a scan, in steps of
     /// at most 1000 records
-    /// (R-API-8). Not atomic: a record written into the group behind the
+    /// (R-API-8). Not atomic: a record written into the range behind the
     /// steps survives. Returns how many it deleted, and so does an error; it
     /// is safe to call again.
     pub async fn delete_range(
