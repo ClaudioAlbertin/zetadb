@@ -754,7 +754,8 @@ impl Driver {
                 let nodes = placing.nodes(members, live, &self.meta.nodes(), now);
                 let announced = &self.announced;
                 if placing.may_propose(table.version, now)
-                    && let Some(c) = plan_placement(&table, &nodes, |r| announced.placed(r))
+                    && let Some(c) =
+                        plan_placement(&table, &nodes, &Default::default(), |r| announced.placed(r))
                 {
                     tracing::info!(change = ?c.groups, "proposed where replicas go");
                     placing.propose(&mut x, &c, now);

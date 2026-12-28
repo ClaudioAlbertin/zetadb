@@ -195,6 +195,10 @@ pub enum Proposal {
     /// In the meta group: change the table of nodes (R-REPL-4b); answered
     /// with `Reply::Ok`.
     Nodes(Token, zeta_core::NodeChange),
+    /// In the meta group: this keyspace is to move to that group (R-PART-8).
+    /// Answered with `Reply::Ok` once that is noted; the directory says when it
+    /// is there.
+    SendShard(Token, String, u32),
     /// Change the table of placements (R-PART-7); in the meta group.
     Placement(Token, PlacementChange),
 }
@@ -267,6 +271,8 @@ pub struct Output {
     pub peer_messages: Vec<ipb::PeerMessage>,
     /// What the ordered group tells others and its clients.
     pub order: Vec<(order::To, order::Message)>,
+    /// It gave a shard away, for which another group of this node may wait.
+    pub gave: bool,
 }
 
 /// Election timeouts a leader holds a group before it hands the group to
@@ -304,6 +310,8 @@ const CATCH_UP_RETRY_TICKS: u64 = 2;
 /// A state pinned for a snapshot is released after this many ticks with no
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
+
+mod moves;
 
 /// How far an idle group's last commit may fall behind its leader's clock
 /// before the leader proposes an `Advance` entry, and how often it does
@@ -501,6 +509,12 @@ pub struct Replica {
     /// Raft lets wait to be committed.
     order_ours: VecDeque<OurOrder>,
     order_answers: Option<OrderAnswers>,
+    moves: moves::Moves,
+    /// If it needs a snapshot: one from this index or later.
+    snapshot_from: u64,
+    /// The term whose leader has no older entries for it, only a snapshot from
+    /// before that.
+    short_in: u64,
     /// Whether reads at followers want this group resolved close to the
     /// clock ([`Replica::want_fresh`]).
     fresh_wanted: bool,
@@ -712,6 +726,10 @@ impl Replica {
         let pin_wanted = Arc::new(AtomicU64::new(0));
         let wanted = pin_wanted.clone();
         log.set_snapshotter(Arc::new(move |min| {
+            // It has nothing to give that is any good.
+            if !snap_db.whole() {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             // What an ordered group knows has to be stored first, which its
             // replica does ([`Replica::pin_order`]). Raft asks again.
             if snap_db.pinned_snapshot().is_none_or(|i| i < min) && snap_db.ordered() {
@@ -803,6 +821,9 @@ impl Replica {
             order_unsent: false,
             order_ours: VecDeque::new(),
             order_answers: None,
+            moves: moves::Moves::default(),
+            snapshot_from: 0,
+            short_in: 0,
             fresh_wanted: false,
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
@@ -910,6 +931,8 @@ impl Replica {
         self.active = active;
         self.order = None;
         self.order_ours.clear();
+        self.moves = moves::Moves::default();
+        self.snapshot_from = 0;
         self.db.set_held(active);
         self.just_recovered |= self.recovering;
         self.recovering = false;
@@ -951,17 +974,18 @@ impl Replica {
             Some(s) => s,
             None => self.db.begin_wipe().map_err(io_err)?,
         };
-        if (stage.is_done()
+        let done = stage.is_done()
             || self
                 .db
                 .wipe_step(&mut stage, self.tuning.wipe_keys)
-                .map_err(io_err)?)
-            && self.db.can_install(&stage).map_err(io_err)?
-        {
-            self.wiping = self.db.install_snapshot_stage(stage).map_err(io_err)?;
-        } else {
-            self.wiping = Some(stage);
-        }
+                .map_err(io_err)?;
+        self.wiping = match done.then(|| self.db.can_install(&stage)) {
+            Some(Ok(true)) => self.db.install_snapshot_stage(stage).map_err(io_err)?,
+            // A shard of it is another group's by now: begin again.
+            Some(Err(Error::InvalidArgument(_))) => None,
+            Some(Err(e)) => return Err(io_err(e)),
+            Some(Ok(false)) | None => Some(stage),
+        };
         Ok(())
     }
 
@@ -1140,6 +1164,7 @@ impl Replica {
             self.node.raft.election_elapsed = 0;
         }
         self.node.tick();
+        self.confirm_again();
         self.fix_election_timeout();
         self.drop_lost();
         self.end_swap();
@@ -1149,7 +1174,7 @@ impl Replica {
             && self.ticks >= f.asked + FETCH_RETRY_TICKS
         {
             if f.retries >= FETCH_MAX_RETRIES {
-                self.fetch = None;
+                self.fetch_ended();
             } else {
                 f.retries += 1;
                 self.ask_for_chunk();
@@ -1263,7 +1288,10 @@ impl Replica {
             .raft
             .prs()
             .iter()
-            .filter(|(id, pr)| **id != me && pr.recent_active && voters.contains(id))
+            .filter(|(id, pr)| {
+                let whole = pr.pending_request_snapshot == 0;
+                **id != me && pr.recent_active && whole && voters.contains(id)
+            })
             .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
             .map(|(id, _)| *id)
     }
@@ -1485,12 +1513,17 @@ impl Replica {
         if msg.term < self.term() || snapshot_conf(msg.get_snapshot().get_data()).is_none() {
             return; // stale, or not ours: as if lost
         }
+        if index < self.snapshot_from && self.node.raft.pending_request_snapshot == 0 {
+            self.short_in = msg.term;
+        }
+        self.ask_if_lost();
         if index < self.node.raft.pending_request_snapshot {
             return; // made before its leader heard how new it must be
         }
         let term = msg.get_snapshot().get_metadata().term;
-        if index <= self.node.raft.raft_log.committed
-            || self.node.raft.raft_log.match_term(index, term)
+        if self.node.raft.pending_request_snapshot == 0
+            && (index <= self.node.raft.raft_log.committed
+                || self.node.raft.raft_log.match_term(index, term))
         {
             // Raft needs no data for it: it refuses it, or moves its commit
             // index up to it, and tells the leader where this log is.
@@ -1518,8 +1551,10 @@ impl Replica {
             f.msg = msg;
             return;
         }
-        // From here on this group writes nothing until it is installed.
+        // From here on this group writes nothing until it is installed. Nor will
+        // it give any shard before that.
         let begun = self.store_order();
+        self.db.give_up();
         let begun = begun.and_then(|()| {
             let stage = self.db.begin_snapshot_stage(index, term);
             stage.map_err(io_err)
@@ -1544,10 +1579,27 @@ impl Replica {
     /// the log is committed past it: nothing is missing, and waiting for it
     /// would only keep this replica from applying.
     fn drop_needless_fetch(&mut self) {
+        if self.node.raft.pending_request_snapshot > 0 {
+            return;
+        }
         let committed = self.node.raft.raft_log.committed;
         let needless = |f: &mut Fetch| f.stage.index() <= committed;
-        self.fetch.take_if(needless);
-        self.installing.take_if(needless);
+        let fetch = self.fetch.take_if(needless);
+        if fetch.or(self.installing.take_if(needless)).is_some() {
+            self.fetch_ended();
+        }
+    }
+
+    /// Nothing came of a snapshot. This replica goes on from its log, if there
+    /// is a way, until another one arrives.
+    fn fetch_ended(&mut self) {
+        (self.fetch, self.installing) = (None, None);
+        match self.db.go_on() {
+            // One that is still empty asked for another reason.
+            Ok(true) if self.applied > 0 => self.node.raft.pending_request_snapshot = 0,
+            Ok(_) => {}
+            Err(e) => self.order_failed = Some(io_err(e)),
+        }
     }
 
     fn ask_for_chunk(&mut self) {
@@ -1592,7 +1644,18 @@ impl Replica {
                     // The sender moved on, the chunk was bad or could not
                     // be written: drop the fetch (and what it wrote); the
                     // leader sends the snapshot message again.
+                    self.fetch_ended();
+                    return;
+                }
+                if let Some(why) = f.stage.blocked() {
+                    // Its leader sends one again. Meanwhile nobody waits for
+                    // this group, which may be what they wait for.
+                    let newer = f.stage.index() + 1;
                     self.fetch = None;
+                    if why == zeta_core::Claim::Newer {
+                        self.snapshot_from = self.snapshot_from.max(newer);
+                    }
+                    self.ask_if_lost();
                     return;
                 }
                 f.retries = 0;
@@ -1634,8 +1697,8 @@ impl Replica {
             }
             // The group wrote since the snapshot began to arrive, which
             // pausing should prevent: drop it; the leader sends the
-            // snapshot again.
-            Err(_) => self.installing = None,
+            // snapshot again. The same if a shard changed hands.
+            Err(_) => self.fetch_ended(),
         }
     }
 
@@ -1773,9 +1836,9 @@ impl Replica {
 
     /// Whether applying is paused: a snapshot of this shared-engine group
     /// is arriving, and its install requires that the group writes
-    /// nothing meanwhile.
+    /// nothing meanwhile. Or it needs one, as a shard is missing.
     fn paused(&self) -> bool {
-        self.shared && (self.fetch.is_some() || self.installing.is_some())
+        self.shared && (self.fetch.is_some() || self.installing.is_some() || !self.db.whole())
     }
 
     /// Whether a change of the members is committed, as this replica knows, but
@@ -1815,12 +1878,9 @@ impl Replica {
             return false;
         };
         let last = self.node.raft.raft_log.last_index();
-        let ready = self
-            .node
-            .raft
-            .prs()
-            .get(to)
-            .is_some_and(|pr| pr.recent_active && pr.matched == last);
+        let ready = self.node.raft.prs().get(to).is_some_and(|pr| {
+            pr.recent_active && pr.matched == last && pr.pending_request_snapshot == 0
+        });
         if to == self.id() || !ready {
             return false;
         }
@@ -2080,6 +2140,11 @@ impl Replica {
                 Waiting::Admin(t),
                 0,
             ),
+            Proposal::SendShard(t, keyspace, to) => (
+                ipb::command::Cmd::Send(ipb::SendShard { keyspace, to }),
+                Waiting::Admin(t),
+                0,
+            ),
             Proposal::Placement(t, c) => (
                 ipb::command::Cmd::Placement(wire::placement_change_to_pb(&c)),
                 Waiting::Admin(t),
@@ -2280,12 +2345,16 @@ impl Replica {
             return Ok(());
         }
         let now = order::now_ms(&self.hlc);
+        for m in all {
+            if let order::Message::Shard(m) = m {
+                self.step_shard(m);
+            } else if let Some(o) = &mut self.order {
+                o.group.receive(now, m);
+            }
+        }
         let Some(o) = &mut self.order else {
             return Ok(());
         };
-        for m in all {
-            o.group.receive(now, m);
-        }
         // What ran and that it ran become durable together, so before
         // anything else is applied or a snapshot is taken.
         o.store(None)
@@ -2497,7 +2566,9 @@ impl Replica {
         for to in std::mem::take(&mut self.snapshots_sent) {
             self.node.report_snapshot(to, SnapshotStatus::Finish);
         }
+        self.ask_if_lost();
         self.run_order()?;
+        self.run_moves();
         self.release_reads();
         self.check_role();
         self.maybe_checkpoint()?;
@@ -2626,6 +2697,7 @@ impl Replica {
         }
         self.applied = index;
         self.applied_bytes = 0;
+        self.snapshot_from = 0;
         self.open_order()?;
         Ok(())
     }
@@ -2714,7 +2786,12 @@ impl Replica {
                     .map_err(io_err)?;
                 Some(Applied::Write(results))
             } else if e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty() {
-                Some(self.apply_command(index, &e.data)?)
+                let r = self.apply_command(index, &e.data)?;
+                if matches!(r, Applied::NotYet) {
+                    // It comes again from the log, with those after it.
+                    return Ok(());
+                }
+                Some(r)
             } else {
                 if e.get_entry_type() == EntryType::EntryConfChangeV2 {
                     self.apply_conf_change(index, &e.data)?;
@@ -2950,6 +3027,8 @@ impl Replica {
                         | Cmd::Advance(_)
                         | Cmd::Write(_)
                         | Cmd::InstallCatalog(_)
+                        | Cmd::Give(_)
+                        | Cmd::Take(_)
                 )
             };
             if !cmd.cmd.as_ref().is_some_and(placed) {
@@ -3065,6 +3144,29 @@ impl Replica {
                 let group = self.order.as_mut();
                 let group = group.ok_or_else(|| bad(format!("not an ordered group at {index}")))?;
                 group.apply(now, o, index)?;
+                Applied::Admin(Ok(()))
+            }
+            Some(ipb::command::Cmd::Give(m)) => {
+                self.apply_give(index, m)?;
+                Applied::Admin(Ok(()))
+            }
+            Some(ipb::command::Cmd::Take(m)) => match self.apply_take(index, m)? {
+                true => Applied::Admin(Ok(())),
+                false => Applied::NotYet,
+            },
+            Some(ipb::command::Cmd::Send(m)) => {
+                let r = self.db.send_shard_at(&m.keyspace, m.to, at);
+                self.ask_now();
+                if let Err(e) = &r
+                    && fatal(e)
+                {
+                    return Err(io_err(e));
+                }
+                Applied::Admin(r)
+            }
+            Some(ipb::command::Cmd::Moved(m)) => {
+                let moved = self.db.move_shard_at(m.shard, m.to, m.term, at);
+                moved.map_err(io_err)?;
                 Applied::Admin(Ok(()))
             }
             // Written by older versions: one transaction per entry.
@@ -3208,6 +3310,8 @@ struct Unpersisted {
 enum Applied {
     Write(Vec<BatchResult>),
     Admin(Result<(), Error>),
+    /// Not applied, as what it needs is not there.
+    NotYet,
 }
 
 /// The entry for a batch: a `Command` holding a `WriteBatch` of the ops'

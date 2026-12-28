@@ -17,8 +17,8 @@ use super::line::record_key;
 use prost::Message as _;
 
 use super::{
-    Answer, Body, Entry, Failed, Group, Id, Job, Known, Limits, Memory, Message, Name, Names,
-    Place, Queue, Ran, Reads, Sent, State, To, Todo, Waiting,
+    Answer, Body, Entry, Failed, Group, Id, Job, Known, Limits, Memory, Message, Moving, Name,
+    Names, Place, Queue, Ran, Reads, Sent, ShardMessage, State, To, Todo, Waiting,
 };
 
 /// How many sessions to know the latest request of.
@@ -264,6 +264,19 @@ impl State for Engine {
         self.or(self.db.remember(o, outcome), ());
     }
 
+    fn gave_away(&self, part: &Txn) -> Option<String> {
+        let cat = self.db.catalog();
+        let gave = |k: &str| cat.given.values().any(|g| g.keyspace == k);
+        // Seldom one that is not here, so no copy of the names is kept.
+        let mut all = part.keyspaces();
+        let k = all.find(|k| !cat.by_name.contains_key(*k) && gave(k))?;
+        Some(k.into())
+    }
+
+    fn has_shard(&self, id: u32) -> bool {
+        self.db.catalog().by_id(id).is_some()
+    }
+
     fn expires_by(&self, now_ms: u64) -> bool {
         self.db.next_expiry_ms() <= now_ms
     }
@@ -357,6 +370,20 @@ impl Ordered {
     pub fn store_rows(&mut self) -> io::Result<()> {
         let rows = self.group.queue.take_rows(usize::MAX);
         self.db.keep_order(&rows).map_err(io_err)
+    }
+
+    /// Be done with all that names a keyspace that the group is about to give
+    /// away, as the log's next entry says.
+    pub fn leaves(&mut self, keyspace: &str) -> io::Result<()> {
+        let done = self.group.left(keyspace);
+        assert!(done, "nothing is open on a shard that leaves");
+        self.store(None)
+    }
+
+    /// The group gave shard `id` away.
+    pub fn gave(&mut self, id: u32) {
+        let newest = self.group.queue.state.newest.get_mut();
+        newest.retain(|(shard, _), _| *shard != id);
     }
 
     /// Follow whoever leads the log: `term` if this replica does, whose log
@@ -679,6 +706,23 @@ pub fn message_to_pb(m: &Message) -> ipb::OrderMessage {
         Message::Done { id, from: f } => M::Done(from(id, *f)),
         Message::Overloaded { id } => M::Overloaded(id_to_pb(id)),
         Message::NotYet { id, from: f } => M::NotYet(from(id, *f)),
+        Message::Shard(m) => {
+            let mut all = ipb::ShardMove {
+                shard: m.shard,
+                term: m.term,
+                to: m.to,
+                ..Default::default()
+            };
+            match m.what {
+                Moving::Move => M::Move(all),
+                Moving::Take { from, ts } => {
+                    (all.from, all.ts) = (from, ts);
+                    M::Take(all)
+                }
+                Moving::Taken => M::Taken(all),
+                Moving::Moved => M::Moved(all),
+            }
+        }
     };
     ipb::OrderMessage { message: Some(m) }
 }
@@ -735,6 +779,22 @@ pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
             id: id(f.id)?,
             from: f.from,
         },
+        M::Move(m) => shard(Moving::Move, m),
+        M::Take(m) => {
+            let (from, ts) = (m.from, m.ts);
+            shard(Moving::Take { from, ts }, m)
+        }
+        M::Taken(m) => shard(Moving::Taken, m),
+        M::Moved(m) => shard(Moving::Moved, m),
+    })
+}
+
+fn shard(what: Moving, m: ipb::ShardMove) -> Message {
+    Message::Shard(ShardMessage {
+        what,
+        shard: m.shard,
+        term: m.term,
+        to: m.to,
     })
 }
 

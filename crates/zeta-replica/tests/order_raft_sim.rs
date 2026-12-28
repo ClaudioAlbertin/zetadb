@@ -4,7 +4,8 @@
 //! Nodes hold three ordered groups and the meta group on one engine and one log
 //! each, as in a server: three nodes all of them, or five nodes three replicas
 //! of each group, or six nodes whose replicas move and which lose their disks
-//! (R-PART-7). An index is created on the way. Transactions, sessions' requests that are
+//! (R-PART-7). Each group begins with one shard, and they move from group to
+//! group (R-PART-8). An index is created on the way. Transactions, sessions' requests that are
 //! sent again, strong reads, reads at any replica's timestamp and change
 //! feeds run while messages are lost, repeated and late, clocks are off,
 //! disks are slow, nodes crash or are cut off, and leaders hand over. In the
@@ -30,6 +31,7 @@ use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::{Members, founding_members, slot_of};
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, Sent, To};
+use zeta_replica::placement::first_placement;
 use zeta_replica::store::{Guard, Store};
 use zeta_replica::{Ack, Prepared, Proposal, ReplicaConfig, Tuning, raft};
 
@@ -47,6 +49,13 @@ const START_MS: u64 = 1_000_000;
 /// How long requests and faults go on, and how long all has to settle after.
 const LOAD_MS: u64 = 3_000;
 const CALM_MS: u64 = 10_000;
+/// The index that is created on the way. The model looks at the unique keys of a
+/// write by the names of their indexes, and the engine in the order these were
+/// created, so it has to be the last by name to break the same one first.
+const LATE: &str = "zz late";
+/// How long a node stays down when all else is well, in some runs, and how long
+/// the others then have to answer everything.
+const ONE_DOWN_MS: u64 = 5_000;
 const REQUESTS: usize = 240;
 /// Two of them share each client session.
 const SENDERS: usize = 4;
@@ -139,8 +148,11 @@ struct Node {
 }
 
 struct Tx {
+    /// Those that it went to, and the shards that were taken to be in each.
+    groups: Vec<(u32, Vec<u32>)>,
     /// In the order that it names them.
-    groups: Vec<u32>,
+    shards: Vec<u32>,
+    /// By shard.
     parts: BTreeMap<u32, Arc<Body>>,
     origin: Option<Origin>,
     started: u64,
@@ -154,14 +166,14 @@ struct Tx {
 }
 
 /// Sends one request after another in a session, each until it has a reply.
-/// They name the group that has the session first, and others or not. The
+/// They name the shard that has the session first, and others or not. The
 /// session's other sender has the other sequence numbers.
 struct Sender {
     id: u128,
-    group: u32,
+    shard: u32,
     registered: bool,
     seq: u64,
-    /// By group, that of the session first.
+    /// By shard, that of the session first.
     part: Option<Vec<(u32, Arc<Body>)>>,
     attempt: Option<Id>,
     /// When to try again, or to send the next.
@@ -170,16 +182,17 @@ struct Sender {
 
 struct Read {
     ts: u64,
+    shard: u32,
     group: u32,
     node: usize,
     term: u64,
     name: Name,
     started: u64,
-    /// It scans the group too.
+    /// It scans the shard too.
     all: bool,
 }
 
-/// A consumer of a group's change feed, and the records it has.
+/// A consumer of a shard's change feed, and the records it has.
 #[derive(Default)]
 struct Consumer {
     cursor: Option<Vec<u8>>,
@@ -206,8 +219,10 @@ struct Sim {
     events: BTreeMap<(u64, u64), Event>,
     count: u64,
     nodes: Vec<Node>,
-    /// The number of each group's keyspace.
+    /// The number of each shard's keyspace.
     shards: Vec<u32>,
+    /// The group of each, as the meta group last had it.
+    place: Vec<u32>,
     /// If replicas move.
     mover: Option<Mover>,
     limits: Limits,
@@ -222,10 +237,10 @@ struct Sim {
     sessions: Vec<Sender>,
     waiting_reads: Vec<Read>,
     reads: Vec<(Read, Option<Record>)>,
-    /// What a group's records are said to be at a timestamp, and by whom.
+    /// What a shard's records are said to be at a timestamp, and by whom.
     states: Vec<(u32, u64, Vec<Record>, &'static str)>,
     consumers: Vec<Consumer>,
-    /// Each group's records when it began to order.
+    /// Each shard's records when its first group began to order.
     first: Vec<Option<(u64, Vec<Record>)>>,
     stats: Stats,
     /// Answers that replicas gave before they were done with a pass.
@@ -304,7 +319,7 @@ impl Sim {
         let ids: Vec<_> = ids.collect();
         let sessions = (0..SENDERS).map(|i| Sender {
             id: ids[i / 2].0,
-            group: ids[i / 2].1,
+            shard: ids[i / 2].1,
             registered: false,
             seq: 1 + i as u64 % 2,
             part: None,
@@ -321,6 +336,7 @@ impl Sim {
             count: 0,
             nodes,
             shards: vec![0; GROUPS as usize],
+            place: (0..GROUPS).collect(),
             mover,
             limits,
             cut: None,
@@ -366,7 +382,39 @@ impl Sim {
     /// a new replica or the rest of an old one.
     fn holds(&self, node: usize, g: u32) -> bool {
         let r = self.replica(node, g);
-        r.is_some_and(|r| r.active() && r.applied() > 0)
+        r.is_some_and(|r| r.active() && r.applied() > 0 && r.db().whole())
+    }
+
+    /// The group whose replica on the node has the shard.
+    fn holder(&self, node: usize, shard: u32) -> Option<u32> {
+        let has = |g: &u32| {
+            let r = self.replica(node, *g).unwrap();
+            r.db().catalog().by_name.contains_key(&keyspace(shard))
+        };
+        let mut all = (0..GROUPS).filter(|g| self.holds(node, *g)).filter(has);
+        let one = all.next();
+        assert_eq!(all.next(), None, "node {node}: two groups have {shard}");
+        one
+    }
+
+    /// The group that a node takes the shard to be in: its copy of the
+    /// directory may be old.
+    fn route(&mut self, shard: u32) -> u32 {
+        let i = self.rng.below(self.nodes.len());
+        let dir = self.replica(i, META).map(|r| r.db().directory());
+        let at = dir.and_then(|d| d.locate(&keyspace(shard)).ok());
+        at.map_or(self.place[shard as usize], |g| g - 1)
+    }
+
+    /// Follow what the meta group says.
+    fn follow_directory(&mut self) {
+        let Some(l) = self.leader(META) else { return };
+        let dir = self.replica(l, META).unwrap().db().directory();
+        for s in 0..GROUPS {
+            if let Ok(g) = dir.locate(&keyspace(s)) {
+                self.place[s as usize] = g - 1;
+            }
+        }
     }
 
     fn held(&self) -> Vec<(u64, Option<&Store>)> {
@@ -447,6 +495,11 @@ impl Sim {
     }
 
     fn send(&mut self, to: To, m: Message) {
+        // These name groups as the store does.
+        let to = match (to, &m) {
+            (To::Group(g), Message::Shard(_)) => To::Group((g + META) % ALL),
+            _ => to,
+        };
         let event = |m| match to {
             To::Group(g) => Event::Order(g, m),
             To::Client => Event::Client(m),
@@ -581,6 +634,7 @@ impl Sim {
         self.try_reads();
         if tick {
             self.move_replicas();
+            self.follow_directory();
         }
     }
 
@@ -610,7 +664,9 @@ impl Sim {
             {
                 drop(r);
                 self.ready(node, g);
+                continue;
             }
+            r.tell_moves(&dir);
         }
     }
 
@@ -639,7 +695,7 @@ impl Sim {
             // An index that comes while others already name it.
             let late = self.now > self.late_at && self.rng.chance(1, 2);
             let (g, p) = if late {
-                let index = IndexDef::new("late", self.seed.is_multiple_of(2));
+                let index = IndexDef::new(LATE, self.seed.is_multiple_of(2));
                 (META, Proposal::CreateIndex(u64::MAX, keyspace(g), index))
             } else {
                 let id = self.rng.next_u64().into();
@@ -650,6 +706,16 @@ impl Sim {
                 self.replica(i, g).unwrap().propose(p);
                 self.ready(i, g);
             }
+        }
+        if self.rng.chance(1, 150)
+            && let Some(i) = self.leader(META)
+        {
+            let shard = self.rng.range(0, GROUPS.into()) as u32;
+            let to = self.rng.range(0, GROUPS.into()) as u32 + 1;
+            let mut r = self.replica(i, META).unwrap();
+            r.propose(Proposal::SendShard(u64::MAX, keyspace(shard), to));
+            drop(r);
+            self.ready(i, META);
         }
         if self.cut.is_none() && self.rng.chance(1, 700) {
             let i = self.rng.below(self.nodes.len());
@@ -791,7 +857,7 @@ impl Sim {
         if self.rng.chance(1, 10)
             && let Some(WriteOp::Put { keys, .. }) = txn.ops.first_mut()
         {
-            let key = IndexKey::new("late", tuple![self.rng.range(0, 3)]);
+            let key = IndexKey::new(LATE, tuple![self.rng.range(0, 3)]);
             keys.get_or_insert_default().push(key);
             // Something else may fail before that.
             let other = part(&mut self.rng, g);
@@ -811,16 +877,36 @@ impl Sim {
             birth: hlc::from_millis(self.now + skew),
             nonce: self.rng.next_u64(),
         };
-        let groups: Vec<u32> = parts.iter().map(|(g, _)| *g).collect();
-        // One part after another is the whole.
+        // One shard's after another's is the whole.
         let (mut conds, mut ops) = (0.., 0..);
-        let shares = parts.iter().map(|(_, p)| Share {
-            conds: conds.by_ref().take(p.conditions.len()).collect(),
-            ops: ops.by_ref().take(p.ops.len()).collect(),
-        });
-        let shares: Arc<[Share]> = shares.collect();
+        let mut to: Vec<(u32, Vec<u32>, Txn, Share)> = Vec::new();
+        for (s, p) in &parts {
+            let g = self.route(*s);
+            let i = to.iter().position(|t| t.0 == g).unwrap_or(to.len());
+            if i == to.len() {
+                let none = Share {
+                    conds: Vec::new(),
+                    ops: Vec::new(),
+                };
+                to.push((g, Vec::new(), Txn::default(), none));
+            }
+            let (_, shards, txn, share) = &mut to[i];
+            shards.push(*s);
+            let share = (&mut share.conds, &mut share.ops);
+            share.0.extend(conds.by_ref().take(p.conditions.len()));
+            share.1.extend(ops.by_ref().take(p.ops.len()));
+            txn.conditions.extend(p.conditions.iter().cloned());
+            txn.ops.extend(p.ops.iter().cloned());
+        }
+        let groups: Vec<u32> = to.iter().map(|t| t.0).collect();
+        let shares: Arc<[Share]> = to.iter().map(|t| t.3.clone()).collect();
         let sent = origin.map(|origin| Sent { origin, shares });
-        for (g, part) in &parts {
+        let (mut went, mut all) = (Vec::new(), Vec::new());
+        for (g, shards, txn, _) in to {
+            went.push((g, shards));
+            all.push((g, Arc::new(Body::from(txn))));
+        }
+        for (g, part) in &all {
             let m = Message::Part {
                 id,
                 groups: groups.clone(),
@@ -841,7 +927,8 @@ impl Sim {
             }
         }
         let tx = Tx {
-            groups,
+            groups: went,
+            shards: parts.iter().map(|(s, _)| *s).collect(),
             parts: parts.into_iter().collect(),
             origin,
             started: self.now,
@@ -858,22 +945,22 @@ impl Sim {
     fn run_sessions(&mut self) {
         for i in 0..self.sessions.len() {
             let s = &self.sessions[i];
-            let (group, id, seq) = (s.group, s.id, s.seq);
+            let (shard, id, seq) = (s.shard, s.id, s.seq);
+            let group = self.place[shard as usize];
             if !s.registered {
                 if self.now.is_multiple_of(100)
                     && let Some(l) = self.leader(group)
                 {
                     let mut r = self.replica(l, group).unwrap();
-                    let shard = self.shards[group as usize];
+                    let shard = self.shards[shard as usize];
                     r.propose(Proposal::RegisterSession(i as u64, shard, id));
                     drop(r);
                     self.ready(l, group);
                 }
                 continue;
             }
-            let shard = self.shards[group as usize];
             let o = Origin {
-                shard,
+                shard: self.shards[shard as usize],
                 session: id,
                 seq,
             };
@@ -900,7 +987,7 @@ impl Sim {
                     self.stat("retries");
                     p
                 }
-                None => self.from(group),
+                None => self.from(shard),
             };
             let attempt = self.request(part.clone(), Some(o));
             let at = self.now + self.rng.range(5, 250);
@@ -912,11 +999,20 @@ impl Sim {
     fn client(&mut self, m: Message) {
         let now = self.now;
         let (id, from, answer) = match m {
-            Message::Answer { id, from, answer } => (id, from, answer),
+            Message::Answer { id, from, answer } => match answer {
+                // Not logged: the shard is elsewhere. Who sent it asks there.
+                Answer::No { failed, .. }
+                    if matches!(failed[..], [(_, Error::KeyspaceNotFound(_))]) =>
+                {
+                    self.stat("sent to the wrong group");
+                    (id, from, Answer::Never)
+                }
+                answer => (id, from, answer),
+            },
             Message::NotYet { id, .. } => {
                 self.stat("lost before the log");
                 let tx = self.txns.get_mut(&id).unwrap();
-                if tx.parts.len() == 1 && tx.origin.is_none() {
+                if tx.groups.len() == 1 && tx.origin.is_none() {
                     // It was sent once, so nothing ever comes of it.
                     assert!(tx.answers.is_empty(), "{id:?} was logged, then lost");
                     tx.known.get_or_insert((false, now));
@@ -945,7 +1041,7 @@ impl Sim {
                 let reply = reply.unwrap_or_else(|e| panic!("{id:?}, sent again: {e}"));
                 let yes = matches!(reply, TxnOutcome::Committed(_));
                 assert!(tx.replied.is_none_or_same(&reply), "{id:?}: two replies");
-                if tx.parts.len() > 1 {
+                if tx.groups.len() > 1 {
                     *self.stats.entry("deduplicated across groups").or_default() += 1;
                 }
                 tx.replied = Some(reply);
@@ -985,7 +1081,7 @@ impl Sim {
                 Answer::Yes { place, .. } | Answer::No { place, .. } => Some(*place),
                 Answer::Never => None,
             };
-            if tx.answers.len() == tx.parts.len() {
+            if tx.answers.len() == tx.groups.len() {
                 let all: BTreeSet<_> = tx.answers.values().map(at).collect();
                 tx.nothing = all.len() > 1 || all.contains(&None);
                 tx.known = Some((!places.contains(&None) && !tx.nothing, now));
@@ -994,21 +1090,22 @@ impl Sim {
         }
         if places.contains(&None) || places.len() > 1 {
             tx.known = Some((false, now));
-        } else if tx.answers.len() == tx.parts.len() {
+        } else if tx.answers.len() == tx.groups.len() {
             tx.known = Some((true, now));
         }
     }
 
-    /// A strong read of a record or a unique key, of one group or of two at
+    /// A strong read of a record or a unique key, of one shard or of two at
     /// one timestamp, from leaders that hold a lease.
     fn start_read(&mut self) {
         self.read_aside();
-        let mut groups: Vec<u32> = (0..GROUPS).collect();
-        groups.remove(self.rng.below(groups.len()));
-        groups.truncate(self.rng.range(1, 3) as usize);
+        let mut shards: Vec<u32> = (0..GROUPS).collect();
+        shards.remove(self.rng.below(shards.len()));
+        shards.truncate(self.rng.range(1, 3) as usize);
         let mut ts = 0;
         let mut reads = Vec::new();
-        for group in groups {
+        for shard in shards {
+            let group = self.route(shard);
             let Some(node) = self.leader(group) else {
                 return;
             };
@@ -1026,11 +1123,12 @@ impl Sim {
             ts = ts.max(at);
             reads.push(Read {
                 ts: 0,
+                shard,
                 group,
                 node,
                 term,
                 name: Name {
-                    keyspace: keyspace(group),
+                    keyspace: keyspace(shard),
                     index,
                     key,
                 },
@@ -1048,14 +1146,15 @@ impl Sim {
 
     /// A strong read of a record that does not go through its group, if it can.
     fn read_aside(&mut self) {
-        let group = self.rng.range(0, GROUPS.into()) as u32;
+        let shard = self.rng.range(0, GROUPS.into()) as u32;
+        let group = self.route(shard);
         let Some(node) = self.leader(group) else {
             return;
         };
         let now = self.now + self.nodes[node].skew;
         let started = self.now;
         let name = Name {
-            keyspace: keyspace(group),
+            keyspace: keyspace(shard),
             index: None,
             key: tuple![self.rng.range(0, 3)],
         };
@@ -1073,10 +1172,15 @@ impl Sim {
         };
         assert!(o.readable(ts, Some(&names)), "it overlooked a transaction");
         let saw = l.db().as_of(ts).unwrap();
-        let saw = saw.get(&name.keyspace, &name.key).unwrap();
+        let saw = saw.get(&name.keyspace, &name.key);
         drop(l);
+        if saw == Err(Error::KeyspaceNotFound(name.keyspace.clone())) {
+            return;
+        }
+        let saw = saw.unwrap();
         let r = Read {
             ts,
+            shard,
             group,
             node,
             term,
@@ -1114,9 +1218,13 @@ impl Sim {
             }
             let db = l.db().clone();
             drop(l);
+            if !db.catalog().by_name.contains_key(&r.name.keyspace) {
+                self.stat("reads at the wrong group");
+                continue;
+            }
             if r.all {
-                let all = scan(&db.as_of(r.ts).unwrap(), r.group);
-                self.states.push((r.group, r.ts, all, "scans"));
+                let all = scan(&db.as_of(r.ts).unwrap(), r.shard);
+                self.states.push((r.shard, r.ts, all, "scans"));
             }
             let at = db.as_of(r.ts).unwrap();
             let saw = match &r.name.index {
@@ -1127,16 +1235,16 @@ impl Sim {
         }
     }
 
-    /// All of a group's records at a timestamp that any replica has resolved.
+    /// All of a shard's records at a timestamp that any replica has resolved.
     fn read_state(&mut self) {
-        let (i, g) = (
+        let (i, s) = (
             self.rng.below(self.nodes.len()),
             self.rng.range(0, GROUPS.into()) as u32,
         );
         let back = hlc::from_millis(self.rng.range(0, 300));
-        if !self.holds(i, g) {
+        let Some(g) = self.nodes[i].store.as_ref().and_then(|_| self.holder(i, s)) else {
             return;
-        }
+        };
         let db = self.replica(i, g).unwrap().db().clone();
         if !db.ordered() {
             return;
@@ -1144,31 +1252,31 @@ impl Sim {
         db.check_changes().unwrap();
         db.check_expiries().unwrap();
         let ts = db.commit_ts() - back;
-        let (first, _) = self.first[g as usize].as_ref().unwrap();
-        if let Some(seen) = records(&db, g, ts).filter(|_| ts >= *first) {
-            self.states.push((g, ts, seen, "a read at a replica"));
+        let (first, _) = self.first[s as usize].as_ref().unwrap();
+        if let Some(seen) = records(&db, s, ts).filter(|_| ts >= *first) {
+            self.states.push((s, ts, seen, "a read at a replica"));
         }
     }
 
-    /// A page of a group's change feed from any replica.
+    /// A page of a shard's change feed from any replica.
     fn consume(&mut self) {
-        let (i, g) = (
+        let (i, s) = (
             self.rng.below(self.nodes.len()),
             self.rng.range(0, GROUPS.into()) as u32,
         );
         let limit = self.rng.range(1, 6) as u32;
-        let c = &self.consumers[g as usize];
+        let c = &self.consumers[s as usize];
         let from = c.cursor.clone();
         let from = from.map_or(ChangesFrom::Beginning, ChangesFrom::Cursor);
-        if !self.holds(i, g) {
+        let Some(g) = self.nodes[i].store.as_ref().and_then(|_| self.holder(i, s)) else {
             return;
-        }
+        };
         let db = self.replica(i, g).unwrap().db().clone();
         if !db.ordered() {
             return;
         }
         let page = db.changes(&ChangesRequest {
-            keyspace: keyspace(g),
+            keyspace: keyspace(s),
             start: Bound::Unbounded,
             end: Bound::Unbounded,
             from,
@@ -1180,9 +1288,9 @@ impl Sim {
             // Another replica was ahead of this one, or this one has less
             // history. The next one may do.
             Err(Error::NotResolved { .. } | Error::SnapshotExpired) => return,
-            Err(e) => panic!("group {g}'s feed: {e}"),
+            Err(e) => panic!("shard {s}'s feed: {e}"),
         };
-        let c = &mut self.consumers[g as usize];
+        let c = &mut self.consumers[s as usize];
         c.cursor = Some(page.cursor);
         for change in page.changes {
             match change.record {
@@ -1192,7 +1300,7 @@ impl Sim {
         }
         if let Some(ts) = page.watermark {
             let has = c.records.values().cloned().collect();
-            self.states.push((g, ts, has, "a change feed"));
+            self.states.push((s, ts, has, "a change feed"));
         }
     }
 
@@ -1203,6 +1311,19 @@ impl Sim {
         for i in 0..8_000 {
             self.step();
             let mut all = true;
+            // No shard moves before it is known where the groups are.
+            if self.mover.is_none()
+                && i % 50 == 0
+                && let Some(l) = self.leader(META)
+            {
+                let slots = (1..=self.nodes.len() as u64).collect();
+                let mut r = self.replica(l, META).unwrap();
+                if r.db().placement().version == 0 {
+                    r.propose_placement(&first_placement(1..ALL, &slots, FACTOR));
+                    drop(r);
+                    self.ready(l, META);
+                }
+            }
             for g in 0..GROUPS {
                 let ready = |i| {
                     let r = self.replica(i, g).unwrap();
@@ -1272,8 +1393,23 @@ impl Sim {
             }
         }
         let idle = self.sessions.iter().all(|s| s.part.is_none());
+        let shards_there = (0..self.nodes.len()).all(|i| {
+            let Some(r) = self.replica(i, META) else {
+                return false;
+            };
+            let dir = r.db().directory();
+            drop(r);
+            let there = dir.moving().is_empty();
+            there
+                && (0..GROUPS).all(|s| {
+                    let g = dir.locate(&keyspace(s)).map(|g| g - 1);
+                    let held = |g: u32| self.replica(i, g).is_some_and(|r| r.active());
+                    g.is_ok_and(|g| self.holder(i, s) == Some(g).filter(|g| held(*g)))
+                })
+        });
         let there = (self.mover.as_ref()).is_none_or(|m| m.settled(&self.held()));
         there
+            && shards_there
             && idle
             && self.waiting_reads.is_empty()
             && (0..self.nodes.len()).all(|i| {
@@ -1307,6 +1443,9 @@ impl Sim {
         for n in &self.nodes {
             n.writer.slow.store(false, Ordering::Relaxed);
         }
+        if self.mover.is_none() && self.rng.chance(1, 3) {
+            self.one_down();
+        }
         for i in 0..CALM_MS {
             self.step();
             self.run_sessions();
@@ -1319,6 +1458,26 @@ impl Sim {
         self.stats
     }
 
+    /// Without one node, the others go on, whatever it was that the faults left
+    /// half done.
+    // spec: R-HA-3, R-PART-8
+    fn one_down(&mut self) {
+        self.stat("one stays down");
+        let node = self.rng.range(0, self.nodes.len() as u64) as usize;
+        if self.nodes[node].store.is_some() {
+            self.crash(node);
+        }
+        self.nodes[node].restart_at = Some(self.now + ONE_DOWN_MS + 1);
+        for _ in 0..ONE_DOWN_MS {
+            self.step();
+            self.run_sessions();
+        }
+        let open = self.sessions.iter().filter(|s| s.part.is_some()).count();
+        let reads = self.waiting_reads.iter().filter(|r| r.node != node);
+        let open = open + reads.count();
+        assert_eq!(open, 0, "without node {node}: {}", self.standing());
+    }
+
     fn standing(&mut self) -> String {
         let mut s = format!("{} reads wait", self.waiting_reads.len());
         for s_ in self.sessions.iter().filter(|s| s.part.is_some()) {
@@ -1328,8 +1487,8 @@ impl Sim {
             });
             let tries: Vec<_> = tries.map(|(id, t)| (id, t.started, &t.answers)).collect();
             s += &format!(
-                "\ngroup {} seq {} is not answered: {:?} .. {:?}",
-                s_.group,
+                "\nshard {} seq {} is not answered: {:?} .. {:?}",
+                s_.shard,
                 s_.seq,
                 &tries[..3.min(tries.len())],
                 tries.last()
@@ -1360,10 +1519,14 @@ impl Sim {
                         .map(|id| r.matched(id))
                         .collect::<Vec<_>>(),
                 );
+                let ids: Vec<u32> = r.db().catalog().by_name.values().map(|d| d.id).collect();
+                let given = r.db().catalog().given.clone();
+                let whole = r.db().whole();
                 let transfer = r.transferring();
                 let o = r.ordered().map(|o| (o.leads(), o.queue.sizes()));
                 s += &format!(
-                    "\nnode {i}, group {g}: {leads} {transfer} {applied}/{last} {held:?} {ts} {o:?}"
+                    "\nnode {i}, group {g}: {leads} {transfer} {applied}/{last} {held:?} {ts} {o:?} \
+                     has {ids:?}, gave {given:?}, whole: {whole}"
                 );
             }
         }
@@ -1380,68 +1543,17 @@ impl Sim {
                 Some(_) => assert!((2..=4).contains(&on), "group {g} on {on} nodes"),
             }
         }
-        // Each part's place as the logs have it: the first of a part and a
-        // refusal counts.
-        let mut logged: BTreeMap<Id, BTreeMap<u32, Option<u64>>> = BTreeMap::new();
-        // The parts logged before the index was there that they name.
-        let mut unfit: BTreeSet<(Id, u32)> = BTreeSet::new();
-        let mut sent: Vec<(Origin, Id)> = Vec::new();
-        for (g, log) in (0..).zip(&self.logs) {
-            let indexes: Vec<u64> = log.keys().copied().collect();
-            assert!(indexes.windows(2).all(|w| w[0] + 1 == w[1]), "a hole");
-            let (mut installs, mut late) = (0, false);
-            for data in log.values().filter(|d| !d.is_empty()) {
-                let o = match ipb::Command::decode(&data[..]).unwrap().cmd {
-                    Some(ipb::command::Cmd::Order(o)) => o,
-                    Some(ipb::command::Cmd::InstallCatalog(c)) if c.after == installs => {
-                        installs += 1;
-                        let defs = c.defs.iter();
-                        let mut defs = defs.map(|d| catalog::KeyspaceDef::decode(d).unwrap());
-                        late |= defs.any(|d| d.index("late").is_ok());
-                        continue;
-                    }
-                    _ => continue,
-                };
-                for e in o.entries {
-                    use ipb::order_entry::Entry as E;
-                    let (id, place) = match e.entry.unwrap() {
-                        E::Part(p) => {
-                            let id = p.id.unwrap();
-                            if let Some(o) = wire::origin_from_pb(p.origin).unwrap() {
-                                let id = Id {
-                                    birth: id.birth,
-                                    nonce: id.nonce,
-                                };
-                                sent.push((o, id));
-                            }
-                            (id, Some(p.place.unwrap().ts))
-                        }
-                        E::Refused(id) => (id, None),
-                        _ => continue,
-                    };
-                    let id = Id {
-                        birth: id.birth,
-                        nonce: id.nonce,
-                    };
-                    let of = logged.entry(id).or_default();
-                    if !of.contains_key(&g)
-                        && self.txns.get(&id).is_some_and(|t| names_late(&t.parts[&g]))
-                    {
-                        let what = ["named an index too early", "named a late index"];
-                        *self.stats.entry(what[usize::from(late)]).or_default() += 1;
-                        if !late {
-                            unfit.insert((id, g));
-                        }
-                    }
-                    of.entry(g).or_insert(place);
-                }
-            }
-        }
+        let Logged {
+            places: logged,
+            unfit,
+            sent,
+            ..
+        } = self.replay();
         let mut order: Vec<(u64, Id)> = Vec::new();
         for (id, tx) in &self.txns {
             let places = logged.get(id).cloned().unwrap_or_default();
             let all: BTreeSet<Option<u64>> = places.values().copied().collect();
-            if places.len() == tx.parts.len()
+            if places.len() == tx.groups.len()
                 && all.len() == 1
                 && let Some(Some(ts)) = all.first()
             {
@@ -1461,7 +1573,7 @@ impl Sim {
         // One after another, each with versions of its own.
         let places: Vec<u64> = order.iter().map(|(ts, _)| *ts).collect();
         let first = self.first.iter().map(|f| f.as_ref().unwrap());
-        let late = IndexDef::new("late", self.seed.is_multiple_of(2));
+        let late = IndexDef::new(LATE, self.seed.is_multiple_of(2));
         let mut now: Vec<Model> = (0..)
             .zip(first)
             .map(|(g, (ts, all))| begun(g, *ts, all, late.clone()))
@@ -1475,12 +1587,12 @@ impl Sim {
         for (i, (ts, id)) in order.iter().enumerate() {
             let tx = &self.txns[id];
             let mut after = Vec::new();
-            let mut said = Vec::new();
-            for g in &tx.groups {
-                let part = &tx.parts[g];
-                let mut m = now[*g as usize].clone();
+            let mut said = BTreeMap::new();
+            for s in &tx.shards {
+                let part = &tx.parts[s];
+                let mut m = now[*s as usize].clone();
                 m.begin_entry(*ts);
-                let o = if unfit.contains(&(*id, *g)) {
+                let o = if unfit.contains(&(*id, *s)) {
                     let mut txn = (**part).clone();
                     let late = txn.ops.iter().position(op_names_late).unwrap();
                     txn.ops.truncate(late);
@@ -1492,36 +1604,35 @@ impl Sim {
                         *self.stats.entry("failed before a late index").or_default() += 1;
                         before
                     } else {
-                        let e = Error::IndexNotFound("late".into());
+                        let e = Error::IndexNotFound(LATE.into());
                         TxnOutcome::Aborted(vec![(TxnPart::Op(late), e)])
                     }
                 } else {
                     m.apply_txn_after((i as u64 + 1) * STEP, *ts, part).unwrap()
                 };
                 let o = placed_outcome(o, &places);
-                match (tx.answers.get(g), &o) {
-                    (Some(Answer::Yes { outcomes, .. }), _) => {
-                        let told = TxnOutcome::Committed(outcomes.clone());
-                        assert_eq!(told, o, "{id:?} in group {g}");
-                    }
-                    (Some(Answer::No { failed, .. }), _) => {
-                        let told = TxnOutcome::Aborted(failed.clone());
-                        assert_eq!(told, o, "{id:?} in group {g}");
-                    }
-                    (Some(Answer::Never) | None, _) => {}
-                }
                 if matches!(o, TxnOutcome::Committed(_)) {
-                    after.push((*g, m));
+                    after.push((*s, m));
                 }
-                said.push((part.conditions.len(), part.ops.len(), o));
+                said.insert(*s, (part.conditions.len(), part.ops.len(), o));
             }
+            for (g, shards) in &tx.groups {
+                let told = match tx.answers.get(g) {
+                    Some(Answer::Yes { outcomes, .. }) => TxnOutcome::Committed(outcomes.clone()),
+                    Some(Answer::No { failed, .. }) => TxnOutcome::Aborted(failed.clone()),
+                    Some(Answer::Never) | None => continue,
+                };
+                let is = whole(shards.iter().map(|s| said[s].clone()).collect());
+                assert_eq!(told, is, "{id:?} in group {g}");
+            }
+            let said = tx.shards.iter().map(|s| said[s].clone()).collect();
             outcomes.insert(*id, whole(said));
             if after.len() < tx.parts.len() {
                 *self.stats.entry("refused by conditions").or_default() += 1;
                 continue;
             }
             *self.stats.entry("happened").or_default() += 1;
-            if tx.parts.len() > 1 {
+            if tx.groups.len() > 1 {
                 *self.stats.entry("happened in several groups").or_default() += 1;
             }
             happened.insert(*id, *ts);
@@ -1542,11 +1653,11 @@ impl Sim {
         };
         for (g, ts, seen, who) in &self.states {
             *self.stats.entry(who).or_default() += 1;
-            assert_eq!(*seen, model(*g, *ts), "group {g} at {ts}, by {who}");
+            assert_eq!(*seen, model(*g, *ts), "shard {g} at {ts}, by {who}");
         }
         for (r, saw) in &self.reads {
             *self.stats.entry("strong reads").or_default() += 1;
-            let m = at(r.group, r.ts);
+            let m = at(r.shard, r.ts);
             let is = match &r.name.index {
                 None => m.get(&r.name.keyspace, &r.name.key).unwrap(),
                 Some(i) => m.get_by(&r.name.keyspace, i, &r.name.key).unwrap(),
@@ -1563,9 +1674,13 @@ impl Sim {
                 db.check_changes().unwrap();
                 db.check_expiries().unwrap();
                 let ts = db.commit_ts();
-                let has = records(&db, g, ts).unwrap();
-                assert_eq!(has, model(g, ts), "node {i}, group {g} in the end");
-                let here = sent.iter().filter(|(_, id)| self.txns[id].groups[0] == g);
+                let (cat, mut ids) = (db.catalog(), BTreeSet::new());
+                for s in (0..GROUPS).filter(|s| cat.by_name.contains_key(&keyspace(*s))) {
+                    let has = records(&db, s, ts).unwrap();
+                    assert_eq!(has, model(s, ts), "node {i}, shard {s} in the end");
+                    ids.insert(self.shards[s as usize]);
+                }
+                let here = sent.iter().filter(|(o, _)| ids.contains(&o.shard));
                 let used = here.count() + db.sessions();
                 assert!(
                     db.session_clock() >= used as u64,
@@ -1574,6 +1689,134 @@ impl Sim {
             }
         }
         self.check_clients(&ran, &happened, &outcomes);
+    }
+
+    /// Go through the agreed logs. What one says of a shard that another group
+    /// gave comes after that.
+    fn replay(&mut self) -> Logged {
+        let mut l = Logged {
+            installs: vec![0; GROUPS as usize],
+            owner: vec![None; GROUPS as usize],
+            late: vec![false; GROUPS as usize],
+            ..Logged::default()
+        };
+        let logs = std::mem::take(&mut self.logs);
+        for log in &logs {
+            let indexes: Vec<u64> = log.keys().copied().collect();
+            assert!(indexes.windows(2).all(|w| w[0] + 1 == w[1]), "a hole");
+        }
+        let logs = logs[..GROUPS as usize].iter();
+        let mut logs: Vec<_> = logs.map(|l| l.values().peekable()).collect();
+        loop {
+            let mut any = false;
+            for (g, log) in (0..).zip(&mut logs) {
+                while log.next_if(|d| self.replay_one(&mut l, g, d)).is_some() {
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        for mut log in logs {
+            assert_eq!(log.next(), None, "a shard was taken that nobody gave");
+        }
+        l
+    }
+
+    /// Whether the entry `data` in the log of `g` could be done yet.
+    fn replay_one(&mut self, l: &mut Logged, g: u32, data: &[u8]) -> bool {
+        use ipb::command::Cmd;
+        if data.is_empty() {
+            return true;
+        }
+        let shard = |id: u32| self.shards.iter().position(|s| *s == id).unwrap();
+        let o = match ipb::Command::decode(data).unwrap().cmd {
+            Some(Cmd::Order(o)) => o,
+            Some(Cmd::InstallCatalog(c)) if c.after == l.installs[g as usize] => {
+                l.installs[g as usize] += 1;
+                for d in &c.defs {
+                    let d = catalog::KeyspaceDef::decode(d).unwrap();
+                    let s = shard(d.id);
+                    if l.owner[s].is_none() && d.term == 0 && !l.given.contains_key(&(s, 1)) {
+                        l.owner[s] = Some((g, 0));
+                    }
+                    if l.owner[s].is_some_and(|(o, _)| o == g) {
+                        l.late[s] |= d.index(LATE).is_ok();
+                    }
+                }
+                return true;
+            }
+            Some(Cmd::Give(m)) => {
+                let s = shard(m.shard);
+                if l.owner[s] == Some((g, m.term - 1)) {
+                    let kept = m.to == g + 1;
+                    l.owner[s] = kept.then_some((g, m.term));
+                    l.given.insert((s, m.term), m.to - 1);
+                    self.stat(["shards given", "shards kept"][usize::from(kept)]);
+                }
+                return true;
+            }
+            Some(Cmd::Take(m)) => {
+                let s = shard(m.shard);
+                if l.taken.contains(&(s, m.term)) {
+                    return true;
+                }
+                if l.given.get(&(s, m.term)) != Some(&g) {
+                    return false;
+                }
+                assert_eq!(l.owner[s], None, "two groups have shard {s}");
+                l.owner[s] = Some((g, m.term));
+                l.taken.insert((s, m.term));
+                self.stat("shards taken");
+                return true;
+            }
+            _ => return true,
+        };
+        for e in o.entries {
+            use ipb::order_entry::Entry as E;
+            let of = |id: &ipb::OrderId| Id {
+                birth: id.birth,
+                nonce: id.nonce,
+            };
+            let (id, place) = match e.entry.unwrap() {
+                E::Part(p) => {
+                    let id = of(&p.id.unwrap());
+                    if let Some(o) = wire::origin_from_pb(p.origin).unwrap() {
+                        l.sent.push((o, id));
+                    }
+                    (id, Some(p.place.unwrap().ts))
+                }
+                E::Refused(id) => (of(&id), None),
+                _ => continue,
+            };
+            // The first of a part and a refusal counts.
+            let known = l.places.entry(id).or_default();
+            if known.contains_key(&g) {
+                continue;
+            }
+            known.insert(g, place);
+            let Some(tx) = self.txns.get(&id) else {
+                continue;
+            };
+            let (_, shards) = tx.groups.iter().find(|(o, _)| *o == g).unwrap();
+            for s in shards {
+                let owner = l.owner[*s as usize];
+                assert!(
+                    place.is_none() || owner.is_some_and(|(o, _)| o == g),
+                    "group {g} logged a part on shard {s} without having it"
+                );
+                if place.is_some() && names_late(&tx.parts[s]) {
+                    let late = l.late[*s as usize];
+                    let what = ["named an index too early", "named a late index"];
+                    *self.stats.entry(what[usize::from(late)]).or_default() += 1;
+                    if !late {
+                        l.unfit.insert((id, *s));
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// What clients were told is so, and whatever began after that comes
@@ -1618,12 +1861,30 @@ impl Sim {
             }
             for (r, _) in &self.reads {
                 assert!(
-                    r.started <= since || !tx.parts.contains_key(&r.group) || r.ts >= *place,
+                    r.started <= since || !tx.parts.contains_key(&r.shard) || r.ts >= *place,
                     "a read missed {id:?}"
                 );
             }
         }
     }
+}
+
+/// What the agreed logs say.
+#[derive(Default)]
+struct Logged {
+    /// Each part's place by group, none if it was refused.
+    places: BTreeMap<Id, BTreeMap<u32, Option<u64>>>,
+    /// The parts, by shard, logged before the index was there that they name.
+    unfit: BTreeSet<(Id, u32)>,
+    sent: Vec<(Origin, Id)>,
+    installs: Vec<u64>,
+    /// The group that has each shard, and since which term.
+    owner: Vec<Option<(u32, u32)>>,
+    /// To which group each was given which time.
+    given: BTreeMap<(usize, u32), u32>,
+    taken: BTreeSet<(usize, u32)>,
+    /// Whether each has the index that comes late.
+    late: Vec<bool>,
 }
 
 /// What its parts, with so many conditions and operations each, came to as one
@@ -1659,7 +1920,7 @@ fn names_late(part: &Txn) -> bool {
 
 fn op_names_late(op: &WriteOp) -> bool {
     match op {
-        WriteOp::Put { keys, .. } => keys.iter().flatten().any(|k| k.index == "late"),
+        WriteOp::Put { keys, .. } => keys.iter().flatten().any(|k| k.index == LATE),
         _ => false,
     }
 }
@@ -1792,6 +2053,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("deduplicated across groups", 10),
             ("came to nothing", 10),
             ("unknown sessions", 20),
+            ("shards taken", 200),
+            ("sent to the wrong group", 100),
         ],
     );
 }
@@ -1834,6 +2097,24 @@ fn ordered_groups_that_move() {
             ("disks lost during a move", 1),
             ("away for long", 5),
             ("installs with undecided transactions", 5),
+        ],
+    );
+}
+
+/// The same where the replicas of two groups are often on the same nodes, so that
+/// shards move among them too.
+// spec: R-TXN-6, R-CONS-1, R-PART-8, R-PART-7, R-REPL-4, R-VER-2, R-VER-3
+#[test]
+fn shards_move_while_replicas_do() {
+    let stats = run(40, 4, true);
+    met(
+        &stats,
+        &[
+            ("happened", 500),
+            ("crashes", 25),
+            ("installs", 10),
+            ("replicas taken up", 20),
+            ("shards taken", 20),
         ],
     );
 }

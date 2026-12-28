@@ -32,6 +32,14 @@ message Command {
     PlacementChange placement = 9;
     // Of an ordered group (zeta_replica::order).
     Order order = 14;
+    // A shard passes from an ordered group to another, in the log of the one
+    // that gives it, that of the one that takes it over, and that of the meta
+    // group, whose directory follows (zeta_core::db::shard).
+    ShardMove give = 15;
+    ShardMove take = 16;
+    ShardMove moved = 17;
+    // To the meta group: a keyspace is to move to another group.
+    SendShard send = 18;
   }
   // The transaction's place in its client session, if sent in one.
   Origin origin = 10;
@@ -53,6 +61,23 @@ message Origin {
   uint32 shard = 1;
   bytes session = 2; // 16 bytes, big-endian
   uint64 seq = 3;
+}
+
+message SendShard {
+  string keyspace = 1;
+  uint32 to = 2;
+}
+
+message ShardMove {
+  uint32 shard = 1;
+  // How many times it was given, this one included.
+  uint32 term = 2;
+  // The group that gets it.
+  uint32 to = 3;
+  // For take: the group that gave it, and a timestamp above all that anybody
+  // read there.
+  uint32 from = 4;
+  uint64 ts = 5;
 }
 
 message RegisterSession {
@@ -413,6 +438,11 @@ message OrderMessage {
     OrderFrom done = 8;
     OrderId overloaded = 9;
     OrderFrom not_yet = 10;
+    // A shard is to move, or does (replica.rs, "moves").
+    ShardMove move = 11;
+    ShardMove take = 12;
+    ShardMove taken = 13;
+    ShardMove moved = 14;
   }
 }
 

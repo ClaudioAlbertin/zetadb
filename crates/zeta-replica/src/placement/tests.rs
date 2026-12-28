@@ -83,7 +83,7 @@ impl Cluster {
     }
 
     fn plan(&self, carried: impl Fn(u32) -> u64) -> Option<PlacementChange> {
-        plan_placement(&self.db.placement(), &self.nodes, carried)
+        plan_placement(&self.db.placement(), &self.nodes, &BTreeSet::new(), carried)
     }
 
     /// Until nothing is left to do; how many replicas were placed.

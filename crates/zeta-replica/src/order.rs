@@ -317,6 +317,14 @@ pub trait State {
     fn expires_by(&self, _now_ms: u64) -> bool {
         false
     }
+    /// A keyspace that `part` names and that this group gave another one.
+    fn gave_away(&self, _: &Txn) -> Option<String> {
+        None
+    }
+    /// Whether the shard is here that has a session.
+    fn has_shard(&self, _: u32) -> bool {
+        true
+    }
     /// Whether what it said so far means something: not once it failed.
     fn sound(&self) -> bool {
         true
@@ -466,6 +474,30 @@ pub enum Message {
         id: Id,
         from: u32,
     },
+    /// Of a shard that moves from group to group, not of a transaction.
+    Shard(ShardMessage),
+}
+
+/// A shard passes to another group ([`crate::Replica`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardMessage {
+    pub what: Moving,
+    pub shard: u32,
+    /// How many times it was given, this one included.
+    pub term: u32,
+    pub to: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moving {
+    /// To the group that has it: give it to `to`.
+    Move,
+    /// To `to`: `from` gave it to you. Nobody reads there at `ts` or above.
+    Take { from: u32, ts: u64 },
+    /// To the group that gave it: `to` has it.
+    Taken,
+    /// To the meta group: `to` has it.
+    Moved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +681,40 @@ impl<S: State> Queue<S> {
         let first = self.waiting.keys().next();
         self.closed
             .min(first.map_or(u64::MAX, |p| p.ts.saturating_sub(1)))
+    }
+
+    fn mark(&self, closed: u64) -> Mark {
+        Mark {
+            untold: self.untold.clone(),
+            closed,
+        }
+    }
+
+    fn reached(&self, m: &Mark) -> bool {
+        self.closed >= m.closed && m.untold.is_disjoint(&self.untold)
+    }
+
+    /// The log says of these that they did not happen. They only wait for their
+    /// turn, to say in it what else did not hold, which a leader may have known
+    /// earlier. Done with now, so that what is behind them can run as it did
+    /// there.
+    fn drop_failed(&mut self) {
+        let failed = |w: &Waiting| {
+            let logged = self.known.get(&w.id).is_some_and(|m| m.logged);
+            w.decided == Some(false) && w.groups.len() > 1 && logged
+        };
+        let all = self.waiting.iter().filter(|(_, w)| failed(w));
+        let all: Vec<Place> = all.map(|(p, _)| *p).collect();
+        for p in all {
+            // It is told by whoever leads, if to anybody.
+            self.finish(p, &mut Answered::default());
+        }
+    }
+
+    /// Whether anything that waits names this keyspace.
+    fn names(&self, keyspace: &str) -> bool {
+        let mut all = self.waiting.values();
+        all.any(|w| w.part.keyspaces().any(|k| k == keyspace))
     }
 
     /// How many transactions are undecided, and how many remembered.
@@ -1119,8 +1185,36 @@ struct Held {
     until: Option<u64>,
 }
 
+/// A point in the log that is yet to come: from there on every replica knows
+/// what this leader knew.
+pub(crate) struct Mark {
+    untold: BTreeSet<Id>,
+    closed: u64,
+}
+
+/// A keyspace that the group is about to give away. It takes no more parts
+/// that name it.
+struct Leaving {
+    shard: u32,
+    keyspace: String,
+    /// The parts being logged that name it, or may, as they were already when
+    /// that began.
+    logging: BTreeSet<Id>,
+    /// Once nothing that names it is open.
+    mark: Option<Mark>,
+}
+
+impl Leaving {
+    /// Whether the part has to do with it, or its session has.
+    fn named_by(&self, part: &Txn, origin: Option<&Sent>) -> bool {
+        origin.is_some_and(|o| o.origin.shard == self.shard)
+            || part.keyspaces().any(|k| k == self.keyspace)
+    }
+}
+
 /// What only a leader holds. All of it is lost with the leader.
 struct Leader {
+    leaving: Option<Leaving>,
     /// For the times it gives out.
     group: u32,
     /// Its clock is above every time given out, logged, heard of or read at.
@@ -1271,6 +1365,7 @@ impl<S: State> Group<S> {
         let sent_as: BTreeMap<Id, Origin> = waiting.chain(untold).collect();
         let sent = sent_as.iter().map(|(id, o)| (*o, (*id, Vec::new())));
         self.leader = Some(Leader {
+            leaving: None,
             group: q.group,
             sent: sent.collect(),
             sent_as,
@@ -1518,8 +1613,76 @@ impl<S: State> Group<S> {
                     l.done.entry(id).or_default().insert(from);
                 }
             }
-            Message::Overloaded { .. } | Message::Replied { .. } | Message::NotYet { .. } => {}
+            Message::Overloaded { .. }
+            | Message::Replied { .. }
+            | Message::NotYet { .. }
+            | Message::Shard(_) => {}
         }
+    }
+
+    /// Take no more parts that name this shard and its keyspace, or as before.
+    pub fn leave(&mut self, shard: Option<(u32, &str)>) {
+        let Some(l) = &mut self.leader else { return };
+        let parts = l.logging.iter().filter(|(_, m)| m.is_some());
+        l.leaving = shard.map(|(shard, k)| Leaving {
+            shard,
+            keyspace: k.into(),
+            logging: parts.map(|(id, _)| *id).collect(),
+            mark: None,
+        });
+    }
+
+    /// Let go of the shard that is given now, as the log says. Whether nothing
+    /// is open on its keyspace.
+    pub(crate) fn left(&mut self, keyspace: &str) -> bool {
+        self.leave(None);
+        if self.leader.is_none() && self.queue.names(keyspace) {
+            self.queue.drop_failed();
+            self.advance();
+        }
+        !self.queue.names(keyspace)
+    }
+
+    /// Whether every replica is done with all that ever named the keyspace that
+    /// is leaving, once it has applied what this leader has.
+    pub fn has_left(&mut self) -> bool {
+        let q = &self.queue;
+        let Some(l) = &mut self.leader else {
+            return false;
+        };
+        let Some(leaving) = &mut l.leaving else {
+            return false;
+        };
+        let names = |part: &Txn, o: &Option<Sent>| leaving.named_by(part, o.as_ref());
+        // Of one that cannot run as it is, the part does not say all it named.
+        let open = l.reserved.values().any(|r| names(&r.part, &r.origin))
+            || l.held.iter().any(|h| names(&h.part, &h.origin))
+            || (q.waiting.values()).any(|w| w.unfit.is_some() || names(&w.part, &w.origin))
+            || leaving.logging.iter().any(|id| l.logging.contains_key(id));
+        if open {
+            return false;
+        }
+        let mark = leaving.mark.get_or_insert_with(|| q.mark(q.top));
+        q.reached(mark)
+    }
+
+    /// Whether every replica has all that this group will ever have up to `ts`,
+    /// once it has applied what this leader has. The caller asks again with the
+    /// same `mark`, at first none.
+    pub(crate) fn settled(&mut self, ts: u64, mark: &mut Option<Mark>) -> bool {
+        let q = &self.queue;
+        let Some(l) = &mut self.leader else {
+            *mark = None;
+            return false;
+        };
+        l.reads.raise(ts);
+        if q.resolved() < ts {
+            if l.closing < ts {
+                l.close();
+            }
+            return false;
+        }
+        q.reached(mark.get_or_insert_with(|| q.mark(ts)))
     }
 
     /// The leader, its queue and its limits. The caller knows that this
@@ -1565,6 +1728,13 @@ impl<S: State> Group<S> {
             return;
         }
         let single = h.groups.len() == 1;
+        let leaving = l.leaving.as_ref();
+        let leaving = leaving.filter(|l| l.named_by(&h.part, h.origin.as_ref()));
+        let leaving = leaving.map(|l| l.keyspace.clone());
+        if let Some(k) = leaving.or_else(|| q.state.gave_away(&h.part)) {
+            self.elsewhere(id, h.groups, k);
+            return;
+        }
         if let Some(o) = h.origin.as_ref().map(|o| o.origin) {
             // Not if it has run since and was forgotten at once, as the
             // leader before had run it: then nobody was told.
@@ -1588,6 +1758,10 @@ impl<S: State> Group<S> {
             }
             let reply = q.state.replied(o);
             if matches!(reply, Some(Err(Error::SessionExpired))) {
+                if !q.state.has_shard(o.shard) {
+                    self.elsewhere(id, h.groups, format!("of shard {}", o.shard));
+                    return;
+                }
                 // A deposed leader may not have heard of the session. So this
                 // is said only once the refusal is committed.
                 self.turn_away(id, h.groups, true);
@@ -1621,6 +1795,25 @@ impl<S: State> Group<S> {
             l.sent_as.insert(id, o);
         }
         self.reserve(now_ms, h);
+    }
+
+    /// Refuse a part that names keyspace `k`, which went to another group or is
+    /// about to. Whoever sent it looks for the group that has it, and sends it
+    /// there. Nothing of it was logged.
+    fn elsewhere(&mut self, id: Id, groups: Vec<u32>, k: String) {
+        let me = self.queue.group;
+        if groups.len() > 1 {
+            self.turn_away(id, groups, false);
+            return;
+        }
+        let place = Place {
+            ts: self.queue.top,
+            group: me,
+        };
+        let failed = vec![(TxnPart::Op(0), Error::KeyspaceNotFound(k))];
+        let answer = Answer::No { place, failed };
+        let from = me;
+        self.send(To::Client, Message::Answer { id, from, answer });
     }
 
     /// Refuse a part as it comes, and tell its other groups once that is final.
@@ -2186,6 +2379,11 @@ impl Leader {
     }
 
     fn log(&mut self, id: Id, mine: Mine, groups: Vec<u32>, part: Arc<Body>, origin: Option<Sent>) {
+        if let Some(l) = &mut self.leaving
+            && l.named_by(&part, origin.as_ref())
+        {
+            l.logging.insert(id);
+        }
         self.entries.push(Entry::Part {
             id,
             place: mine.place,

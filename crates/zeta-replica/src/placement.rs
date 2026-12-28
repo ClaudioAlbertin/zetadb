@@ -422,10 +422,12 @@ impl<'a> Plan<'a> {
 /// `nodes` holds, by slot, each node with exactly one replica of the meta
 /// group. A removed node keeps that until no group is on it. `carried(group)`
 /// is the version the group has carried out, as its leader last announced, 0 if
-/// unknown.
+/// unknown. Groups that are `busy` stay where they are
+/// ([`zeta_core::Directory::busy`]).
 pub fn plan_placement(
     table: &Placement,
     nodes: &BTreeMap<u64, Node>,
+    busy: &BTreeSet<u32>,
     carried: impl Fn(u32) -> u64,
 ) -> Option<PlacementChange> {
     let mut p = Plan {
@@ -441,7 +443,9 @@ pub fn plan_placement(
             *p.load.entry(slot_of(r.id)).or_default() += 1;
         }
         if x.done == x.version {
-            settled.push((group, x));
+            if !busy.contains(&group) {
+                settled.push((group, x));
+            }
             continue;
         }
         let taken_up = x.replicas.iter().filter(|r| x.is_new(r) && !p.gone(r));

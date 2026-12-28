@@ -2335,7 +2335,11 @@ fn replay(
             }
             ipb::command::Cmd::CreateIndex(_)
             | ipb::command::Cmd::InstallCatalog(_)
-            | ipb::command::Cmd::Order(_) => {
+            | ipb::command::Cmd::Order(_)
+            | ipb::command::Cmd::Send(_)
+            | ipb::command::Cmd::Give(_)
+            | ipb::command::Cmd::Take(_)
+            | ipb::command::Cmd::Moved(_) => {
                 unreachable!("not used here")
             }
         }

@@ -48,6 +48,9 @@ pub struct Mover {
     /// The groups that move: all but group 0.
     groups: Vec<u32>,
     known: Vec<Known>,
+    /// How long the factor stays, as a node just lost its disk: a group with
+    /// two replicas left must not count on that one.
+    rebuilding: u64,
     /// Nodes to be emptied of their replicas.
     drained: Vec<bool>,
     /// What happened since the caller last took it.
@@ -74,6 +77,7 @@ impl Mover {
             zones: (seed / 2).is_multiple_of(2),
             groups,
             known: vec![Known::default(); nodes],
+            rebuilding: 0,
             drained: vec![false; nodes],
             stats: Vec::new(),
         }
@@ -123,7 +127,7 @@ impl Mover {
             })
         };
         // The factor may be about to be lower.
-        let many = table.groups.values().all(|p| p.replicas.len() >= 3);
+        let many = table.factor >= 3 && table.groups.values().all(|p| p.replicas.len() >= 3);
         if !many || !whole(0) || !self.groups.iter().all(|r| whole(*r)) {
             return None;
         }
@@ -131,6 +135,7 @@ impl Mover {
             self.stats.push("disks lost during a move");
         }
         self.stats.push("disks lost");
+        self.rebuilding = u64::MAX;
         Some(slot | self.rng.range(1, 1 << 40) << SLOT_BITS)
     }
 
@@ -231,14 +236,18 @@ impl Mover {
         }
         let carried = |r: u32| known.carried.get(&r).copied().unwrap_or(0);
         // An operator changes the replication factor.
-        if load && self.rng.chance(1, 200) {
+        if self.rebuilding == u64::MAX {
+            self.rebuilding = now + 1_000;
+        }
+        if load && now >= self.rebuilding && self.rng.chance(1, 200) {
             self.stats.push("factor changed");
             meta.propose_placement(&PlacementChange {
                 after: 0,
                 factor: Some(2 + self.rng.below(3) as u32),
                 groups: Vec::new(),
             });
-        } else if let Some(c) = plan_placement(table, &all, carried) {
+        } else if let Some(c) = plan_placement(table, &all, &meta.db().directory().busy(), carried)
+        {
             meta.propose_placement(&c);
         }
         // Nodes that lost their disks join the meta group again.
