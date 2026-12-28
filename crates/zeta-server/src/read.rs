@@ -28,7 +28,7 @@ pub(crate) async fn strong_read<T>(
     f: impl Fn() -> Result<T, Error>,
 ) -> Result<T, Error> {
     let group = layout::META_GROUP;
-    let gate = &ctx.gates[group as usize];
+    let gate = ctx.dbs.gate(group);
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     if let Some(ticket) = gate.open(now()) {
         let r = trace::time(Stage::Read, &f);

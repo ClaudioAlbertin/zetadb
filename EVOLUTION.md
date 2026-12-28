@@ -9578,3 +9578,41 @@ What remains, 8 %, was not looked into; the runs after the moves also had more d
 - **A crossing transaction is taken to cost twice as much in each of its groups.** That is a rough figure from W7 and W8, good enough to rank moves.
 - **Counting costs nothing that shows:** W1 on one node 270.5 k/s without and 268.4 k/s with it, W2 134.3 and 133.2, within the spread of the runs.
 - **A review found** that writes of a batch counted twice, and requests that had to be tried again several times. Now a request counts where it was served, once it was.
+
+## E-0323 · 2026-12-28 · Decision · Groups begin while the cluster runs, and never end
+
+Affects: R-PART-5, R-PART-7, R-PART-8, R-REPL-4a; step 5 of `proposals/shards-and-groups.md`. Extends E-0321 and E-0322. On the branch of the experiment only.
+
+A cluster can begin with one node and one group, get more of both, and shrink again, while it is used. An operator says how many groups there are to be (`zeta groups N`), and shards
+can move to groups on other nodes.
+
+- **By command, not by itself.** The proposal had groups and shards follow the number of nodes automatically. But where shards are decides which transactions cross groups, so adding
+  a node would have made some transactions slower that nobody touched. New groups therefore begin empty, and the report says what to move.
+- **Groups never end.** To end one safely, all others must be sure never to ask it anything again, and its number could then stand for two different logs. A group without shards costs little,
+  and is needed anyway to carry shards to other nodes.
+- **Far moves reuse what was there:** a hand-over on the same nodes, replicas that move, another hand-over. Nothing new copies data. The directory holds only where a shard is to end up; the
+  next step follows from the two tables, so a new leader needs no memory of a plan.
+- **All first replicas found a group together.** Had one founded it and added the others, the group would be lost with that node in the meantime. Simulation found the same with fewer
+  nodes up than the factor asks for: a group founded by two was lost with one of them. So a group begins only once all its nodes are up.
+- **Nodes no longer compare how many groups they have,** as the number may change at any time. They open what the table of placements names. The `GROUPS` file and the check in the hello are gone.
+- **What only the server's test found,** as the simulation has no such code: groups opened late in start-up belonged to no thread, so they had no leader after a restart; and
+  parts of transactions were not sent to nodes that had joined after the sender started.
+- **What a review found:** a thread could miss a group that another opened while the threads started, a rare form of the first of these; a group could begin with too few replicas while a node was being
+  replaced; and one shard waiting for a node that is down held up all other far moves.
+
+The simulation of ordered groups, with groups that begin and are emptied, shards that move between nodes, and lost disks, passed about 6,400 seeds after the fixes from the review, with some 2,900 disks lost, half of
+them during a move.
+
+It costs nothing that shows. Before (a868a72) and after, natively on one laptop with a RAM disk, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of
+five runs of 3 s, one group for each node:
+
+| Load | Nodes | Before: k/s, p50, p99 | After |
+|---|---|---|---|
+| W1 | 1 | 282.8, 3.1, 12.6 ms | 285.2, 3.1, 12.9 ms |
+| W2 | 1 | 111.3, 9.3, 15.4 ms | 110.2, 9.4, 15.1 ms |
+| W1 | 3 | 280.2, 3.2, 13.0 ms | 281.0, 3.2, 13.1 ms |
+| W7 | 3 | 48.3, 16.7, 53.5 ms | 46.2, 17.8, 55.6 ms |
+| W8 | 3 | 18.2, 51.3, 248 ms | 18.1, 51.0, 243 ms |
+
+The spread between runs is up to 8 % for W7 and W8. An idle node on its own takes more memory, 77 MB instead of 29 MB on ten cores, as it has eight replica threads
+and not two, for groups that may begin. Whether a cluster does more with more nodes was not measured: that takes several machines.

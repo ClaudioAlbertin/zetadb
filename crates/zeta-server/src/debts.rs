@@ -90,10 +90,8 @@ pub(crate) async fn report_debt(ctx: Arc<Ctx>) {
             continue;
         }
         let debt = report(ctx.cfg.id, ctx.storage_debt());
-        let learned = ctx.book.snapshot();
         for node in leaders {
-            let learned = learned.get(&node).map(|(_, p)| p);
-            if let Some(p) = learned.or_else(|| ctx.peers.get(&node)) {
+            if let Some(p) = ctx.peer(node) {
                 p.send(PeerMsg::Debt(debt));
             }
         }

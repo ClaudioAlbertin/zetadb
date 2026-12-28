@@ -1354,11 +1354,11 @@ async fn real_cluster_history(groups: u32, threads: u32, keyspaces: &[&str], mov
     );
 }
 
-/// A transaction may span groups (R-TXN-6), all or nothing, and a node
-/// refuses data written with another group count.
+/// A transaction may span groups (R-TXN-6), all or nothing. The settings say
+/// only how many groups the cluster is founded with.
 // spec: R-PART-5, R-TXN-1, R-TXN-6
 #[tokio::test(flavor = "multi_thread")]
-async fn transactions_span_groups_and_groups_are_fixed() {
+async fn transactions_span_groups() {
     use zeta_proto::{self as wire, pb};
     let names = three_keyspaces_in_three_groups();
     let cfg = Config {
@@ -1425,25 +1425,14 @@ async fn transactions_span_groups_and_groups_are_fixed() {
         assert_eq!(got, want, "{ks}");
     }
     server.stop().await;
-    for groups in [1, 2] {
-        let other = Config {
-            groups,
-            data: data.clone(),
-            ..single_node_config()
-        };
-        assert!(matches!(
-            Server::start(other).await,
-            Err(zeta_core::Error::InvalidArgument(_))
-        ));
-    }
-    // The same count reopens the data.
     let again = Server::start(Config {
-        groups: 3,
+        groups: 1,
         data,
         ..single_node_config()
     })
     .await
     .unwrap();
+    assert_eq!(again.groups(), 3);
     let c = Client::connect(again.addr).await.unwrap();
     assert_eq!(
         c.get(&names[0], &tuple![1u64])
@@ -1451,54 +1440,6 @@ async fn transactions_span_groups_and_groups_are_fixed() {
             .unwrap()
             .map(|r| r.value),
         Some(vec![3u8])
-    );
-}
-
-/// Data is opened only with the group count it was created with, and not
-/// without a record of it; a fresh volume, or a first start that crashed
-/// before recording its count, has none yet.
-// spec: R-PART-5, R-STOR-2
-#[tokio::test(flavor = "multi_thread")]
-async fn a_group_count_is_recorded_once() {
-    let old = single_node_config();
-    let server = Server::start(old.clone()).await.unwrap();
-    let c = Client::connect(server.addr).await.unwrap();
-    c.create_keyspace("k", &[]).await.unwrap();
-    c.put("k", tuple![1u64], vec![1]).await.unwrap();
-    server.stop().await;
-    let four = |data: &std::path::Path| Config {
-        groups: 3,
-        data: data.to_path_buf(),
-        ..single_node_config()
-    };
-    assert!(matches!(
-        Server::start(four(&old.data)).await,
-        Err(Error::InvalidArgument(_))
-    ));
-    let again = Server::start(old.clone()).await.unwrap();
-    let c = Client::connect(again.addr).await.unwrap();
-    assert_eq!(
-        c.get("k", &tuple![1u64]).await.unwrap().map(|r| r.value),
-        Some(vec![1])
-    );
-    again.stop().await;
-    std::fs::remove_file(old.data.join("GROUPS")).unwrap();
-    assert!(matches!(
-        Server::start(old.clone()).await,
-        Err(Error::Corruption(_))
-    ));
-
-    // A fresh volume's root, after a first start that died mid-write.
-    let fresh = temp_path();
-    std::fs::create_dir_all(fresh.join("lost+found")).unwrap();
-    std::fs::write(fresh.join("GROUPS.tmp"), "").unwrap();
-    let server = Server::start(four(&fresh)).await.unwrap();
-    server.stop().await;
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("GROUPS"))
-            .unwrap()
-            .trim(),
-        "3"
     );
 }
 
@@ -1704,47 +1645,6 @@ async fn any_node_forwards_to_the_group_leader() {
     );
 }
 
-/// A node told another group count than the cluster's does not join it. One with
-/// data of another count is refused by its peers, and
-/// refuses them: it would place keyspaces in other groups. The others,
-/// a quorum, run without it. (Nodes that would found a cluster together wait
-/// until they agree.)
-// spec: R-PART-5, R-WIRE-1
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_with_another_group_count_is_kept_out() {
-    let data = temp_path();
-    let peers: BTreeMap<u64, String> = (1..=3)
-        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
-        .collect();
-    let cfg = |id, groups| Config {
-        groups,
-        ..node_config(id, &peers, &data)
-    };
-    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id, 3))).collect()).await;
-    group_leaders(&nodes, 4).await;
-    nodes.remove(&3).unwrap().kill();
-    std::fs::remove_dir_all(data.join("n3")).unwrap();
-    assert!(matches!(
-        Server::start(cfg(3, 2)).await,
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(!data.join("n3").join("NODE").exists());
-    let id = 3 | 7u64 << zeta_server::SLOT_BITS;
-    std::fs::write(data.join("n3").join("NODE"), format!("{id}\nreplicas 3\n")).unwrap();
-    std::fs::write(data.join("n3").join("GROUPS"), "2\n").unwrap();
-    let other = start_again(|| cfg(3, 2)).await;
-    let leaders = group_leaders(&nodes, 4).await;
-    assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
-    // Long enough for many heartbeats: node 3 hears none of them.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    for r in 0..2 {
-        assert_eq!(other.leader_of(r), 0, "node 3 learned group {r}'s leader");
-    }
-    let c = Client::connect(peers[&1].parse().unwrap()).await.unwrap();
-    c.create_keyspace("k", &[]).await.unwrap();
-    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
-}
-
 /// Nodes that found a cluster wait until each has recorded that it does,
 /// before any votes: here nodes 1 and 2 did, and the others start late, with
 /// a node more than those two counted on. They go by what is recorded, and
@@ -1769,7 +1669,7 @@ async fn founders_that_start_late_still_found_the_cluster() {
     for id in [1, 2] {
         let dir = data.join(format!("n{id}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let text = format!("{id}\nreplicas 3\nfounders 1 2 3 4 5\n");
+        let text = format!("{id}\nreplicas 3\ngroups 6\nfounders 1 2 3 4 5\n");
         std::fs::write(dir.join("NODE"), text).unwrap();
         tasks.push((id, tokio::spawn(Server::start(cfg(id, 5)))));
     }
@@ -2656,7 +2556,7 @@ async fn a_cluster_grows_by_a_node() {
         .collect();
     let three: BTreeMap<u64, String> = peers.range(1..=3).map(|(k, v)| (*k, v.clone())).collect();
     let cfg = |id, peers: &BTreeMap<u64, String>| Config {
-        // As many as there are founders: the fourth takes that from them.
+        // As many as there are founders. The fourth learns of them.
         groups: 0,
         // Room for the fourth node in every group.
         replication_factor: 4,
@@ -3527,7 +3427,8 @@ async fn a_shard_is_moved_and_clients_find_it() {
         Err(zeta_core::Error::KeyspaceNotFound(_))
     ));
 
-    // With a node down it stays where it is, and serves on.
+    // With a node down it stays where it is, and serves on. It goes once the
+    // node is back, though nobody asks again.
     let down = *nodes.keys().next().unwrap();
     nodes.remove(&down).unwrap().kill();
     group_leaders(&nodes, 4).await;
@@ -3539,14 +3440,137 @@ async fn a_shard_is_moved_and_clients_find_it() {
         .await;
     assert!(r.is_err(), "moved with a node down");
     old.write(&put(a, 7)).await.unwrap();
-    // Once it is back, it can go.
     nodes.insert(down, Server::start(cfg(down)).await.unwrap());
-    c.with_timeout(Duration::from_secs(20))
-        .move_shard(a, to)
-        .await
-        .unwrap();
-    assert_eq!(at(&c.shards().await.unwrap(), a), to);
+    wait_shards(&c, |s| at(s, a) == to).await;
     assert!(old.get(a, &tuple![7u64]).await.unwrap().is_some());
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// The shards, once none is on its way and `is` says they are where they are to
+/// be.
+async fn wait_shards(c: &Client, is: impl Fn(&[zeta_client::Shard]) -> bool) {
+    let mut last = Err(Error::DeadlineExceeded);
+    for _ in 0..6000 {
+        last = c.shards().await;
+        if let Ok(s) = &last
+            && s.iter().all(|s| s.moving_to.is_none())
+            && is(s)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("shards never get there: {last:?}");
+}
+
+/// A cluster gets more nodes and as many groups, its keyspaces spread to them,
+/// and all of it shrinks again, while it is used: through a restart of every
+/// node, and by clients that know only the groups there were.
+// spec: R-PART-5, R-PART-7, R-PART-8, R-API-5, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_follow_the_number_of_nodes() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id: u64| {
+        // As few as were there when it was added.
+        let of = peers.range(..=id.max(1)).map(|(k, v)| (*k, v.clone()));
+        Config {
+            groups: 0,
+            admin: Some("127.0.0.1:0".parse().unwrap()),
+            ..node_config(id, &of.collect(), &data)
+        }
+    };
+    let mut nodes = BTreeMap::from([(1, Server::start(cfg(1)).await.unwrap())]);
+    let c = Client::connect(nodes[&1].addr).await.unwrap();
+    let c = c.with_timeout(Duration::from_secs(30));
+    let names: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    assert_eq!(c.groups().await.unwrap(), 1);
+    // Every round adds one to a record of each, in one transaction.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (c, names, stop) = (c.clone(), names.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut n = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                let add = |ks: &String| WriteOp::Add {
+                    keyspace: ks.clone(),
+                    pk: tuple![1u64],
+                    delta: 1,
+                    min: None,
+                    max: None,
+                    cond: None,
+                    ttl_ms: None,
+                };
+                let txn = Txn {
+                    ops: names.iter().map(add).collect(),
+                    ..Txn::default()
+                };
+                let done = c.txn(&txn).await.unwrap();
+                assert!(matches!(done, TxnOutcome::Committed(_)), "{done:?}");
+                n += 1;
+            }
+            n
+        })
+    };
+    for id in 2..=5 {
+        let n = Server::start(cfg(id)).await.unwrap();
+        wait_ready(&n, "an added node").await;
+        nodes.insert(id, n);
+    }
+    c.set_groups(5).await.unwrap();
+    assert_eq!(c.groups().await.unwrap(), 5);
+    let spread = |n: &[Node]| n.len() == 5 && n.iter().all(|n| n.replicas == 3);
+    wait_nodes(&c, "every node has three replicas", spread).await;
+    // To groups on other nodes too.
+    for (i, ks) in names.iter().enumerate() {
+        c.move_shard(ks, i as u32 + 1).await.unwrap();
+    }
+    let apart = |s: &[zeta_client::Shard]| (1..).zip(s).all(|(g, s)| s.group == g);
+    wait_shards(&c, apart).await;
+
+    // A restarted node opens the groups that its data names.
+    for id in 1..=5 {
+        nodes.remove(&id).unwrap().stop().await;
+        nodes.insert(id, start_again(|| cfg(id)).await);
+        wait_ready(&nodes[&id], "a restarted node").await;
+    }
+    wait_shards(&c, apart).await;
+
+    c.set_groups(2).await.unwrap();
+    let two = |s: &[zeta_client::Shard]| s.iter().all(|s| s.group <= 2);
+    wait_shards(&c, two).await;
+    for id in [5, 4] {
+        c.remove_nodes(&[id]).await.unwrap();
+        let out = |n: &[Node]| {
+            n.iter()
+                .any(|n| n.slot == id && !n.member && n.replicas == 0)
+        };
+        wait_nodes(&c, "a node is out", out).await;
+        nodes.remove(&id).unwrap().kill();
+    }
+    // The groups that were emptied are used again.
+    c.set_groups(3).await.unwrap();
+    c.move_shard(&names[0], 3).await.unwrap();
+    for n in [0, 5000] {
+        let r = c.set_groups(n).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let n = writer.await.unwrap();
+    assert!(n > 100, "{n} rounds");
+    let old = Client::connect(nodes[&2].addr).await.unwrap();
+    for ks in &names {
+        let got = old.get(ks, &tuple![1u64]).await.unwrap().unwrap();
+        assert_eq!(got.value, n.to_le_bytes(), "{ks}");
+    }
     for (_, n) in nodes {
         n.kill();
     }
@@ -5671,9 +5695,15 @@ async fn malformed_frames_close_the_connection() {
         kind: Some(ipb::replica_message::Kind::Raft(bytes::Bytes::new())),
     }));
     assert!(closes_after(&mut connect().await, &replica).await);
-    // A hello with another group count.
-    let hello = node_frame(Body::Hello(ipb::PeerHello { groups: 9999 }));
-    assert!(closes_after(&mut connect().await, &hello).await);
+    // One for a group that no cluster has.
+    let hello = node_frame(Body::Hello(ipb::PeerHello {}));
+    let replica = node_frame(Body::Replica(ipb::ReplicaMessage {
+        group: 1 << 16,
+        hlc: 1,
+        kind: Some(ipb::replica_message::Kind::Raft(bytes::Bytes::new())),
+    }));
+    let frames = [hello, replica].concat();
+    assert!(closes_after(&mut connect().await, &frames).await);
     // The server still serves.
     c.create_keyspace("k", &[]).await.unwrap();
 }

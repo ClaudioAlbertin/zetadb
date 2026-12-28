@@ -217,7 +217,7 @@ on three nodes, and MariaDB, Redis, SQLite, TiKV and FoundationDB.
 | Helm chart, metrics, logs and traces | |
 
 Data is divided among groups, each kept on three nodes unless you choose another
-number. How many groups there are is fixed when a cluster is created, for now. [ROADMAP.md](ROADMAP.md) has the stages and where each one stands.
+number. There is one group for each node at first, and you can change how many while the cluster runs. [ROADMAP.md](ROADMAP.md) has the stages and where each one stands.
 
 ## Development
 

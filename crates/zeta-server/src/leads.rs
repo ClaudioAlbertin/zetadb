@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use zeta_proto::ipb;
 use zeta_replica::membership::slot_of;
+use zeta_replica::order::MAX_GROUPS;
 
 use crate::ctx::Ctx;
 use crate::net::PeerMsg;
@@ -30,9 +31,9 @@ pub(crate) struct Announced {
 }
 
 impl Announced {
-    pub(crate) fn new(groups: u32) -> Announced {
+    pub(crate) fn new() -> Announced {
         Announced {
-            groups: (0..groups).map(|_| Mutex::default()).collect(),
+            groups: (0..MAX_GROUPS).map(|_| Mutex::default()).collect(),
             changed: Notify::new(),
         }
     }
@@ -140,7 +141,7 @@ impl Ctx {
 /// Tell every other node which groups this node leads.
 pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
     loop {
-        let groups: Vec<ipb::Led> = (0..ctx.cfg.all_groups())
+        let groups: Vec<ipb::Led> = (0..ctx.dbs.count())
             .filter(|&r| ctx.leads(r))
             .map(|group| ipb::Led {
                 group,
@@ -216,7 +217,7 @@ mod tests {
     // spec: R-WIRE-2
     #[test]
     fn the_latest_leader_counts() {
-        let a = Announced::new(2);
+        let a = Announced::new();
         let now = Instant::now;
         assert_eq!((a.leader(1, now()), a.installed_version(1)), (0, 0));
         a.hear(led(1, 2, 5));

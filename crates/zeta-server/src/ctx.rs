@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use zeta_core::hlc::Hlc;
 use zeta_core::lsm::pace::{Debt, Pacer};
-use zeta_core::{Db, Directory, PlacedReplica, layout};
+use zeta_core::{Directory, PlacedReplica, layout};
 use zeta_proto::ipb;
-use zeta_replica::ReadGate;
 use zeta_replica::intake::Admission;
 use zeta_replica::log::LogWriter as _;
 use zeta_replica::membership::slot_of;
@@ -19,6 +18,7 @@ use crate::config::Config;
 use crate::datadir::Recovery;
 use crate::debts::Debts;
 use crate::export::Exporter;
+use crate::groups::Groups;
 use crate::join::Founding;
 use crate::leads::Announced;
 use crate::logs::Limiter;
@@ -28,8 +28,8 @@ use crate::read::strong_read;
 use crate::{forward, logwriter, metrics, vfs};
 
 pub(crate) struct Ctx {
-    /// Each group's state, by group id.
-    pub(crate) dbs: Vec<Arc<Db>>,
+    /// The state of each group that this node knows of, and its lease.
+    pub(crate) dbs: Arc<Groups>,
     /// Client requests being worked on, at most `input_queue` (R-LAT-2).
     pub(crate) requests: AtomicUsize,
     /// Client connections that may still be opened.
@@ -45,9 +45,6 @@ pub(crate) struct Ctx {
     pub(crate) feed_reads: AtomicU64,
     pub(crate) input: Router,
     pub(crate) admission: Arc<Admission>,
-    /// Each group's lease, for strong reads served on the request's task
-    /// (E-0104).
-    pub(crate) gates: Vec<Arc<ReadGate>>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
     pub(crate) pacer: Pacer,
     pub(crate) epoch: Instant,
@@ -151,7 +148,6 @@ impl PeerBook {
                 spawn_peer(
                     slot,
                     addr.to_string(),
-                    ctx.cfg.all_groups(),
                     ctx.hlc.clone(),
                     ctx.gauges.clone(),
                     ctx.announced.clone(),
@@ -165,6 +161,12 @@ impl PeerBook {
         // Invariant: no code panics while holding this lock.
         let peers = self.peers.lock().expect("peer book lock poisoned");
         peers.get(&slot).map(|(a, _)| a.clone())
+    }
+
+    fn peer(&self, slot: u64) -> Option<Peer> {
+        // Invariant: no code panics while holding this lock.
+        let peers = self.peers.lock().expect("peer book lock poisoned");
+        peers.get(&slot).map(|(_, p)| p.clone())
     }
 
     pub(crate) fn snapshot(&self) -> BTreeMap<u64, (String, Peer)> {
@@ -199,9 +201,22 @@ impl Ctx {
     }
 
     /// The group holding keyspace `name`, as this node's replica of the
-    /// meta group's directory says (R-PART-6).
+    /// meta group's directory says (R-PART-6). One that this node is just about
+    /// to open does not count yet.
     pub(crate) fn locate(&self, name: &str) -> Option<u32> {
-        self.dbs[layout::META_GROUP as usize].locate(name).ok()
+        let group = self.dbs[layout::META_GROUP as usize].locate(name).ok();
+        group.filter(|g| *g < self.dbs.count())
+    }
+
+    /// The groups that are to have a leader: one that was only just decided on
+    /// may not have it yet. Without a table, all that the cluster is founded with.
+    pub(crate) fn begun(&self) -> impl Iterator<Item = u32> {
+        let table = self.dbs[layout::META_GROUP as usize].placement();
+        let begun = move |g: &u32| match table.groups.get(g) {
+            Some(p) => p.done > 0,
+            None => *g == layout::META_GROUP || table.version == 0,
+        };
+        (0..self.dbs.count()).filter(begun)
     }
 
     /// The number of keyspace `name`'s shard.
@@ -217,10 +232,8 @@ impl Ctx {
         let Ok(def) = dir.keyspaces.get(name) else {
             return true;
         };
-        let Some(db) = self.dbs.get(def.group as usize) else {
-            return true;
-        };
-        db.catalog().by_name.get(name) == Some(def)
+        let db = self.dbs.get(def.group as usize);
+        db.is_some_and(|db| db.catalog().by_name.get(name) == Some(def))
             || self.announced.installed_version(def.group) >= dir.version
     }
 
@@ -256,6 +269,13 @@ impl Ctx {
         formed
     }
 
+    /// The link to another node, whether it was there when this one started or
+    /// joined since.
+    pub(crate) fn peer(&self, slot: u64) -> Option<Peer> {
+        let known = self.peers.get(&slot).cloned();
+        known.or_else(|| self.book.peer(slot))
+    }
+
     /// A slot's address: from the configuration, or as it announced it.
     pub(crate) fn peer_addr(&self, slot: u64) -> Option<String> {
         match self.cfg.peers.get(&slot) {
@@ -275,7 +295,6 @@ impl Ctx {
             && p.slot == slot_of(p.slot)
             && slot_of(p.id) == p.slot
             && p.id != p.slot
-            && p.groups == self.cfg.all_groups()
         {
             if p.slot != self.cfg.id && !p.addr.is_empty() && !self.cfg.peers.contains_key(&p.slot)
             {

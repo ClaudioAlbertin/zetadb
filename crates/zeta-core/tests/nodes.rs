@@ -52,6 +52,7 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
     let change = |after, groups| PlacementChange {
         after,
         factor: (after == 0).then_some(3),
+        in_use: (after == 0).then_some(1),
         groups,
     };
     let founders = vec![r(1, 1), r(2, 2), r(3, 3)];
@@ -63,8 +64,9 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
         assert!(matches!(e, Error::InvalidArgument(_)), "{e}");
         assert_eq!(db.placement(), was);
     };
-    // Planned before another change; a group, and a replica, unknown; two on
-    // one node; none at all.
+    // Planned before another change; a group that does not exist is done, or
+    // the meta group is placed; a replica is unknown; two on one node; none at
+    // all.
     refused(change(4, vec![(1, Place::Done)]), 6);
     refused(change(5, vec![(2, Place::Done)]), 6);
     refused(change(5, vec![(0, Place::On(founders.clone()))]), 6);
@@ -109,7 +111,33 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
     let x = &t.groups[&1];
     assert_eq!((x.version, x.done, &x.leaving), (11, 7, &vec![new]));
 
-    while db.checkpoint().unwrap() < 11 {
+    // A group begins with new replicas, all of which found it until it says that
+    // it is done.
+    refused(change(11, vec![(2, Place::On(vec![r(1, 1)]))]), 12);
+    let on = vec![r(0, node), r(0, 1)];
+    db.change_placement_at(&change(11, vec![(2, Place::On(on))]), Some(12))
+        .unwrap();
+    let born = [r(3 | 12 << SLOT_BITS, node), r(1 | 12 << SLOT_BITS, 1)];
+    let founders = |v: &[PlacedReplica]| v.iter().map(|r| r.id).collect::<Vec<_>>();
+    let x = db.placement().groups[&2].clone();
+    assert_eq!((x.version, x.done, &x.replicas[..]), (12, 0, &born[..]));
+    assert_eq!(x.founders(), founders(&born));
+    let on = vec![r(0, 2), born[1]];
+    db.change_placement_at(&change(12, vec![(2, Place::On(on))]), Some(13))
+        .unwrap();
+    let mut all = db.placement().groups[&2].founders();
+    all.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+    assert_eq!(all, founders(&born));
+    assert!(!db.placement().takes(2));
+    let spare = PlacementChange {
+        in_use: Some(2),
+        ..change(13, vec![(2, Place::Done)])
+    };
+    db.change_placement_at(&spare, Some(14)).unwrap();
+    let t = db.placement();
+    assert!(t.takes(2) && t.groups[&2].founders().is_empty());
+
+    while db.checkpoint().unwrap() < 14 {
         db.background_work().unwrap();
     }
     let copy = Db::open(Arc::new(SimVfs::new()), "state", DbOptions::default()).unwrap();

@@ -323,7 +323,8 @@ func TestALostNodeLeadsNoGroup(t *testing.T) {
 }
 
 // A keyspace that no node knows goes to the meta group, and is looked up again
-// the next time; once found, it is not.
+// the next time; once found, it is not, though its group began after the client
+// asked how many there are.
 // spec: R-PART-5, R-PART-6
 func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
 	var lookups atomic.Int32
@@ -333,9 +334,9 @@ func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
 			case 1:
 				p.Group = nil
 			case 2:
-				p.Group = new(uint32(2)) // No such group.
+				p.Group = new(uint32(maxGroups)) // No cluster has such a group.
 			default:
-				p.Group = new(uint32(1))
+				p.Group = new(uint32(2))
 			}
 		}
 		return true
@@ -345,7 +346,7 @@ func TestOnlyAKnownPlacementIsRemembered(t *testing.T) {
 		group   uint32
 		known   bool
 		lookups int32
-	}{{0, false, 1}, {0, false, 2}, {1, true, 3}, {1, true, 3}} {
+	}{{0, false, 1}, {0, false, 2}, {2, true, 3}, {2, true, 3}} {
 		group, err := c.groupOf(t.Context(), c.deadline(t.Context()), "new")
 		_, known := c.shared.placement("new")
 		require.NoError(t, err, "%d", i)

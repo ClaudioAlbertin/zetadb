@@ -15,8 +15,10 @@ use zeta_core::{Db, Error, NodeChange, Placement, PlacementChange, layout};
 use zeta_proto::pb::{self, nodes_request::Action};
 use zeta_replica::intake::Admission;
 use zeta_replica::membership::{must_hand_off, plan_member_change, slot_of};
-use zeta_replica::order::{Limits, Message, Names, To};
-use zeta_replica::placement::{self, Node, Step, first_placement, plan_placement};
+use zeta_replica::order::{Limits, MAX_GROUPS, Message, Names, To};
+use zeta_replica::placement::{
+    self, Node, ShardSteps, Step, first_placement, plan_placement, plan_shards,
+};
 use zeta_replica::raft::prelude::Message as RaftMessage;
 use zeta_replica::store::Store;
 use zeta_replica::{MemberChange, Proposal, Replica, Reply, Token};
@@ -25,7 +27,8 @@ use crate::config::Config;
 use crate::ctx::{Ctx, Members, PeerBook};
 use crate::datadir::Recovery;
 use crate::debts::Debts;
-use crate::join::ANNOUNCE_TTL;
+use crate::groups::{Groups, last_group};
+use crate::join::{ANNOUNCE_TTL, Founding};
 use crate::leads::Announced;
 use crate::logs::Limiter;
 use crate::net::{Peer, PeerMsg};
@@ -40,6 +43,10 @@ struct Driver {
     /// With `Ack::Memory`: told as each replica recovers from a start that
     /// did not follow a clean stop.
     recovery: Option<Arc<Recovery>>,
+    /// The groups this node knows of, and how many there were when this thread
+    /// last looked for its own.
+    groups: Arc<Groups>,
+    known: u32,
     leaders: Arc<Vec<AtomicU64>>,
     announced: Arc<Announced>,
     /// Each group's replication state, published for the admin endpoint.
@@ -91,8 +98,8 @@ struct Driver {
     /// This node's own id, the one of its replica of the meta group.
     id: u64,
     hlc: Arc<zeta_core::hlc::Hlc>,
-    /// The nodes this one founded the cluster with.
-    founders: BTreeSet<u64>,
+    /// What this node founded the cluster with, if it did.
+    founding: Founding,
     /// While this node leads the meta group: what it needs to place replicas.
     placing: Option<Placing>,
     /// The last removal of nodes proposed; done once it is not `waiting`.
@@ -113,6 +120,7 @@ struct Driver {
     /// When it last proposed to begin to order a group.
     begun: HashMap<u32, Instant>,
     order_clients: Arc<crate::order::Clients>,
+    limits: Limits,
     /// A group has entries that the next pass has to send.
     unsent: bool,
     /// Whether this thread maintains the store (freezes and checkpoints),
@@ -138,22 +146,19 @@ struct Placing {
     /// When it last heard from each node, by slot; at first, when it first
     /// looked.
     heard: BTreeMap<u64, Instant>,
-    /// The table's version that the change last proposed was planned against,
-    /// and when that was.
-    proposed: Option<(u64, Instant)>,
+    /// What the change last proposed was planned against, and when that was.
+    proposed: Option<(Versions, Instant)>,
 }
 
-impl Placing {
-    /// Whether to propose a change to `version` of the table: one at a time,
-    /// and another for one that was lost.
-    fn may_propose(&self, version: u64, now: Instant) -> bool {
-        self.proposed
-            .is_none_or(|(v, at)| v != version || now.duration_since(at) >= INSTALL_RETRY)
-    }
+/// Those of the table of placements and of the directory.
+type Versions = (u64, u64);
 
-    fn propose(&mut self, x: &mut Replica, c: &PlacementChange, now: Instant) {
-        x.propose_placement(c);
-        self.proposed = Some((c.after, now));
+impl Placing {
+    /// Whether to propose a change to what has these versions: one at a time,
+    /// and another for one that was lost.
+    fn may_propose(&self, of: Versions, now: Instant) -> bool {
+        self.proposed
+            .is_none_or(|(v, at)| v != of || now.duration_since(at) >= INSTALL_RETRY)
     }
 
     /// The nodes that can hold replicas, by slot: those of the meta group's
@@ -194,6 +199,26 @@ impl Placing {
         nodes.retain(|slot, _| !twice.contains(slot));
         nodes
     }
+}
+
+/// Have a replica take part in its group's order, and answer whoever waits on
+/// this node.
+fn begin_order(x: &mut Replica, group: u32, limits: Limits, clients: &Arc<crate::order::Clients>) {
+    if group == layout::META_GROUP {
+        return;
+    }
+    if let Err(e) = x.order_as(group, limits) {
+        // Invariant: as for any failed storage, the node must not go on.
+        fatal(&e);
+        std::process::abort();
+    }
+    let clients = clients.clone();
+    x.answer_orders(Arc::new(move |all| {
+        let here = |m: &Message| crate::order::node_of(m) == Some(clients.node);
+        let (here, rest) = all.into_iter().partition(here);
+        clients.tell_from_outside(here);
+        rest
+    }));
 }
 
 /// How long a node is not heard from before a replica that was only just placed
@@ -431,18 +456,13 @@ impl Driver {
             ..LIMITS
         };
         for (r, mut x) in store.replicas_mut() {
-            if r != layout::META_GROUP {
-                x.order_as(r, limits).expect("open an ordered group");
-                let clients = ctx.order.clone();
-                x.answer_orders(Arc::new(move |all| {
-                    let here = |m: &Message| crate::order::node_of(m) == Some(clients.node);
-                    let (here, rest) = all.into_iter().partition(here);
-                    clients.tell_from_outside(here);
-                    rest
-                }));
-            }
+            begin_order(&mut x, r, limits, &ctx.order);
         }
         Driver {
+            // Another thread may have opened more since `store` was split off.
+            known: 0,
+            groups: ctx.dbs.clone(),
+            limits,
             recovery: ctx.recovery.clone(),
             leaders: ctx.leaders.clone(),
             announced: ctx.announced.clone(),
@@ -472,7 +492,7 @@ impl Driver {
             nodes: Vec::new(),
             id: ctx.id,
             placing: None,
-            founders: ctx.founding.slots.clone(),
+            founding: ctx.founding.clone(),
             removing: None,
             installs: HashMap::new(),
             single,
@@ -528,6 +548,7 @@ impl Driver {
             // the last round) before the replica sees any input: the lease
             // depends on it (E-0036).
             self.catch_up_clock();
+            self.find_groups();
             match got {
                 Ok(Input::Kill) => return,
                 Ok(i) => {
@@ -558,6 +579,7 @@ impl Driver {
                 self.install_catalogs();
             }
             self.ready();
+            self.open_groups();
             self.spread_directory();
             let took = began.elapsed();
             self.gauges.replica_busy_ns[self.thread]
@@ -739,11 +761,14 @@ impl Driver {
             // The first table says what the founders made, so it comes before
             // any other node joins them.
             if table.version == 0 {
-                if placing.may_propose(0, now) {
-                    let groups = 1..self.cfg.all_groups();
-                    let first =
-                        first_placement(groups, &self.founders, self.cfg.replication_factor);
-                    placing.propose(&mut x, &first, now);
+                if placing.may_propose((0, 0), now) {
+                    let Founding {
+                        slots,
+                        factor,
+                        groups,
+                    } = &self.founding;
+                    x.propose_placement(&first_placement(1..*groups, slots, *factor));
+                    placing.proposed = Some(((0, 0), now));
                 }
                 continue;
             }
@@ -752,15 +777,29 @@ impl Driver {
                 let live = |id: u64| id == me || live(id);
                 let members = voters.iter().chain(&learners).copied();
                 let nodes = placing.nodes(members, live, &self.meta.nodes(), now);
-                let announced = &self.announced;
-                if placing.may_propose(table.version, now)
-                    && let Some(c) =
-                        plan_placement(&table, &nodes, &self.meta.directory().busy(), |r| {
-                            announced.placed(r)
-                        })
-                {
-                    tracing::info!(change = ?c.groups, "proposed where replicas go");
-                    placing.propose(&mut x, &c, now);
+                let dir = self.meta.directory();
+                let of = (table.version, dir.version);
+                if placing.may_propose(of, now) {
+                    let placed = |r| self.announced.placed(r);
+                    // Replicas first: shards move between groups that rest.
+                    let steps = match plan_placement(&table, &nodes, &dir.busy(), placed) {
+                        Some(c) => ShardSteps {
+                            place: Some(c),
+                            ..Default::default()
+                        },
+                        None => plan_shards(&table, &dir, &nodes),
+                    };
+                    if steps != ShardSteps::default() {
+                        placing.proposed = Some((of, now));
+                    }
+                    if let Some(c) = steps.place {
+                        tracing::info!(change = ?c.groups, "proposed where replicas go");
+                        x.propose_placement(&c);
+                    }
+                    for s in steps.shards {
+                        tracing::info!(step = ?s, "proposed where a shard goes");
+                        x.propose_shard_step(s);
+                    }
                 }
             }
             let last = x.last_index();
@@ -831,6 +870,41 @@ impl Driver {
         }
     }
 
+    /// Thread 0, which applies the table of placements: open the groups that it
+    /// names and this node does not know yet, for the others to find.
+    fn open_groups(&mut self) {
+        if self.thread != 0 {
+            return;
+        }
+        let last = last_group(&self.meta.placement());
+        if last < self.groups.count() {
+            return;
+        }
+        match (self.groups).open(&self.store, last, self.recovery.as_deref()) {
+            Ok(_) => self.wakers.wake_all(),
+            // Invariant: as for any failed storage, the node must not go on.
+            Err(e) => {
+                fatal(&e);
+                std::process::abort();
+            }
+        }
+    }
+
+    /// Drive those that were opened since, if they are this thread's.
+    fn find_groups(&mut self) {
+        let known = self.groups.count();
+        if known == self.known {
+            return;
+        }
+        self.known = known;
+        for group in self.store.find_own() {
+            // Invariant: the store just named it.
+            let mut x = self.store.replica(group).expect("the group is open");
+            begin_order(&mut x, group, self.limits, &self.order_clients);
+            tracing::info!(group, "a group began");
+        }
+    }
+
     /// Once this thread has applied a schema change to the directory, wake the
     /// others, which install it in the groups they lead.
     fn spread_directory(&mut self) {
@@ -870,14 +944,20 @@ impl Driver {
         let periods = 1 + ((now - self.next_tick).as_nanos() / tick.as_nanos()) as u64;
         let nodes = self.debts.lately(now);
         let mut debt: Option<Debt> = None;
-        for (_, mut x) in self.store.replicas_mut() {
+        for (group, mut x) in self.store.replicas_mut() {
             x.tick_elapsed(periods);
             if let Some(q) = x.quorum_debt(|id| nodes.get(&slot_of(id)).copied())
                 && debt.is_none_or(|d| q.pressure() > d.pressure())
             {
                 debt = Some(q);
             }
-            if x.take_recovered()
+            // With the meta group, the groups that its table names have to
+            // recover too: they open first.
+            let opened = group != layout::META_GROUP
+                || x.applied() >= x.committed()
+                    && last_group(&self.meta.placement()) < self.groups.count();
+            if opened
+                && x.take_recovered()
                 && let Some(b) = &self.recovery
             {
                 b.recovered();
@@ -932,7 +1012,7 @@ impl Driver {
             }
             Input::CreateKeyspace(group, name, idx, changes, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
-                let groups = self.cfg.all_groups();
+                let groups = self.groups.count();
                 self.propose(
                     group,
                     Proposal::CreateKeyspace(t, name, idx, changes, groups),
@@ -946,8 +1026,10 @@ impl Driver {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(group, Proposal::RegisterSession(t, shard, id));
             }
-            Input::Nodes(group, req, reply) if req.action() == Action::Replicate => {
-                match self.new_factor(&req) {
+            Input::Nodes(group, req, reply)
+                if matches!(req.action(), Action::Replicate | Action::Groups) =>
+            {
+                match self.new_table(&req) {
                     Ok(c) => {
                         let t = self.token(Waiter::Write(reply, Instant::now()));
                         self.propose(group, Proposal::Placement(t, c));
@@ -969,6 +1051,11 @@ impl Driver {
                     let _ = reply.send(Answer::refused(e, Instant::now()));
                 }
             },
+            // As for the replication factor: ask again once there is a table.
+            Input::SendShard(_, _, _, reply) if self.meta.placement().version == 0 => {
+                let e = Error::NotLeader { leader: None };
+                let _ = reply.send(Answer::refused(e, Instant::now()));
+            }
             Input::SendShard(group, keyspace, to, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 self.propose(group, Proposal::SendShard(t, keyspace, to));
@@ -1092,12 +1179,23 @@ impl Driver {
         }
     }
 
-    /// The change that a request for another replication factor asks for.
-    fn new_factor(&self, req: &pb::NodesRequest) -> Result<PlacementChange, Error> {
-        if req.replication_factor == 0 {
+    /// The change that a request for another replication factor, or another
+    /// number of groups, asks for.
+    fn new_table(&self, req: &pb::NodesRequest) -> Result<PlacementChange, Error> {
+        let (factor, in_use) = match req.action() {
+            Action::Groups => (None, Some(req.groups)),
+            _ => (Some(req.replication_factor), None),
+        };
+        if factor == Some(0) {
             return Err(Error::InvalidArgument(
                 "every group needs at least one replica".into(),
             ));
+        }
+        if in_use.is_some_and(|n| n == 0 || n >= MAX_GROUPS) {
+            return Err(Error::InvalidArgument(format!(
+                "a cluster has 1 to {} groups",
+                MAX_GROUPS - 1
+            )));
         }
         let table = self.meta.placement();
         if table.version == 0 {
@@ -1107,7 +1205,8 @@ impl Driver {
         }
         Ok(PlacementChange {
             after: table.version,
-            factor: Some(req.replication_factor),
+            factor,
+            in_use,
             groups: Vec::new(),
         })
     }
@@ -1135,7 +1234,7 @@ impl Driver {
         let me = x.id();
         let action = req.action();
         let remove = match action {
-            Action::List | Action::Replicate => {
+            Action::List | Action::Replicate | Action::Groups => {
                 return Err(Error::InvalidArgument("that changes no node".into()));
             }
             Action::Zone => {
@@ -1253,11 +1352,10 @@ impl Driver {
         self.replica(group).propose(p);
     }
 
-    /// A group of a client request: `request_group` bounds it by the
-    /// node's group count.
+    /// A group of a client request, which goes only to one that is open
+    /// (`Ctx::locate`).
     fn replica(&mut self, group: u32) -> zeta_replica::store::Guard<'_> {
-        // Invariant: every request's group is below the count, and the
-        // store opened them all.
+        // Invariant: as said above.
         self.store
             .replica_mut(group)
             .expect("requests name groups the store holds")

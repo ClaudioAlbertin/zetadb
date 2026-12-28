@@ -1071,16 +1071,27 @@ The system tolerates, with no data loss:
   (e.g. by tenant). Writes then stay in a single partition, at the cost of a
   hot tenant being unable to split past its prefix. Revisit after the W6
   benchmarks.
-- **R-PART-5** [PROPOSED] **Fixed groups, until splits exist** (step M2 of
+- **R-PART-5** [PROPOSED] **As many groups as are asked for** (E-0323; step M2 of
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
-  - **Count.** A cluster has a fixed number of groups for keyspaces, set
-    when it is created, and the meta group beside them (R-PART-6). Unless told
-    otherwise, it is as many as the nodes that found the cluster, one for each
-    to lead: more would only make more transactions cross groups (E-0322). A
-    node that is told no count uses that of its data, or of the cluster it
-    joins, and one that is told another than that cluster's does not join it. Each group is its own Raft log, on as many nodes as
-    the replication factor says (R-HA-1). A node refuses to start on data written with
-    another count.
+  - **Count.** A cluster has a number of groups **in use**, the groups 1 to N,
+    which keyspaces are in, and the meta group beside them (R-PART-6). It is
+    created with as many as the nodes that found it, unless told otherwise, one for each
+    to lead: more would only make more transactions cross groups (E-0322).
+    An operator changes it at any time (`zeta groups N`), and nothing else does.
+    Each group is its own Raft log, on as many nodes as the replication factor
+    says (R-HA-1).
+  - **More.** Groups that are missing begin, each on as many nodes as the
+    factor says, or as there are if they are fewer, and only once that many are up.
+    They begin empty: new keyspaces go there first, and an operator moves
+    others (R-PART-8).
+  - **Fewer.** The keyspaces of the groups after the Nth go to those in use, all
+    of a group to the same one, as some may be used together. A
+    group that was emptied stays, as a **spare**: it takes no keyspaces until
+    it is to be in use again. No group ever ends, so a number means the same log
+    for good.
+  - **Nodes learn of groups** from the table of placements (R-PART-7), as clients
+    do from any answer that names one. Neither has to be told how many there are,
+    and no node has to be restarted.
   - **First replicas** (E-0259). Group r is founded on consecutive nodes,
     in the order of their slots, starting with the one at place r modulo
     their number. The nodes that found a cluster do not know each other's
@@ -1094,7 +1105,7 @@ The system tolerates, with no data loss:
   - **Routing.** A request goes to the leader of its keyspace's group. A
     node that does not lead that group forwards the request there, or
     answers `NOT_LEADER` with that group's leader if the request asks
-    not to be forwarded (R-WIRE-2). A client learns the count, the
+    not to be forwarded (R-WIRE-2). A client learns how many groups the node knows, the
     leaders a node knows of, the groups the node leads itself, those of the
     keyspaces it names, and the largest request the node takes (§2.3), with
     a topology request, and caches the keyspaces' groups.
@@ -1144,7 +1155,7 @@ The system tolerates, with no data loss:
     change and still lacks it; with no such leader, `NOT_LEADER`.
 
 - **R-PART-7** [PROPOSED] **Placement** (E-0262, E-0263, E-0265). The meta group holds
-  the **table of placements**: the replication factor and, for each other group,
+  the **table of placements**: the replication factor, how many groups are in use (R-PART-5) and, for each other group,
   the replicas it is to have, on which nodes, those that are to leave, and
   whether the group has carried that out. Its
   leader decides what the table says; the groups carry it out. The meta group
@@ -1160,6 +1171,10 @@ The system tolerates, with no data loss:
     data while it moves than before. A node takes up the replicas the table gives it,
     and deletes one (R-REPL-4c) only once the table no longer names it, which
     is after the group does without it for good.
+  - **A group begins** when the table first names it. Each of its first
+    replicas founds it with all of them as its members, as the nodes of a new cluster do with
+    its first groups, and none of them is given up before the group
+    has carried that out.
   - **A move that fails is undone.** If a new replica's node is lost before the
     group has carried out its entry, or a replica's node loses its data
     meanwhile, a replica that was leaving stays instead, if its node has it.
@@ -1173,7 +1188,8 @@ The system tolerates, with no data loss:
     or that lost its data; each group on as many nodes as the factor, or on all
     if there are fewer; the replicas of a group in different zones, as far as
     there are enough; every node with as many replicas as the others, give or
-    take one; every node the preferred leader of as many groups (R-PART-3).
+    take one; every node the preferred leader of as many groups (R-PART-3). Spare groups do
+    not count for the last three.
   - **What it leaves alone.** A node that is only down keeps its replicas
     (R-HA-5) and gets no new ones. A group moves one replica at a time, and a
     node takes up one at a time, except for those it lost with its data and
@@ -1184,10 +1200,13 @@ The system tolerates, with no data loss:
   `proposals/shards-and-groups.md`). An operator can move a keyspace's shard to
   another group (`zeta shards move`). Nothing moves by itself because of how it
   is used.
-  - **Between which groups.** Both must have their replicas on the same nodes,
-    so that no data is copied, and neither may be the meta group. Until the
-    move ends, their replicas stay where they are (R-PART-7). Several shards may
-    be on their way at once. A move to where the shard is does nothing.
+  - **Between which groups.** Between any two in use. If both have their
+    replicas on the same nodes, no data is copied. If not, the shard goes to a
+    spare group on its own nodes, that group's replicas move to the others' nodes
+    (R-PART-7), and the shard goes on from there: its data is copied once to each
+    new node. While a shard changes hands, the replicas of both groups stay where
+    they are. Several shards may be on their way at once, and those that
+    go the same way go together. A move to where the shard is does nothing.
   - **Nothing changes for clients** but the time it takes. Every guarantee of
     this document holds across a move: the order of transactions (R-TXN-6),
     what a session remembers (R-API-6), change feeds and their cursors
@@ -1196,8 +1215,11 @@ The system tolerates, with no data loss:
     `SNAPSHOT_EXPIRED`.
   - **Requests wait** while the shard changes hands, and then go to the group
     that has it (R-WIRE-2). They do not wait for a node that is down: a group
-    that cannot give the shard within a few seconds keeps it. If that takes until
-    the operator's deadline, the outcome is reported as unknown.
+    that cannot give the shard within a few seconds goes on with it, and the move
+    is tried again once all of the group's nodes are up.
+  - **A move goes on** until the shard is there or is sent elsewhere, whoever
+    leads and whether or not the operator still waits. An operator whose time is up is told
+    that it goes on.
   - **One owner at a time.** At every point of the order of transactions, one
     group has the shard. What it had before that point is complete before
     the next group changes it, on every node, also one that lags, crashes, or
@@ -1270,10 +1292,10 @@ The system tolerates, with no data loss:
       the term it was created in, so some replica may have voted), it joins
       as a new replica.
     - If every peer answers, and all would found the cluster with the same
-      slots, replication factor and group count, which together say who
+      slots, replication factor and number of groups, which together say who
       votes where, it is a founder. It records these with its identity.
       If a peer has recorded other slots already, this node among them, it
-      goes by those instead (E-0259), and by the recorded group count if it was
+      goes by those instead (E-0259), and by the recorded number of groups if it was
       told none.
     - Otherwise it asks again.
 
@@ -1591,8 +1613,8 @@ The system tolerates, with no data loss:
   data (R-REPL-3), so restarting with another size changes no group's
   voters. A pod beyond the size is refused. A larger size adds nodes,
   which join as R-REPL-4a says, and a pod that lost its volume
-  rejoins as a new replica; the chart refuses to shrink a cluster or
-  change its group count. Pods start in parallel, and the
+  rejoins as a new replica; the chart refuses to shrink a cluster, and to
+  change a value that only counts when it is created. Pods start in parallel, and the
   headless Service publishes them before they are ready, since no member
   can be ready before a majority runs.
 
@@ -1610,8 +1632,8 @@ The system tolerates, with no data loss:
   - [PROPOSED] (E-0239) Names and units follow Prometheus's conventions.
     Nothing is an average or a quantile, so that nodes can be added up. A
     label has few values, known in advance: a metric is never labelled by
-    key, keyspace, session or client. A label for each group is allowed
-    while the number of groups is fixed (R-PART-5). Each metric is
+    key, keyspace, session or client. A label for each group is allowed,
+    as there are about as many as nodes (R-PART-5). Each metric is
     described in docs/cluster.md.
 - **R-OBS-2** Structured logs. Logging on the hot path is rate-limited and
   never blocks.

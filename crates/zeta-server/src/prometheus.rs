@@ -408,9 +408,8 @@ type GroupMetric<'a> = (
     &'a dyn Fn(usize) -> Option<Value>,
 );
 
-/// The state of each group this node holds, and who leads the others. The
-/// number of groups is fixed when the cluster is created, so a series for each
-/// is affordable.
+/// The state of each group this node holds, and who leads the others. A cluster
+/// has few groups, about as many as nodes, so a series for each is affordable.
 fn groups(ctx: &Ctx, page: &mut Page) {
     let wall_ms = crate::now_ms();
     let leads = |r: usize| ctx.leads(r as u32);
@@ -524,7 +523,7 @@ fn groups(ctx: &Ctx, page: &mut Page) {
     ];
     for (name, kind, help, get) in metrics {
         page.family(name, kind, help);
-        for r in 0..ctx.dbs.len() {
+        for r in 0..ctx.dbs.count() as usize {
             // The rest says nothing of a group that is only on other nodes.
             if name != "zeta_group_has_leader" && !ctx.is_member(r as u32) {
                 continue;
@@ -590,7 +589,7 @@ fn storage(ctx: &Ctx, page: &mut Page) {
         ctx.log.unsynced_bytes(),
     );
     // One engine holds every group.
-    let Some(db) = ctx.dbs.first() else { return };
+    let Some(db) = ctx.dbs.get(0) else { return };
     let engine = db.engine();
     let debt = ctx.storage_debt();
     page.gauge(

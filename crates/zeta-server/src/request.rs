@@ -73,7 +73,7 @@ async fn run_waiting(
     let group_of = |req: &pb::Request| {
         let op = req.op.as_ref();
         op.map_or(0, |op| {
-            wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k))
+            wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k))
         })
     };
     // About a keyspace this node does not know: to where it is (R-WIRE-2).
@@ -284,7 +284,7 @@ pub(crate) async fn run(
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
-        let group = wire::request_group(op, ctx.cfg.all_groups(), |k| ctx.locate(k));
+        let group = wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k));
         if let Some(addr) = ctx.leader_addr(group) {
             return ctx.forwarder.forward(&addr, req, deadline).await;
         }
@@ -318,7 +318,7 @@ pub(crate) async fn run(
             "only writes and transactions carry an origin".into(),
         ));
     }
-    let group = wire::request_group(&op, ctx.cfg.all_groups(), |k| ctx.locate(k));
+    let group = wire::request_group(&op, ctx.dbs.count(), |k| ctx.locate(k));
     // No keyspace is in the meta group: it is nowhere, or this node learned
     // only just now where.
     if group == layout::META_GROUP
@@ -791,20 +791,16 @@ impl Call<'_> {
         silent.sort_unstable();
         let dir = self.db.directory();
         let table = self.db.placement();
-        let groups: Vec<u32> = (1..self.ctx.cfg.all_groups()).collect();
+        let groups: Vec<u32> = (1..=table.in_use).collect();
         // Away from the network threads: there may be thousands of keyspaces.
         let work = move || {
             let all = dir.keyspaces.by_name.values();
             let at = |d: &Arc<zeta_core::catalog::KeyspaceDef>| crate::usage::Place {
                 group: d.group,
-                moving: d.moving.is_some(),
+                moving: d.moving.is_some() || d.goal.is_some(),
             };
             let place = all.map(|d| (d.name.clone(), at(d))).collect();
-            let on: Vec<_> = groups.iter().map(|g| table.settled_on(*g)).collect();
-            // Groups count from 1.
-            let on = |g: u32| on.get(g as usize - 1).and_then(Option::as_ref);
-            let near = |a, b| on(a).is_some() && on(a) == on(b);
-            crate::usage::report(counted, &place, &groups, near)
+            crate::usage::report(counted, &place, &groups)
         };
         let report = tokio::task::spawn_blocking(work)
             .await
@@ -814,27 +810,27 @@ impl Call<'_> {
 
     /// Move the shard of `keyspace` to group `to`, and wait until it is there.
     async fn move_shard(&self, keyspace: String, to: u32) -> Result<pb::Shard, Error> {
-        if to >= self.ctx.cfg.all_groups() {
-            return Err(Error::InvalidArgument(format!("there is no group {to}")));
-        }
         let input = |tx| Input::SendShard(self.group, keyspace.clone(), to, tx);
         ask(self.ctx, self.deadline, input).await?;
         loop {
             let dir = self.db.directory();
             let def = dir.keyspaces.get(&keyspace)?;
-            if def.moving.is_none() {
-                return match def.group == to {
-                    true => Ok(shard_to_pb(def)),
-                    false => Err(unavailable(format!(
-                        "group {} keeps keyspace {keyspace}: is a node down?",
-                        def.group
-                    ))),
-                };
+            if def.moving.is_none() && def.goal.is_none() && def.group == to {
+                return Ok(shard_to_pb(def));
+            }
+            // Somebody else had another idea.
+            let home = def.home();
+            if home != to {
+                return Err(Error::InvalidArgument(format!(
+                    "keyspace {keyspace} was sent to group {home} meanwhile"
+                )));
             }
             let now = Instant::now();
             // Another node knows more once this one stops.
             if now >= self.deadline || self.ctx.order.stopped.load(Ordering::SeqCst) {
-                return Err(unavailable(format!("{keyspace} is still on its way")));
+                return Err(unavailable(format!(
+                    "keyspace {keyspace} is still on its way to group {to}, and goes on"
+                )));
             }
             let pause = tokio::time::sleep(INSTALL_PAUSE.min(self.deadline - now));
             trace::wait(Stage::Install, pause).await;
@@ -913,7 +909,7 @@ fn shard_to_pb(d: &zeta_core::catalog::KeyspaceDef) -> pb::Shard {
     pb::Shard {
         keyspace: d.name.clone(),
         group: d.group,
-        moving_to: d.moving,
+        moving_to: d.goal.or(d.moving),
     }
 }
 
@@ -931,7 +927,9 @@ async fn topology(
     if t.keyspaces.len() > MAX_PLACEMENTS {
         return Err(Error::LimitExceeded("keyspaces in a topology request"));
     }
-    let groups = 0..ctx.cfg.all_groups();
+    // Those known now: another may begin while this asks around.
+    let count = ctx.dbs.count();
+    let groups = 0..count;
     let leaders = groups
         .clone()
         // Unknown, or a single node (which has no peer addresses): empty.
@@ -949,17 +947,17 @@ async fn topology(
         .keyspaces
         .into_iter()
         .map(|k| pb::Placement {
-            group: ctx.locate(&k),
+            group: ctx.locate(&k).filter(|g| *g < count),
             keyspace: k,
         })
         .collect();
-    let holders = (0..ctx.cfg.all_groups())
+    let holders = (0..count)
         .map(|r| pb::Holders {
             slots: ctx.announced.holders(r),
         })
         .collect();
     let topology = pb::TopologyResponse {
-        groups: ctx.cfg.all_groups(),
+        groups: count,
         leaders,
         placements,
         max_request_bytes: ctx.cfg.max_request_bytes() as u64,
@@ -1089,5 +1087,6 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
     pb::NodesResponse {
         nodes,
         replication_factor: placement.factor,
+        groups: placement.in_use,
     }
 }

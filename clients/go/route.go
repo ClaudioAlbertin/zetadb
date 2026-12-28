@@ -118,26 +118,29 @@ func (c *Client) groupOf(ctx context.Context, deadline time.Time, keyspace strin
 		c.pause(ctx, retryPause)
 	}
 	for _, p := range t.GetPlacements() {
-		if p.Group != nil && p.GetKeyspace() == keyspace && s.place(keyspace, *p.Group) {
+		if p.Group != nil && *p.Group < maxGroups && p.GetKeyspace() == keyspace {
+			s.place(keyspace, *p.Group)
 			return *p.Group, nil
 		}
 	}
 	return metaGroup, nil
 }
 
-// place notes that keyspace is in group, as a node said, and reports whether
-// there is such a group.
-func (s *shared) place(keyspace string, group uint32) bool {
+// place notes that keyspace is in group, as a node said. It may be one that
+// began since this client last asked how many there are.
+func (s *shared) place(keyspace string, group uint32) {
+	if group >= maxGroups {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if int(group) >= len(s.leaders) {
-		return false
+	if missing := int(group) + 1 - len(s.leaders); missing > 0 {
+		s.leaders = append(s.leaders, make([]string, missing)...)
 	}
 	if len(s.placements) >= maxPlacements {
 		clear(s.placements)
 	}
 	s.placements[keyspace] = group
-	return true
 }
 
 // keyspacesOf returns the keyspace that decides where a request goes: the

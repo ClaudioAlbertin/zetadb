@@ -73,6 +73,7 @@ use zeta_proto::{self as wire, ipb};
 use crate::log::{INIT_INDEX, INIT_TERM, InlineWriter, LogWriter, RaftLog};
 use crate::membership::Members;
 use crate::order::{self, Ordered};
+use crate::placement::ShardStep;
 
 /// Identifies a client request across the replica boundary.
 pub type Token = u64;
@@ -901,6 +902,19 @@ impl Replica {
         Ok(true)
     }
 
+    /// Found the group as its replica `id`, with the voters `with`, which it is
+    /// one of: each of them does the same. Refused, with `false`, if the node
+    /// ever held the group.
+    pub fn begin(&mut self, id: u64, with: &[u64]) -> io::Result<bool> {
+        if self.active || self.last_id() != 0 || !with.contains(&id) {
+            return Ok(false);
+        }
+        let conf = conf_state(&Members::voters(with.to_vec()));
+        self.node.mut_store().begin(id, conf)?;
+        self.start_over(true)?;
+        Ok(true)
+    }
+
     /// Replace the Raft node with one on the log as it is now, empty, and
     /// forget all that belonged to the one before. Messages of its that
     /// wait for a write are dropped, as if lost.
@@ -927,7 +941,15 @@ impl Replica {
         self.db.unpin_snapshot();
         let log = self.node.store().handle();
         let id = if active { log.replica().0 } else { NO_REPLICA };
-        self.node = raft_node(&self.tuning, id, 0, log)?;
+        // Where the log of a group just founded begins; of any other, 0.
+        let applied = log.snap_index();
+        if applied > 0 {
+            // The state machine, empty, is there (E-0113).
+            let at = Some(applied);
+            (self.db.apply_batch_from_at(&[], &[], at)).map_err(io_err)?;
+        }
+        self.written = log.last();
+        self.node = raft_node(&self.tuning, id, applied, log)?;
         self.active = active;
         self.order = None;
         self.order_ours.clear();
@@ -944,7 +966,6 @@ impl Replica {
         self.removing = None;
         self.deferred_fetches.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
-        self.written = 0;
         self.catch_up = CatchUp::default();
         self.confirmed = (0, 0);
         self.leaderless_ticks = 0;
@@ -955,7 +976,7 @@ impl Replica {
         self.was_leader = false;
         self.advanced_at = 0;
         self.durable_applied = 0;
-        self.applied = 0;
+        self.applied = applied;
         self.applied_bytes = 0;
         self.ask_for_snapshot()?;
         self.fix_election_timeout();
@@ -2141,7 +2162,11 @@ impl Replica {
                 0,
             ),
             Proposal::SendShard(t, keyspace, to) => (
-                ipb::command::Cmd::Send(ipb::SendShard { keyspace, to }),
+                ipb::command::Cmd::Send(ipb::SendShard {
+                    keyspace,
+                    to,
+                    via: 0,
+                }),
                 Waiting::Admin(t),
                 0,
             ),
@@ -2188,6 +2213,18 @@ impl Replica {
             after: i.after,
         }))
         .is_some()
+    }
+
+    /// As the meta group's leader, propose what [`crate::placement::plan_shards`]
+    /// says about shards. Nobody waits for it. Whether it was proposed.
+    pub fn propose_shard_step(&mut self, s: ShardStep) -> bool {
+        let (keyspace, to, via) = match s {
+            ShardStep::Send(k, to) => (k, to, 0),
+            ShardStep::Pass(k, via) => (k, 0, via),
+        };
+        let send = ipb::SendShard { keyspace, to, via };
+        self.propose_unawaited(ipb::command::Cmd::Send(send))
+            .is_some()
     }
 
     fn propose_unawaited(&mut self, cmd: ipb::command::Cmd) -> Option<u64> {
@@ -3155,7 +3192,10 @@ impl Replica {
                 false => Applied::NotYet,
             },
             Some(ipb::command::Cmd::Send(m)) => {
-                let r = self.db.send_shard_at(&m.keyspace, m.to, at);
+                let r = match m.via {
+                    0 => self.db.send_shard_at(&m.keyspace, m.to, at),
+                    via => self.db.pass_shard_at(&m.keyspace, via, at),
+                };
                 self.ask_now();
                 if let Err(e) = &r
                     && fatal(e)

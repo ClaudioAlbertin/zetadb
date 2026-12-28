@@ -80,10 +80,17 @@ impl Client {
             .copied()
     }
 
-    /// Note that `keyspace` is in `group`, as a node said.
+    /// Note that `keyspace` is in `group`, as a node said. It may be one that
+    /// began since this client last asked how many there are.
     pub(super) fn place(&self, keyspace: &str, group: u32) {
-        if group >= self.shared.groups.load(Ordering::Relaxed) {
+        if group >= zeta_core::layout::MAX_GROUPS {
             return;
+        }
+        if group >= self.shared.groups.load(Ordering::Relaxed) {
+            let mut leaders = self.shared.leaders.lock().expect("client lock");
+            let count = leaders.len().max(group as usize + 1);
+            leaders.resize(count, None);
+            self.shared.groups.fetch_max(group + 1, Ordering::Relaxed);
         }
         let mut p = self.shared.placements.lock().expect("client lock");
         if p.len() >= MAX_PLACEMENTS {
@@ -759,7 +766,8 @@ mod tests {
     }
 
     /// A keyspace that no node knows goes to the meta group, and is looked up
-    /// again the next time; once found, it is not.
+    /// again the next time; once found, it is not, though its group began after
+    /// the client asked how many there are.
     // spec: R-PART-5, R-PART-6
     #[tokio::test]
     async fn only_a_known_placement_is_remembered() {
@@ -771,9 +779,9 @@ mod tests {
                 for p in &mut t.placements {
                     p.group = match asked.fetch_add(1, Ordering::Relaxed) {
                         0 => None,
-                        // No such group.
-                        1 => Some(2),
-                        _ => Some(1),
+                        // No cluster has such a group.
+                        1 => Some(1 << 16),
+                        _ => Some(2),
                     };
                 }
                 true
@@ -785,7 +793,7 @@ mod tests {
             keyspace: "new".into(),
             pk: None,
         });
-        for (group, known, asked) in [(0, None, 1), (0, None, 2), (1, Some(1), 3), (1, Some(1), 3)]
+        for (group, known, asked) in [(0, None, 1), (0, None, 2), (2, Some(2), 3), (2, Some(2), 3)]
         {
             assert_eq!(c.group(&get, c.deadline()).await, Ok(group));
             assert_eq!(c.placement("new"), known);

@@ -45,11 +45,16 @@ pub struct Mover {
     /// Its own draws.
     rng: SimRng,
     zones: bool,
-    /// The groups that move: all but group 0.
+    /// The groups that there are at first, but for group 0.
     groups: Vec<u32>,
+    /// How many an operator may have in use later. None if 0.
+    most: u32,
+    /// The nodes as the meta group's leader knows them, if it has nothing to do
+    /// about replicas.
+    pub idle: Option<BTreeMap<u64, placement::Node>>,
     known: Vec<Known>,
-    /// How long the factor stays, as a node just lost its disk: a group with
-    /// two replicas left must not count on that one.
+    /// How long the factor stays and no node is drained, as one just lost its
+    /// disk: a group with two replicas left must not count on that one.
     rebuilding: u64,
     /// Nodes to be emptied of their replicas.
     drained: Vec<bool>,
@@ -71,11 +76,13 @@ pub fn table_of(store: &Store) -> Arc<Placement> {
 }
 
 impl Mover {
-    pub fn new(seed: u64, nodes: usize, groups: Vec<u32>) -> Mover {
+    pub fn new(seed: u64, nodes: usize, groups: Vec<u32>, most: u32) -> Mover {
         Mover {
             rng: SimRng::new(seed ^ 0x6d6f_7665),
             zones: (seed / 2).is_multiple_of(2),
             groups,
+            most,
+            idle: None,
             known: vec![Known::default(); nodes],
             rebuilding: 0,
             drained: vec![false; nodes],
@@ -100,8 +107,9 @@ impl Mover {
     /// disk. `None` if it is to keep it.
     ///
     /// It may lose it only where no group loses its majority by it: as far as
-    /// any node knows, each group has three voters or more, and all but this
-    /// node's have what they acknowledged. Replicas may be on the move.
+    /// any node knows, each group has three voters or more, and all have what
+    /// they acknowledged. This node's too: were it lost before and about to be
+    /// replaced, that one would count twice. Replicas may be on the move.
     pub fn loses_disk(&mut self, slot: u64, nodes: &Nodes) -> Option<u64> {
         if !self.rng.chance(1, 2) {
             return None;
@@ -113,22 +121,22 @@ impl Mover {
         let stores: Option<Vec<&Store>> = nodes.iter().map(|(_, s)| *s).collect();
         let stores = stores?;
         let holds = |group: u32, id: u64| {
-            let x = stores[slot_of(id) as usize - 1].replica(group).unwrap();
-            x.id() == id
+            let x = stores[slot_of(id) as usize - 1].replica(group);
+            x.is_some_and(|x| x.id() == id)
         };
         let whole = |group: u32| {
             stores.iter().all(|s| {
-                let (id, voters) = {
-                    let x = s.replica(group).unwrap();
-                    (x.id(), x.conf().0)
-                };
-                let there = |&id: &u64| slot_of(id) == slot || holds(group, id);
-                id == 0 || voters.len() >= 3 && voters.iter().all(there)
+                let x = s.replica(group);
+                let (id, voters) = x.map_or((0, Vec::new()), |x| (x.id(), x.conf().0));
+                id == 0 || voters.len() >= 3 && voters.iter().all(|&id| holds(group, id))
             })
         };
-        // The factor may be about to be lower.
-        let many = table.factor >= 3 && table.groups.values().all(|p| p.replicas.len() >= 3);
-        if !many || !whole(0) || !self.groups.iter().all(|r| whole(*r)) {
+        // The factor may be about to be lower, or too few nodes be left for it.
+        let stay = self.drained.iter().filter(|d| !**d).count();
+        let many = table.factor >= 3
+            && stay >= FACTOR
+            && table.groups.values().all(|p| p.replicas.len() >= 3);
+        if !many || !whole(0) || !table.groups.keys().all(|r| whole(*r)) {
             return None;
         }
         if table.groups.values().any(|p| p.done != p.version) {
@@ -142,7 +150,7 @@ impl Mover {
     /// Move everything a step on. `load`: replicas get reasons to move, too.
     /// Returns what the nodes tell each other.
     pub fn step(&mut self, now: u64, load: bool, nodes: &Nodes) -> Vec<Carried> {
-        if load && self.rng.chance(1, 40) {
+        if load && self.rng.chance(1, 40) && now >= self.rebuilding {
             let i = self.rng.below(nodes.len());
             let stay = self.drained.iter().filter(|d| !**d).count();
             // Down to fewer than the factor.
@@ -151,15 +159,19 @@ impl Mover {
             }
         }
         let mut told = Vec::new();
+        self.idle = None;
         for (i, (id, store)) in nodes.iter().enumerate() {
             let Some(store) = store else { continue };
             let table = table_of(store);
-            for &group in [0].iter().chain(&self.groups) {
-                let mut x = store.replica(group).unwrap();
+            for &group in [0].iter().chain(table.groups.keys()) {
+                let Some(mut x) = store.replica(group) else {
+                    continue;
+                };
                 let step =
                     placement::follow(&mut x, group, &table, *id, |_| true, |x, id| x.matched(id));
                 match step.unwrap() {
                     Some(Step::Assigned(_)) => self.stats.push("replicas taken up"),
+                    Some(Step::Begun(_)) => self.stats.push("groups begun"),
                     Some(Step::Retired(_)) => self.stats.push("replicas deleted"),
                     Some(Step::Proposed(MemberChange::Swap(..))) => {
                         self.stats.push("swaps proposed");
@@ -242,13 +254,20 @@ impl Mover {
         if load && now >= self.rebuilding && self.rng.chance(1, 200) {
             self.stats.push("factor changed");
             meta.propose_placement(&PlacementChange {
-                after: 0,
                 factor: Some(2 + self.rng.below(3) as u32),
-                groups: Vec::new(),
+                ..PlacementChange::default()
+            });
+        } else if load && self.most > 0 && self.rng.chance(1, 60) {
+            self.stats.push("number of groups changed");
+            meta.propose_placement(&PlacementChange {
+                in_use: Some(1 + self.rng.below(self.most as usize) as u32),
+                ..PlacementChange::default()
             });
         } else if let Some(c) = plan_placement(table, &all, &meta.db().directory().busy(), carried)
         {
             meta.propose_placement(&c);
+        } else {
+            self.idle = Some(all);
         }
         // Nodes that lost their disks join the meta group again.
         let joined: BTreeMap<u64, u64> = nodes
@@ -280,7 +299,7 @@ impl Mover {
             let Some(s) = s else { continue };
             let version = table_of(s).version;
             for &r in groups {
-                let x = s.replica(r).unwrap();
+                let Some(x) = s.replica(r) else { continue };
                 out += &format!(
                     "  group {r}: id {} last id {} wiped {} leads {} {:?} follows {} term {} last {:?} \
                  applied {} table {}\n",
@@ -308,7 +327,9 @@ impl Mover {
         let ids: Vec<u64> = nodes.iter().map(|(id, _)| *id).collect();
         let placed = |id: u64, s: &Store| {
             table.groups.iter().all(|(r, p)| {
-                let x = s.replica(*r).unwrap();
+                let Some(x) = s.replica(*r) else {
+                    return false;
+                };
                 let mine = p.replicas.iter().find(|r| r.node == id);
                 let mut want: Vec<u64> = p.replicas.iter().map(|r| r.id).collect();
                 want.sort_unstable();
@@ -321,6 +342,7 @@ impl Mover {
         let stay = self.drained.iter().filter(|d| !**d).count();
         let many = stay.min(table.factor as usize);
         table.version > 0
+            && table.groups.len() >= table.in_use as usize
             && table.groups.values().all(|p| p.replicas.len() == many)
             && nodes.iter().all(|(id, s)| {
                 s.is_some_and(|s| {

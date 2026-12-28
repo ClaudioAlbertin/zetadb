@@ -707,6 +707,7 @@ pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementC
         after: c.after,
         factor: c.factor.unwrap_or(0),
         groups: c.groups.iter().map(group).collect(),
+        in_use: c.in_use.unwrap_or(0),
     }
 }
 
@@ -728,6 +729,7 @@ pub fn placement_change_from_pb(
     Ok(zeta_core::PlacementChange {
         after: c.after,
         factor: (c.factor > 0).then_some(c.factor),
+        in_use: (c.in_use > 0).then_some(c.in_use),
         groups: c.groups.into_iter().map(group).collect(),
     })
 }

@@ -31,7 +31,7 @@ use zeta_proto::{self as wire, ipb};
 use zeta_replica::log::{LogJob, LogWriter};
 use zeta_replica::membership::{Members, founding_members, slot_of};
 use zeta_replica::order::{Answer, Body, Id, Limits, Message, Name, Names, Sent, To};
-use zeta_replica::placement::first_placement;
+use zeta_replica::placement::{self, first_placement, plan_shards};
 use zeta_replica::store::{Guard, Store};
 use zeta_replica::{Ack, Prepared, Proposal, ReplicaConfig, Tuning, raft};
 
@@ -40,11 +40,18 @@ mod orders;
 use moving::{Carried, FACTOR, Mover, TICK_MS};
 use orders::{dump, env, indexes, keyspace, part, seeds};
 
+/// The shards, and the groups that there are at first: each has one of them.
+const SHARDS: u32 = 3;
 const GROUPS: u32 = 3;
+/// The most that there can be: others begin when they are to be in use, and
+/// some to carry shards to other nodes.
+const MOST: u32 = 10;
+/// The most that are to be in use.
+const IN_USE: u32 = 5;
 /// The meta group. The numbers used here are one lower than the store's, whose
 /// 0 is the meta group.
-const META: u32 = GROUPS;
-const ALL: u32 = GROUPS + 1;
+const META: u32 = MOST;
+const ALL: u32 = MOST + 1;
 const START_MS: u64 = 1_000_000;
 /// How long requests and faults go on, and how long all has to settle after.
 const LOAD_MS: u64 = 3_000;
@@ -300,7 +307,7 @@ impl Sim {
             reserve_ms: [60, 200, 800][rng.below(3)],
             remember_ms: if rng.chance(1, 2) { 600 } else { 1_500 },
         };
-        let mover = moves.then(|| Mover::new(seed, nodes, (1..ALL).collect()));
+        let mover = moves.then(|| Mover::new(seed, nodes, (1..=GROUPS).collect(), IN_USE));
         let nodes = (1..=nodes as u64).map(|id| Node {
             id,
             wall: Arc::new(AtomicU64::new(START_MS)),
@@ -314,7 +321,7 @@ impl Sim {
         let nodes = nodes.collect();
         let ids = (0..SENDERS / 2).map(|i| {
             let id = (u128::from(rng.next_u64()) << 64) | i as u128;
-            (id, rng.range(0, GROUPS.into()) as u32)
+            (id, rng.range(0, SHARDS.into()) as u32)
         });
         let ids: Vec<_> = ids.collect();
         let sessions = (0..SENDERS).map(|i| Sender {
@@ -335,8 +342,8 @@ impl Sim {
             events: BTreeMap::new(),
             count: 0,
             nodes,
-            shards: vec![0; GROUPS as usize],
-            place: (0..GROUPS).collect(),
+            shards: vec![0; SHARDS as usize],
+            place: (0..SHARDS).collect(),
             mover,
             limits,
             cut: None,
@@ -348,8 +355,8 @@ impl Sim {
             waiting_reads: Vec::new(),
             reads: Vec::new(),
             states: Vec::new(),
-            consumers: (0..GROUPS).map(|_| Consumer::default()).collect(),
-            first: vec![None; GROUPS as usize],
+            consumers: (0..SHARDS).map(|_| Consumer::default()).collect(),
+            first: vec![None; SHARDS as usize],
             stats: Stats::new(),
             early: Arc::default(),
         }
@@ -391,7 +398,7 @@ impl Sim {
             let r = self.replica(node, *g).unwrap();
             r.db().catalog().by_name.contains_key(&keyspace(shard))
         };
-        let mut all = (0..GROUPS).filter(|g| self.holds(node, *g)).filter(has);
+        let mut all = (0..MOST).filter(|g| self.holds(node, *g)).filter(has);
         let one = all.next();
         assert_eq!(all.next(), None, "node {node}: two groups have {shard}");
         one
@@ -410,7 +417,7 @@ impl Sim {
     fn follow_directory(&mut self) {
         let Some(l) = self.leader(META) else { return };
         let dir = self.replica(l, META).unwrap().db().directory();
-        for s in 0..GROUPS {
+        for s in 0..SHARDS {
             if let Ok(g) = dir.locate(&keyspace(s)) {
                 self.place[s as usize] = g - 1;
             }
@@ -424,14 +431,14 @@ impl Sim {
 
     fn open(&mut self, node: usize) {
         let slots = (1..=self.nodes.len() as u64).collect();
-        let (seed, limits) = (self.rng.next_u64(), self.limits);
+        let seed = self.rng.next_u64();
         let n = &mut self.nodes[node];
         n.wall.store(self.now + n.skew, Ordering::Relaxed);
         let vfs = Arc::new(n.vfs.clone());
         let cfg = config(n.id, seed / 5 * 5 + self.seed % 5, &n.wall);
         n.writer = Arc::default();
         let founds = |r| (r, founding_members(r, &slots, FACTOR));
-        let mut groups: Vec<_> = (0..ALL).map(founds).collect();
+        let mut groups: Vec<_> = (0..=GROUPS).map(founds).collect();
         if n.id != node as u64 + 1 {
             // It is to join the meta group, and has no other yet.
             groups[0].1 = Members::default();
@@ -442,21 +449,38 @@ impl Sim {
             rng: Mutex::new(SimRng::new(seed)),
             width: 1 + (seed >> 16) as usize % 4,
         }));
-        for g in 0..GROUPS {
-            let mut r = store.replica(g + 1).unwrap();
-            r.order_as(g, limits).unwrap();
-            // Some answer as the server does, the others with the rest.
-            if (seed >> 32 >> g).is_multiple_of(2) {
-                let early = self.early.clone();
-                r.answer_orders(Arc::new(move |all| {
-                    early.lock().unwrap().extend(all);
-                    Vec::new()
-                }));
-            }
-        }
         n.store = Some(store);
         n.installs.fill(0);
         n.restart_at = None;
+        for g in 0..GROUPS {
+            self.order(node, g);
+        }
+    }
+
+    /// The node has just opened the group.
+    fn order(&mut self, node: usize, g: u32) {
+        let (limits, early) = (self.limits, self.early.clone());
+        let mut r = self.replica(node, g).unwrap();
+        r.order_as(g, limits).unwrap();
+        // Some answer as the server does, the others with the rest.
+        if (self.now / 7 + u64::from(g)).is_multiple_of(2) {
+            r.answer_orders(Arc::new(move |all| {
+                early.lock().unwrap().extend(all);
+                Vec::new()
+            }));
+        }
+    }
+
+    /// Open the groups that the node now knows of.
+    fn find_groups(&mut self, node: usize) {
+        let table = self.replica(node, META).unwrap().db().placement();
+        for &g in table.groups.keys() {
+            if self.replica(node, g - 1).is_none() {
+                self.nodes[node].store.as_ref().unwrap().begin(g).unwrap();
+                self.order(node, g - 1);
+                self.stat("groups found");
+            }
+        }
     }
 
     fn crash(&mut self, node: usize) {
@@ -526,7 +550,7 @@ impl Sim {
         r.handle_ready()
             .unwrap_or_else(|e| panic!("node {node}, group {g}: {e}"));
         // No transaction has a place yet.
-        let begins = g != META && self.first[g as usize].is_none() && r.db().ordered();
+        let begins = g < SHARDS && self.first[g as usize].is_none() && r.db().ordered();
         let first = begins.then(|| {
             let ts = r.db().commit_ts();
             (ts, records(r.db(), g, ts).unwrap())
@@ -619,9 +643,12 @@ impl Sim {
             if !tick && !wrote {
                 continue;
             }
+            if tick {
+                self.find_groups(i);
+            }
             for g in 0..ALL {
-                if tick {
-                    self.replica(i, g).unwrap().tick();
+                if let Some(mut r) = self.replica(i, g).filter(|_| tick) {
+                    r.tick();
                 }
                 self.ready(i, g);
             }
@@ -640,6 +667,16 @@ impl Sim {
 
     fn move_replicas(&mut self) {
         let Some(mut m) = self.mover.take() else {
+            // All of them stay as they are.
+            let node = |n: &Node| placement::Node {
+                id: n.id,
+                zone: String::new(),
+                removed: false,
+                live: n.store.is_some(),
+                lost: false,
+            };
+            let nodes = self.nodes.iter().map(|n| (n.id, node(n))).collect();
+            self.move_shards(&nodes);
             return;
         };
         for c in m.step(self.now, !self.calm, &self.held()) {
@@ -650,14 +687,43 @@ impl Sim {
         for what in std::mem::take(&mut m.stats) {
             self.stat(what);
         }
+        if let Some(nodes) = &m.idle {
+            self.move_shards(nodes);
+        }
         self.mover = Some(m);
+    }
+
+    /// The meta group's leader sees to it that shards get to where they are to
+    /// be.
+    fn move_shards(&mut self, nodes: &BTreeMap<u64, placement::Node>) {
+        let Some(l) = self.leader(META) else { return };
+        let mut r = self.replica(l, META).unwrap();
+        let (table, dir) = (r.db().placement(), r.db().directory());
+        let steps = plan_shards(&table, &dir, nodes);
+        let place = steps.place.is_some_and(|c| r.propose_placement(&c));
+        for s in steps.shards {
+            r.propose_shard_step(s);
+        }
+        drop(r);
+        if place {
+            self.stat("groups sent for shards");
+        }
+        self.ready(l, META);
     }
 
     /// As a server's leaders do with what the meta group has.
     fn install_catalogs(&mut self, node: usize) {
         let dir = self.replica(node, META).unwrap().db().directory();
-        for g in 0..GROUPS {
-            let mut r = self.replica(node, g).unwrap();
+        for g in 0..MOST {
+            let Some(mut r) = self.replica(node, g) else {
+                continue;
+            };
+            if g >= GROUPS && r.is_leader() && !r.is_ordered() {
+                r.propose_order();
+                drop(r);
+                self.ready(node, g);
+                continue;
+            }
             if let Some(i) = r.db().catalog_behind(&dir).unwrap()
                 && r.is_leader()
                 && r.propose_install(&i)
@@ -681,7 +747,7 @@ impl Sim {
         }
         if self.rng.chance(1, 100) {
             // Another client's session, or an index that comes too late.
-            let g = self.rng.range(0, GROUPS.into()) as u32;
+            let g = self.rng.range(0, SHARDS.into()) as u32;
             if self.rng.chance(1, 3) {
                 // One whose session was never registered, or is forgotten.
                 let origin = Origin {
@@ -710,8 +776,14 @@ impl Sim {
         if self.rng.chance(1, 150)
             && let Some(i) = self.leader(META)
         {
-            let shard = self.rng.range(0, GROUPS.into()) as u32;
-            let to = self.rng.range(0, GROUPS.into()) as u32 + 1;
+            let shard = self.rng.range(0, SHARDS.into()) as u32;
+            let table = self.replica(i, META).unwrap().db().placement();
+            let to = self.rng.range(0, table.in_use.max(1).into()) as u32 + 1;
+            // Nothing carries it to other nodes unless replicas move.
+            let on = |g| table.settled_on(g);
+            if self.mover.is_none() && on(self.place[shard as usize] + 1) != on(to) {
+                return;
+            }
             let mut r = self.replica(i, META).unwrap();
             r.propose(Proposal::SendShard(u64::MAX, keyspace(shard), to));
             drop(r);
@@ -728,7 +800,7 @@ impl Sim {
             self.nodes[i].writer.slow.store(slow, Ordering::Relaxed);
         }
         if self.rng.chance(1, 400) {
-            let g = self.rng.range(0, GROUPS.into()) as u32;
+            let g = self.rng.range(0, MOST.into()) as u32;
             let Some(i) = self.leader(g) else { return };
             let mut r = self.replica(i, g).unwrap();
             if let Some(to) = r.transfer_target() {
@@ -827,11 +899,11 @@ impl Sim {
         let all = if self.rng.chance(1, 3) {
             1
         } else {
-            self.rng.range(2, u64::from(GROUPS) + 1)
+            self.rng.range(2, u64::from(SHARDS) + 1)
         };
         let mut groups = BTreeSet::new();
         while (groups.len() as u64) < all {
-            groups.insert(self.rng.range(0, GROUPS.into()) as u32);
+            groups.insert(self.rng.range(0, SHARDS.into()) as u32);
         }
         let parts = groups
             .iter()
@@ -842,7 +914,7 @@ impl Sim {
 
     /// The parts of one that names `g` first, and others or not.
     fn from(&mut self, g: u32) -> Vec<(u32, Arc<Body>)> {
-        let mut others: Vec<u32> = (0..GROUPS).filter(|o| *o != g).collect();
+        let mut others: Vec<u32> = (0..SHARDS).filter(|o| *o != g).collect();
         if self.rng.chance(1, 2) {
             others.reverse();
         }
@@ -1099,7 +1171,7 @@ impl Sim {
     /// one timestamp, from leaders that hold a lease.
     fn start_read(&mut self) {
         self.read_aside();
-        let mut shards: Vec<u32> = (0..GROUPS).collect();
+        let mut shards: Vec<u32> = (0..SHARDS).collect();
         shards.remove(self.rng.below(shards.len()));
         shards.truncate(self.rng.range(1, 3) as usize);
         let mut ts = 0;
@@ -1146,7 +1218,7 @@ impl Sim {
 
     /// A strong read of a record that does not go through its group, if it can.
     fn read_aside(&mut self) {
-        let shard = self.rng.range(0, GROUPS.into()) as u32;
+        let shard = self.rng.range(0, SHARDS.into()) as u32;
         let group = self.route(shard);
         let Some(node) = self.leader(group) else {
             return;
@@ -1239,7 +1311,7 @@ impl Sim {
     fn read_state(&mut self) {
         let (i, s) = (
             self.rng.below(self.nodes.len()),
-            self.rng.range(0, GROUPS.into()) as u32,
+            self.rng.range(0, SHARDS.into()) as u32,
         );
         let back = hlc::from_millis(self.rng.range(0, 300));
         let Some(g) = self.nodes[i].store.as_ref().and_then(|_| self.holder(i, s)) else {
@@ -1262,7 +1334,7 @@ impl Sim {
     fn consume(&mut self) {
         let (i, s) = (
             self.rng.below(self.nodes.len()),
-            self.rng.range(0, GROUPS.into()) as u32,
+            self.rng.range(0, SHARDS.into()) as u32,
         );
         let limit = self.rng.range(1, 6) as u32;
         let c = &self.consumers[s as usize];
@@ -1319,7 +1391,7 @@ impl Sim {
                 let slots = (1..=self.nodes.len() as u64).collect();
                 let mut r = self.replica(l, META).unwrap();
                 if r.db().placement().version == 0 {
-                    r.propose_placement(&first_placement(1..ALL, &slots, FACTOR));
+                    r.propose_placement(&first_placement(1..=GROUPS, &slots, FACTOR));
                     drop(r);
                     self.ready(l, META);
                 }
@@ -1347,7 +1419,7 @@ impl Sim {
                 {
                     // In this order, so that each group's is in its group.
                     let mut r = self.replica(l, META).unwrap();
-                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, ALL);
+                    let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, GROUPS + 1);
                     r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
                     drop(r);
                     self.ready(l, META);
@@ -1399,9 +1471,11 @@ impl Sim {
             };
             let dir = r.db().directory();
             drop(r);
-            let there = dir.moving().is_empty();
+            let in_use = self.replica(i, META).unwrap().db().placement().in_use;
+            let mut all = dir.keyspaces.by_name.values();
+            let there = all.all(|d| (d.moving, d.goal) == (None, None) && d.group <= in_use);
             there
-                && (0..GROUPS).all(|s| {
+                && (0..SHARDS).all(|s| {
                     let g = dir.locate(&keyspace(s)).map(|g| g - 1);
                     let held = |g: u32| self.replica(i, g).is_some_and(|r| r.active());
                     g.is_ok_and(|g| self.holder(i, s) == Some(g).filter(|g| held(*g)))
@@ -1413,7 +1487,9 @@ impl Sim {
             && idle
             && self.waiting_reads.is_empty()
             && (0..self.nodes.len()).all(|i| {
-                (0..GROUPS).all(|g| {
+                let groups = self.replica(i, META).unwrap().db().placement();
+                let groups: Vec<u32> = groups.groups.keys().map(|g| g - 1).collect();
+                groups.into_iter().all(|g| {
                     if self.replica(i, g).is_some_and(|r| !r.active()) {
                         return true;
                     }
@@ -1506,7 +1582,13 @@ impl Sim {
             s += &m.standing(&self.held(), &all);
         }
         for i in 0..self.nodes.len() {
-            for g in 0..GROUPS {
+            if let Some(r) = self.replica(i, META) {
+                let dir = r.db().directory();
+                let all = dir.keyspaces.by_name.values();
+                let all: Vec<_> = all.map(|d| (d.id, d.group, d.moving, d.goal)).collect();
+                s += &format!("\nnode {i}: {all:?} {:?}", r.db().placement());
+            }
+            for g in 0..MOST {
                 let Some(mut r) = self.replica(i, g) else {
                     continue;
                 };
@@ -1534,7 +1616,8 @@ impl Sim {
     }
 
     fn check(&mut self) {
-        for g in 0..GROUPS {
+        let table = self.replica(0, META).unwrap().db().placement();
+        for g in table.groups.keys().map(|g| g - 1) {
             let all = 0..self.nodes.len();
             let on = all.filter(|i| self.holds(*i, g)).count();
             match &self.mover {
@@ -1666,16 +1749,13 @@ impl Sim {
             assert_eq!(*saw, is, "read at {} of {:?}", r.ts, r.name);
         }
         for i in 0..self.nodes.len() {
-            for g in (0..GROUPS)
-                .filter(|g| self.holds(i, *g))
-                .collect::<Vec<_>>()
-            {
+            for g in (0..MOST).filter(|g| self.holds(i, *g)).collect::<Vec<_>>() {
                 let db = self.replica(i, g).unwrap().db().clone();
                 db.check_changes().unwrap();
                 db.check_expiries().unwrap();
                 let ts = db.commit_ts();
                 let (cat, mut ids) = (db.catalog(), BTreeSet::new());
-                for s in (0..GROUPS).filter(|s| cat.by_name.contains_key(&keyspace(*s))) {
+                for s in (0..SHARDS).filter(|s| cat.by_name.contains_key(&keyspace(*s))) {
                     let has = records(&db, s, ts).unwrap();
                     assert_eq!(has, model(s, ts), "node {i}, shard {s} in the end");
                     ids.insert(self.shards[s as usize]);
@@ -1695,9 +1775,9 @@ impl Sim {
     /// gave comes after that.
     fn replay(&mut self) -> Logged {
         let mut l = Logged {
-            installs: vec![0; GROUPS as usize],
-            owner: vec![None; GROUPS as usize],
-            late: vec![false; GROUPS as usize],
+            installs: vec![0; MOST as usize],
+            owner: vec![None; SHARDS as usize],
+            late: vec![false; SHARDS as usize],
             ..Logged::default()
         };
         let logs = std::mem::take(&mut self.logs);
@@ -1705,7 +1785,7 @@ impl Sim {
             let indexes: Vec<u64> = log.keys().copied().collect();
             assert!(indexes.windows(2).all(|w| w[0] + 1 == w[1]), "a hole");
         }
-        let logs = logs[..GROUPS as usize].iter();
+        let logs = logs[..MOST as usize].iter();
         let mut logs: Vec<_> = logs.map(|l| l.values().peekable()).collect();
         loop {
             let mut any = false;

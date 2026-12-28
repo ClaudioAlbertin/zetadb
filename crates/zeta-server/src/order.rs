@@ -227,7 +227,7 @@ impl Drop for Registered<'_> {
 /// node leads some group. One timer for everybody: with one for each of them,
 /// the runtime's threads mostly wait for each other to set theirs.
 pub(crate) async fn watch(ctx: Arc<Ctx>) {
-    let leaders = || (0..ctx.cfg.all_groups()).map(|r| ctx.leader(r)).collect();
+    let leaders = || (0..ctx.dbs.count()).map(|r| ctx.leader(r)).collect();
     let mut before: Vec<u64> = leaders();
     loop {
         tokio::time::sleep(LOOK).await;
@@ -258,7 +258,7 @@ fn send(ctx: &Ctx, group: u32, m: Message, turn: &Arc<Turn>) -> Result<(), Error
             TrySendError::Disconnected(_) => Error::NotLeader { leader: None },
         });
     }
-    let Some(p) = ctx.peers.get(&node) else {
+    let Some(p) = ctx.peer(node) else {
         return Err(Error::NotLeader { leader: None });
     };
     p.send(PeerMsg::Part(group, m, turn.deadline()));
@@ -544,7 +544,7 @@ async fn attempts(
 /// The same without asking the group's thread, if that is not needed.
 fn read_aside(ctx: &Ctx, group: u32, names: &Names) -> Option<u64> {
     let reads = ctx.status[group as usize].order_reads.get()?;
-    let gate = &ctx.gates[group as usize];
+    let gate = ctx.dbs.gate(group);
     let now = || Instant::now().duration_since(ctx.epoch).as_nanos() as u64;
     // It leads for all of this, so nobody else has answered a client.
     let ticket = gate.open(now())?;

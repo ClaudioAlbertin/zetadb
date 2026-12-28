@@ -208,6 +208,9 @@ const (
 	// every node if there are fewer nodes. Replicas are added or taken out one
 	// after the other.
 	NodesRequest_REPLICATE NodesRequest_Action = 5
+	// Keep the keyspaces in `groups` groups from now on (R-PART-5): those that
+	// are missing begin, and what is in any after them goes to these.
+	NodesRequest_GROUPS NodesRequest_Action = 6
 )
 
 // Enum value maps for NodesRequest_Action.
@@ -219,6 +222,7 @@ var (
 		3: "EVACUATE",
 		4: "ZONE",
 		5: "REPLICATE",
+		6: "GROUPS",
 	}
 	NodesRequest_Action_value = map[string]int32{
 		"LIST":      0,
@@ -227,6 +231,7 @@ var (
 		"EVACUATE":  3,
 		"ZONE":      4,
 		"REPLICATE": 5,
+		"GROUPS":    6,
 	}
 )
 
@@ -3039,8 +3044,8 @@ func (x *TopologyRequest) GetKeyspaces() []string {
 
 type TopologyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cluster's groups, the meta group (group 0) included, fixed when
-	// it was created. A keyspace lives wholly in one of the others, which
+	// How many groups the node knows of, the meta group (group 0) included.
+	// More may begin (R-PART-5). A keyspace lives wholly in one of the others, which
 	// the meta group chose when the keyspace was created, and where it stays
 	// until it is moved (`shards`, R-PART-8). A request about a keyspace goes
 	// to its group's leader; a transaction to that of the first keyspace it
@@ -3247,6 +3252,7 @@ type NodesRequest struct {
 	Slots             []uint64               `protobuf:"varint,2,rep,packed,name=slots,proto3" json:"slots,omitempty"`
 	Zone              string                 `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
 	ReplicationFactor uint32                 `protobuf:"varint,4,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	Groups            uint32                 `protobuf:"varint,5,opt,name=groups,proto3" json:"groups,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -3309,14 +3315,23 @@ func (x *NodesRequest) GetReplicationFactor() uint32 {
 	return 0
 }
 
+func (x *NodesRequest) GetGroups() uint32 {
+	if x != nil {
+		return x.Groups
+	}
+	return 0
+}
+
 type NodesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Every node the meta group's leader knows, by slot.
 	Nodes []*Node `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"`
 	// On how many nodes each group is to be; 0 while the cluster is forming.
 	ReplicationFactor uint32 `protobuf:"varint,2,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// In how many groups the keyspaces are, or are to be; 0 likewise.
+	Groups        uint32 `protobuf:"varint,3,opt,name=groups,proto3" json:"groups,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodesResponse) Reset() {
@@ -3359,6 +3374,13 @@ func (x *NodesResponse) GetNodes() []*Node {
 func (x *NodesResponse) GetReplicationFactor() uint32 {
 	if x != nil {
 		return x.ReplicationFactor
+	}
+	return 0
+}
+
+func (x *NodesResponse) GetGroups() uint32 {
+	if x != nil {
+		return x.Groups
 	}
 	return 0
 }
@@ -3469,10 +3491,10 @@ func (x *Node) GetReplicas() uint32 {
 // group's leader.
 type ShardsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Move a shard to another group, and answer once it is there. The two groups
-	// must have their replicas on the same nodes. If the group that has it
-	// cannot give it for a few seconds, because a node is down for one, it keeps
-	// it: UNAVAILABLE.
+	// Move a shard to another group, and answer once it is there. To a group on
+	// other nodes its data is copied first, which takes as long as it takes,
+	// while the shard is used. UNAVAILABLE if it is not there by the deadline: it
+	// goes on.
 	Move *MoveShard `protobuf:"bytes,1,opt,name=move,proto3" json:"move,omitempty"`
 	// List those of the keyspaces that come after this one by name, 1,000 at
 	// most. Not with `move`, which is answered with that shard.
@@ -3999,7 +4021,8 @@ type Shard struct {
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// The group that has it, or had it last if it is just changing hands.
 	Group uint32 `protobuf:"varint,2,opt,name=group,proto3" json:"group,omitempty"`
-	// Where it is to go, while it is on its way.
+	// Where it is to end up, while it is on its way. To get to a group on other
+	// nodes, it is in a spare group for a while.
 	MovingTo      *uint32 `protobuf:"varint,3,opt,name=moving_to,json=movingTo,proto3,oneof" json:"moving_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5669,12 +5692,13 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\tPlacement\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\x05group\x18\x02 \x01(\rH\x00R\x05group\x88\x01\x01B\b\n" +
-	"\x06_group\"\xef\x01\n" +
+	"\x06_group\"\x93\x02\n" +
 	"\fNodesRequest\x124\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1c.zeta.v1.NodesRequest.ActionR\x06action\x12\x14\n" +
 	"\x05slots\x18\x02 \x03(\x04R\x05slots\x12\x12\n" +
 	"\x04zone\x18\x03 \x01(\tR\x04zone\x12-\n" +
-	"\x12replication_factor\x18\x04 \x01(\rR\x11replicationFactor\"P\n" +
+	"\x12replication_factor\x18\x04 \x01(\rR\x11replicationFactor\x12\x16\n" +
+	"\x06groups\x18\x05 \x01(\rR\x06groups\"\\\n" +
 	"\x06Action\x12\b\n" +
 	"\x04LIST\x10\x00\x12\n" +
 	"\n" +
@@ -5682,10 +5706,13 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x05ADMIT\x10\x02\x12\f\n" +
 	"\bEVACUATE\x10\x03\x12\b\n" +
 	"\x04ZONE\x10\x04\x12\r\n" +
-	"\tREPLICATE\x10\x05\"c\n" +
+	"\tREPLICATE\x10\x05\x12\n" +
+	"\n" +
+	"\x06GROUPS\x10\x06\"{\n" +
 	"\rNodesResponse\x12#\n" +
 	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\x12-\n" +
-	"\x12replication_factor\x18\x02 \x01(\rR\x11replicationFactor\"\xa4\x01\n" +
+	"\x12replication_factor\x18\x02 \x01(\rR\x11replicationFactor\x12\x16\n" +
+	"\x06groups\x18\x03 \x01(\rR\x06groups\"\xa4\x01\n" +
 	"\x04Node\x12\x12\n" +
 	"\x04slot\x18\x01 \x01(\x04R\x04slot\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12\x12\n" +

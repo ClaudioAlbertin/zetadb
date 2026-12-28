@@ -23,7 +23,7 @@ use crate::{MemberChange, Replica};
 
 /// The first table, of a cluster founded by the nodes `slots`: the replicas
 /// that they created `groups` with ([`founding_members`]), the first of
-/// each preferred as its leader.
+/// each preferred as its leader. All of them are in use.
 pub fn first_placement(
     groups: impl IntoIterator<Item = u32>,
     slots: &BTreeSet<u64>,
@@ -37,10 +37,12 @@ pub fn first_placement(
         let replica = |id| PlacedReplica { id, node: id };
         (group, Place::On(on.into_iter().map(replica).collect()))
     };
+    let groups: Vec<_> = groups.into_iter().map(place).collect();
     PlacementChange {
         after: 0,
         factor: Some(factor as u32),
-        groups: groups.into_iter().map(place).collect(),
+        in_use: groups.iter().map(|(g, _)| *g).max(),
+        groups,
     }
 }
 
@@ -154,6 +156,8 @@ pub fn carried(
 pub enum Hold {
     /// Take this one up.
     Assign(u64),
+    /// Found the group as this one.
+    Begin(u64),
     /// Delete the one it has.
     Retire,
 }
@@ -174,6 +178,15 @@ pub fn plan_replica(
         // Not by a copy older than the replica: it could not name it yet.
         return (!named && version >= held >> SLOT_BITS).then_some(Hold::Retire);
     }
+    // Also if it is to be replaced already: the others may need its vote for
+    // that.
+    let founders = placed.founders();
+    let mut mine = placed.all().filter(|r| r.node == node);
+    if last == 0
+        && let Some(r) = mine.find(|r| founders.contains(&r.id))
+    {
+        return Some(Hold::Begin(r.id));
+    }
     let mine = placed.replicas.iter().find(|r| r.node == node);
     mine.filter(|r| r.id > last).map(|r| Hold::Assign(r.id))
 }
@@ -183,6 +196,8 @@ pub fn plan_replica(
 pub enum Step {
     /// It took up this replica.
     Assigned(u64),
+    /// It founded the group as this one.
+    Begun(u64),
     /// It deleted this one.
     Retired(u64),
     /// As leader, it proposed this change of the group's members.
@@ -211,6 +226,15 @@ pub fn follow(
             return Ok(Some(Step::Retired(held)));
         }
         Some(Hold::Assign(id)) => return Ok(x.assign(id)?.then_some(Step::Assigned(id))),
+        Some(Hold::Begin(id)) => {
+            let with = placed.map(Placed::founders).unwrap_or_default();
+            let begun = x.begin(id, &with)?;
+            if begun && with.len() == 1 {
+                // There is nobody to wait for.
+                x.campaign();
+            }
+            return Ok(begun.then_some(Step::Begun(id)));
+        }
         None => {}
     }
     let Some(placed) = placed.filter(|_| x.is_leader() && !x.transferring()) else {
@@ -258,8 +282,10 @@ pub struct Node {
 struct Plan<'a> {
     table: &'a Placement,
     nodes: &'a BTreeMap<u64, Node>,
-    /// How many replicas the table gives each node.
+    /// How many replicas of groups in use the table gives each node, and of how
+    /// many it is the preferred leader.
     load: BTreeMap<u64, usize>,
+    leads: BTreeMap<u64, usize>,
     /// Nodes that are to take a replica up, and those giving one up.
     receiving: BTreeSet<u64>,
     giving: BTreeSet<u64>,
@@ -326,9 +352,41 @@ impl<'a> Plan<'a> {
     fn change(&self, group: u32, place: Place) -> PlacementChange {
         PlacementChange {
             after: self.table.version,
-            factor: None,
             groups: vec![(group, place)],
+            ..PlacementChange::default()
         }
+    }
+
+    /// Begin `group` on the nodes with the fewest replicas, in as many zones as
+    /// can be, first the one that leads the fewest groups. Only once enough are
+    /// up: with fewer founders, it could be lost with one of them. A node that
+    /// is just being replaced is not in `nodes`, but comes back.
+    fn begin(&self, group: u32) -> Option<PlacementChange> {
+        let all = self.table.groups.values().flat_map(Placed::all);
+        let mut stay: BTreeSet<u64> = all.map(|r| slot_of(r.id)).collect();
+        stay.extend(self.nodes.keys());
+        stay.retain(|s| self.nodes.get(s).is_none_or(|n| !n.removed));
+        let stay = stay.len();
+        let mut x = Placed::default();
+        for _ in 0..stay.min(self.table.factor as usize) {
+            let on = &x.replicas;
+            let at = |(s, _): &(u64, &Node)| (self.in_zone(on, self.zone(*s)), self.load(*s), *s);
+            let all = self.others(&x).filter(|(_, n)| n.live);
+            let (slot, n) = all.min_by_key(at)?;
+            let (id, node) = (slot, n.id);
+            x.replicas.push(PlacedReplica { id, node });
+        }
+        let first = |r: &PlacedReplica| self.leads(r);
+        x.replicas.sort_by_key(first);
+        for r in &mut x.replicas {
+            r.id = 0;
+        }
+        (!x.replicas.is_empty()).then(|| self.change(group, Place::On(x.replicas)))
+    }
+
+    /// How many groups in use prefer the replica's node as their leader.
+    fn leads(&self, r: &PlacedReplica) -> usize {
+        self.leads.get(&slot_of(r.id)).copied().unwrap_or(0)
     }
 
     /// The group with the replica at `at` replaced by a new one on `node`, or
@@ -407,12 +465,15 @@ impl<'a> Plan<'a> {
 ///    other group;
 /// 4. a group on fewer nodes than the factor, and than there are, gets one
 ///    more; one on more nodes than the factor gives one up;
-/// 5. a replica moves to a zone that has two fewer of its group;
-/// 6. a replica moves to a node that has two fewer, unless zones got less
+/// 5. a group that is to be in use and does not exist yet begins;
+/// 6. a replica moves to a zone that has two fewer of its group;
+/// 7. a replica moves to a node that has two fewer, unless zones got less
 ///    even;
-/// 7. the preferred leader changes to a node that is it for two groups fewer.
+/// 8. the preferred leader changes to a node that is it for two groups fewer.
 ///
-/// The last three wait until no replica is to be replaced (3).
+/// The last four wait until no replica is to be replaced (3). Spare groups
+/// ([`Placement::in_use`]) count for none of the last three: they are where
+/// [`plan_shards`] wants them.
 ///
 /// Nothing is placed on a node that is down, but nothing moves away from it
 /// either (R-HA-5). A node takes up one replica at a time, except for those it
@@ -434,13 +495,18 @@ pub fn plan_placement(
         table,
         nodes,
         load: BTreeMap::new(),
+        leads: BTreeMap::new(),
         receiving: BTreeSet::new(),
         giving: BTreeSet::new(),
     };
     let mut settled = Vec::new();
     for (&group, x) in &table.groups {
-        for r in &x.replicas {
+        let used = group <= table.in_use;
+        for r in x.replicas.iter().filter(|_| used) {
             *p.load.entry(slot_of(r.id)).or_default() += 1;
+        }
+        if let Some(r) = x.replicas.first().filter(|_| used) {
+            *p.leads.entry(slot_of(r.id)).or_default() += 1;
         }
         if x.done == x.version {
             if !busy.contains(&group) {
@@ -493,6 +559,11 @@ pub fn plan_placement(
     if table.groups.values().any(unwanted) {
         return None;
     }
+    let new = (1..=table.in_use).find(|g| !table.groups.contains_key(g));
+    if let Some(c) = new.and_then(|g| p.begin(g)) {
+        return Some(c);
+    }
+    settled.retain(|(group, _)| *group <= table.in_use);
     // The best move for balance: how much more even it makes the zones, and
     // then the nodes.
     let mut best: Option<((usize, usize), u32, usize, &Node)> = None;
@@ -521,13 +592,7 @@ pub fn plan_placement(
     if let Some((_, group, at, node)) = best {
         return Some(p.put(group, at, node));
     }
-    let mut leads = BTreeMap::<u64, usize>::new();
-    for x in table.groups.values() {
-        if let Some(r) = x.replicas.first() {
-            *leads.entry(slot_of(r.id)).or_default() += 1;
-        }
-    }
-    let leads = |r: &PlacedReplica| leads.get(&slot_of(r.id)).copied().unwrap_or(0);
+    let leads = |r: &PlacedReplica| p.leads(r);
     settled.iter().find_map(|(group, x)| {
         let (first, rest) = x.replicas.split_first()?;
         let (at, to) = rest.iter().enumerate().min_by_key(|(_, r)| leads(r))?;
@@ -538,6 +603,9 @@ pub fn plan_placement(
         })
     })
 }
+
+mod shards;
+pub use shards::{MAX_STEPS, ShardStep, ShardSteps, plan_shards};
 
 #[cfg(test)]
 mod tests;

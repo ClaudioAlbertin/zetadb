@@ -48,17 +48,17 @@ pub struct Config {
     /// Internal sizes, of which only `max_log_bytes` is a setting: tests
     /// shrink them to exercise checkpoints and snapshots.
     pub tuning: Tuning,
-    /// The groups keyspaces are spread over, besides the meta group: the
-    /// same on every node and fixed when the cluster is created. A node
-    /// refuses to start on data written with another count. 0 is as many as the
-    /// cluster has, and for a new one as many as nodes that found it (E-0322).
+    /// The groups that keyspaces are spread over, besides the meta group. The
+    /// cluster is founded with it: give every founder the same. 0 is as many
+    /// as nodes that found it (E-0322). Later the table of placements holds it
+    /// (R-PART-5).
     pub groups: u32,
     /// How many nodes hold a replica of each group (R-HA-1), or all nodes
     /// if there are fewer. The cluster is founded with it: give every node
     /// the same. Later the table of placements holds it (R-PART-7).
     pub replication_factor: usize,
-    /// Replica threads: 0 (the default) for one per core, up to one per
-    /// group (R-PERF-4). Not a setting operators see; tests fix it.
+    /// Replica threads: 0 (the default) for one per core (R-PERF-4). Not a
+    /// setting operators see; tests fix it.
     pub replica_threads: u32,
     /// Where the admin endpoint listens (R-WIRE-3): health, readiness,
     /// metrics and status. `None`: no endpoint.
@@ -131,15 +131,8 @@ impl Config {
         }
     }
 
-    /// Every group of the cluster: the meta group (group 0, R-PART-6) and
-    /// those that keyspaces are spread over.
-    pub(crate) fn all_groups(&self) -> u32 {
-        // Invariant: a node settles the count before it opens its data.
-        assert!(self.groups > 0, "the number of groups is not settled");
-        self.groups + 1
-    }
-
-    /// Every group of a cluster that this node founds.
+    /// Every group of a cluster that this node founds: the meta group (group 0,
+    /// R-PART-6) and those that keyspaces are spread over.
     pub(crate) fn founding_groups(&self) -> u32 {
         match self.groups {
             0 => (self.peers.len() as u32).clamp(1, MAX_GROUPS - 1) + 1,

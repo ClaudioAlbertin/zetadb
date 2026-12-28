@@ -14,7 +14,7 @@ deterministic simulation, grows with the code from the start.
 |---|---|---|
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
-| 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-18): fixed groups, routing, cross-group transactions, the meta group; splits to do |
+| 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-18): groups whose number can change, routing, cross-group transactions, the meta group; splits to do |
 | 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; server push for change feeds to do |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
@@ -194,8 +194,7 @@ Still to do:
   each group has its own keys and state in the shared engine,
   and a snapshot replaces one group alone (E-0081). Several logs
   now run on a node over the shared engine and log, under simulation
-  (E-0082). The server runs a fixed set of groups, created with the
-  cluster, and the client routes each request to its keyspace's group
+  (E-0082). The server runs several groups, and the client routes each request to its keyspace's group
   leader (E-0084): M2 is done, short of its benchmark. Any node now
   forwards a request to its group's leader (E-0087). The meta group (M3)
   is done: group 0 holds every keyspace's definition, but no keyspace
@@ -210,8 +209,9 @@ Still to do:
   while it is used, by command (E-0321, R-PART-8), on the branch of the experiment.
   A new cluster has as many groups as nodes, and `zeta shards report` says which
   transactions cross groups and which moves would help (E-0322, R-OBS-7).
-  Next (`proposals/shards-and-groups.md`, §8): groups that begin and end while a
-  cluster runs, so that their number follows that of the nodes. Then splits (M4).
+  The number of groups can be changed while a cluster runs, and a shard can move to a group on
+  other nodes (E-0323, `zeta groups N`), so a cluster can start with one node, grow and shrink.
+  Next: splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - One order that all groups agree on before a transaction runs, instead of

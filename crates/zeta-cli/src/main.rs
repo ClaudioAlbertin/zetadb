@@ -13,11 +13,15 @@ Commands:
   nodes admit SLOT...           let removed nodes back in, with empty data
   replication                   on how many nodes each group is kept
   replication N                 keep each group on N nodes from now on
+  groups                        in how many groups the keyspaces are
+  groups N                      keep them in N groups from now on, best as many
+                                as there are nodes. New groups begin empty: see
+                                `shards report` for what to move there. What is
+                                in groups after the Nth goes to the others
   shards                        which group has each keyspace
   shards report                 what they are used for, which are used together
                                 in transactions, and which moves would help
-  shards move KEYSPACE GROUP    move a keyspace to another group whose
-                                replicas are on the same nodes
+  shards move KEYSPACE GROUP    move a keyspace to another group
   zone evacuate ZONE --surviving
   zone evacuate ZONE --to NEW-ZONE
                                 remove every node of a lost zone; the
@@ -35,6 +39,8 @@ enum Command {
     Evacuate(String),
     Replication,
     Replicate(u32),
+    Groups,
+    SetGroups(u32),
     Shards,
     ShardReport,
     MoveShard(String, u32),
@@ -62,6 +68,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
             .map(|x| x.parse().map_err(|_| format!("not a slot: {x}")))
             .collect()
     };
+    let number = |n: &str| n.parse().map_err(|_| format!("not a number: {n}"));
     let cmd = match rest.as_slice() {
         ["nodes"] | ["nodes", "list"] => Command::List,
         ["nodes", "remove", s @ ..] => Command::Remove(slots(s)?),
@@ -76,9 +83,9 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
             Command::MoveShard((*keyspace).into(), group)
         }
         ["replication"] => Command::Replication,
-        ["replication", n] => {
-            Command::Replicate(n.parse().map_err(|_| format!("not a number: {n}"))?)
-        }
+        ["replication", n] => Command::Replicate(number(n)?),
+        ["groups"] => Command::Groups,
+        ["groups", n] => Command::SetGroups(number(n)?),
         ["zone", "evacuate", ..] => {
             return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
         }
@@ -223,6 +230,8 @@ async fn main() -> ExitCode {
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
         Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
         Command::Replicate(n) => c.set_replication_factor(n).await,
+        Command::Groups => c.groups().await.map(|n| println!("{n}")),
+        Command::SetGroups(n) => c.set_groups(n).await,
         Command::ShardReport => c.shard_report().await.map(|r| print!("{}", report(&r))),
         Command::Shards => c.shards().await.map(|s| print_shards(&s)),
         Command::MoveShard(k, g) => c.move_shard(&k, g).await,
@@ -275,6 +284,12 @@ mod tests {
         assert!(parse(&args("shards move orders")).is_err());
         assert!(parse(&args("shards move orders x")).is_err());
         assert!(parse(&args("replication x")).is_err());
+        assert!(matches!(parse(&args("groups")).unwrap().1, Command::Groups));
+        assert!(matches!(
+            parse(&args("groups 6")).unwrap().1,
+            Command::SetGroups(6)
+        ));
+        assert!(parse(&args("groups x")).is_err());
         assert!(parse(&args("zone evacuate b")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());

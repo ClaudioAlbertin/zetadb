@@ -65,11 +65,11 @@ use moving::{Carried, FACTOR, Mover, TICK_MS};
 
 /// Group 0 holds keyspaces here like the others, unlike a cluster's meta
 /// group (R-PART-6): to this crate it is a group like any.
-const GROUPS: [u32; 3] = [0, 1, 5];
+const GROUPS: [u32; 3] = [0, 1, 2];
 /// A group with no clients: its few entries (each new leader's) must not
 /// keep the shared log's segments on disk (T-028).
-const QUIET: u32 = 9;
-const ALL_GROUPS: [u32; 4] = [0, 1, 5, QUIET];
+const QUIET: u32 = 3;
+const ALL_GROUPS: [u32; 4] = [0, 1, 2, QUIET];
 const KEYS: u64 = 3;
 const CLIENTS_PER_GROUP: usize = 2;
 /// Where the simulated wall clock starts.
@@ -737,7 +737,7 @@ impl Sim {
             dropped: Vec::new(),
             faults: true,
             clients_on: false,
-            moving: moving.then(|| Mover::new(seed, count as usize, vec![1, 5, QUIET])),
+            moving: moving.then(|| Mover::new(seed, count as usize, vec![1, 2, QUIET], 0)),
             crashes: 0,
             transfers: 0,
             moves: Vec::new(),

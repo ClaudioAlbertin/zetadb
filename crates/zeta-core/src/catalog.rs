@@ -26,6 +26,9 @@ pub struct KeyspaceDef {
     pub term: u32,
     /// In the directory: the group that it is on its way to, if any.
     pub moving: Option<u32>,
+    /// In the directory: the group that it is to end up in, if it is not there
+    /// yet. It may pass through another on its way.
+    pub goal: Option<u32>,
     pub name: String,
     pub indexes: Vec<IndexMeta>,
     /// Whether the keyspace keeps a change feed (R-CDC-5).
@@ -84,7 +87,7 @@ impl KeyspaceDef {
         changes: bool,
     ) -> KeyspaceDef {
         Self::from_parts(
-            (id, group, 0, None),
+            (id, group, 0, None, None),
             name.to_string(),
             // Invariant: no more than ids (`validate_keyspace`).
             (1..=u16::MAX)
@@ -100,7 +103,7 @@ impl KeyspaceDef {
     }
 
     fn from_parts(
-        (id, group, term, moving): (u32, u32, u32, Option<u32>),
+        (id, group, term, moving, goal): (u32, u32, u32, Option<u32>, Option<u32>),
         name: String,
         indexes: Vec<IndexMeta>,
         changes: bool,
@@ -117,6 +120,7 @@ impl KeyspaceDef {
             group,
             term,
             moving,
+            goal,
             name,
             indexes,
             changes,
@@ -132,10 +136,16 @@ impl KeyspaceDef {
             group,
             term,
             moving: None,
+            goal: self.goal.filter(|g| *g != group),
             // Its owner has yet to look.
             first_expiry: FirstExpiry::default(),
             ..self.clone()
         }
+    }
+
+    /// The group that it is in, or is to end up in.
+    pub fn home(&self) -> u32 {
+        self.goal.unwrap_or(self.group)
     }
 
     /// Where `name` is in `by_name`, or would be.
@@ -202,13 +212,15 @@ impl KeyspaceDef {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::new();
-        v.push(4u8); // format version
+        v.push(5u8); // format version
         v.extend_from_slice(&self.id.to_be_bytes());
         v.extend_from_slice(&self.group.to_be_bytes());
         v.extend_from_slice(&self.term.to_be_bytes());
         // No shard moves to the meta group.
-        let moving = self.moving.unwrap_or(crate::layout::META_GROUP);
-        v.extend_from_slice(&moving.to_be_bytes());
+        for to in [self.moving, self.goal] {
+            let to = to.unwrap_or(crate::layout::META_GROUP);
+            v.extend_from_slice(&to.to_be_bytes());
+        }
         put_str(&mut v, &self.name);
         v.extend_from_slice(&(self.indexes.len() as u16).to_be_bytes());
         for i in &self.indexes {
@@ -222,7 +234,7 @@ impl KeyspaceDef {
 
     pub fn decode(b: &[u8]) -> Result<KeyspaceDef> {
         let mut r = Reader { b, pos: 0 };
-        if r.u8()? != 4 {
+        if r.u8()? != 5 {
             return Err(Error::Corruption(
                 "unknown keyspace definition format".into(),
             ));
@@ -230,7 +242,8 @@ impl KeyspaceDef {
         let id = r.u32()?;
         let group = r.u32()?;
         let term = r.u32()?;
-        let moving = Some(r.u32()?).filter(|g| *g != crate::layout::META_GROUP);
+        let some = |g: u32| Some(g).filter(|g| *g != crate::layout::META_GROUP);
+        let (moving, goal) = (some(r.u32()?), some(r.u32()?));
         let name = r.str()?;
         let n = r.u16()?;
         let mut indexes = Vec::with_capacity(n as usize);
@@ -242,7 +255,7 @@ impl KeyspaceDef {
         }
         let changes = r.u8()? != 0;
         Ok(Self::from_parts(
-            (id, group, term, moving),
+            (id, group, term, moving, goal),
             name,
             indexes,
             changes,
@@ -266,7 +279,7 @@ mod def_tests {
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
             let mut def = def.owned_by(8, 3);
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
-            def.moving = Some(9);
+            (def.moving, def.goal) = (Some(9), Some(10));
             assert_eq!(KeyspaceDef::decode(&def.encode()).unwrap(), def);
         }
     }

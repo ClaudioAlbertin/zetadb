@@ -10,7 +10,7 @@
 //! version its catalog matches; a group behind it installs what changed
 //! ([`Db::catalog_behind`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +21,7 @@ use crate::limits::{MAX_SCAN_BYTES, check_indexes};
 use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
-use super::{Db, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
+use super::{Db, Placement, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
 
 /// In the meta group: the directory's version, raised by every change.
 const DIRECTORY_VERSION: &str = "directory_version";
@@ -66,6 +66,17 @@ impl Directory {
         all
     }
 
+    /// Of `groups`, the one with the fewest keyspaces, counting those that are
+    /// to end up there; the lowest of several.
+    pub fn emptiest(&self, groups: impl IntoIterator<Item = u32>) -> Option<u32> {
+        let mut count = BTreeMap::new();
+        for d in self.keyspaces.by_name.values() {
+            *count.entry(d.home()).or_insert(0u32) += 1;
+        }
+        let of = |g: &u32| (count.get(g).copied().unwrap_or(0), *g);
+        groups.into_iter().min_by_key(of)
+    }
+
     /// The groups that give or get one. Their replicas stay where they are
     /// meanwhile: what is in the shard is only on those nodes.
     pub fn busy(&self) -> BTreeSet<u32> {
@@ -74,6 +85,13 @@ impl Directory {
             .flat_map(|(d, to)| [d.group, to])
             .collect()
     }
+}
+
+/// Whether both groups have their replicas on the same nodes, and none is on
+/// its way.
+fn together(table: &Placement, a: u32, b: u32) -> bool {
+    let on = table.settled_on(a);
+    on.is_some() && on == table.settled_on(b)
 }
 
 /// The directory version group `sys`'s catalog matches, and how many
@@ -140,11 +158,12 @@ impl Db {
     }
 
     /// In the meta group: define keyspace `name`, as the command at log
-    /// index `at` (R-PART-6). It goes to whichever of the `groups` groups
-    /// holds the fewest keyspaces, lowest first, as a shard with the next
-    /// number of all, and never to the meta group, unless there is no other:
-    /// no cluster has fewer than two, but a database on its own is one
-    /// group. Idempotent for the same definition; another one with
+    /// index `at` (R-PART-6). It goes to whichever group in use holds the
+    /// fewest keyspaces, or is to, lowest first, as a shard with the next
+    /// number of all. Before there is a table of placements, the groups are
+    /// the first `groups`, and never the meta group, unless there is no other:
+    /// a database on its own is one. Idempotent for the same definition;
+    /// another one with
     /// the name is `AlreadyExists`. Returns the definition.
     pub fn define_keyspace_at(
         &self,
@@ -169,16 +188,14 @@ impl Db {
             return Err(Error::InvalidArgument(format!("{groups} groups")));
         }
         // Fewest keyspaces first, so that they spread over the groups.
-        let mut count = vec![0u32; groups as usize];
-        for d in dir.keyspaces.by_name.values() {
-            if let Some(c) = count.get_mut(d.group as usize) {
-                *c += 1;
-            }
-        }
-        let group = (u32::from(groups > 1)..groups)
-            .min_by_key(|r| (count[*r as usize], *r))
-            // Invariant: at least one, checked above.
-            .expect("a group");
+        let table = self.placement();
+        let all: Vec<u32> = match table.version {
+            0 => (u32::from(groups > 1)..groups).collect(),
+            _ => (1..=table.in_use).filter(|g| table.takes(*g)).collect(),
+        };
+        let Some(group) = dir.emptiest(all) else {
+            return Err(Error::Unavailable("no group has begun yet".into()));
+        };
         let id = dir.keyspaces.next_id()?;
         let def = KeyspaceDef::new(id, group, name, indexes, changes);
         self.commit_definition(&mut w, &dir, def, at)
@@ -204,37 +221,51 @@ impl Db {
         self.commit_definition(&mut w, &dir, def, at)
     }
 
-    /// In the meta group: keyspace `name` is to move to group `to`, as the
-    /// command at log index `at`. Both groups must have their replicas on the
-    /// same nodes. [`Db::move_shard_at`] says what came of it.
+    /// In the meta group: keyspace `name` is to end up in group `to`, as the
+    /// command at log index `at`. It takes the last step there at once if the
+    /// two groups have their replicas on the same nodes; otherwise the meta
+    /// group's leader sees to the steps ([`Db::pass_shard_at`]). A later goal
+    /// replaces an earlier one, and the group that it is in ends it.
     pub fn send_shard_at(&self, name: &str, to: u32, at: Option<u64>) -> Result<()> {
         self.is_meta()?;
         let mut w = self.lock_writer();
         let dir = self.directory();
         let def = dir.keyspaces.get(name)?;
-        if def.moving == Some(to) || def.moving.is_none() && def.group == to {
+        let goal = Some(to).filter(|to| def.moving.is_some() || *to != def.group);
+        if def.goal == goal {
             return Ok(());
         }
         let bad = |what: String| Err(Error::InvalidArgument(what));
-        if let Some(other) = def.moving {
-            return bad(format!("{name} is on its way to group {other}"));
-        }
         if to == layout::META_GROUP || def.group == layout::META_GROUP {
             return bad("the meta group neither gives nor gets data".into());
         }
         let table = self.placement();
-        match (table.settled_on(def.group), table.settled_on(to)) {
-            (Some(a), Some(b)) if a == b => {}
-            (Some(_), Some(_)) => {
-                return bad(format!(
-                    "groups {} and {to} are not on the same nodes",
-                    def.group
-                ));
-            }
-            _ => {
-                let why = "a group's replicas are moving, or it has none yet";
-                return Err(Error::Unavailable(why.into()));
-            }
+        if to > table.in_use {
+            return bad(format!("there is no group {to} in use"));
+        }
+        let mut def = (**def).clone();
+        def.goal = goal;
+        if goal.is_some() && def.moving.is_none() && together(&table, def.group, to) {
+            def.moving = goal;
+        }
+        self.commit_definition(&mut w, &dir, def, at).map(drop)
+    }
+
+    /// In the meta group: keyspace `name`, which has a goal, takes the next step
+    /// there and moves to group `to`, as the command at log index `at`. Both
+    /// groups must have their replicas on the same nodes.
+    /// [`Db::move_shard_at`] says what came of it.
+    pub fn pass_shard_at(&self, name: &str, to: u32, at: Option<u64>) -> Result<()> {
+        self.is_meta()?;
+        let mut w = self.lock_writer();
+        let dir = self.directory();
+        let def = dir.keyspaces.get(name)?;
+        if def.goal.is_none() || def.moving.is_some() || def.group == to {
+            return Ok(());
+        }
+        if !together(&self.placement(), def.group, to) {
+            let why = format!("groups {} and {to} are not on the same nodes", def.group);
+            return Err(Error::Unavailable(why));
         }
         let mut def = (**def).clone();
         def.moving = Some(to);

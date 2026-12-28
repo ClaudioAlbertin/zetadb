@@ -723,6 +723,22 @@ impl LogStore {
     }
 }
 
+impl Group {
+    /// A new group, as replica `id` founds it with the members `conf`.
+    fn founded(id: u64, conf: ConfState) -> Group {
+        let mut gr = Group {
+            replica: id,
+            conf: Some(conf),
+            snap_index: INIT_INDEX,
+            snap_term: INIT_TERM,
+            ..Group::default()
+        };
+        gr.hard.term = INIT_TERM;
+        gr.hard.commit = INIT_INDEX;
+        gr
+    }
+}
+
 /// One Raft group's view of the node's shared log: what raft-rs reads as
 /// its [`Storage`], and where the replica appends.
 pub struct RaftLog {
@@ -803,19 +819,15 @@ impl RaftLog {
             let mut l = log.lock().expect("log lock poisoned");
             match l.groups.entry(group) {
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    let founding = found && !bootstrap.voters.is_empty();
-                    let mut gr = Group {
-                        replica: id,
-                        conf: Some(bootstrap),
-                        ..Group::default()
-                    };
-                    if founding {
-                        gr.snap_index = INIT_INDEX;
-                        gr.snap_term = INIT_TERM;
-                        gr.hard.term = INIT_TERM;
-                        gr.hard.commit = INIT_INDEX;
-                    }
-                    v.insert(gr);
+                    v.insert(if found && !bootstrap.voters.is_empty() {
+                        Group::founded(id, bootstrap)
+                    } else {
+                        Group {
+                            replica: id,
+                            conf: Some(bootstrap),
+                            ..Group::default()
+                        }
+                    });
                     l.push_replica(group);
                     l.push_hard(group);
                     l.push_conf(group);
@@ -887,6 +899,24 @@ impl RaftLog {
             "replica {id} cannot follow {held} (gone: {gone})"
         );
         self.replace(id, false)
+    }
+
+    /// Found the group, durably, as its replica `id`, with the members `conf`,
+    /// on a node that never held it: see [`RaftLog::found`].
+    pub fn begin(&mut self, id: u64, conf: ConfState) -> io::Result<()> {
+        // Invariant: the caller checked. A replica that forgot its votes could
+        // elect two leaders.
+        assert_eq!(self.replica(), (0, false), "the node held the group before");
+        let g = self.group;
+        let mut l = self.lock();
+        *l.group_mut(g) = Group::founded(id, conf);
+        // Which replica it is comes last: with only some of the others written,
+        // the node still holds none.
+        l.push_hard(g);
+        l.push_conf(g);
+        l.push_compact(g);
+        l.push_replica(g);
+        l.sync()
     }
 
     fn replace(&mut self, replica: u64, gone: bool) -> io::Result<()> {

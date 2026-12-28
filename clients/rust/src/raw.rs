@@ -424,6 +424,27 @@ impl Client {
         self.nodes_request(req).await.map(drop)
     }
 
+    /// In how many groups the keyspaces are, or are to be (R-PART-5).
+    pub async fn groups(&self) -> Result<u32, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        match list.groups {
+            0 => Err(unavailable("the cluster is still forming")),
+            n => Ok(n),
+        }
+    }
+
+    /// Change how many groups the keyspaces are in (R-PART-5). Returns once it
+    /// is decided; missing groups then begin, and the keyspaces in any after
+    /// these go to them.
+    pub async fn set_groups(&self, groups: u32) -> Result<(), Error> {
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Groups as i32,
+            groups,
+            ..Default::default()
+        };
+        self.nodes_request(req).await.map(drop)
+    }
+
     /// Every keyspace's shard, by name, and which group has it (R-PART-8).
     pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
         let mut out: Vec<Shard> = Vec::new();
@@ -502,9 +523,7 @@ impl Client {
     }
 
     /// Move the shard of `keyspace` to `group` (R-PART-8). Returns once it is
-    /// there. Both groups must have their replicas on the same nodes. Tried
-    /// again until the timeout if the group that has the shard cannot give it.
-    /// It is safe to call again.
+    /// there; if it is not by the timeout, it goes on. It is safe to call again.
     pub async fn move_shard(&self, keyspace: &str, group: u32) -> Result<(), Error> {
         let req = pb::ShardsRequest {
             r#move: Some(pb::MoveShard {
@@ -1598,6 +1617,7 @@ pub(crate) mod tests {
                             pb::response::Result::Nodes(pb::NodesResponse {
                                 nodes: nodes.lock().unwrap().clone(),
                                 replication_factor: 3,
+                                groups: 1,
                             })
                         }
                         _ => {

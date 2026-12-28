@@ -167,6 +167,7 @@ async fn respond(stream: &mut TcpStream, code: u16, kind: &str, body: &str) -> s
 /// ready: stopping another node then is the majority failure that can
 /// lose writes (E-0189).
 pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
+    let groups = ctx.dbs.count() as usize;
     if ctx.removed.load(Ordering::Relaxed) || ctx.is_out(ctx.cfg.id) {
         return Err("this node was removed from the cluster".into());
     }
@@ -175,7 +176,7 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
             "recovering from an unclean stop: it may lack writes it acknowledged (E-0189)".into(),
         );
     }
-    if let Some(r) = (0..ctx.cfg.all_groups()).find(|&r| ctx.leader(r) == 0) {
+    if let Some(r) = ctx.begun().find(|&r| ctx.leader(r) == 0) {
         return Err(format!("group {r} has no leader that this node knows of"));
     }
     if ctx.caught_up.load(Ordering::Relaxed) {
@@ -189,7 +190,7 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
     }
     let now = ctx.started_ns();
     let settle = 2 * ctx.cfg.tuning.election_ticks as u64 * ctx.cfg.tick.as_nanos() as u64;
-    for (r, s) in ctx.status.iter().enumerate() {
+    for (r, s) in ctx.status.iter().take(groups).enumerate() {
         if s.member.load(Ordering::Relaxed) != 1 {
             continue; // Not this node's.
         }
@@ -221,6 +222,7 @@ pub(crate) fn readiness(ctx: &Ctx) -> Result<(), String> {
 }
 
 fn status(ctx: &Ctx) -> String {
+    let groups = ctx.dbs.count() as usize;
     let mut out = String::with_capacity(4 << 10);
     let up = ctx.started.elapsed().as_secs();
     let _ = writeln!(
@@ -264,7 +266,7 @@ fn status(ctx: &Ctx) -> String {
         "\n{:>5}  {:>6}  {:>9}  {:>6}  {:>10}  {:>10}  {:>10}  {:>5}",
         "group", "leader", "role", "term", "commit", "applied", "last", "lease"
     );
-    for (r, s) in ctx.status.iter().enumerate() {
+    for (r, s) in ctx.status.iter().take(groups).enumerate() {
         let leader = ctx.leader(r as u32);
         let role = if leader == 0 {
             "no leader"
@@ -291,7 +293,7 @@ fn status(ctx: &Ctx) -> String {
         );
     }
     let _ = writeln!(out, "\ngroup  voters  (learners)");
-    for (r, s) in ctx.status.iter().enumerate() {
+    for (r, s) in ctx.status.iter().take(groups).enumerate() {
         // Invariant: no code panics while holding this lock.
         let (voters, learners) = s.members.lock().expect("members lock poisoned").clone();
         let _ = write!(out, "{r:>5} ");
@@ -307,7 +309,7 @@ fn status(ctx: &Ctx) -> String {
         }
         let _ = writeln!(out);
     }
-    if let Some(db) = ctx.dbs.first() {
+    if let Some(db) = ctx.dbs.get(0) {
         let engine = db.engine();
         let debt = ctx.storage_debt();
         let _ = writeln!(

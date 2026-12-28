@@ -51,9 +51,8 @@ docker run -d --name zeta -p 127.0.0.1:7400:7400 -v zeta:/data \
 ```
 
 A single node is one replica of every group. It is durable on its own
-disk but has no failover. Use it for development and tests. It has one group. If it is
-to [grow](#routine-operations) into a cluster, start it with as many `--groups` as that will have
-nodes: with one, a single node leads all writes, however many there are.
+disk but has no failover. Use it for development and tests. It has one group, which is best for a single node, and it can
+[grow](#routine-operations) into a cluster later.
 
 ## A cluster you manage yourself
 
@@ -99,7 +98,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--groups N` | as many as nodes | How many groups keyspaces are spread over, each with its own leader. One for each node is best for most: every node leads one, and more would only make more transactions cross groups. Tell all nodes that found the cluster the same, or none of them; a node that joins later, or starts again, need not be told. A cluster that is to grow much may be created with more. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. At most 1,022. It cannot change after the cluster is created, until groups split by themselves (planned). |
+| `--groups N` | as many as nodes | How many groups keyspaces are spread over, each with its own leader. One for each node is best for most: every node leads one, and more would only make more transactions cross groups. It counts when the cluster is created, so tell all nodes that found it the same, or none of them; after that, [`zeta groups N`](#routine-operations) changes it. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. At most 1,022. |
 | `--replication-factor N` | 3 | On how many nodes each group is kept, or on all of them if there are fewer. It counts when the cluster is created; after that, [`zeta replication N`](#routine-operations) changes it. With 3, any one node may be lost; with 5, any two. More nodes than that spread the groups between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
@@ -154,7 +153,7 @@ the cluster stores and serves more than three nodes could. Clients need not
 know: every node serves every request, and passes on what it does not hold.
 With `R` groups and a factor of `F`, up to `R × F` nodes hold data, and `R` lead
 writes: 9 and 3 for a cluster created with three nodes. The number of groups does not
-grow with the cluster yet, so create one that is to have more with more `--groups`.
+grow by itself when you add nodes: [`zeta groups N`](#routine-operations) changes it.
 
 Replicas spread by themselves, one at a time, when nodes are
 [added or removed](#routine-operations): every node gets about as many, and if
@@ -209,7 +208,7 @@ Values:
 |---|---|---|
 | `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
-| `groups` | empty: as many as `replicas` at creation | Fixed at creation; the chart refuses a change. |
+| `groups` | empty: as many as `replicas` at creation | Counts at creation; the chart refuses a change. Later, `zeta groups N` changes the number. |
 | `replicationFactor` | 3 | On how many nodes each group is kept. It counts when the cluster is created, and the chart refuses another later: [`zeta replication N`](#routine-operations) changes it. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |
@@ -232,7 +231,7 @@ The admin endpoint (port 8400) answers plain HTTP:
 | `/healthz` | 200 while the process runs. It never checks replication, so a slow or cut-off node is not restarted for it. Use it for liveness. |
 | `/readyz` | 200 once the node has caught up since it started, knows every group's leader, and has back every replica it lost with its data (a node that replaced a lost disk is not ready until every group has a new replica for the one it lost; one that was added does not wait for the replicas it takes over), and with `--ack memory` has recovered from an unclean stop; 503 with the reason otherwise. Use it for readiness, and to wait between restarts. |
 | `/metrics` | Prometheus metrics. [deploy/observability](../deploy/observability/README.md) has a Grafana dashboard for them, the traces and the logs, and a cluster to try it with. |
-| `/status` (or `/`) | A readable summary: the node, its groups, their leaders and progress, and its storage. Group 0, here and in the metrics, is the meta group: it holds the definitions of the keyspaces, and comes on top of `--groups`. |
+| `/status` (or `/`) | A readable summary: the node, its groups, their leaders and progress, and its storage. Group 0, here and in the metrics, is the meta group: it holds the definitions of the keyspaces, and comes on top of those that `zeta groups` counts. |
 
 ### Metrics
 
@@ -452,9 +451,25 @@ start the new node with the next id and the full peer list including
 itself, then restart the existing nodes one at a time with the new list
 so they can reach it. The new node serves at once, by passing requests on, and
 takes over replicas from the others, one after the other, until every node has
-about as many. `zeta nodes` shows how many each has. The number of groups stays, and
-with it the number of nodes that lead writes.
+about as many. `zeta nodes` shows how many each has. As long as the number of groups stays,
+so does the number of nodes that lead writes. To let the new nodes lead some too, change it:
 
+```bash
+zeta --server zeta-0.zeta-peers:7400 groups 5
+```
+
+The new groups begin within seconds, and are empty. New keyspaces go there first. Which others
+to move, you decide, as it changes which transactions cross groups: ask
+`zeta shards report`, and use `zeta shards move`.
+
+**Shrinking the cluster.** First lower the number of groups, `zeta groups 3`. The keyspaces of
+groups 4 and up then go to groups 1 to 3 while they are used, all of a group to the
+same one. Once `zeta shards` shows none in the others, [remove](#removing-nodes) the
+nodes. The order is not vital: groups also give up nodes that are removed first, but then
+fewer nodes hold more groups for a while. The groups that were emptied stay in `/status` and
+the metrics, with nothing to do, and are used again when the number is raised.
+
+<a id="removing-nodes"></a>
 **Removing nodes.** A node that is down is still a member: the cluster
 waits for it, and does not copy its data elsewhere. To take nodes out for good,
 up or down, name them by slot:
@@ -487,8 +502,7 @@ attach a debug container: `kubectl debug -it zeta-0 --image=busybox
 --target=zeta`.
 
 **Moving a keyspace to another group.** `zeta shards` lists which group has each
-keyspace, and `zeta shards move orders 2` moves one, while it is used and without
-copying its data. A transaction whose keyspaces are in one group costs about half of
+keyspace, and `zeta shards move orders 2` moves one, while it is used. A transaction whose keyspaces are in one group costs about half of
 one that crosses groups, so keyspaces that are often used together do
 well in one; a busy one may do better in a group of its own, as each
 group has one leader. Zeta moves none by itself: what a transaction costs
@@ -520,15 +534,19 @@ each of its groups. Every move is judged alone, so after one, ask again: keyspac
 groups take two moves. A move that gathers much in one group saves work, but that group's
 leader then does what is left: look at both numbers.
 
-- Both groups must have their replicas on the same nodes, as they always do when
-  there are no more nodes than the replication factor. Zeta refuses it otherwise.
+- If both groups are on the same nodes, as they always are when there are no more nodes than
+  the replication factor, nothing is copied and it takes milliseconds. Otherwise
+  the data is copied to the other nodes first, which takes as long as
+  adding a node with that data would. The keyspace is used all the while. For a time it is in a
+  group with a number above those in use, which carries it.
 - Requests for the keyspace wait while it changes hands, usually for some
   milliseconds. None fails because of it.
 - All nodes that hold the two groups have to be up. If one is down or far behind,
-  the keyspace stays where it is and in use, and the command goes on trying until its
-  time is up, then says that the outcome is unknown. A last try may still
-  succeed if the node comes back within seconds. `zeta shards` tells where the keyspace
-  is; run the command again if it has not moved.
+  the keyspace stays where it is and in use, and goes on once the node is back.
+- The command waits until the keyspace is there. If its time is up before, it says so, and
+  the move goes on. `zeta shards` shows where each keyspace is and where it is going. To call a move
+  off, stop the command and move the keyspace to the group it came from. While it is carried,
+  `zeta shards` shows the group that carries it, so note the first one.
 - Reads of old versions (`as_of`) may be refused with `SnapshotExpired` for times
   before the move, sooner than the history window says.
 
@@ -570,8 +588,7 @@ otherwise (`--cdc-retention`, `--cdc-retention-size`).
 ## What is not there yet
 
 - Backups and point-in-time recovery.
-- Keyspaces that split by themselves; until then the group count is fixed when
-  the cluster is created.
+- Keyspaces that split; until then one is wholly in one group, with one leader.
 - Shrinking a Kubernetes cluster through the chart (T-068).
 - The gRPC gateway (R-WIRE-5).
 - Authentication and TLS: run Zeta on a private network only.

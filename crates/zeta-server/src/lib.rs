@@ -36,6 +36,7 @@ mod debts;
 mod driver;
 mod export;
 mod forward;
+mod groups;
 mod join;
 mod leads;
 mod logs;
@@ -63,18 +64,20 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use zeta_core::lsm::pace::Pacer;
-use zeta_core::{Db, Error};
+use zeta_core::{Error, layout};
 use zeta_replica::ReplicaConfig;
 use zeta_replica::intake::Admission;
 use zeta_replica::membership::{Members, founding_members};
+use zeta_replica::order::MAX_GROUPS;
 use zeta_replica::store::Store;
 
 use crate::ctx::Ctx;
 use crate::datadir::{
-    CleanStop, REMOVED_FILE, check_groups, check_log_dir, forgetful, pair_log_dir, removed_error,
+    CleanStop, REMOVED_FILE, check_log_dir, forgetful, pair_log_dir, removed_error,
 };
 use crate::debts::{Debts, report_debt};
 use crate::export::Exporter;
+use crate::groups::{Groups, last_group};
 use crate::join::{Identity, announce, identity};
 use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
@@ -112,6 +115,10 @@ pub struct Server {
     clean_stop: Option<CleanStop>,
 }
 
+/// Replica threads for the groups that begin later: with one group for each
+/// node, a node holds about as many as the replication factor says.
+const ROOM_TO_GROW: usize = 8;
+
 /// Milliseconds of wall-clock time.
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -126,14 +133,13 @@ fn unavailable(e: impl std::fmt::Display) -> Error {
 impl Server {
     /// Open the node's data, start the replica thread and accept
     /// connections.
-    pub async fn start(mut cfg: Config) -> Result<Server, Error> {
+    pub async fn start(cfg: Config) -> Result<Server, Error> {
         cfg.check()?;
         check_log_dir(&cfg)?;
         pair_log_dir(&cfg)?;
         if cfg.data.join(REMOVED_FILE).exists() {
             return Err(removed_error(cfg.id));
         }
-        check_groups(&mut cfg)?;
         // One for the log even in the same directory, so that each counts
         // and times its own work (R-OBS-1).
         let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
@@ -147,30 +153,28 @@ impl Server {
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
-        let Identity { id, founding } = identity(&mut cfg, &listener).await?;
+        let Identity { id, founding } = identity(&cfg, &listener).await?;
         // A node that founds the cluster creates its groups with their
-        // first members; one that joins creates them with none, and waits to
-        // be added (R-REPL-4).
-        let founded = |r| {
-            if id == cfg.id {
-                founding_members(r, &founding.slots, founding.factor)
-            } else {
-                Members::default()
-            }
+        // first members. One that joins has the meta group alone, without
+        // members, and waits to be added (R-REPL-4).
+        let first: Vec<_> = if id == cfg.id {
+            let founded = |r| founding_members(r, &founding.slots, founding.factor);
+            (0..founding.groups).map(|r| (r, founded(r))).collect()
+        } else {
+            vec![(layout::META_GROUP, Members::default())]
         };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         // Replica threads, each driving a share of the groups: as many as
-        // the node has cores (its CPU quota, in a container), and no more
-        // than it has groups.
+        // the node has cores (its CPU quota, in a container), but no more
+        // than it is likely to have groups, as each takes some memory.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let threads = match cfg.replica_threads {
-            0 => cores,
+            0 => cores.min(first.len().max(ROOM_TO_GROW) as u32),
             n => n,
-        }
-        .clamp(1, cfg.all_groups().max(1));
+        };
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..threads)
             .map(|_| smpsc::sync_channel(cfg.input_queue + RAFT_HEADROOM))
             .unzip();
@@ -189,7 +193,6 @@ impl Server {
         let wake = wakers.clone();
         let writer = logwriter::ThreadWriter::spawn(in_memory, move |done| wake.durable(done))
             .map_err(unavailable)?;
-        let groups: Vec<_> = (0..cfg.all_groups()).map(|r| (r, founded(r))).collect();
         // The node's clock for commit timestamps (R-TXN-7): the system
         // clock, in milliseconds.
         let hlc = Arc::new(zeta_core::hlc::Hlc::new(Arc::new(|| {
@@ -211,12 +214,20 @@ impl Server {
                 hlc: hlc.clone(),
                 ack,
             },
-            &groups,
+            &first,
             vfs,
             log_vfs,
             writer.clone(),
         )
         .map_err(|e| Error::Storage(e.to_string()))?;
+        // Those it was founded with, then those that began since.
+        let dbs = Arc::new(Groups::new());
+        let open = |last| {
+            let opened = dbs.open(&store, last, recovery.as_deref());
+            opened.map_err(|e| Error::Storage(e.to_string()))
+        };
+        open(first.len() as u32 - 1)?;
+        open(last_group(&dbs[layout::META_GROUP as usize].placement()))?;
         // Each group's voters come from its log once it exists (E-0110):
         // the arguments only say how to reach them, by slot.
         let stored = store
@@ -236,7 +247,7 @@ impl Server {
         }
         let single = stored == [id] && cfg.peers.len() <= 1;
         let formed = id != slot_of(id)
-            || (0..cfg.all_groups()).any(|r| {
+            || (0..dbs.count()).any(|r| {
                 store
                     .replica(r)
                     // Invariant: the store opened every group asked for.
@@ -244,19 +255,10 @@ impl Server {
                     .term()
                     > zeta_replica::log::INIT_TERM
             });
-        let (dbs, gates) = groups
-            .iter()
-            .map(|&(r, _)| {
-                // Invariant: the store opened every group asked for.
-                let x = store.replica(r).expect("opened above");
-                (x.db().clone(), x.read_gate())
-            })
-            .unzip();
-        let dbs: Vec<Arc<Db>> = dbs;
         // The clock of read gates and the pacer.
         let epoch = Instant::now();
         let gauges = Arc::new(metrics::Gauges::new(threads as usize));
-        let announced = Arc::new(Announced::new(cfg.all_groups()));
+        let announced = Arc::new(Announced::new());
         let mut peer_tx = BTreeMap::new();
         for (&id, a) in &cfg.peers {
             if id != cfg.id {
@@ -265,7 +267,6 @@ impl Server {
                     spawn_peer(
                         id,
                         a.clone(),
-                        cfg.all_groups(),
                         hlc.clone(),
                         gauges.clone(),
                         announced.clone(),
@@ -281,7 +282,7 @@ impl Server {
             .transpose()
             .map_err(|e| Error::InvalidArgument(format!("cannot export traces: {e}")))?
             .map(Arc::new);
-        let leaders: Arc<Vec<_>> = Arc::new(groups.iter().map(|_| AtomicU64::new(0)).collect());
+        let leaders: Arc<Vec<_>> = Arc::new((0..MAX_GROUPS).map(|_| AtomicU64::new(0)).collect());
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
@@ -298,16 +299,15 @@ impl Server {
             )),
             pacer: Pacer::new(),
             epoch,
-            gates,
             leaders,
             announced,
             debts: Arc::new(Debts::new(cfg.tick * cfg.tuning.election_ticks as u32)),
             quorum_debt: Arc::new((0..threads).map(|_| Default::default()).collect()),
-            forwarder: forward::Forwarder::new(cfg.all_groups(), gauges.clone()),
+            forwarder: forward::Forwarder::new(gauges.clone()),
             metrics: metrics::Metrics::default(),
             gauges: gauges.clone(),
             disks,
-            status: Arc::new(groups.iter().map(|_| Default::default()).collect()),
+            status: Arc::new((0..MAX_GROUPS).map(|_| Default::default()).collect()),
             caught_up: AtomicBool::new(false),
             removed: Arc::new(AtomicBool::new(false)),
             cdc_retention: Arc::new(AtomicU64::new(cfg.retention_ms())),
@@ -382,15 +382,16 @@ impl Server {
         self.id
     }
 
-    /// How many groups the cluster has for keyspaces, besides the meta group.
+    /// How many groups for keyspaces this node knows of, besides the meta
+    /// group. None at first, if it joins.
     pub fn groups(&self) -> u32 {
-        self.ctx.cfg.groups
+        self.ctx.dbs.count() - 1
     }
 
     /// The number of the node leading a group as far as this node knows, 0
     /// if it does not.
     pub fn leader_of(&self, group: u32) -> u64 {
-        if group < self.ctx.cfg.all_groups() {
+        if group < self.ctx.dbs.count() {
             self.ctx.leader(group)
         } else {
             0

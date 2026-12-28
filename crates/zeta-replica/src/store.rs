@@ -17,9 +17,9 @@
 //! group's applied index with the freeze. Once that freeze is flushed, each
 //! group may compact its log up to the index recorded for it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
@@ -27,6 +27,7 @@ use zeta_core::{Error, Placement};
 
 use crate::log::{LogStore, LogWriter, SharedLog};
 use crate::membership::{Members, preferred_leader};
+use crate::order::MAX_GROUPS;
 use crate::replica::{Replica, ReplicaConfig};
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -62,6 +63,61 @@ fn lock(m: &Mutex<Replica>) -> Guard<'_> {
     m.lock().expect("replica lock poisoned")
 }
 
+/// Every group of the node, each behind a lock: each is driven by one thread,
+/// and the thread that maintains locks them all to freeze. A group that the
+/// node learns of gets its place while the others run ([`Store::begin`]).
+struct Groups {
+    all: Box<[OnceLock<Box<Mutex<Replica>>>]>,
+    /// The numbers of those that are there, in order.
+    open: RwLock<Arc<[u32]>>,
+    /// What each opens with, but for its id, members and seed.
+    cfg: ReplicaConfig,
+}
+
+impl Groups {
+    fn get(&self, group: u32) -> Option<&Mutex<Replica>> {
+        self.all.get(group as usize)?.get().map(|x| &**x)
+    }
+
+    fn open(&self) -> Arc<[u32]> {
+        // Invariant: no code panics while holding this lock.
+        self.open.read().expect("groups lock poisoned").clone()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &Mutex<Replica>)> {
+        let all = self.open();
+        let all = (0..all.len()).map(move |i| all[i]);
+        all.filter_map(|r| Some((r, self.get(r)?)))
+    }
+
+    /// Open group `r` with these members, unless it is there. While no freeze
+    /// runs.
+    fn begin(
+        &self,
+        r: u32,
+        members: &Members,
+        engine: &Arc<Lsm>,
+        log: &SharedLog,
+    ) -> io::Result<()> {
+        let no_place = || io_err(format!("no group has the number {r}"));
+        let place = self.all.get(r as usize).ok_or_else(no_place)?;
+        if place.get().is_some() {
+            return Ok(());
+        }
+        let mut c = self.cfg.clone();
+        c.id = members.held_by(r, c.id);
+        c.members = members.clone();
+        c.seed ^= u64::from(r) << 32;
+        let x = Replica::open_group(c, r, engine.clone(), log.clone())?;
+        let mut open = self.open.write().expect("groups lock poisoned");
+        // Nobody else opened it: whoever does holds the lock of the freezes.
+        let _ = place.set(Box::new(Mutex::new(x)));
+        let at = open.partition_point(|g| *g < r);
+        *open = [&open[..at], &[r], &open[at..]].concat().into();
+        Ok(())
+    }
+}
+
 /// How often to put up with groups that are at work before waiting for them.
 const MAX_MISSED: u32 = 20;
 
@@ -69,11 +125,12 @@ pub struct Store {
     engine: Arc<Lsm>,
     log: SharedLog,
     writer: Arc<dyn LogWriter>,
-    /// Every group of the node, each behind a lock: each is driven by one
-    /// thread, and the thread that maintains locks them all to freeze.
-    replicas: Arc<BTreeMap<u32, Mutex<Replica>>>,
-    /// The groups this handle drives.
+    groups: Arc<Groups>,
+    /// This handle drives the groups `r` with `r % parts == part`: those it
+    /// knew of when it last looked.
     own: Vec<u32>,
+    part: u32,
+    parts: u32,
     freezes: Arc<Mutex<Freezes>>,
     /// How often in a row [`Store::wants_freeze`] found a group at work.
     missed: u32,
@@ -95,17 +152,13 @@ impl Store {
     ) -> io::Result<Store> {
         let engine = Arc::new(Lsm::open(vfs.clone(), "state", cfg.db.clone()).map_err(io_err)?);
         let log: SharedLog = LogStore::open(log_vfs, cfg.tuning.segment_bytes, writer.clone())?;
-        let mut replicas = BTreeMap::new();
+        let all = Groups {
+            all: (0..MAX_GROUPS).map(|_| OnceLock::new()).collect(),
+            open: RwLock::new(Arc::new([])),
+            cfg: cfg.clone(),
+        };
         for (r, members) in groups {
-            let r = *r;
-            let mut c = cfg.clone();
-            c.id = members.held_by(r, cfg.id);
-            c.members = members.clone();
-            c.seed = cfg.seed ^ (u64::from(r) << 32);
-            replicas.insert(
-                r,
-                Mutex::new(Replica::open_group(c, r, engine.clone(), log.clone())?),
-            );
+            all.begin(*r, members, &engine, &log)?;
         }
         Ok(Store {
             writer,
@@ -115,32 +168,56 @@ impl Store {
             })),
             engine,
             log,
-            own: groups.iter().map(|(r, _)| *r).collect(),
-            replicas: Arc::new(replicas),
+            own: all.open().to_vec(),
+            groups: Arc::new(all),
+            part: 0,
+            parts: 1,
             missed: 0,
         })
+    }
+
+    /// Open group `group`, unless it is there: the node learned that it is to
+    /// exist, and gets a replica when the table of placements says so. Whoever
+    /// drives it has it from its next pass on ([`Store::find_own`]).
+    pub fn begin(&self, group: u32) -> io::Result<()> {
+        if self.groups.get(group).is_some() {
+            return Ok(());
+        }
+        // A replica writes to the engine as it opens, which no freeze may meet.
+        let _freezes = self.freezes.lock().expect("freeze lock poisoned");
+        let members = Members::default();
+        (self.groups).begin(group, &members, &self.engine, &self.log)
+    }
+
+    /// Look for groups that this handle is to drive and does not yet. Returns
+    /// them.
+    pub fn find_own(&mut self) -> Vec<u32> {
+        let mine = |r: &u32| r % self.parts == self.part && !self.own.contains(r);
+        let new: Vec<u32> = self.groups.open().iter().copied().filter(mine).collect();
+        self.own.extend(&new);
+        self.own.sort_unstable();
+        new
     }
 
     /// Split into `parts` handles over the same groups, part `i` driving
     /// the groups `r` with `r % parts == i`, one per replica thread
     /// (R-PERF-4). Only one of them may [`Store::maintain`].
     pub fn split(self, parts: u32) -> Vec<Store> {
-        (0..parts)
-            .map(|i| Store {
-                engine: self.engine.clone(),
-                log: self.log.clone(),
-                writer: self.writer.clone(),
-                replicas: self.replicas.clone(),
-                own: self
-                    .own
-                    .iter()
-                    .copied()
-                    .filter(|r| r % parts == i)
-                    .collect(),
-                freezes: self.freezes.clone(),
-                missed: 0,
-            })
-            .collect()
+        let open = self.groups.open();
+        let part = |part| Store {
+            engine: self.engine.clone(),
+            log: self.log.clone(),
+            writer: self.writer.clone(),
+            groups: self.groups.clone(),
+            own: (open.iter().copied())
+                .filter(|r| r % parts == part)
+                .collect(),
+            part,
+            parts,
+            freezes: self.freezes.clone(),
+            missed: 0,
+        };
+        (0..parts).map(part).collect()
     }
 
     /// The groups this handle drives.
@@ -150,7 +227,7 @@ impl Store {
 
     /// Any group of the node, locked.
     pub fn replica(&self, group: u32) -> Option<Guard<'_>> {
-        self.replicas.get(&group).map(lock)
+        self.groups.get(group).map(lock)
     }
 
     pub fn replica_mut(&mut self, group: u32) -> Option<Guard<'_>> {
@@ -159,8 +236,9 @@ impl Store {
 
     /// The groups this handle drives, each locked in turn.
     pub fn replicas_mut(&mut self) -> impl Iterator<Item = (u32, Guard<'_>)> {
-        let replicas = &self.replicas;
-        self.own.iter().map(move |r| (*r, lock(&replicas[r])))
+        let all = &self.groups;
+        let own = self.own.iter();
+        own.filter_map(move |r| Some((*r, lock(all.get(*r)?))))
     }
 
     /// Hand each group this node leads to its preferred leader once that
@@ -206,7 +284,7 @@ impl Store {
         while freezes.queue.front().is_some_and(|(t, _)| *t <= durable) {
             let (_, applied) = freezes.queue.pop_front().expect("checked above");
             for a in applied {
-                if let Some(m) = self.replicas.get(&a.0) {
+                if let Some(m) = self.groups.get(a.0) {
                     set_durable(&mut lock(m), a);
                 }
             }
@@ -229,7 +307,7 @@ impl Store {
         }
         let wait = self.missed >= MAX_MISSED;
         let mut missed = false;
-        let wants = self.replicas.values().any(|m| {
+        let wants = self.groups.iter().any(|(_, m)| {
             let x = match m.try_lock() {
                 Ok(x) => x,
                 Err(TryLockError::WouldBlock) if !wait => {
@@ -259,7 +337,7 @@ impl Store {
         // freeze is still called for.
         let mut freezes = self.freezes.lock().expect("freeze lock poisoned");
         let mut replicas: Vec<(u32, Guard<'_>)> =
-            self.replicas.iter().map(|(r, m)| (*r, lock(m))).collect();
+            self.groups.iter().map(|(r, m)| (r, lock(m))).collect();
         for (_, x) in &mut replicas {
             x.store_order()?;
         }

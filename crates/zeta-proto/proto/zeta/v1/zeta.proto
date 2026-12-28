@@ -323,8 +323,8 @@ message TopologyRequest {
 }
 
 message TopologyResponse {
-  // The cluster's groups, the meta group (group 0) included, fixed when
-  // it was created. A keyspace lives wholly in one of the others, which
+  // How many groups the node knows of, the meta group (group 0) included.
+  // More may begin (R-PART-5). A keyspace lives wholly in one of the others, which
   // the meta group chose when the keyspace was created, and where it stays
   // until it is moved (`shards`, R-PART-8). A request about a keyspace goes
   // to its group's leader; a transaction to that of the first keyspace it
@@ -382,11 +382,15 @@ message NodesRequest {
     // every node if there are fewer nodes. Replicas are added or taken out one
     // after the other.
     REPLICATE = 5;
+    // Keep the keyspaces in `groups` groups from now on (R-PART-5): those that
+    // are missing begin, and what is in any after them goes to these.
+    GROUPS = 6;
   }
   Action action = 1;
   repeated uint64 slots = 2;
   string zone = 3;
   uint32 replication_factor = 4;
+  uint32 groups = 5;
 }
 
 message NodesResponse {
@@ -394,6 +398,8 @@ message NodesResponse {
   repeated Node nodes = 1;
   // On how many nodes each group is to be; 0 while the cluster is forming.
   uint32 replication_factor = 2;
+  // In how many groups the keyspaces are, or are to be; 0 likewise.
+  uint32 groups = 3;
 }
 
 message Node {
@@ -419,10 +425,10 @@ message Node {
 // (R-PART-8), answered with `shards`: move one, or list them. Goes to the meta
 // group's leader.
 message ShardsRequest {
-  // Move a shard to another group, and answer once it is there. The two groups
-  // must have their replicas on the same nodes. If the group that has it
-  // cannot give it for a few seconds, because a node is down for one, it keeps
-  // it: UNAVAILABLE.
+  // Move a shard to another group, and answer once it is there. To a group on
+  // other nodes its data is copied first, which takes as long as it takes,
+  // while the shard is used. UNAVAILABLE if it is not there by the deadline: it
+  // goes on.
   MoveShard move = 1;
   // List those of the keyspaces that come after this one by name, 1,000 at
   // most. Not with `move`, which is answered with that shard.
@@ -507,7 +513,8 @@ message Shard {
   string keyspace = 1;
   // The group that has it, or had it last if it is just changing hands.
   uint32 group = 2;
-  // Where it is to go, while it is on its way.
+  // Where it is to end up, while it is on its way. To get to a group on other
+  // nodes, it is in a spare group for a while.
   optional uint32 moving_to = 3;
 }
 

@@ -8,12 +8,12 @@
 **Current state (2026-12-24): stages 3, 4 and 5 in progress.**
 
 - A keyspace can be moved from one group to another while it is used
-  (`zeta shards move`), without its data being copied (R-PART-8).
+  (`zeta shards move`), without its data being copied if they are on the same nodes (R-PART-8).
   `zeta shards report` says which moves would help (R-OBS-7).
-- A cluster has one node or several, normally 3 or more, and a fixed number
-  of groups. Each is a Raft group, on `--replication-factor`
+- A cluster has one node or several, normally 3 or more, and as many
+  groups as an operator says (`zeta groups N`), best one for each node. Each is a Raft group, on `--replication-factor`
   nodes (3 by default); all groups on a node share one log and one engine.
-  They move as nodes are added and removed (R-PART-7).
+  Their replicas move as nodes are added and removed (R-PART-7).
   Splitting data further does not exist yet (see ROADMAP).
 - Transactions work within a group and across groups. Every commit has
   an HLC timestamp, and the engine keeps versions (MVCC), so data can be
@@ -144,7 +144,7 @@ the snapshot is fresh enough (§3.4).
 |---|---|
 | network tasks | A connection task reads frames and starts a task per request, at most 1024 in flight per connection. Another writes the answers, all that are ready at once. A node serves at most 4096 client connections. Both are settings. |
 | input queue | A bounded queue (16384) per replica thread for writes, schema changes and Raft messages from peers. The same number bounds the client requests a node works on at once, on any path (§ limits). |
-| replica threads | One per core, and no more than there are groups. Each batches its groups' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
+| replica threads | One per core, and no more than 8, or than the groups that the node founded its cluster with. A group belongs to the thread its number modulo theirs says, also one that begins later. Each batches its groups' writes into proposals, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
 | apply threads | Half as many `zeta-apply` threads as cores, and none below four cores (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. Idle without `ZETA_ORDER`. |
@@ -217,7 +217,7 @@ On the server side, three rules say where a request goes (`leads.rs`,
 - `zeta_proto::request_group` maps each request to its group, for both
   server and client, given a lookup of keyspace groups. Schema changes
   and unknown keyspaces go to the meta group.
-- A topology request returns the group count, the known leaders, which
+- A topology request returns how many groups the node knows, the known leaders, which
   nodes hold each group (as its leader announced), which
   groups the node leads itself, and the largest request it takes. It may
   also name up to 64 keyspaces; the answer gives each one's group as the
@@ -540,15 +540,54 @@ sequenceDiagram
 On three nodes in one process, with a RAM disk and 64 writers on the shard, a move
 takes about 6 ms, and the longest any write waited was 8 to 17 ms.
 
-A cluster's group count is fixed when it is created (`--groups`, by default
-as many as nodes that found it, and kept in the data directory's `GROUPS` file).
-`Config::groups` has it, 0 until the node knows: `check_groups` takes it from the
-file, or else `join.rs` from the founders or from the cluster that the node joins,
-and it is on disk before the `NODE` file. It
-leaves out the meta group, which `Config::all_groups` counts. The file is
-next to `NODE` and, with `--ack memory` after a graceful stop, `CLEAN`;
-R-PART-5, E-0084). Each group is a `Db` opened with `Db::open_group` on
-the shared engine.
+#### To groups on other nodes, and into fewer groups (E-0323)
+
+A move that an operator asks for is a **goal** in the directory
+(`KeyspaceDef::goal`), and each move above is one step towards it (`moving`).
+`placement::plan_shards` says which steps come next, on the meta group's leader and from the
+two tables alone, once `plan_placement` has nothing to do. So a new leader goes on where the last one was, and a step that failed
+is taken again.
+
+```mermaid
+flowchart LR
+  subgraph s1 ["1. give, no copy"]
+    A1["group A<br/>nodes 1 2 3"] -->|shard| X1["spare group<br/>nodes 1 2 3"]
+  end
+  subgraph s2 ["2. replicas move, one at a time"]
+    X2["spare group<br/>nodes 1 2 3"] --> Y2["spare group<br/>nodes 3 4 5"]
+  end
+  subgraph s3 ["3. give, no copy"]
+    X3["spare group<br/>nodes 3 4 5"] -->|shard| B3["group B<br/>nodes 3 4 5"]
+  end
+  s1 --> s2 --> s3
+```
+
+- **Spare groups** are those after the last one in use (`Placement::in_use`). If there is none, one
+  begins. One carries at a time, with all shards that go the same way; one that
+  waits for a node that is down does not count.
+- **When fewer groups are to be in use,** the shards of the others get a goal: all of a group the
+  same one, the emptiest. Such a group carries its shards itself.
+- **Steps start only while all nodes of both groups are up,** and at most 64
+  shards are between two groups at once.
+
+#### Groups that begin while the node runs (R-PART-5, E-0323)
+
+The table of placements says which groups there are. `--groups` counts only when a
+cluster is founded: a founder keeps it in its `NODE` file, from which the first groups are
+created. After that a node opens the groups its replica of the meta group names.
+
+- **`Groups` (`groups.rs`)** holds each group's `Db` and `ReadGate`, in places that are filled
+  once and never emptied. All tasks share it, and read it without a lock.
+- **Thread 0** looks at the table after each pass, and opens what is new. Each replica
+  thread finds the groups that are its own at its next pass (`Store::find_own`).
+- **The first replicas found the group together** (`Replica::begin`): each
+  writes the same first members to its log, so any majority of them can elect a leader. A
+  replica that a node gets later begins empty instead (`assign`).
+- **`Placed::founders`** says who they are until the group has carried out its first
+  entry in the table.
+
+Each group is a `Db` opened with `Db::open_group` on the shared engine. The data directory
+holds `NODE` and, with `--ack memory` after a graceful stop, `CLEAN` beside them.
 
 #### Groups on a node: one log, one engine (`store.rs`, E-0082, E-0084)
 
@@ -576,7 +615,7 @@ larger one, each group is on as many of them as the replication factor says
 (3 by default; `membership::founding_members`, E-0259), and a node keeps an empty
 replica object, with id 0, for each group it does not hold. A
 group has three replicas. Leaders are spread so that
-group `r` is founded preferring the node at place `r mod n` of the cluster's `n`
+group `r` of a new cluster is founded preferring the node at place `r mod n` of its `n`
 nodes, and later the table of placements says which (§3.6):
 
 ```mermaid
@@ -1457,14 +1496,14 @@ node that stops uncleanly forgets some. Raft assumes it never does, so
 Peers are configured by slot (`--id`, `--peers`, or derived from the
 StatefulSet). A replica id is the slot in its low 16 bits plus an
 incarnation above them, recorded in the data directory's `NODE` file
-(R-REPL-4a), with what a founder founded the cluster with: its slots and
-the replication factor. It is the first id of the node's replicas; from then on each
+(R-REPL-4a), with what a founder founded the cluster with: its slots,
+the replication factor and how many groups. It is the first id of the node's replicas; from then on each
 group's log says which one it holds (E-0251). Connections, addresses and leader hints are keyed by slot,
 so every replica of a slot is reached at its address. Raft messages for
 another replica of this node's own slot are dropped.
 
-Each peer connection opens with a hello frame carrying the
-sender's group count, and a node refuses a peer whose count differs.
+Each peer connection opens with a hello frame, which tells it from a client's. A
+message for a group that the node has not opened yet is dropped, and Raft sends it again.
 
 #### Starting with empty data
 
@@ -1485,9 +1524,9 @@ flowchart TD
 ```
 
 While deciding, a node answers probes itself, so nodes starting together
-decide together. One whose settings name no group count founds a cluster with one for
-each founder, or with what a founder has recorded, and takes the count of a cluster it
-joins from the answer that says it has formed. One told another count than that does not start.
+decide together. One whose settings name no number of groups founds a cluster with one for
+each founder, or with what a founder has recorded. One that joins opens the meta group,
+and learns of the others from it.
 
 #### Joining (R-REPL-4)
 
@@ -1559,7 +1598,8 @@ flowchart LR
   the first that applies of the rules in `plan_placement`. It records that a group
   carried out its entry, which drops the replicas that were leaving; replaces those
   whose node was removed or lost its data, and new ones whose node was lost, within
-  a move by one that was leaving if possible (E-0265); brings groups to the replication factor, and
+  a move by one that was leaving if possible (E-0265); brings groups to the replication factor;
+  lets a group begin that is to be in use, once enough nodes are up for all its replicas; and
   then evens out zones, replicas per node, and preferred leaders.
 
 `follow` runs the first two, one step per group and tick. When a replica of group
@@ -1584,8 +1624,9 @@ In the server, each replica thread does this once a tick (`reconcile`). The
 version carried out travels with the leaders' announcements (`Led.placed`). The
 meta group's leader waits for two election timeouts after its election, so that
 it has heard from every node that is up. It founds the table with what the
-founders created (`first_placement`) before it lets any other node join. The replication factor is in the table
-too: a `nodes` request with `REPLICATE` changes it, and the planner does the rest. A node
+founders created (`first_placement`) before it lets any other node join. The replication factor and
+the number of groups in use are in the table
+too: a `nodes` request with `REPLICATE` or `GROUPS` changes them, and the planner does the rest. A node
 counts as lost, so that a replica only just placed there goes elsewhere, after
 60 s without a sign of it (`LOST_AFTER`).
 
@@ -2086,7 +2127,7 @@ multiplexed and may complete out of order. Nodes decode every frame as
 |---|---|---|
 | `request` (1), `response` (2) | client and node, node and node (forwarding) | a request or a response; the public `Frame` has only these |
 | `replica` (3) | nodes | `ReplicaMessage`: the group (varint), the sender's HLC (`fixed64`), and a raft-rs message (as `bytes`) or an `ipb::PeerMessage` (a snapshot fetch or a snapshot chunk), or, for no group, `Leads`: which groups the sender leads, or `NodeDebt`: how far its storage is behind |
-| `hello` (4) | nodes | the first frame on a peer connection, with the sender's group count |
+| `hello` (4) | nodes | the first frame on a peer connection, empty |
 | `probe` (5), `probe_reply` (6) | nodes | one start-up probe exchange, on a connection of its own |
 
 `Request.no_forward` asks for a redirect rather than forwarding (§1.2).
@@ -2102,9 +2143,9 @@ a varint takes 8 or 9 bytes.
 | `txn` | 19 | may carry an `Origin` |
 | `register_session` | 20 | |
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
-| `topology` | 22 | group count, leaders, nodes holding each group, keyspace groups |
+| `topology` | 22 | how many groups the node knows, leaders, nodes holding each group, keyspace groups |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
-| `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor |
+| `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor or how many groups are in use |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
@@ -2193,7 +2234,7 @@ flowchart LR
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
-| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created and shards moved between the groups as they run, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
+| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, shards moved between the groups, also on other nodes, groups that begin and are emptied, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
 | Group simulation | `zeta-replica/tests/groups_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |

@@ -84,6 +84,28 @@ func (a Admin) SetReplicationFactor(ctx context.Context, replicas uint32) error 
 	return err
 }
 
+// Groups returns in how many groups the keyspaces are, or are to be.
+func (a Admin) Groups(ctx context.Context) (uint32, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return 0, err
+	}
+	if list.GetGroups() == 0 {
+		return 0, unavailable("the cluster is still forming")
+	}
+	return list.GetGroups(), nil
+}
+
+// SetGroups changes how many groups the keyspaces are in: usually to the number
+// of nodes, after nodes joined or left. It returns once that is decided.
+// Missing groups then begin, empty: [Admin.ShardReport] tells what best moves
+// there. With fewer, the keyspaces of those after the last go to the others,
+// which [Admin.Shards] shows.
+func (a Admin) SetGroups(ctx context.Context, groups uint32) error {
+	_, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_GROUPS, Groups: groups})
+	return err
+}
+
 // Shard is a keyspace's shard: all that is in it.
 type Shard struct {
 	Keyspace string
@@ -225,11 +247,12 @@ func (a Admin) ShardReport(ctx context.Context) (*ShardReport, error) {
 }
 
 // MoveShard moves a keyspace's shard to another group. It returns once it is
-// there. Requests for it wait meanwhile, usually for some milliseconds. Both
-// groups must have their replicas on the same nodes. While one of them
-// is down, the shard stays, and this tries until the deadline, then fails with
-// [ErrUnknownOutcome]: [Admin.Shards] tells where the shard is. It is safe to
-// call again.
+// there. Between groups on the same nodes that takes some milliseconds, for
+// which requests for it wait. To a group on other nodes, its data is copied
+// there first, while it is used. A shard moves only while the nodes of both
+// groups are up. If it is not there by the deadline, this fails with
+// [ErrUnknownOutcome], and the move goes on: [Admin.Shards] tells where the
+// shard is. It is safe to call again.
 func (a Admin) MoveShard(ctx context.Context, keyspace string, group uint32) error {
 	resp, err := a.c.toMeta(ctx, &pb.Request{Op: &pb.Request_Shards{Shards: &pb.ShardsRequest{
 		Move: &pb.MoveShard{Keyspace: keyspace, Group: group},

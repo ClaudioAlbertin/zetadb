@@ -27,7 +27,7 @@ use crate::queue::{Input, Turn, Working};
 use crate::request::execute;
 use crate::trace::Trace;
 use crate::{metrics, trace};
-use zeta_replica::order::{Message, message_from_pb, message_to_pb};
+use zeta_replica::order::{MAX_GROUPS, Message, message_from_pb, message_to_pb};
 
 /// The longest deadline taken from another node: a day, so that no number is too
 /// large to count with.
@@ -159,11 +159,10 @@ impl Peer {
 const PEER_BUFFER: usize = 16 << 20;
 
 /// An outgoing connection to one peer, `node`, reconnecting as needed. Each
-/// connection starts with a hello naming this node's group count.
+/// connection starts with a hello, which tells it from a client's.
 pub(crate) fn spawn_peer(
     node: u64,
     addr: String,
-    groups: u32,
     hlc: Arc<Hlc>,
     gauges: Arc<Gauges>,
     announced: Arc<Announced>,
@@ -196,10 +195,7 @@ pub(crate) fn spawn_peer(
                     continue;
                 }
             };
-            wire::encode_frame(
-                &mut buf,
-                &node_frame(Body::Hello(ipb::PeerHello { groups })),
-            );
+            wire::encode_frame(&mut buf, &node_frame(Body::Hello(ipb::PeerHello {})));
             let (mut rd, mut wr) = stream.split();
             let mut scratch = [0u8; 64];
             up.store(true, Relaxed);
@@ -407,7 +403,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         }
     });
     let inflight = Arc::new(Semaphore::new(ctx.cfg.max_inflight_per_conn));
-    // Whether the peer on this connection said hello with our group count.
+    // Whether this is a peer's connection: it said hello.
     let mut hello_ok = false;
     loop {
         let (frame, raw) = match first.take() {
@@ -427,32 +423,13 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
         ctx.gauges.traffic.received(link, raw.len());
         let req = match frame {
             Body::Request(req) => req,
-            Body::Hello(hello) => {
-                if hello.groups != ctx.cfg.all_groups() {
-                    // A configuration error, which no retry repairs: refuse
-                    // the peer rather than let the two place keyspaces
-                    // differently.
-                    // The peer tries again at once, and forever.
-                    static LOG: Limiter = Limiter::every(10);
-                    if let Some(skipped) = LOG.allow() {
-                        tracing::error!(
-                            // As `--groups` counts them: without the
-                            // meta group.
-                            peer_groups = hello.groups.saturating_sub(1),
-                            groups = ctx.cfg.groups,
-                            skipped,
-                            "a peer has another group count: every node of a cluster needs the same --groups"
-                        );
-                    }
-                    break;
-                }
+            Body::Hello(_) => {
                 hello_ok = true;
                 continue;
             }
             Body::Replica(m) => {
                 let group = m.group;
-                // Only after a matching hello, so every group number is ours.
-                if !hello_ok || group >= ctx.cfg.all_groups() {
+                if !hello_ok || group >= MAX_GROUPS {
                     break;
                 }
                 // One whose clock is too far ahead is dropped, as a lost
@@ -590,10 +567,9 @@ mod tests {
         let tx = super::spawn_peer(
             2,
             l.local_addr().unwrap().to_string(),
-            1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
             Arc::new(Gauges::new(1)),
-            Arc::new(Announced::new(1)),
+            Arc::new(Announced::new()),
         );
         let (first, _) = l.accept().await.unwrap();
         // It says so while it is connected (R-OBS-1).
@@ -618,10 +594,9 @@ mod tests {
         let _tx = super::spawn_peer(
             2,
             l.local_addr().unwrap().to_string(),
-            1,
             Arc::new(zeta_core::hlc::Hlc::logical()),
             Arc::new(Gauges::new(1)),
-            Arc::new(Announced::new(1)),
+            Arc::new(Announced::new()),
         );
         let mut accepted = 0;
         let end = tokio::time::Instant::now() + Duration::from_millis(1000);

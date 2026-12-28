@@ -50,6 +50,20 @@ impl Admin {
         Ok(self.raw.set_replication_factor(replicas).await?)
     }
 
+    /// In how many groups the keyspaces are, or are to be.
+    pub async fn groups(&self) -> Result<u32, Error> {
+        Ok(self.raw.groups().await?)
+    }
+
+    /// Change how many groups the keyspaces are in: usually to the number of
+    /// nodes, after nodes joined or left. Returns once it is decided. Missing
+    /// groups then begin, empty: [`Admin::shard_report`] tells what best moves
+    /// there. With fewer, the keyspaces of those after the last go to the
+    /// others, which [`Admin::shards`] shows.
+    pub async fn set_groups(&self, groups: u32) -> Result<(), Error> {
+        Ok(self.raw.set_groups(groups).await?)
+    }
+
     /// Every keyspace's shard, by name, and which group has it.
     pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
         Ok(self.raw.shards().await?)
@@ -63,11 +77,12 @@ impl Admin {
     }
 
     /// Move a keyspace's shard to another group. Returns once it is there.
-    /// Requests for it wait meanwhile, usually for some milliseconds. Both
-    /// groups must have their replicas on the same nodes. While one of
-    /// them is down, the shard stays, and this tries until the deadline, then
-    /// fails with an unknown outcome: [`Admin::shards`] tells where the shard
-    /// is. It is safe to call again.
+    /// Between groups on the same nodes that takes some milliseconds, for which
+    /// requests for it wait. To a group on other nodes, its data is copied there
+    /// first, while it is used. A shard moves only while the nodes of both
+    /// groups are up. If it is not there by the deadline, this fails with an
+    /// unknown outcome, and the move goes on: [`Admin::shards`] tells where the
+    /// shard is. It is safe to call again.
     pub async fn move_shard(&self, keyspace: &str, group: u32) -> Result<(), Error> {
         Ok(self.raw.move_shard(keyspace, group).await?)
     }

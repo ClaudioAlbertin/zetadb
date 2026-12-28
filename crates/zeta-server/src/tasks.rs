@@ -57,7 +57,7 @@ pub(crate) async fn limit_deletions(ctx: Arc<Ctx>) {
 /// How much the deletions of each minute take, in all of the node's groups.
 fn deletion_sizes(ctx: &Ctx) -> BTreeMap<u64, u64> {
     let mut sizes = BTreeMap::<u64, u64>::new();
-    for db in &ctx.dbs {
+    for db in ctx.dbs.iter() {
         match db.marker_sizes() {
             Ok(s) => s
                 .into_iter()
@@ -99,7 +99,6 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: false,
-        groups: ctx.cfg.all_groups(),
         addr: String::new(),
     };
     loop {

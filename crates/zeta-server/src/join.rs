@@ -17,7 +17,7 @@ use zeta_replica::membership::{SLOT_BITS, slot_of};
 
 use crate::config::Config;
 use crate::ctx::Ctx;
-use crate::datadir::{check_groups, has_data, write_file};
+use crate::datadir::{has_data, write_file};
 use crate::net::{decode_node_frame, dial_peer, node_frame, read_frame};
 use crate::unavailable;
 
@@ -85,9 +85,8 @@ enum Start {
     /// Found the cluster with these: no peer belongs to a formed one, and
     /// every peer answered, so every founder sees the same.
     Found(Founding),
-    /// Join the formed cluster some peer belongs to, as a new replica. It has
-    /// this many groups.
-    Join(u32),
+    /// Join the formed cluster some peer belongs to, as a new replica.
+    Join,
     /// Ask again: some peer did not answer, or was started with other
     /// settings, which are still being changed; or this node is to join the
     /// cluster that others found.
@@ -102,8 +101,8 @@ type Replies = BTreeMap<u64, Option<ipb::PeerProbeReply>>;
 fn decide_start(slot: u64, answers: &Replies, mine: &Founding, any_groups: bool) -> Start {
     let replies: Vec<_> = answers.values().flatten().collect();
     let in_state = |s: State| replies.iter().filter(move |r| r.state() == s);
-    if let Some(r) = in_state(State::Formed).next() {
-        return Start::Join(r.groups);
+    if in_state(State::Formed).next().is_some() {
+        return Start::Join;
     }
     // What another node recorded holds, even if the peers in the settings
     // changed since: that node will go by nothing else.
@@ -126,8 +125,9 @@ fn decide_start(slot: u64, answers: &Replies, mine: &Founding, any_groups: bool)
 }
 
 /// The file that says which replica this node is, on its first line, and
-/// then the replication factor, `replicas`, and for a founder the slots of
-/// all `founders`.
+/// then what the cluster was founded with, if it did: the replication factor,
+/// `replicas`, the number of `groups`, the meta group included, and the slots
+/// of all `founders`.
 pub(crate) const NODE_FILE: &str = "NODE";
 
 /// Read [`NODE_FILE`]'s text; `None` if it is not one.
@@ -138,6 +138,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
     for line in lines {
         match line.split_once(' ')? {
             ("replicas", n) => founding.factor = n.parse().ok()?,
+            ("groups", n) => founding.groups = n.parse().ok().filter(|n| *n > 1)?,
             ("founders", slots) => {
                 let slots = slots.split(' ').map(|s| s.parse().ok());
                 founding.slots = slots.collect::<Option<_>>()?;
@@ -157,7 +158,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
 /// cluster has not formed, and one that starts late founds it too. Were it to
 /// join instead, a group placed on it and another late node would lack a
 /// majority for good.
-pub(crate) async fn identity(cfg: &mut Config, listener: &TcpListener) -> Result<Identity, Error> {
+pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
     let path = cfg.data.join(NODE_FILE);
     let recorded = match std::fs::read_to_string(&path) {
         Ok(s) => Some(parse_node_file(&s, cfg).ok_or_else(|| {
@@ -187,25 +188,16 @@ pub(crate) async fn identity(cfg: &mut Config, listener: &TcpListener) -> Result
         }
         None => {
             let me = decide(cfg, listener).await?;
-            // One that joins has the cluster's.
-            let groups = me.founding.groups.saturating_sub(1);
-            if groups == 0 {
-                return Err(unavailable("a peer's cluster has no groups"));
-            }
-            if cfg.groups != 0 && cfg.groups != groups {
-                return Err(Error::InvalidArgument(format!(
-                    "the cluster has {groups} groups, not {}: start this node with that \
-                     many, or without saying how many",
-                    cfg.groups
-                )));
-            }
-            cfg.groups = groups;
-            cfg.check()?;
-            check_groups(cfg)?;
-            let mut text = format!("{}\nreplicas {}\n", me.id, me.founding.factor);
+            let mut text = format!("{}\n", me.id);
             if me.id == cfg.id {
-                let slots: Vec<String> = me.founding.slots.iter().map(u64::to_string).collect();
-                text += &format!("founders {}\n", slots.join(" "));
+                let Founding {
+                    slots,
+                    factor,
+                    groups,
+                } = &me.founding;
+                let slots: Vec<String> = slots.iter().map(u64::to_string).collect();
+                let slots = slots.join(" ");
+                text += &format!("replicas {factor}\ngroups {groups}\nfounders {slots}\n");
             }
             write_file(&cfg.data, NODE_FILE, &text)?;
             me
@@ -239,8 +231,7 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 tracing::warn!(
                     nodes = founding.slots.len(),
                     holding_data = room,
-                    "more nodes than replicas: some hold no data; --groups was too low, \
-                     and cannot change later"
+                    "more nodes than replicas: some hold no data until there are more groups"
                 );
             }
             Ok(Identity {
@@ -250,7 +241,7 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
         }
         // Invariant: it does not return before there is something to do.
         Start::Wait => unreachable!("still waiting for the peers"),
-        Start::Join(groups) => {
+        Start::Join => {
             use std::hash::BuildHasher;
             let r = std::collections::hash_map::RandomState::new().hash_one(
                 std::time::SystemTime::now()
@@ -265,8 +256,7 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 replica = id,
                 "data is empty and the cluster exists: joining as a new replica"
             );
-            let founding = Founding { groups, ..mine };
-            Ok(Identity { id, founding })
+            Ok(Identity { id, founding: mine })
         }
     }
 }
@@ -277,7 +267,6 @@ fn question(cfg: &Config) -> ipb::PeerProbe {
         slot: cfg.id,
         id: 0,
         joining: false,
-        groups: cfg.founding_groups(),
         addr: String::new(),
     }
 }
@@ -493,7 +482,6 @@ pub(crate) async fn announce(ctx: Arc<Ctx>) {
         slot: ctx.cfg.id,
         id: ctx.id,
         joining: true,
-        groups: ctx.cfg.all_groups(),
         addr: ctx.cfg.peers.get(&ctx.cfg.id).cloned().unwrap_or_default(),
     };
     let addrs: Vec<String> = ctx
@@ -545,10 +533,10 @@ mod tests {
         );
         assert_eq!(d(&[r(State::Empty, &mine), None]), Start::Wait);
         assert_eq!(d(&[r(State::Founding, &mine), None]), Start::Wait);
-        assert_eq!(d(&[None, r(State::Formed, &[])]), Start::Join(13));
+        assert_eq!(d(&[None, r(State::Formed, &[])]), Start::Join);
         assert_eq!(
             d(&[r(State::Founding, &mine), r(State::Formed, &[])]),
-            Start::Join(13)
+            Start::Join
         );
         assert_eq!(
             d(&[r(State::Empty, &[1, 2, 3, 4]), r(State::Empty, &mine)]),
@@ -576,7 +564,7 @@ mod tests {
             ..founding(&mine)
         };
         let formed = Some(two.reply(State::Formed, 1, false));
-        assert_eq!(d(&[formed, None]), Start::Join(13));
+        assert_eq!(d(&[formed, None]), Start::Join);
     }
 
     /// The peers changed before the cluster formed: what a founder recorded
@@ -654,14 +642,15 @@ mod tests {
             ..Config::default()
         };
         let read = |text: &str| parse_node_file(text, &cfg);
-        let me = read("4\nreplicas 2\nfounders 1 4 9\n").unwrap();
-        assert_eq!((me.id, me.founding.factor), (4, 2));
+        let me = read("4\nreplicas 2\ngroups 6\nfounders 1 4 9\n").unwrap();
+        assert_eq!((me.id, me.founding.factor, me.founding.groups), (4, 2, 6));
         assert_eq!(me.founding.slots, [1, 4, 9].into());
         assert_eq!(read("65537\n").unwrap().id, 65537);
         for bad in [
             "",
             "x\n",
             "4\nreplicas x\n",
+            "4\ngroups 1\n",
             "4\nfounders 1,2\n",
             "4\nmore 1\n",
         ] {

@@ -115,6 +115,46 @@ impl Cluster {
         panic!("never settles: {:?}", self.db.placement());
     }
 
+    /// What a cluster does about its groups and shards: one thing, by chance.
+    /// Returns 1 if a group goes to other nodes to carry shards.
+    fn step(&mut self, rng: &mut SimRng) -> usize {
+        let (table, dir) = (self.db.placement(), self.db.directory());
+        if rng.chance(1, 2) {
+            // A shard gets to the next group, or stays where it is.
+            let moving = dir.moving();
+            if !moving.is_empty() {
+                let (d, to) = moving[rng.below(moving.len())];
+                let to = if rng.chance(1, 8) { d.group } else { to };
+                self.index += 1;
+                let at = Some(self.index);
+                self.db.move_shard_at(d.id, to, d.term + 1, at).unwrap();
+            }
+            return 0;
+        }
+        let next = plan_placement(&table, &self.nodes, &dir.busy(), |r| self.carried(r));
+        self.index += 1;
+        let at = Some(self.index);
+        if let Some(change) = next {
+            self.db.change_placement_at(&change, at).unwrap();
+            return 0;
+        }
+        let steps = plan_shards(&table, &dir, &self.nodes);
+        assert!(steps.shards.len() <= MAX_STEPS);
+        for s in steps.shards {
+            match s {
+                ShardStep::Send(k, to) => self.db.send_shard_at(&k, to, at),
+                ShardStep::Pass(k, to) => self.db.pass_shard_at(&k, to, at),
+            }
+            .unwrap();
+            self.index += 1;
+        }
+        let Some(change) = steps.place else { return 0 };
+        self.db
+            .change_placement_at(&change, Some(self.index))
+            .unwrap();
+        1
+    }
+
     fn loads(&self, of: impl Fn(&Placed) -> Vec<PlacedReplica>) -> BTreeMap<u64, usize> {
         let stay = self.nodes.iter().filter(|(_, n)| !n.removed);
         let mut n: BTreeMap<u64, usize> = stay.map(|(s, _)| (*s, 0)).collect();
@@ -277,6 +317,7 @@ fn a_move_that_fails_is_undone() {
         after: c.db.placement().version,
         factor: None,
         groups: vec![(1, Place::On(on_four))],
+        ..PlacementChange::default()
     });
     let x = c.db.placement().groups[&1].clone();
     let left = x.leaving[0];
@@ -342,6 +383,7 @@ fn a_lower_factor_keeps_the_live_replicas() {
         after: 0,
         factor: Some(3),
         groups: Vec::new(),
+        ..PlacementChange::default()
     });
     c.settle_down();
     let x = c.db.placement().groups[&1].clone();
@@ -381,6 +423,7 @@ fn placement_settles_whatever_comes() {
                         after: 0,
                         factor,
                         groups: Vec::new(),
+                        ..PlacementChange::default()
                     });
                 }
                 _ => {
@@ -522,4 +565,193 @@ fn a_node_holds_what_the_table_says() {
     assert_eq!(plan(41, Some(&gone), me, id, id), Some(Hold::Retire));
     assert_eq!(plan(39, Some(&gone), me, id, id), None);
     assert_eq!(plan(0, None, me, id, id), None, "no table yet");
+    // A founder founds the group even if it is on its way out already, unless
+    // the group is past that.
+    let born = |node: u64| node | 40 << SLOT_BITS;
+    let founded = Placed {
+        version: 41,
+        done: 0,
+        replicas: vec![
+            PlacedReplica {
+                id: born(1),
+                node: 1,
+            },
+            PlacedReplica {
+                id: 4 | 41 << SLOT_BITS,
+                node: 4,
+            },
+        ],
+        leaving: vec![PlacedReplica {
+            id: born(3),
+            node: 3,
+        }],
+    };
+    assert_eq!(founded.founders(), [born(1), born(3)]);
+    let begins = plan(41, Some(&founded), 3, 0, 0);
+    assert_eq!(begins, Some(Hold::Begin(born(3))));
+    assert_eq!(plan(41, Some(&founded), 3, 0, born(3)), None);
+    let done = Placed {
+        done: 40,
+        ..founded.clone()
+    };
+    assert_eq!(plan(41, Some(&done), 3, 0, 0), None);
+    let late = plan(41, Some(&done), 1, 0, 0);
+    assert_eq!(late, Some(Hold::Assign(born(1))));
+}
+
+/// An operator changes how many groups are in use, and sends shards from
+/// group to group, while nodes come, go and stay down for a while. In the end
+/// as many groups as wanted exist and hold all shards, none is on its way, and
+/// the replicas are as even as ever.
+// spec: R-PART-5, R-PART-7, R-PART-8
+#[test]
+fn shards_get_to_where_they_are_to_be() {
+    let mut carried = 0;
+    for seed in 0..60 {
+        let mut rng = SimRng::new(seed);
+        let nodes = 3 + rng.below(4);
+        let zones = vec![""; nodes];
+        let mut c = Cluster::new(1 + rng.below(3) as u32, &zones, 3);
+        let names: Vec<String> = (0..8).map(|i| format!("k{i}")).collect();
+        for n in &names {
+            c.index += 1;
+            let at = Some(c.index);
+            c.db.define_keyspace_at(n, &[], false, 1, at).unwrap();
+        }
+        for _ in 0..rng.range(1, 6) {
+            for _ in 0..rng.below(30) {
+                carried += c.step(&mut rng);
+            }
+            match rng.below(4) {
+                0 | 1 => {
+                    c.index += 1;
+                    let in_use = Some(1 + rng.below(7) as u32);
+                    let change = PlacementChange {
+                        in_use,
+                        ..PlacementChange::default()
+                    };
+                    let at = Some(c.index);
+                    c.db.change_placement_at(&change, at).unwrap();
+                }
+                2 => {
+                    let (k, g) = (&names[rng.below(8)], 1 + rng.below(6) as u32);
+                    c.index += 1;
+                    let sent = c.db.send_shard_at(k, g, Some(c.index));
+                    assert_eq!(sent.is_ok(), g <= c.db.placement().in_use);
+                }
+                _ => {
+                    let slot = 1 + rng.below(nodes) as u64;
+                    let n = c.nodes.get_mut(&slot).unwrap();
+                    n.live = !n.live;
+                }
+            }
+        }
+        for n in c.nodes.values_mut() {
+            n.live = true;
+        }
+        let mut quiet = 0;
+        for i in 0.. {
+            let before = (c.db.placement().version, c.db.directory().version);
+            carried += c.step(&mut rng);
+            let same = before == (c.db.placement().version, c.db.directory().version);
+            quiet = if same { quiet + 1 } else { 0 };
+            if quiet > 20 {
+                break;
+            }
+            assert!(i < 5_000, "seed {seed}: {:?}", c.db.placement());
+        }
+        let (table, dir) = (c.db.placement(), c.db.directory());
+        for d in dir.keyspaces.by_name.values() {
+            assert!((d.goal, d.moving) == (None, None), "seed {seed}: {d:?}");
+            assert!((1..=table.in_use).contains(&d.group), "seed {seed}: {d:?}");
+        }
+        // Groups in use that nobody sent anything to or from since may have none,
+        // but all of them exist.
+        assert!(table.groups.len() >= table.in_use as usize);
+        assert!(table.groups.values().all(|p| p.done == p.version));
+        let used = table.groups.range(..=table.in_use);
+        let mut load = BTreeMap::new();
+        for r in used.flat_map(|(_, p)| &p.replicas) {
+            *load.entry(r.node).or_insert(0) += 1;
+        }
+        let load = c.nodes.keys().map(|n| load.get(n).copied().unwrap_or(0));
+        let (min, max) = (load.clone().min(), load.max());
+        assert!(max.unwrap() - min.unwrap() <= 1, "seed {seed}: {table:?}");
+    }
+    assert!(carried > 30, "only {carried} moves of what carries shards");
+}
+
+/// A group begins with all the replicas it is to have, also while a node that
+/// lost its data is being replaced, and is not among the nodes.
+// spec: R-PART-5
+#[test]
+fn a_group_waits_for_all_its_founders() {
+    let mut c = Cluster::new(1, &[""; 3], 3);
+    c.settle();
+    c.apply(PlacementChange {
+        in_use: Some(2),
+        after: c.db.placement().version,
+        ..PlacementChange::default()
+    });
+    let away = c.nodes.remove(&3).unwrap();
+    assert_eq!(c.next(), None);
+    c.nodes.insert(3, away);
+    c.settle();
+    assert_eq!(c.db.placement().groups[&2].replicas.len(), 3);
+}
+
+/// A shard that waits on its way for a node that is down holds up no other.
+// spec: R-PART-8
+#[test]
+fn a_shard_that_waits_holds_up_no_other() {
+    // Groups 1 to 6 on nodes 1 to 3, 2 to 4 and so on.
+    let mut c = Cluster::new(6, &[""; 6], 3);
+    c.settle();
+    let on = |c: &Cluster, g: u32| c.db.placement().settled_on(g);
+    let slots = |c: &Cluster, g: u32| -> BTreeSet<u64> {
+        on(c, g).unwrap().into_iter().map(slot_of).collect()
+    };
+    for k in ["a", "b"] {
+        c.index += 1;
+        c.db.define_keyspace_at(k, &[], false, 1, Some(c.index))
+            .unwrap();
+    }
+    let group = |c: &Cluster, k: &str| c.db.directory().keyspaces.get(k).unwrap().group;
+    let send = |c: &mut Cluster, k: &str, to: u32| {
+        c.index += 1;
+        c.db.send_shard_at(k, to, Some(c.index)).unwrap();
+    };
+    let (own, from) = (group(&c, "a"), group(&c, "b"));
+    // A node that only the first shard's way needs.
+    let (far, near, down) = (1..=6)
+        .flat_map(|f| (1..=6).map(move |n| (f, n)))
+        .filter(|(f, n)| ![own, from].contains(f) && ![*f, from].contains(n))
+        .find_map(|(f, n)| {
+            let used = &slots(&c, from) | &slots(&c, n);
+            let only = slots(&c, f).difference(&used).next().copied();
+            let far = slots(&c, f) != slots(&c, own);
+            only.filter(|_| far).map(|d| (f, n, d))
+        })
+        .unwrap();
+    let mut rng = SimRng::new(1);
+    send(&mut c, "a", far);
+    for _ in 0..10_000 {
+        if group(&c, "a") > 6 {
+            break;
+        }
+        c.step(&mut rng);
+    }
+    assert!(group(&c, "a") > 6, "never on its way");
+    c.nodes.get_mut(&down).unwrap().live = false;
+    send(&mut c, "b", near);
+    for _ in 0..10_000 {
+        c.step(&mut rng);
+    }
+    assert_eq!(group(&c, "b"), near);
+    assert_ne!(group(&c, "a"), far);
+    c.nodes.get_mut(&down).unwrap().live = true;
+    for _ in 0..10_000 {
+        c.step(&mut rng);
+    }
+    assert_eq!(group(&c, "a"), far);
 }

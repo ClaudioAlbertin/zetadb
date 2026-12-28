@@ -9,7 +9,6 @@ use std::time::Duration;
 use zeta_core::Error;
 
 use crate::config::Config;
-use crate::join::NODE_FILE;
 use crate::{logwriter, unavailable};
 
 /// `Ack::Memory` (E-0189): a graceful stop waits for the log to be
@@ -118,61 +117,6 @@ pub(crate) fn pair_log_dir(cfg: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuse to start on data written with another number of groups: the
-/// keyspaces would map to other groups. The count is kept in the data
-/// directory's `GROUPS` file, written before any data is. Settings that name no
-/// count take that one; on a node that is still to found or join a cluster they
-/// stay without, until it knows ([`identity`](crate::join::identity)).
-pub(crate) fn check_groups(cfg: &mut Config) -> Result<(), Error> {
-    // Until then, it may be started again with other settings.
-    let settled = has_data(cfg) || cfg.data.join(NODE_FILE).exists();
-    let path = cfg.data.join("GROUPS");
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(s) => Some(s.trim().parse::<u32>().map_err(|_| {
-            Error::Corruption(format!("{} does not hold a group count", path.display()))
-        })?),
-        // Data, if any log segment or engine file is there. Anything else
-        // (`lost+found` on a fresh volume, a `GROUPS.tmp` from a crash
-        // during the first start) is not.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // One that has only recorded what it founds goes by its settings.
-            if has_data(cfg) || settled && cfg.groups == 0 {
-                return Err(Error::Corruption(format!(
-                    "{} holds data but no GROUPS file, which says how many groups it has",
-                    cfg.data.display()
-                )));
-            }
-            None
-        }
-        Err(e) => return Err(unavailable(e)),
-    };
-    match existing {
-        Some(n) if settled && cfg.groups == 0 => {
-            cfg.groups = n;
-            Ok(())
-        }
-        _ if cfg.groups == 0 => Ok(()),
-        Some(n) if n != cfg.groups && settled => Err(Error::InvalidArgument(format!(
-            "the data in {} has {n} groups, not {}",
-            cfg.data.display(),
-            cfg.groups
-        ))),
-        Some(n) if n == cfg.groups => Ok(()),
-        _ => {
-            use std::io::Write;
-            std::fs::create_dir_all(&cfg.data).map_err(unavailable)?;
-            let tmp = cfg.data.join("GROUPS.tmp");
-            let mut f = std::fs::File::create(&tmp).map_err(unavailable)?;
-            writeln!(f, "{}", cfg.groups).map_err(unavailable)?;
-            f.sync_all().map_err(unavailable)?;
-            std::fs::rename(&tmp, &path).map_err(unavailable)?;
-            std::fs::File::open(&cfg.data)
-                .and_then(|d| d.sync_all())
-                .map_err(unavailable)
-        }
-    }
-}
-
 /// Whether the data or log directory holds data already: a log segment or
 /// an engine file.
 pub(crate) fn has_data(cfg: &Config) -> bool {
@@ -223,11 +167,6 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
         Err(e) => return Err(unavailable(e)),
     };
     let forgetful = has_data(cfg) && !was_clean;
-    let recovering = if forgetful {
-        u64::from(cfg.all_groups())
-    } else {
-        0
-    };
     if forgetful {
         tracing::warn!(
             "this node did not stop cleanly, so it may lack writes it acknowledged: \
@@ -237,7 +176,8 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
     Ok((
         forgetful,
         Arc::new(Recovery {
-            recovering: AtomicU64::new(recovering),
+            forgetful,
+            recovering: AtomicU64::new(0),
         }),
     ))
 }
@@ -245,6 +185,7 @@ pub(crate) fn forgetful(cfg: &Config) -> Result<(bool, Arc<Recovery>), Error> {
 /// How many of the node's replicas are still recovering from a start
 /// that did not follow a clean stop.
 pub(crate) struct Recovery {
+    forgetful: bool,
     pub(crate) recovering: AtomicU64,
 }
 
@@ -252,6 +193,13 @@ impl Recovery {
     /// Whether a group is still recovering.
     pub(crate) fn any(&self) -> bool {
         self.recovering.load(Ordering::Acquire) > 0
+    }
+
+    /// Another replica is about to open, which has to recover too.
+    pub(crate) fn more(&self) {
+        if self.forgetful {
+            self.recovering.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn recovered(&self) {

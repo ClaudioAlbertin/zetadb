@@ -1101,7 +1101,9 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 | `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |
 | `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
-| `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. When that helps, and what it needs, is in [running a Zeta cluster](cluster.md#routine-operations). |
+| `groups()` | In how many groups the keyspaces are, or are to be. |
+| `set_groups(n)` | Changes that. Returns once it is decided: groups that are missing then begin, empty, and the keyspaces of those after the `n`th go to the others. |
+| `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. If the deadline comes first, it fails with `Unavailable`, and the move goes on. When that helps, and how long it takes, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent
 again once it may have been made: if its answer is lost, it fails with

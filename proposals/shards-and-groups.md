@@ -1,6 +1,6 @@
 # Proposal: shards that move between groups
 
-Date: 2026-12-28. Status: **for the owner to decide**; to be built on the branch of the experiment first. Works out steps 2 and 6 of [ordered-groups.md](ordered-groups.md). Based on a reading of the code as of today. What it says about the code is from there; the rest is **[analysis]**, and nothing of it is measured or simulated yet. A reviewer who had not seen it before looked for schedules that break the first version, and found eight. Most of the rules in §3 come from that. Steps 1 to 3 are built on the branch, and §3 says how moves work there.
+Date: 2026-12-28. Status: **for the owner to decide**; to be built on the branch of the experiment first. Works out steps 2 and 6 of [ordered-groups.md](ordered-groups.md). Based on a reading of the code as of today. What it says about the code is from there; the rest is **[analysis]**, and nothing of it is measured or simulated yet. A reviewer who had not seen it before looked for schedules that break the first version, and found eight. Most of the rules in §3 come from that. Steps 1 to 5 are built on the branch; §3 says how moves work there, and §4 and §5 how groups begin.
 
 ## 1. In short
 
@@ -88,16 +88,16 @@ Two groups may then be on different nodes. No second way to copy data is needed:
 2. The temporary group's replicas move to B's nodes, one at a time, as replicas move today, which the simulation of ordered groups now covers.
 3. It gives r to B, and ends.
 
-So one operation, giving shards to a group on the same nodes, does everything: a move, dividing a group, and joining two. What it needs is that groups can begin and end while a cluster runs. Today all are created with the cluster.
+So one operation, giving shards to a group on the same nodes, does everything: a move, dividing a group, and joining two. What it needs is that groups can begin while a cluster runs.
 
-**A group may end only when nobody can still ask it anything:** it has forgotten all transactions, and is past the time after which parts are too old to be accepted. Otherwise another group could wait for its answer for ever. Its number is used again later, as there are about a thousand.
+**A group never ends** (E-0323). It could only do so once nobody can still ask it anything, or another group could wait for its answer for ever, and its number could then not simply mean a new log. As built, a group without shards stays as a **spare**: it costs a heartbeat, carries shards to other nodes, and is used again when more groups are wanted.
 
 ## 5. Who decides what moves
 
 **Data follows the number of nodes, and nothing else by itself. Zeta never moves a shard because of how it is used.** Whether two shards share a group decides what a transaction on both costs. If that could change by itself, the same transaction could be faster or slower tomorrow with nobody having done anything, as when a database picks another query plan. The owner rules that out.
 
 - **A new keyspace goes to the group with the fewest,** as today: a fixed rule, and it stays there.
-- **There is one group for each node.** When nodes are added, groups begin on them, and shards are handed over until all groups have their share. When a node is to go, its group hands its shards to the others first, and ends. The rule is fixed, and the plan can be seen before it runs.
+- **There are as many groups as the operator says, best one for each node** (`zeta groups N`). When there are to be more, they begin empty, and the operator moves shards there, with the help of the report. When there are to be fewer, the shards of the others go to those that stay. This proposal first had that happen by itself whenever a node comes or goes. But spreading shards decides which transactions cross, so by the reasoning above it is not Zeta's to do.
 - **An operator can also move a single shard** with a command, and sees where each one is.
 - **Zeta reports, and does not act:** how many transactions cross between which shards, how much each group has to do, and which move would help. The report says what a move would change before anybody makes it.
 - **Replicas and leaders** still move by themselves when a node fails, comes or goes, by fixed rules. That keeps data safe and changes nothing about which transactions cross.
@@ -111,7 +111,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 - **The move as a transaction across the two groups,** as this proposal had it for a while. It would have been a special case in every rule of the order. The first idea of a hand-over had no good answers to lost messages, new leaders and calling off; the one that was built has: only the give decides, and each message names the term.
 - **Two owners for a while,** as with a write that goes to both. Every rule of the order would need a second version.
 - **Moving shards by what is used together,** in the first version of this proposal. It would make performance change without anybody's doing (§5).
-- **A fixed number of groups,** as today. It needs nothing new, but then the number is wrong as soon as nodes are added: with one for each node at first, new nodes lead nothing; with twelve from the start, more transactions cross.
+- **A fixed number of groups,** as before. It needs nothing new, but then the number is wrong as soon as nodes are added: with one for each node at first, new nodes lead nothing; with twelve from the start, more transactions cross.
 - **Leaving out the split of the two notions,** with one log per keyspace. Keyspaces used together could then never share a log, and hundreds of keyspaces would be hundreds of logs.
 
 ## 7. What could go wrong
@@ -130,7 +130,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 | 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done (E-0319, E-0320)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8. Met, but for transactions across groups, which now keep their replies: W7 on three groups loses 16 %, W8 7 % (E-0320) |
 | 3 | A shard moves between groups on the same nodes, by hand. **Done (E-0321)** | The simulation moves shards all the time, with every fault it has, and finds nothing |
 | 4 | Three groups on three nodes by default; a report of what crosses and which move would help. **Done (E-0322)** | After the move it suggests, W7 with its keyspaces apart is as fast as with them together. Nearly met: 56 % faster than before the move, and 8 % slower than a cluster with one group |
-| 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |
+| 5 | The number of groups changes while the cluster runs, by command; shards move to groups on other nodes, and gather when there are fewer groups. **Done (E-0323)** | A cluster grows and shrinks again without an outage: met, in a test from one node to five and back to three. Capacity grows when nodes are added: to be measured on several machines |
 | later | Splitting a shard (M4) | |
 
 Steps 2 and 3 are the large ones. Step 4 is where users gain.

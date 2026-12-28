@@ -65,7 +65,10 @@ message Origin {
 
 message SendShard {
   string keyspace = 1;
+  // The group that it is to end up in.
   uint32 to = 2;
+  // Instead: the next one on its way there.
+  uint32 via = 3;
 }
 
 message ShardMove {
@@ -117,6 +120,8 @@ message PlacementChange {
   // The new replication factor; 0 keeps it.
   uint32 factor = 2;
   repeated GroupPlacement groups = 3;
+  // How many groups shards belong in from now on; 0 keeps it.
+  uint32 in_use = 4;
 }
 
 message GroupPlacement {
@@ -219,12 +224,9 @@ message Led {
   uint64 placed = 6;
 }
 
-// The first frame a node sends on a connection to a peer. The peer accepts
-// replica frames on it only if the cluster shapes match: nodes with
-// different group counts would place keyspaces in different groups.
-message PeerHello {
-  uint32 groups = 1;
-}
+// The first frame a node sends on a connection to a peer, which tells it from
+// a client: only then does the peer take replica frames.
+message PeerHello {}
 
 // Sent on a connection of its own, answered with a PeerProbeReply, which
 // ends the exchange (E-0114). A node whose data is empty asks every peer
@@ -236,10 +238,9 @@ message PeerProbe {
   uint64 id = 2;
   // The asker waits to be added to the cluster's groups.
   bool joining = 3;
-  uint32 groups = 4;
   // Where peers reach the asker: a node added to a grown cluster is not
   // among the peers the others started with.
-  string addr = 5;
+  string addr = 4;
 }
 
 message PeerProbeReply {
