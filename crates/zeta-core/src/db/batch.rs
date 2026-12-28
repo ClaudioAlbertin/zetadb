@@ -38,12 +38,30 @@ pub struct Job {
 pub enum Todo {
     /// Decide it, do it if it works out, and keep the reply for the client
     /// session it was sent in.
-    Run(Option<Origin>),
+    Run(Option<Keep>),
     /// Only say what it would do.
     Try,
     /// Do it. It worked out when tried, and whatever ran since changed none of
     /// what it depends on. What it came to need not be there any more.
     Do(Option<Tried>),
+}
+
+/// A reply to keep.
+#[derive(Clone, Copy)]
+pub struct Keep {
+    pub origin: Origin,
+    /// Whether that of no later request is in its place, which is looked up
+    /// otherwise.
+    pub newest: bool,
+}
+
+impl From<Origin> for Keep {
+    fn from(origin: Origin) -> Keep {
+        Keep {
+            origin,
+            newest: false,
+        }
+    }
 }
 
 /// What came of a [`Job`].
@@ -99,9 +117,9 @@ impl Db {
         let settled = g.commit_ts;
         for j in &mut jobs {
             assert!(j.ts > settled, "nothing changes in the settled past");
-            if let Todo::Run(o) = &mut j.todo {
+            if let Todo::Run(keep) = &mut j.todo {
                 // A session that is not known has no replies.
-                o.take_if(|o| !g.knows(o));
+                keep.take_if(|k| !g.knows(&k.origin));
             }
         }
         self.store.make_room()?;
@@ -208,7 +226,7 @@ impl Batch {
             } else {
                 w.rollback(sp);
             }
-            let Todo::Run(origin) = j.todo else {
+            let Todo::Run(keep) = j.todo else {
                 if !works {
                     let m = format!("a transaction no longer works out: {outcome:?}");
                     return Err(Error::Corruption(m));
@@ -216,9 +234,9 @@ impl Batch {
                 did.push((i, Did::Done));
                 continue;
             };
-            if let Some(o) = origin {
+            if let Some(keep) = keep {
                 w.write_ts(Some(settled));
-                remember_in(&mut w, o, &outcome)?;
+                remember_in(&mut w, keep, &outcome)?;
             }
             did.push((i, Did::Ran(outcome)));
         }
@@ -332,7 +350,7 @@ fn lanes(jobs: &[Job], workers: &dyn Workers) -> Vec<Vec<usize>> {
     }
     let mut replies = HashMap::new();
     for (i, j) in jobs.iter().enumerate() {
-        if let Todo::Run(Some(o)) = j.todo
+        if let Todo::Run(Some(Keep { origin: o, .. })) = j.todo
             && let Some(before) = replies.insert((o.shard, o.session, slot(o.seq)), i)
         {
             join(before, i);
@@ -398,10 +416,14 @@ mod tests {
                     ts: 1,
                     txn: txn.clone(),
                     keys: keys[..].into(),
-                    todo: Todo::Run(rng.chance(1, 9).then(|| Origin {
-                        shard: 1,
-                        session: 1,
-                        seq: rng.range(0, 500),
+                    todo: Todo::Run(rng.chance(1, 9).then(|| {
+                        let seq = rng.range(0, 500);
+                        let (shard, session) = (1, 1);
+                        Keep::from(Origin {
+                            shard,
+                            session,
+                            seq,
+                        })
                     })),
                 })
                 .collect();
@@ -418,7 +440,7 @@ mod tests {
             }
             assert!(at.iter().all(Option::is_some), "seed {seed}: none left out");
             let slot_of = |j: &Job| match j.todo {
-                Todo::Run(o) => o.map(|o| slot(o.seq)),
+                Todo::Run(keep) => keep.map(|k| slot(k.origin.seq)),
                 _ => None,
             };
             for i in 0..jobs.len() {

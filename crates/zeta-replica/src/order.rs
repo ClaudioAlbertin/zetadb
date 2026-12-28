@@ -14,12 +14,13 @@
 //! both. It does no I/O: messages and entries go in and come out, and the
 //! caller says what time it is (R-EXEC-3).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use foldhash::fast::FixedState;
 use prost::Message as _;
 use zeta_core::coord::{self, Share};
 use zeta_core::hlc;
@@ -28,6 +29,7 @@ use zeta_core::{Error, Origin, Tuple, Txn, TxnOutcome, TxnPart, WriteOutcome};
 mod line;
 mod reads;
 mod store;
+pub use line::key;
 use line::{Line, Same, keys};
 use reads::Busy;
 pub use reads::Reads;
@@ -64,7 +66,7 @@ fn after(ts: u64) -> Place {
 }
 
 /// A transaction, by when its coordinator started it and a random number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id {
     pub birth: u64,
     pub nonce: u64,
@@ -81,31 +83,23 @@ pub struct Name {
 
 pub type Names = BTreeSet<Name>;
 
+/// Only looked up. What goes over all of one must not depend on the order.
+type Map<K, V> = HashMap<K, V, FixedState>;
+
 /// What a part names.
 #[derive(Clone)]
 struct Named {
     /// What stands for it in a [`Line`].
     keys: Arc<[u64]>,
-    /// All of it, if unique keys are among it.
-    unique: Option<Arc<Names>>,
+    /// Whether unique keys are among it.
+    unique: bool,
 }
 
 impl Named {
     fn of(state: &impl State, part: &Txn) -> Named {
-        if let Some(keys) = state.record_keys(part) {
-            return Named {
-                keys: keys.into(),
-                unique: None,
-            };
-        }
-        let names = state.names(part);
-        Named {
-            keys: keys(&names),
-            unique: names
-                .iter()
-                .any(|n| n.index.is_some())
-                .then(|| Arc::new(names)),
-        }
+        let (keys, unique) = state.keys(part);
+        let keys = keys.into();
+        Named { keys, unique }
     }
 }
 
@@ -233,6 +227,7 @@ impl From<Origin> for Sent {
 }
 
 /// A part whose turn has come.
+#[derive(Clone)]
 pub struct Job {
     pub place: Place,
     pub part: Arc<Body>,
@@ -261,6 +256,53 @@ const MAX_BATCH: usize = 1024;
 /// It takes no more once the values it carries are this long.
 const MAX_BATCH_BYTES: usize = 4 << 20;
 
+/// What is to run in one go.
+#[derive(Clone, Default)]
+struct Batch {
+    jobs: Vec<Job>,
+    bytes: usize,
+    /// What the jobs are about, and which is the last of them.
+    about: HashMap<u64, Place, BuildHasherDefault<Same>>,
+}
+
+impl Batch {
+    fn full(&self) -> bool {
+        self.jobs.len() >= MAX_BATCH || self.bytes >= MAX_BATCH_BYTES
+    }
+
+    fn about(&self, keys: &[u64]) -> bool {
+        keys.iter().any(|k| self.about.contains_key(k))
+    }
+
+    /// Whether the jobs that are about any of these have earlier places.
+    fn all_before(&self, keys: &[u64], p: Place) -> bool {
+        let mut last = keys.iter().filter_map(|k| self.about.get(k));
+        last.all(|last| *last < p)
+    }
+
+    fn push(&mut self, j: Job) {
+        assert!(
+            self.all_before(&j.keys, j.place),
+            "those on the same records run in order"
+        );
+        self.about.extend(j.keys.iter().map(|k| (*k, j.place)));
+        self.bytes += j.part.values_len();
+        self.jobs.push(j);
+    }
+}
+
+/// Whether the turn of a part has come.
+enum Turn {
+    /// It has, and it is about these ([`Job::keys`]).
+    Now(Arc<[u64]>),
+    /// As soon as the jobs so far have run.
+    Next,
+    /// Another one on the same records is before it.
+    Behind,
+    /// Others may be before it on a record that it found.
+    Unclear,
+}
+
 /// What [`Queue::advance`] answered.
 #[derive(Default)]
 struct Answered {
@@ -278,15 +320,19 @@ pub trait State {
     /// The records and unique keys `part` names. All that it depends on or
     /// changes is among them, but for what [`State::found`] says.
     fn names(&self, part: &Txn) -> Names;
-    /// What stands for each of them in a [`Line`], if none is a unique key and
-    /// that is cheaper to say than what they are.
-    fn record_keys(&self, _: &Txn) -> Option<Vec<u64>> {
-        None
+    /// The [`key`] of each of them, and whether any is a unique key.
+    fn keys(&self, part: &Txn) -> (Vec<u64>, bool) {
+        let names = self.names(part);
+        (keys(&names), names.iter().any(|n| n.index.is_some()))
     }
     /// The records that hold the unique keys among `names` as of `place`,
     /// also those that have expired but were not deleted yet. A part depends
     /// on them without naming them.
     fn found(&self, place: Place, names: &Names) -> Names;
+    /// The [`key`] of each of those for what `part` names.
+    fn found_by(&self, place: Place, part: &Txn) -> Vec<u64> {
+        keys(&self.found(place, &self.names(part)))
+    }
     /// Why `part` cannot work out whatever the records are, as it names what
     /// does not exist by now. Asked as it is logged, so every replica says the
     /// same, and it stays so if that is created later. If it is `None`,
@@ -586,6 +632,23 @@ struct Waiting {
 }
 
 impl Waiting {
+    /// Whether its turn is all it waits for: no other group has a say in it.
+    fn alone(&self) -> bool {
+        self.groups.len() == 1 && self.unfit.is_none()
+    }
+
+    /// Run it, if it is alone.
+    fn run(self, place: Place, keys: Arc<[u64]>) -> Job {
+        Job {
+            place,
+            part: self.part,
+            keys,
+            todo: Todo::Run(self.origin.map(|o| o.origin)),
+            id: self.id,
+            _busy: self.busy,
+        }
+    }
+
     /// The reply to keep of one at `p` of several groups, if a session sent it
     /// and they all have it there.
     fn reply(&self, p: Place) -> Option<(Origin, TxnOutcome)> {
@@ -624,6 +687,8 @@ struct Memory {
 pub struct Queue<S> {
     group: u32,
     pub state: S,
+    /// What runs next. Empty but while entries are taken in.
+    now: Batch,
     waiting: BTreeMap<Place, Waiting>,
     /// Those that wait, by record.
     line: Line,
@@ -652,6 +717,7 @@ impl<S: State> Queue<S> {
         Queue {
             group,
             state,
+            now: Batch::default(),
             waiting: BTreeMap::new(),
             line: Line::default(),
             look: BTreeSet::new(),
@@ -786,17 +852,15 @@ impl<S: State> Queue<S> {
                     trying: false,
                     forgotten: false,
                 };
-                self.wait(*place, w);
-                self.changed.insert(*id, true);
-                self.known.insert(
-                    *id,
-                    Memory {
-                        known: Known::Waiting(*place),
-                        groups: groups.clone(),
-                        logged: groups.len() == 1,
-                        reply: None,
-                    },
-                );
+                // Only what has to wait is entered where others look for it.
+                if w.alone()
+                    && !self.now.full()
+                    && let Turn::Now(keys) = self.turn(*place, &w, None, &self.now)
+                {
+                    self.now.push(w.run(*place, keys));
+                } else {
+                    self.enter(*place, w);
+                }
             }
             Entry::Refused(id) => {
                 if self.known.contains_key(id) {
@@ -882,12 +946,32 @@ impl<S: State> Queue<S> {
     /// It is as if this had never been. That often comes before anything is
     /// stored of it.
     fn forget(&mut self, id: Id) {
-        self.known.remove(&id);
+        if self.known.remove(&id).is_none() {
+            return;
+        }
         if self.changed.get(&id) == Some(&true) {
             self.changed.remove(&id);
         } else {
             self.changed.insert(id, false);
         }
+    }
+
+    /// The log has this part, which cannot run at once or takes other groups to
+    /// decide.
+    fn enter(&mut self, p: Place, w: Waiting) {
+        assert!(
+            self.now.all_before(&w.named.keys, p),
+            "parts on the same records are logged in order"
+        );
+        let m = Memory {
+            known: Known::Waiting(p),
+            groups: w.groups.clone(),
+            logged: w.groups.len() == 1,
+            reply: None,
+        };
+        self.changed.insert(w.id, true);
+        self.known.insert(w.id, m);
+        self.wait(p, w);
     }
 
     /// Let a part wait for its turn.
@@ -953,10 +1037,7 @@ impl<S: State> Queue<S> {
 
     /// What can run now, in one go.
     fn ready(&mut self, unlogged: Option<Unlogged<'_>>, answered: &mut Answered) -> Vec<Job> {
-        let mut jobs: Vec<Job> = Vec::new();
-        let mut bytes = 0;
-        // What the jobs are about.
-        let mut about: HashSet<u64, BuildHasherDefault<Same>> = HashSet::default();
+        let mut now = std::mem::take(&mut self.now);
         while let Some(p) = self.look.pop_first() {
             // It may have finished since.
             let Some(w) = self.waiting.get(&p) else {
@@ -965,7 +1046,7 @@ impl<S: State> Queue<S> {
             if w.trying {
                 continue;
             }
-            if jobs.len() >= MAX_BATCH || bytes >= MAX_BATCH_BYTES {
+            if now.full() {
                 self.look.insert(p);
                 break;
             }
@@ -978,64 +1059,80 @@ impl<S: State> Queue<S> {
                 self.finish(p, answered);
                 continue;
             }
-            if self.line.any_before(&w.named.keys, p) {
-                // Looked at again when it is first.
-                continue;
-            }
             if own {
-                if w.decided.is_some() {
-                    let job = self.finish(p, answered);
-                    about.extend(job.iter().flat_map(|j| &*j.keys));
-                    bytes += job.iter().map(|j| j.part.values_len()).sum::<usize>();
-                    jobs.extend(job);
+                if w.decided.is_some()
+                    && !self.line.any_before(&w.named.keys, p)
+                    && let Some(job) = self.finish(p, answered)
+                {
+                    now.push(job);
                 }
                 continue;
             }
-            let mut all = w.named.keys.clone();
-            if let Some(names) = &w.named.unique {
-                // A record it finds through a unique key: another part may
-                // name only the record, and so not have been held back. A
-                // logged outcome says that the leader has waited for it.
-                let found = keys(&self.state.found(p, names));
-                if !found.is_empty() {
-                    let settled = self.closed >= p.ts
-                        || w.decided == Some(true)
-                        || unlogged.is_some_and(|f| !f(p, &found));
-                    if !settled || self.line.any_before(&found, p) {
-                        self.stuck.insert(p);
-                        continue;
-                    }
-                    all = all.iter().chain(&*found).copied().collect();
-                }
-                // Which record has a unique key may be up to a job on either.
-                if all.iter().any(|k| about.contains(k)) {
+            let keys = match self.turn(p, w, unlogged, &now) {
+                Turn::Now(keys) => keys,
+                Turn::Next => {
                     self.look.insert(p);
                     break;
                 }
-            }
-            about.extend(&*all);
-            let (id, part) = (w.id, w.part.clone());
-            bytes += part.values_len();
-            let alone = w.groups.len() == 1 && w.unfit.is_none();
-            let (todo, busy) = if alone {
+                // Looked at again when it is first.
+                Turn::Behind => continue,
+                Turn::Unclear => {
+                    self.stuck.insert(p);
+                    continue;
+                }
+            };
+            if w.alone() {
                 // Its outcome follows, and those behind it may run with it.
                 let w = self.leave(p);
-                (Todo::Run(w.origin.map(|o| o.origin)), w.busy)
-            } else {
-                // Invariant: as above.
-                self.waiting.get_mut(&p).expect("it waits").trying = true;
-                (Todo::Try, Busy::default())
-            };
-            jobs.push(Job {
+                now.push(w.run(p, keys));
+                continue;
+            }
+            // Invariant: as above.
+            let w = self.waiting.get_mut(&p).expect("it waits");
+            w.trying = true;
+            now.push(Job {
                 place: p,
-                part,
-                keys: all,
-                todo,
-                id,
-                _busy: busy,
+                part: w.part.clone(),
+                keys,
+                todo: Todo::Try,
+                id: w.id,
+                _busy: Busy::default(),
             });
         }
-        jobs
+        now.jobs
+    }
+
+    /// Whether the part at `p` can run with the jobs that come before it.
+    fn turn(&self, p: Place, w: &Waiting, unlogged: Option<Unlogged<'_>>, now: &Batch) -> Turn {
+        let keys = &w.named.keys;
+        if self.line.any_before(keys, p) {
+            return Turn::Behind;
+        }
+        if !w.named.unique {
+            return Turn::Now(keys.clone());
+        }
+        // Which record has a unique key may be up to a job on either.
+        if now.about(keys) {
+            return Turn::Next;
+        }
+        // A record it finds through a unique key: another part may name only the
+        // record, and so not have been held back. A logged outcome says that the
+        // leader has waited for it.
+        let mut found = self.state.found_by(p, &w.part);
+        found.retain(|k| !keys.contains(k));
+        if found.is_empty() {
+            return Turn::Now(keys.clone());
+        }
+        let settled = self.closed >= p.ts
+            || w.decided == Some(true)
+            || unlogged.is_some_and(|f| !f(p, &found));
+        if !settled || self.line.any_before(&found, p) {
+            return Turn::Unclear;
+        }
+        if now.about(&found) {
+            return Turn::Next;
+        }
+        Turn::Now(keys.iter().chain(&found).copied().collect())
     }
 
     fn run(&mut self, jobs: Vec<Job>, answered: &mut Answered) {
@@ -1229,11 +1326,11 @@ struct Leader {
     /// they are, and the later ones that wait for the same reply. One leader
     /// sees them all: whatever another one logs after it began is never
     /// committed. So no request gets into the log twice.
-    sent: BTreeMap<Origin, (Id, Vec<Id>)>,
+    sent: Map<Origin, (Id, Vec<Id>)>,
     /// Those of `sent`, by transaction.
-    sent_as: BTreeMap<Id, Origin>,
+    sent_as: Map<Id, Origin>,
     /// Proposed and not committed yet: parts with place and names.
-    logging: BTreeMap<Id, Option<Mine>>,
+    logging: Map<Id, Option<Mine>>,
     logging_line: Line,
     /// Those of `logging` that are refused as they came, with their other
     /// groups, and whether it is as their session is not known.
@@ -1362,19 +1459,20 @@ impl<S: State> Group<S> {
         let waiting = waiting.filter_map(|w| Some((w.id, w.origin.as_ref()?.origin)));
         let untold = q.untold.iter();
         let untold = untold.filter_map(|id| Some((*id, q.known.get(id)?.reply.as_ref()?.0)));
+        // In order: a request may be there twice.
         let sent_as: BTreeMap<Id, Origin> = waiting.chain(untold).collect();
         let sent = sent_as.iter().map(|(id, o)| (*o, (*id, Vec::new())));
         self.leader = Some(Leader {
             leaving: None,
             group: q.group,
             sent: sent.collect(),
-            sent_as,
+            sent_as: sent_as.into_iter().collect(),
             reads: self.reads.clone(),
             reserved: BTreeMap::new(),
             earliest: BTreeMap::new(),
             reserved_line: Line::default(),
             held: Vec::new(),
-            logging: BTreeMap::new(),
+            logging: Map::default(),
             logging_line: Line::default(),
             turned_away: BTreeMap::new(),
             early: BTreeMap::new(),
@@ -1859,6 +1957,16 @@ impl<S: State> Group<S> {
             ..
         } = h;
         let own = Place { ts, group: me };
+        if groups.len() == 1 && !l.reserved_line.any_before(&named.keys, own) {
+            // No other group has a say in its place, and nobody is before it.
+            let mine = Mine {
+                place: own,
+                named,
+                busy,
+            };
+            l.log(id, mine, groups, part, origin);
+            return;
+        }
         let single = groups.len() == 1;
         let r = Reserved {
             groups,
@@ -2232,9 +2340,9 @@ impl<S: State> Group<S> {
         let me = self.queue.group;
         let (l, q, limits) = self.lead_parts();
         let old = hlc::from_millis(now_ms.saturating_sub(limits.remember_ms));
-        // Never one that is on its way into the log. The first of each is the
-        // oldest.
-        let on_way = l.reserved.keys().take(1).chain(l.logging.keys().take(1));
+        // Never one that is on its way into the log. The first that is reserved
+        // is the oldest.
+        let on_way = l.reserved.keys().take(1).chain(l.logging.keys());
         let on_way = on_way.chain(l.held.iter().map(|h| &h.id));
         let first = on_way.map(|id| id.birth).min();
         let old = old.min(first.map_or(u64::MAX, |b| b.saturating_sub(1)));

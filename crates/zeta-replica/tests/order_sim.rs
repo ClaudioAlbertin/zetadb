@@ -274,6 +274,7 @@ struct Stats {
     overloaded: usize,
     /// Reads that did not go through a group.
     aside: usize,
+    aside_by_key: usize,
     two_places: usize,
     returned: usize,
     unanswered: usize,
@@ -292,6 +293,7 @@ impl Stats {
         self.restored += o.restored;
         self.overloaded += o.overloaded;
         self.aside += o.aside;
+        self.aside_by_key += o.aside_by_key;
         self.two_places += o.two_places;
         self.returned += o.returned;
         self.unanswered += o.unanswered;
@@ -563,15 +565,19 @@ impl Sim {
         self.after(ms, Event::Reads(reads));
     }
 
-    /// A strong read of a record that does not go through its group, if it can.
+    /// A strong read that does not go through its group, if it can: of a record,
+    /// also by its unique key.
     fn read_aside(&mut self) {
         let group = self.rng.range(0, GROUPS.into()) as u32;
-        let name = record(&keyspace(group), &tuple![self.rng.range(0, 3)]);
+        let key = tuple![self.rng.range(0, 3)];
+        let by = self.rng.chance(1, 3);
+        let name = if by { unique } else { record };
+        let name = name(&keyspace(group), &key);
         let now = self.clock(group);
         let log = &self.logs[group as usize];
         let l = &log.replicas[log.leader].group;
         let names = Names::from([name.clone()]);
-        let Some(ts) = l.reads().read_at(now, &names) else {
+        let Some(ts) = l.reads().read_named(now, &names) else {
             return;
         };
         assert!(l.readable(ts, Some(&names)), "it overlooked a transaction");
@@ -584,6 +590,7 @@ impl Sim {
         };
         let saw = see(&l.queue.state, &r);
         self.stats.aside += 1;
+        self.stats.aside_by_key += usize::from(by);
         self.reads.push((r, saw));
     }
 
@@ -1074,6 +1081,7 @@ fn transactions_run_in_one_order() {
                 && stats.never_logged < stats.happened / 5
         );
         assert!(stats.aside > 500);
+        assert!(stats.aside_by_key > 50);
         assert!(stats.restored > 50 && stats.overloaded > 0 && stats.two_places > 0);
     }
 }

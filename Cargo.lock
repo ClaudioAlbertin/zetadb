@@ -3952,6 +3952,7 @@ name = "zeta-replica"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "foldhash 0.2.0",
  "prost 0.14.6",
  "raft",
  "slog",

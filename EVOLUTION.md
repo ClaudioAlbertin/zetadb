@@ -9622,6 +9622,7 @@ and not two, for groups that may begin. Whether a cluster does more with more no
 Affects: R-PERF-1, R-PART-5. On the branch of the experiment only.
 
 Each step was only measured against the one before, so this compares the end with the beginning: 8688a80, with locks and its default of 12 ranges, and 1b4a93d, with one group for each node.
+Its data was thus spread over 12 ranges before and is in one to three groups now, which makes most of what W7, W7z and W8 gain. E-0325 compares the two with all data in one.
 Natively on one laptop with a RAM disk, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of five runs of 2 s in turn, no errors. Each cell is k/s, p50, p99.
 
 | Load | 1 node, before | 1 node, now | 3 nodes, before | 3 nodes, now |
@@ -9663,3 +9664,29 @@ Natively on one laptop with a RAM disk, 1,024 requests at once (32 connections w
 - **Capacity grows with nodes** where data is independent: six nodes write 1.8 to 1.9 times what one does, though each write is then stored three times. With one group, more nodes only keep the data safe.
 - **On three nodes, a group for each node** gives independent data 14 to 16 % more with 2 CPUs, and half as much again for writes with 1. Data that is used together loses about 40 %.
 - **The laptop is the limit in some of these.** Three nodes with 2 CPUs or six with 1 leave none of its ten cores idle beside the load, so the gains of more groups at 2 CPUs and of six nodes in W1 are likely understated.
+
+## E-0325 · 2026-12-28 · Experiment · A part that need not wait is entered nowhere, which wins back most of what ordering cost
+
+Affects: R-TXN-3, R-TXN-6, R-CONS-1, R-PERF-1. On the branch of the experiment only.
+
+**With all data in one range or group,** ordering had made everything slower than locks were, not only inserts (E-0324). In Docker on the SSD, 2 CPUs and 2 GiB for each node and 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of three runs of 3 s, no errors. Each cell is k/s, p50, p99; the change is in k/s against 8688a80, with one range. The middle column was measured some hours before the other two, against runs of 8688a80 that differ from these by at most 3 %.
+
+| Load | Nodes | Locks, 8688a80 | Ordering, 1b4a93d | Ordering, now |
+|---|---|---|---|---|
+| W1 | 1 | 265.5, 2.3, 16 ms | 246.9, 2.4, 17 ms (−6 %) | 249.7, 2.4, 17 ms (−6 %) |
+| W2 | 1 | 109.5, 8.8, 27 ms | 82.4, 10.8, 44 ms (−25 %) | 97.7, 9.3, 35 ms (−11 %) |
+| W3 | 1 | 110.4, 8.7, 19 ms | 95.9, 9.7, 34 ms (−14 %) | 109.5, 8.5, 30 ms (−1 %) |
+| W4 | 1 | 20.1, 51.2, 97 ms | 18.2, 54.6, 102 ms (−9 %) | 20.0, 51.5, 97 ms (0 %) |
+| W5 | 1 | 96.5, 5.5, 40 ms | 87.9, 10.8, 28 ms (−6 %) | 91.8, 10.4, 26 ms (−5 %) |
+| W7 | 1 | 75.3, 13.1, 36 ms | 69.0, 14.5, 38 ms (−9 %) | 77.5, 12.8, 37 ms (+3 %) |
+| W7z | 1 | 85.1, 11.4, 31 ms | 74.6, 13.3, 37 ms (−13 %) | 83.3, 11.7, 34 ms (−2 %) |
+| W8 | 1 | 40.0, 24.3, 55 ms | 34.0, 28.2, 63 ms (−14 %) | 38.0, 25.1, 60 ms (−5 %) |
+| W7 | 3 | 63.7, 15.5, 29 ms | 60.3, 16.0, 38 ms (−5 %) | 67.9, 14.5, 30 ms (+7 %) |
+| W7z | 3 | 72.3, 13.5, 27 ms | 64.6, 15.0, 37 ms (−11 %) | 71.8, 13.5, 29 ms (−1 %) |
+| W8 | 3 | 34.4, 28.0, 56 ms | 31.1, 31.2, 62 ms (−10 %) | 34.5, 27.9, 57 ms (0 %) |
+
+- **The cause** was bookkeeping. Every part went into about ten ordered tables, of what waits and of who is before whom, and out again, though hardly any part of a single group ever waits. Shards, sessions, moves and groups that begin at runtime cost nothing that can be measured.
+- **The change** is one rule: a part is entered only if it has to wait. The check whether it has to is the one there was. Besides that, a record is known by a number, a hash that is the same in every run, instead of by its name. Requests are moved instead of copied, a request waits at one mailbox instead of a channel of its own, and a scan asks the group's thread only while a transaction is open.
+- **Rejected: a way of their own for transactions of a single group.** It was built first and gained the same. But it had to repeat the rules of order beside the ones there are, and every later change would have had to keep the two in step.
+- **Two records whose numbers are the same** make one wait for the other needlessly. None is overlooked.
+- **What is left** is in inserts, where the holder of a unique key is looked up once for the order and once more for the insert, and in reads, about half of whose loss came before ordering. W2 and W3 also have a higher p99 than with locks.

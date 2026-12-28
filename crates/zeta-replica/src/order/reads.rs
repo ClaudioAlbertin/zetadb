@@ -25,8 +25,10 @@ pub struct Reads {
     /// How many transactions have a time and have not finished, by the
     /// records they name. Several records share a counter.
     busy: Box<[AtomicU32]>,
-    /// Those that may change records they do not name.
+    /// Those of them that may change records they do not name.
     anywhere: AtomicU32,
+    /// All of them.
+    open: AtomicU32,
 }
 
 impl Default for Reads {
@@ -37,18 +39,21 @@ impl Default for Reads {
             reserved: AtomicU64::new(0),
             busy: (0..COUNTERS).map(|_| AtomicU32::new(0)).collect(),
             anywhere: AtomicU32::new(0),
+            open: AtomicU32::new(0),
         }
     }
 }
 
 impl Reads {
     /// A timestamp as of which the engine has everything about these
-    /// records that a client can know of. `None` if that takes the group's
-    /// thread to say. The caller makes sure that this replica led during the
-    /// call, as for every strong read (R-CONS-1).
-    pub fn read_at(&self, now_ms: u64, names: &Names) -> Option<u64> {
+    /// records that a client can know of, or about all records. `None` if that
+    /// takes the group's thread to say. The caller makes sure that this replica
+    /// led during the call, as for every strong read (R-CONS-1).
+    /// `records`: the [`super::key`] of each. Which record a key of an index
+    /// belongs to may be up to any other, so those take all.
+    pub fn read_at(&self, now_ms: u64, records: Option<&[u64]>) -> Option<u64> {
         let term = self.term.load(SeqCst);
-        if term.is_multiple_of(2) || names.iter().any(|n| n.index.is_some()) {
+        if term.is_multiple_of(2) {
             return None;
         }
         let now = hlc::from_millis(now_ms);
@@ -60,10 +65,19 @@ impl Reads {
         // From here on, whoever is not counted yet gets a later place.
         self.clock.fetch_max(ts, SeqCst);
         let free = |n: &AtomicU32| n.load(SeqCst) == 0;
-        let all = keys(names);
-        let clear = free(&self.anywhere) && all.iter().all(|k| free(self.counter(*k)));
+        let clear = match records {
+            Some(all) => free(&self.anywhere) && all.iter().all(|k| free(self.counter(*k))),
+            None => free(&self.open),
+        };
         // The counts of one that leads no more mean nothing.
         (clear && self.term.load(SeqCst) == term).then_some(ts)
+    }
+
+    /// The same for what has these names.
+    pub fn read_named(&self, now_ms: u64, names: &Names) -> Option<u64> {
+        let records = names.iter().all(|n| n.index.is_none());
+        let keys = records.then(|| keys(names));
+        self.read_at(now_ms, keys.as_deref())
     }
 
     fn counter(&self, key: u64) -> &AtomicU32 {
@@ -121,7 +135,8 @@ pub(super) struct Busy(Option<(Arc<Reads>, Arc<[u64]>, bool)>);
 
 impl Busy {
     pub fn new(reads: &Arc<Reads>, named: &Named) -> Busy {
-        let anywhere = named.unique.is_some();
+        let anywhere = named.unique;
+        reads.open.fetch_add(1, SeqCst);
         for k in named.keys.iter() {
             reads.counter(*k).fetch_add(1, SeqCst);
         }
@@ -146,6 +161,7 @@ impl Drop for Busy {
             reads.counter(*k).fetch_sub(1, SeqCst);
         }
         reads.anywhere.fetch_sub(anywhere.into(), SeqCst);
+        reads.open.fetch_sub(1, SeqCst);
     }
 }
 
@@ -169,20 +185,23 @@ mod tests {
         }]
         .into();
         let named = Named {
-            keys: keys(&names),
-            unique: None,
+            keys: keys(&names).into(),
+            unique: false,
         };
         let reads = Arc::new(Reads::default());
         reads.reserve(u64::MAX);
         reads.lead();
         let ran = AtomicU64::new(0);
         let (places, seen) = std::thread::scope(|s| {
-            let readers: Vec<_> = (0..3)
-                .map(|_| {
-                    s.spawn(|| {
+            let readers: Vec<_> = (0..4)
+                .map(|i| {
+                    // Some read this record, some all.
+                    let keys = (i % 2 == 0).then_some(&*named.keys);
+                    let (reads, ran) = (&reads, &ran);
+                    s.spawn(move || {
                         let mut seen = Vec::new();
                         while ran.load(SeqCst) < ALL {
-                            if let Some(ts) = reads.read_at(0, &names) {
+                            if let Some(ts) = reads.read_at(0, keys) {
                                 seen.push((ts, ran.load(SeqCst)));
                             }
                         }

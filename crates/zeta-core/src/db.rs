@@ -36,7 +36,7 @@ mod read;
 pub mod shard;
 mod snapshot;
 mod write;
-pub use batch::{Did, Job, Todo, Tried};
+pub use batch::{Did, Job, Keep, Todo, Tried};
 pub use meta::{CatalogInstall, Directory};
 use meta::{load_catalog_version, load_directory, validate_keyspace};
 use nodes::load_nodes;

@@ -1216,7 +1216,8 @@ impl Sim {
         self.after(ms, Event::Reads(reads));
     }
 
-    /// A strong read of a record that does not go through its group, if it can.
+    /// A strong read that does not go through its group, if it can: of a record,
+    /// also by its unique key, or of the whole shard.
     fn read_aside(&mut self) {
         let shard = self.rng.range(0, SHARDS.into()) as u32;
         let group = self.route(shard);
@@ -1227,9 +1228,10 @@ impl Sim {
         let started = self.now;
         let name = Name {
             keyspace: keyspace(shard),
-            index: None,
+            index: self.rng.chance(1, 3).then(|| "u".to_string()),
             key: tuple![self.rng.range(0, 3)],
         };
+        let all = self.rng.chance(1, 3);
         let Some(mut l) = self.replica(node, group) else {
             return;
         };
@@ -1239,13 +1241,20 @@ impl Sim {
         let term = l.term();
         let names = Names::from([name.clone()]);
         let Some(o) = l.ordered() else { return };
-        let Some(ts) = o.reads().read_at(now, &names) else {
-            return;
+        let ts = match all {
+            true => o.reads().read_at(now, None),
+            false => o.reads().read_named(now, &names),
         };
-        assert!(o.readable(ts, Some(&names)), "it overlooked a transaction");
-        let saw = l.db().as_of(ts).unwrap();
-        let saw = saw.get(&name.keyspace, &name.key);
+        let Some(ts) = ts else { return };
+        let names = (!all).then_some(&names);
+        assert!(o.readable(ts, names), "it overlooked a transaction");
+        let db = l.db().clone();
         drop(l);
+        let at = db.as_of(ts).unwrap();
+        let saw = match &name.index {
+            None => at.get(&name.keyspace, &name.key),
+            Some(i) => at.get_by(&name.keyspace, i, &name.key),
+        };
         if saw == Err(Error::KeyspaceNotFound(name.keyspace.clone())) {
             return;
         }
@@ -1258,8 +1267,16 @@ impl Sim {
             term,
             name,
             started,
-            all: false,
+            all,
         };
+        if all {
+            let records = scan(&at, shard);
+            self.states.push((shard, ts, records, "scans aside"));
+            self.stat("scans aside");
+        }
+        if r.name.index.is_some() {
+            self.stat("aside by a unique key");
+        }
         self.stat("aside");
         self.reads.push((r, saw));
     }
@@ -2125,6 +2142,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("strong reads", 200),
             ("scans", 50),
             ("aside", 100),
+            ("scans aside", 20),
+            ("aside by a unique key", 20),
             ("early answers", 200),
             ("a read at a replica", 100),
             ("a change feed", 100),

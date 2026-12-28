@@ -13,11 +13,10 @@ use zeta_core::{
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
-use zeta_replica::order::Names;
 
 use crate::ctx::Ctx;
 use crate::net::{decode_node_frame, error_response};
-use crate::order;
+use crate::order::{self, Records};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
 use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect};
 use crate::trace::{self, Stage};
@@ -444,12 +443,12 @@ impl Call<'_> {
     }
 
     /// Read in the request's mode with `at`, from a snapshot this replica has,
-    /// or send the request to the leader. A strong read is of the records in
-    /// `names`, or of any, and `cursor` is the timestamp a scan goes on at.
+    /// or send the request to the leader. `cursor` is the timestamp a scan goes
+    /// on at.
     async fn read<T>(
         self,
         cursor: Option<u64>,
-        names: Option<Names>,
+        records: Records<'_>,
         at: impl Fn(At<'_>) -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
@@ -466,7 +465,8 @@ impl Call<'_> {
         let snapshot = match served {
             Fresh::At(snapshot) => snapshot,
             Fresh::Strong => {
-                let ts = order::read_ts(self.ctx, self.group, names, exact, self.deadline).await?;
+                let ts =
+                    order::read_ts(self.ctx, self.group, records, exact, self.deadline).await?;
                 self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return self.redirect().await,
@@ -478,7 +478,7 @@ impl Call<'_> {
         let pk = wire::tuple_from_pb(g.pk)?;
         self.read(
             None,
-            Some(order::name(&g.keyspace, None, &pk)),
+            Records::Of(&g.keyspace, std::slice::from_ref(&pk)),
             |at| Ok((at.get(&g.keyspace, &pk)?, at.ts())),
             record_response,
         )
@@ -489,7 +489,7 @@ impl Call<'_> {
         let key = wire::tuple_from_pb(g.key)?;
         self.read(
             None,
-            Some(order::name(&g.keyspace, Some(&g.index), &key)),
+            Records::By(&g.keyspace, &g.index, &key),
             |at| Ok((at.get_by(&g.keyspace, &g.index, &key)?, at.ts())),
             record_response,
         )
@@ -505,11 +505,9 @@ impl Call<'_> {
         // Well within a frame, keys included: the client asks for the
         // rest at the same timestamp (R-API-8).
         let budget = zeta_core::limits::MAX_SCAN_BYTES;
-        let names = pks.iter().flat_map(|pk| order::name(&g.keyspace, None, pk));
-        let names = names.collect();
         self.read(
             None,
-            Some(names),
+            Records::Of(&g.keyspace, &pks),
             |at| Ok((at.get_many(&g.keyspace, &pks, budget)?, at.ts())),
             |(records, ts)| {
                 let records = records
@@ -545,7 +543,7 @@ impl Call<'_> {
         }
         self.read(
             cursor,
-            None,
+            Records::All,
             |at| at.scan(&req),
             |page| {
                 if page.cursor.is_some() && cursor.is_none() {
@@ -609,7 +607,7 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let ts = order::read_ts(self.ctx, self.group, None, None, self.deadline).await?;
+        let ts = order::read_ts(self.ctx, self.group, Records::All, None, self.deadline).await?;
         let page = self.db.as_of(ts)?.scan(&req)?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
@@ -658,12 +656,12 @@ impl Call<'_> {
         let key = txn.ops.iter().map(|op| op.longest_key()).max().unwrap_or(0);
         // What names a keyspace that is nowhere goes with the first part, whose
         // group does not have it either: it says so in its turn.
-        let parts = coord::split(&txn, |k| ctx.locate(k).unwrap_or(self.group));
+        let parts = coord::split(txn, |k| ctx.locate(k).unwrap_or(self.group));
         // One across groups runs on any node, but a client that follows
         // leaders is better served by the first one's.
         let runs = self.leads() || (parts.len() > 1 && !self.no_forward);
         self.check_sizes(key, value, runs)?;
-        let (outcome, ts) = self.order(&parts, origin, bytes).await?;
+        let (outcome, ts) = self.order(parts, origin, bytes).await?;
         let outcome = wire::txn_outcome_to_pb(outcome);
         Ok(response(ts, pb::response::Result::Txn(outcome)))
     }
@@ -854,8 +852,8 @@ impl Call<'_> {
             ops: vec![op],
             ..Default::default()
         };
-        let parts = coord::split(&txn, |_| self.group);
-        match self.order(&parts, origin, bytes).await? {
+        let parts = vec![coord::Part::whole(self.group, txn)];
+        match self.order(parts, origin, bytes).await? {
             (TxnOutcome::Committed(mut o), ts) => {
                 let o = wire::write_outcome_to_pb(o.remove(0));
                 Ok(response(ts, pb::response::Result::Write(o)))
@@ -868,12 +866,12 @@ impl Call<'_> {
     /// timestamp too.
     async fn order(
         &self,
-        parts: &[coord::Part],
+        parts: Vec<coord::Part>,
         origin: Option<Origin>,
         bytes: usize,
     ) -> Result<(TxnOutcome, u64), Error> {
         let ctx = self.ctx;
-        let here = matches!(parts, [p] if p.group == self.group);
+        let here = matches!(&parts[..], [p] if p.group == self.group);
         if here && !self.leads() {
             // Before any of it is sent, so that whoever asked can go elsewhere.
             return Err(Error::NotLeader {

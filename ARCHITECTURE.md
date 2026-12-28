@@ -1041,7 +1041,9 @@ flowchart TD
   timestamp, and waits for the transactions on its records that are
   not decided and may have a place at or before that. Usually there are
   none, and it finds that out without the replica thread, from a table that
-  it shares with it. It then reads as of the timestamp (`Db::as_of`).
+  it shares with it. A scan, or a read through a unique index, does so only
+  while no transaction of the group is open at all. It then reads as of the
+  timestamp (`Db::as_of`).
   Only the meta group reads its latest state.
 
 #### Reads in other modes (R-CONS-3, E-0139)
@@ -1777,7 +1779,10 @@ sequenceDiagram
 ```
 
 - **Within one group** the leader gives the place by itself, and the part runs
-  as soon as its log entry is committed. One consensus round (R-TXN-3).
+  as soon as its log entry is committed. One consensus round (R-TXN-3). It
+  takes the same way as any other. But a part is entered in the tables of
+  what waits, in the leader and in the queue, only if it has to wait, and
+  hardly any of these does.
 - **When a group begins.** The first leader of a group logs `Order(begin)`
   before anything else, and the group takes keyspaces only after that
   (`install_catalogs` in `driver.rs`). The meta group never does.

@@ -70,7 +70,7 @@ fn run_one(db: &Db, ts: u64, txn: &Txn, origin: Option<Origin>) -> TxnOutcome {
         ts,
         txn: Arc::new(txn.clone()),
         keys: [].into(),
-        todo: Todo::Run(origin),
+        todo: Todo::Run(origin.map(Into::into)),
     };
     match db.run_batch(vec![job]).unwrap().pop() {
         Some(Did::Ran(o)) => o,
@@ -718,7 +718,7 @@ fn running_together_is_running_one_by_one() {
             let mut tried: BTreeMap<usize, (TxnOutcome, Option<Tried>)> = tried.collect();
             let todo = (0..all.len()).filter_map(|i| {
                 Some(match tried.get_mut(&i) {
-                    None => job(i, Todo::Run(all[i].2)),
+                    None => job(i, Todo::Run(all[i].2.map(Into::into))),
                     Some((TxnOutcome::Committed(_), t)) => {
                         kept += usize::from(t.is_some());
                         job(i, Todo::Do(t.take()))

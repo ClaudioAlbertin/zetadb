@@ -19,40 +19,50 @@ pub struct Share {
     pub ops: Vec<u32>,
 }
 
+impl Part {
+    /// All of a transaction, as one group has all of it.
+    pub fn whole(group: u32, txn: Txn) -> Part {
+        let share = Share {
+            conds: (0..txn.conditions.len() as u32).collect(),
+            ops: (0..txn.ops.len() as u32).collect(),
+        };
+        Part { group, txn, share }
+    }
+}
+
 /// Split `txn` by group, `group_of` naming each keyspace's. First comes
 /// that of the first condition, or else of the first operation.
-pub fn split(txn: &Txn, group_of: impl Fn(&str) -> u32) -> Vec<Part> {
+pub fn split(txn: Txn, group_of: impl Fn(&str) -> u32) -> Vec<Part> {
+    let mut groups = txn.keyspaces().map(&group_of);
+    let first = groups.next();
+    if let Some(first) = first
+        && groups.all(|g| g == first)
+    {
+        drop(groups);
+        return vec![Part::whole(first, txn)];
+    }
+    drop(groups);
     let mut parts: Vec<Part> = Vec::new();
     let mut part = |group: u32| -> usize {
         match parts.iter().position(|p| p.group == group) {
             Some(i) => i,
             None => {
-                parts.push(Part {
-                    group,
-                    txn: Txn::default(),
-                    share: Share::default(),
-                });
+                parts.push(Part::whole(group, Txn::default()));
                 parts.len() - 1
             }
         }
     };
-    let mut slots = Vec::new();
-    for (i, c) in txn.conditions.iter().enumerate() {
-        slots.push((part(group_of(&c.keyspace)), Some(i), None));
+    let conditions = txn.conditions.iter();
+    let conditions: Vec<usize> = conditions.map(|c| part(group_of(&c.keyspace))).collect();
+    let ops = txn.ops.iter();
+    let ops: Vec<usize> = ops.map(|o| part(group_of(o.keyspace()))).collect();
+    for (i, (c, at)) in txn.conditions.into_iter().zip(conditions).enumerate() {
+        parts[at].txn.conditions.push(c);
+        parts[at].share.conds.push(i as u32);
     }
-    for (i, o) in txn.ops.iter().enumerate() {
-        slots.push((part(group_of(o.keyspace())), None, Some(i)));
-    }
-    for (p, c, o) in slots {
-        let part = &mut parts[p];
-        if let Some(i) = c {
-            part.txn.conditions.push(txn.conditions[i].clone());
-            part.share.conds.push(i as u32);
-        }
-        if let Some(i) = o {
-            part.txn.ops.push(txn.ops[i].clone());
-            part.share.ops.push(i as u32);
-        }
+    for (i, (o, at)) in txn.ops.into_iter().zip(ops).enumerate() {
+        parts[at].txn.ops.push(o);
+        parts[at].share.ops.push(i as u32);
     }
     parts
 }

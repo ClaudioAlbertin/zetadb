@@ -12,7 +12,7 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::catalog::KeyspaceDef;
+use crate::catalog::{Catalog, KeyspaceDef};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
@@ -20,8 +20,9 @@ use crate::lsm::{ReadView, WriteView};
 use crate::record::StoredRecord;
 use crate::session::{self, Admission, Remembered};
 use crate::tuple::Tuple;
-use crate::types::{Origin, TxnOutcome};
+use crate::types::{Origin, Target, Txn, TxnOutcome};
 
+use super::batch::Keep;
 use super::expiry::{EXPIRE_WHEN_IDLE, first_expiry, visit_due};
 use super::ops::delete_record;
 use super::{At, Db, ORDERED, WriterState, record_applied};
@@ -196,17 +197,35 @@ impl Db {
         index: &str,
         key: &Tuple,
     ) -> Result<Option<Tuple>> {
-        let cat = self.catalog();
-        // What does not exist nobody holds.
-        let Ok(ks) = cat.get(keyspace) else {
-            return Ok(None);
+        holder(
+            &self.catalog(),
+            &self.store.read().at(ts),
+            keyspace,
+            index,
+            key,
+        )
+    }
+
+    /// The same for all unique keys that `txn` names, each with its keyspace.
+    pub fn holders_at<'t>(&self, ts: u64, txn: &'t Txn) -> Result<Vec<(&'t str, Tuple)>> {
+        let (cat, view) = (self.catalog(), self.store.read().at(ts));
+        let mut found = Vec::new();
+        let mut find = |keyspace: &'t str, index: &str, key: &Tuple| {
+            let pk = holder(&cat, &view, keyspace, index, key)?;
+            found.extend(pk.map(|pk| (keyspace, pk)));
+            Ok::<_, Error>(())
         };
-        let Ok(idx) = ks.index(index) else {
-            return Ok(None);
-        };
-        let entry = layout::unique_entry_key(ks.id, idx.id, &key.encode());
-        let pk = self.store.read().at(ts).get(&entry)?;
-        pk.map(|pk| Tuple::decode(&pk)).transpose()
+        for c in &txn.conditions {
+            if let Target::Unique { index, key } = &c.target {
+                find(&c.keyspace, index, key)?;
+            }
+        }
+        for op in &txn.ops {
+            for k in op.index_keys() {
+                find(op.keyspace(), &k.index, &k.key)?;
+            }
+        }
+        Ok(found)
     }
 
     /// The state at `ts`, which may be above the commit timestamp. The caller
@@ -289,14 +308,35 @@ impl Db {
         if !g.knows(&o) {
             return Ok(());
         }
-        self.commit(g.commit_ts, |w| remember_in(w, o, outcome))
+        self.commit(g.commit_ts, |w| remember_in(w, o.into(), outcome))
     }
+}
+
+fn holder(
+    cat: &Catalog,
+    view: &ReadView,
+    keyspace: &str,
+    index: &str,
+    key: &Tuple,
+) -> Result<Option<Tuple>> {
+    // What does not exist nobody holds.
+    let Ok(ks) = cat.get(keyspace) else {
+        return Ok(None);
+    };
+    let idx = ks.index(index).ok().filter(|i| i.unique);
+    let Some(idx) = idx else {
+        return Ok(None);
+    };
+    let entry = layout::unique_entry_key(ks.id, idx.id, &key.encode());
+    let pk = view.get(&entry)?;
+    pk.map(|pk| Tuple::decode(&pk)).transpose()
 }
 
 /// One that named a keyspace the group did not have came to nothing, and is
 /// not kept: the group may have it by the time the request comes again
 /// (R-PART-6).
-pub(super) fn remember_in(w: &mut WriteView, o: Origin, outcome: &TxnOutcome) -> Result<()> {
+pub(super) fn remember_in(w: &mut WriteView, keep: Keep, outcome: &TxnOutcome) -> Result<()> {
+    let o = keep.origin;
     if let TxnOutcome::Aborted(failed) = outcome
         && failed
             .iter()
@@ -305,9 +345,11 @@ pub(super) fn remember_in(w: &mut WriteView, o: Origin, outcome: &TxnOutcome) ->
         return Ok(());
     }
     let key = layout::reply_key(o.shard, o.session, session::slot(o.seq));
-    let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
-    if has.is_some_and(|seq| seq > o.seq) {
-        return Ok(());
+    if !keep.newest {
+        let has = w.get_with(&key, |slot| slot.and_then(Tuple::first_u64))?;
+        if has.is_some_and(|seq| seq > o.seq) {
+            return Ok(());
+        }
     }
     let reply = Remembered::Txn(Ok(outcome.clone()));
     w.insert(&key, &session::encode_reply(o.seq, &reply))

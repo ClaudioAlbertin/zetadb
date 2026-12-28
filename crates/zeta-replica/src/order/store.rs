@@ -8,12 +8,13 @@ use std::sync::{Arc, OnceLock};
 
 use zeta_core::catalog::Catalog;
 use zeta_core::coord::Share;
+use zeta_core::limits::SESSION_WINDOW;
 use zeta_core::{
-    Db, Did, Error, IndexKey, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, hlc,
+    Db, Did, Error, Keep, OrderRow, Origin, Target, Tried, Txn, TxnOutcome, TxnPart, hlc,
 };
 use zeta_proto::{self as wire, ipb};
 
-use super::line::record_key;
+use super::line::key;
 use prost::Message as _;
 
 use super::{
@@ -75,6 +76,13 @@ impl Engine {
         })
     }
 
+    /// Whether no later request of the session can have its reply where this
+    /// one's goes, as far as this knows.
+    fn keeps_newest(&mut self, o: Origin) -> bool {
+        let newest = self.newest.get_mut().get(&(o.shard, o.session));
+        newest.is_some_and(|n| *n < o.seq.saturating_add(SESSION_WINDOW))
+    }
+
     fn answered(&mut self, o: Origin) {
         if let Some(n) = self.newest.get_mut().get_mut(&(o.shard, o.session)) {
             *n = o.seq.max(*n);
@@ -123,26 +131,32 @@ impl State for Engine {
         names
     }
 
-    fn record_keys(&self, part: &Txn) -> Option<Vec<u64>> {
+    fn keys(&self, part: &Txn) -> (Vec<u64>, bool) {
         let cat = self.db.catalog();
-        let mut keys = Vec::with_capacity(part.conditions.len() + part.ops.len());
+        let mut unique = false;
+        let mut keys = Vec::with_capacity(part.conditions.len() + 2 * part.ops.len());
         for c in &part.conditions {
-            let Target::Pk(pk) = &c.target else {
-                return None;
-            };
-            keys.push(record_key(&c.keyspace, pk));
+            keys.push(match &c.target {
+                Target::Pk(pk) => key(&c.keyspace, None, pk),
+                Target::Unique { index, key: k } => {
+                    unique = true;
+                    key(&c.keyspace, Some(index), k)
+                }
+            });
         }
         for op in &part.ops {
             let keyspace = op.keyspace();
-            let unique = |k: &IndexKey| may_be_unique(&cat, keyspace, &k.index);
-            if op.index_keys().iter().any(unique) {
-                return None;
+            keys.push(key(keyspace, None, op.pk()));
+            for k in op.index_keys() {
+                if may_be_unique(&cat, keyspace, &k.index) {
+                    unique = true;
+                    keys.push(key(keyspace, Some(&k.index), &k.key));
+                }
             }
-            keys.push(record_key(keyspace, op.pk()));
         }
         keys.sort_unstable();
         keys.dedup();
-        Some(keys)
+        (keys, unique)
     }
 
     fn unfit(&self, part: &Txn) -> Option<Failed> {
@@ -186,6 +200,14 @@ impl State for Engine {
         found
     }
 
+    fn found_by(&self, place: Place, part: &Txn) -> Vec<u64> {
+        // As above.
+        let found = self.db.holders_at(place.ts.saturating_sub(1), part);
+        let found = self.or(found, Vec::new());
+        let found = found.iter().map(|(keyspace, pk)| key(keyspace, None, pk));
+        found.collect()
+    }
+
     fn drop_kept(&mut self, place: Place) {
         self.kept.take(place);
     }
@@ -213,11 +235,16 @@ impl State for Engine {
     fn run(&mut self, all: &[Job]) -> Vec<Option<Ran>> {
         let mut jobs = Vec::with_capacity(all.len());
         for j in all {
+            if let Todo::Run(Some(o)) = j.todo {
+                self.answered(o);
+            }
+        }
+        for j in all {
             let todo = match j.todo {
-                Todo::Run(origin) => {
-                    origin.into_iter().for_each(|o| self.answered(o));
-                    zeta_core::Todo::Run(origin)
-                }
+                Todo::Run(origin) => zeta_core::Todo::Run(origin.map(|origin| Keep {
+                    origin,
+                    newest: self.keeps_newest(origin),
+                })),
                 Todo::Try => zeta_core::Todo::Try,
                 Todo::Do => zeta_core::Todo::Do(self.kept.take(j.place)),
             };
@@ -946,4 +973,71 @@ impl<S: State> Queue<S> {
 /// A timestamp's millisecond, for [`Group`].
 pub(crate) fn now_ms(clock: &hlc::Hlc) -> u64 {
     hlc::millis(clock.wall())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::vfs::SimVfs;
+    use zeta_core::{DbOptions, WriteOp, WriteOutcome, tuple};
+
+    /// Two requests of a session whose replies have the same place, the later
+    /// one first: its reply stays, whatever is known of the session.
+    // spec: R-API-6
+    #[test]
+    fn the_reply_of_a_later_request_stays() {
+        for (known, together) in [(false, false), (false, true), (true, false), (true, true)] {
+            let db = Db::open(Arc::new(SimVfs::new()), "db", DbOptions::default()).unwrap();
+            db.create_keyspace("k", &[]).unwrap();
+            let shard = zeta_core::layout::FIRST_SHARD;
+            db.register_session_at(shard, 9, None).unwrap();
+            db.begin_order(None).unwrap();
+            let db = Arc::new(db);
+            let limits = Limits::default();
+            let mut o = Ordered::open(db.clone(), 0, limits, Arc::default()).unwrap();
+            let e = &mut o.group.queue.state;
+            let origin = |seq| Origin {
+                shard,
+                session: 9,
+                seq,
+            };
+            let job = |seq: u64, ms: u64| {
+                let part = Txn {
+                    conditions: Vec::new(),
+                    ops: vec![WriteOp::Delete {
+                        keyspace: "k".into(),
+                        pk: tuple![seq],
+                        cond: None,
+                    }],
+                };
+                let ts = hlc::from_millis(ms) + 1;
+                let id = Id {
+                    birth: ts,
+                    nonce: seq,
+                };
+                Job {
+                    place: Place { ts, group: 0 },
+                    keys: [key("k", None, &tuple![seq])].into(),
+                    part: Arc::new(part.into()),
+                    todo: Todo::Run(Some(origin(seq))),
+                    id,
+                    _busy: Default::default(),
+                }
+            };
+            if known {
+                assert_eq!(e.replied(origin(1)), None);
+                assert!(e.keeps_newest(origin(1)));
+            }
+            let (later, late) = (job(1 + SESSION_WINDOW, 1_000), job(1, 2_000));
+            if together {
+                e.run(&[later, late]);
+            } else {
+                e.run(&[later]);
+                e.run(&[late]);
+            }
+            let outcome = TxnOutcome::Committed(vec![WriteOutcome::Deleted { existed: false }]);
+            let kept = db.replied(origin(1 + SESSION_WINDOW)).unwrap();
+            assert_eq!(kept, Some(Ok(outcome)), "{known} {together}");
+        }
+    }
 }

@@ -74,7 +74,7 @@ impl Node {
                 ops: vec![op],
             }),
             keys: [].into(),
-            todo: Todo::Run(seq.map(origin)),
+            todo: Todo::Run(seq.map(|seq| origin(seq).into())),
         };
         let did = self.db(g).run_batch(vec![job]).unwrap();
         assert!(matches!(did[..], [Did::Ran(TxnOutcome::Committed(_))]));

@@ -290,7 +290,7 @@ through. The writes of a batch count one by one.
 | `apply` | for its entry, and those before it, to be applied, if it changes no record: creating a keyspace or a session. |
 | `read` | for the read itself, from memory and disk. |
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
-| `order` | for the transactions before it, on the records it reads, to be decided. |
+| `order` | for the transactions before it, on the records it reads, to be decided. A scan, or a read through a unique index, may have to ask about all of its group. |
 | `resolve` | for the timestamp that the read asked for to be reached here. |
 | `install` | for a keyspace just created to reach its group. |
 | `network` | for the trip to another node and back, without what that node spent. |

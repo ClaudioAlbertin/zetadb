@@ -13,6 +13,7 @@ raft.workspace = true
 slog.workspace = true
 prost.workspace = true
 bytes.workspace = true
+foldhash.workspace = true
 
 [dev-dependencies]
 # The simulated queue answers over the same channel as the server's, which
