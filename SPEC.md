@@ -922,7 +922,7 @@ Latency targets, measured at the server and excluding the client's network hop:
 | GC pauses | Rust; no runtime garbage collection. |
 | Allocator stalls / OOM | Memory is bounded and allocated up front (§4.3). |
 | Unbounded queueing | Bounded queues, deadlines (R-API-3), load shedding (R-LAT-2). |
-| Hot partition | Shards split automatically by load as well as by size (R-PART-2). |
+| Hot partition | The report names it (R-OBS-7), and an operator splits or moves shards (R-PART-2). |
 
 - **R-LAT-3** Every background activity MUST have an explicit, bounded budget
   and MUST be scheduled on the same deterministic scheduler as foreground work.
@@ -1078,9 +1078,16 @@ The system tolerates, with no data loss:
   exists, a shard is a whole keyspace. A secondary index is
   therefore **global**: its entries are spread across shards by index key, not
   kept next to their records.
-- **R-PART-2** Shards **split and merge automatically**, by size and by load.
-  Replicas and leadership are **rebalanced automatically** across nodes. All of
-  this is paced (R-LAT-3).
+- **R-PART-2** Shards can be **split and merged**, and moved between groups
+  (R-PART-8). Zeta reports what would help (R-OBS-7), and an operator
+  decides: nothing is split, merged or moved by itself because of its size or
+  load, as that changes performance when nobody expects it (E-0327).
+  - Replicas and leadership are **spread automatically** over the nodes
+    there are (R-PART-7), which depends on their number and not on use.
+  - All of this is paced (R-LAT-3).
+  - **Later option.** [OPEN, later] Splitting, merging and moving
+    automatically. The design MUST NOT rule it out: whoever decides, the steps
+    are the same.
 - **R-PART-3** **Every node is active.** Write coordination for groups is
   spread evenly across nodes and zones. Losing one node affects only the
   groups it coordinated, about 1/N of them. No component is a cluster-wide

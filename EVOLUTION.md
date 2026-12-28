@@ -9826,3 +9826,15 @@ In Docker on the SSD, one node, 2 CPUs and 2 GiB, 4 CPUs for the load, 1,024 req
 **Result.** Neither is above the noise, so neither was kept. With 20,000 records to begin with, the runs are small. A larger set was not measured.
 
 **The higher p99 of writes** since ordering (E-0325) is mostly the limit on CPUs. The kernel stops a container that has used up its share, and the replica thread now takes about 20 to 30 % more CPU for each write, so that happens more often: 51 times against 31 in a run of W2. With two cores of its own instead of a share, single runs of 5 s gave a p99 of 20 ms against 18 in W2, and 20 against 17 in W3. What is left to win in writes is therefore CPU on that thread.
+
+## E-0327 · 2026-12-28 · Reversal · Shards are split, merged and moved on command, not automatically
+
+Affects: R-PART-2; confirms E-0321 to E-0323.
+
+**Before.** Shards were to split and merge by themselves, by size and by load, as in most distributed databases.
+
+**Now.** Zeta reports what would help, and an operator decides. A system that rearranges its data by itself changes its performance when nobody expects it, as a database does whose query plans change, and predictable performance is a goal (SPEC §1.4). Spreading replicas and leaders over the nodes stays automatic, as it follows from how many nodes there are and not from how they are used.
+
+**Left open.** Automatic sharding may be looked at later, so nothing may rule it out. The report already works out what each move would change, and a move is a series of steps in the logs that does not depend on who asked for it, so an automatic mode would only add the decision.
+
+With this, the owner approved the order of transactions in place of locks (R-TXN-6, R-TXN-7) and groups with movable shards (R-PART-1, R-PART-5, R-PART-8, R-REPL-2) for the main version. Entries from E-0307 on that say "on the branch of the experiment only" were written before that.

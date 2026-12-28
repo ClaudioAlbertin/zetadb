@@ -207,7 +207,7 @@ on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 
 | Works today | Not there yet |
 |---|---|
-| Replication and automatic failover | Keyspaces that split by themselves |
+| Replication and automatic failover | Splitting one keyspace over several groups |
 | More nodes than copies: data spreads again as nodes come and go | Backups and point-in-time recovery |
 | Transactions across any keys | Authentication and TLS: use a private network only |
 | Secondary indexes, records that expire | Clients outside the cluster's Kubernetes namespace |
