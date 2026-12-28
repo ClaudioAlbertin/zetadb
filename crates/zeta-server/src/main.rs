@@ -5,8 +5,8 @@
 //! peers from the pod's name instead (R-K8S-2); the Helm chart sets them.
 //! The admin endpoint (R-WIRE-3) listens on the client port plus 1000
 //! unless `--admin ADDR` or `--admin off` says otherwise. With `--groups` the
-//! cluster is created with that many groups (default 12); every node must
-//! be given the same count, and it cannot change afterwards (R-PART-5).
+//! cluster is created with that many groups (default: as many as nodes); every
+//! node must then be given the same count, and it cannot change afterwards (R-PART-5).
 //! SIGTERM or SIGINT stops it gracefully, handing leadership to a peer
 //! first (R-HA-4).
 
@@ -52,7 +52,10 @@ fn main() {
                     .unwrap_or_else(|_| usage("bad --cache-mb"))
                     << 20
             }
-            "--groups" => cfg.groups = val().parse().unwrap_or_else(|_| usage("bad --groups")),
+            "--groups" => {
+                let n = val().parse().ok().filter(|n| *n > 0);
+                cfg.groups = n.unwrap_or_else(|| usage("bad --groups"));
+            }
             "--replication-factor" => cfg.replication_factor = count(&a, &val()),
             "--cdc-retention" => {
                 let d = zeta_server::parse_duration(&val())
@@ -178,7 +181,7 @@ fn main() {
             data = %cfg.data.display(),
             node = cfg.id,
             zone = cfg.zone,
-            groups = cfg.groups,
+            groups = server.groups(),
             replication_factor = cfg.replication_factor,
             version = env!("CARGO_PKG_VERSION"),
             "listening"

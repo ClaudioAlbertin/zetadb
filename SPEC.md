@@ -1074,8 +1074,11 @@ The system tolerates, with no data loss:
 - **R-PART-5** [PROPOSED] **Fixed groups, until splits exist** (step M2 of
   `proposals/multi-raft.md`, E-0084). Until R-PART-2:
   - **Count.** A cluster has a fixed number of groups for keyspaces, set
-    when it is created (default 12), and the meta group beside them
-    (R-PART-6). Each group is its own Raft log, on as many nodes as
+    when it is created, and the meta group beside them (R-PART-6). Unless told
+    otherwise, it is as many as the nodes that found the cluster, one for each
+    to lead: more would only make more transactions cross groups (E-0322). A
+    node that is told no count uses that of its data, or of the cluster it
+    joins, and one that is told another than that cluster's does not join it. Each group is its own Raft log, on as many nodes as
     the replication factor says (R-HA-1). A node refuses to start on data written with
     another count.
   - **First replicas** (E-0259). Group r is founded on consecutive nodes,
@@ -1270,7 +1273,8 @@ The system tolerates, with no data loss:
       slots, replication factor and group count, which together say who
       votes where, it is a founder. It records these with its identity.
       If a peer has recorded other slots already, this node among them, it
-      goes by those instead (E-0259).
+      goes by those instead (E-0259), and by the recorded group count if it was
+      told none.
     - Otherwise it asks again.
 
     A founder creates its groups, by what it recorded, only once every

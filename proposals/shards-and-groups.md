@@ -129,7 +129,7 @@ Splitting a shard (M4) raises the same question, as transactions within it would
 | 1 | Names: what is a log is called group in code, metrics and documents. No change in behaviour. **Done (E-0318)** | Tests pass unchanged |
 | 2 | Shards get their own numbers and stretch; a group owns several; sessions belong to the shard; the directory names owners. **Done (E-0319, E-0320)** | Simulations pass with several shards in a group; no loss in W1, W7 and W8. Met, but for transactions across groups, which now keep their replies: W7 on three groups loses 16 %, W8 7 % (E-0320) |
 | 3 | A shard moves between groups on the same nodes, by hand. **Done (E-0321)** | The simulation moves shards all the time, with every fault it has, and finds nothing |
-| 4 | Three groups on three nodes by default; a report of what crosses and which move would help | After the move it suggests, W7 with its keyspaces apart is as fast as with them together |
+| 4 | Three groups on three nodes by default; a report of what crosses and which move would help. **Done (E-0322)** | After the move it suggests, W7 with its keyspaces apart is as fast as with them together. Nearly met: 56 % faster than before the move, and 8 % slower than a cluster with one group |
 | 5 | Groups begin and end while the cluster runs, one for each node; data spreads when nodes are added and gathers when they go | Capacity grows when nodes are added, and a cluster shrinks again without an outage |
 | later | Splitting a shard (M4) | |
 

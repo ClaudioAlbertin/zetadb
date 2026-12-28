@@ -40,7 +40,7 @@
   process memory instead (E-0185, E-0189, provisional).
 - Group 0 is the meta group: it holds every keyspace's definition, but no
   keyspace, and places a new one in the group with the fewest. A cluster
-  has 12 groups beside it unless told otherwise.
+  has as many groups beside it as nodes founded it, unless told otherwise.
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again,
@@ -540,8 +540,11 @@ sequenceDiagram
 On three nodes in one process, with a RAM disk and 64 writers on the shard, a move
 takes about 6 ms, and the longest any write waited was 8 to 17 ms.
 
-A cluster's group count is fixed when it is created (`--groups`, default
-12, kept as `Config::groups` in the data directory's `GROUPS` file. It
+A cluster's group count is fixed when it is created (`--groups`, by default
+as many as nodes that found it, and kept in the data directory's `GROUPS` file).
+`Config::groups` has it, 0 until the node knows: `check_groups` takes it from the
+file, or else `join.rs` from the founders or from the cluster that the node joins,
+and it is on disk before the `NODE` file. It
 leaves out the meta group, which `Config::all_groups` counts. The file is
 next to `NODE` and, with `--ack memory` after a graceful stop, `CLEAN`;
 R-PART-5, E-0084). Each group is a `Db` opened with `Db::open_group` on
@@ -1482,7 +1485,9 @@ flowchart TD
 ```
 
 While deciding, a node answers probes itself, so nodes starting together
-decide together.
+decide together. One whose settings name no group count founds a cluster with one for
+each founder, or with what a founder has recorded, and takes the count of a cluster it
+joins from the answer that says it has formed. One told another count than that does not start.
 
 #### Joining (R-REPL-4)
 

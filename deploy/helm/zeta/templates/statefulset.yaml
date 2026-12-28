@@ -9,9 +9,10 @@
 {{- if and $was (lt (int .Values.replicas) (int $was)) -}}
 {{- fail (printf "the cluster has replicas=%s; it can grow but not shrink" $was) -}}
 {{- end -}}
-{{- $groups := index ($existing.metadata.annotations | default dict) "zeta.dev/groups" | default "" -}}
-{{- if and $groups (ne $groups (toString .Values.groups)) -}}
-{{- fail (printf "the cluster was created with groups=%s; it cannot change" $groups) -}}
+{{- $annotations := $existing.metadata.annotations | default dict -}}
+{{- $groups := index $annotations "zeta.dev/groups" | default "" -}}
+{{- if and (hasKey $annotations "zeta.dev/groups") (ne $groups (toString (.Values.groups | default ""))) -}}
+{{- fail (printf "the cluster was created with groups=%q; it cannot change" $groups) -}}
 {{- end -}}
 {{- $factor := index ($existing.metadata.annotations | default dict) "zeta.dev/replication-factor" | default "" -}}
 {{- if and $factor (ne $factor (toString .Values.replicationFactor)) -}}
@@ -26,7 +27,7 @@ metadata:
     {{- include "zeta.labels" . | nindent 4 }}
   annotations:
     zeta.dev/cluster-size: {{ .Values.replicas | quote }}
-    zeta.dev/groups: {{ .Values.groups | quote }}
+    zeta.dev/groups: {{ .Values.groups | default "" | quote }}
     zeta.dev/replication-factor: {{ .Values.replicationFactor | quote }}
 spec:
   serviceName: {{ $name }}-peers
@@ -90,8 +91,10 @@ spec:
             - 0.0.0.0:8400
             - --data
             - /data
+            {{- with .Values.groups }}
             - --groups
-            - {{ .Values.groups | quote }}
+            - {{ . | quote }}
+            {{- end }}
             - --replication-factor
             - {{ .Values.replicationFactor | quote }}
             - --changes

@@ -17,7 +17,7 @@ use zeta_replica::membership::{SLOT_BITS, slot_of};
 
 use crate::config::Config;
 use crate::ctx::Ctx;
-use crate::datadir::{has_data, write_file};
+use crate::datadir::{check_groups, has_data, write_file};
 use crate::net::{decode_node_frame, dial_peer, node_frame, read_frame};
 use crate::unavailable;
 
@@ -40,7 +40,7 @@ impl Founding {
         Founding {
             slots: cfg.slots().into_iter().collect(),
             factor: cfg.replication_factor,
-            groups: cfg.all_groups(),
+            groups: cfg.founding_groups(),
         }
     }
 
@@ -85,8 +85,9 @@ enum Start {
     /// Found the cluster with these: no peer belongs to a formed one, and
     /// every peer answered, so every founder sees the same.
     Found(Founding),
-    /// Join the formed cluster some peer belongs to, as a new replica.
-    Join,
+    /// Join the formed cluster some peer belongs to, as a new replica. It has
+    /// this many groups.
+    Join(u32),
     /// Ask again: some peer did not answer, or was started with other
     /// settings, which are still being changed; or this node is to join the
     /// cluster that others found.
@@ -97,12 +98,12 @@ enum Start {
 type Replies = BTreeMap<u64, Option<ipb::PeerProbeReply>>;
 
 /// From the peers' answers, what node `slot` does, which would found the
-/// cluster with `mine`.
-fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
+/// cluster with `mine`; `any_groups` if its settings name no number of groups.
+fn decide_start(slot: u64, answers: &Replies, mine: &Founding, any_groups: bool) -> Start {
     let replies: Vec<_> = answers.values().flatten().collect();
     let in_state = |s: State| replies.iter().filter(move |r| r.state() == s);
-    if in_state(State::Formed).next().is_some() {
-        return Start::Join;
+    if let Some(r) = in_state(State::Formed).next() {
+        return Start::Join(r.groups);
     }
     // What another node recorded holds, even if the peers in the settings
     // changed since: that node will go by nothing else.
@@ -110,7 +111,8 @@ fn decide_start(slot: u64, answers: &Replies, mine: &Founding) -> Start {
         Some(r) => (Founding::of_reply(r), State::Founding),
         None => (mine.clone(), State::Empty),
     };
-    let agree = (of.factor, of.groups) == (mine.factor, mine.groups)
+    let agree = of.factor == mine.factor
+        && (any_groups || of.groups == mine.groups)
         && in_state(state).all(|r| of.is_that_of(r));
     // Every founder: one that does not answer may know of a vote this node
     // gave and forgot.
@@ -155,7 +157,7 @@ fn parse_node_file(text: &str, cfg: &Config) -> Option<Identity> {
 /// cluster has not formed, and one that starts late founds it too. Were it to
 /// join instead, a group placed on it and another late node would lack a
 /// majority for good.
-pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error> {
+pub(crate) async fn identity(cfg: &mut Config, listener: &TcpListener) -> Result<Identity, Error> {
     let path = cfg.data.join(NODE_FILE);
     let recorded = match std::fs::read_to_string(&path) {
         Ok(s) => Some(parse_node_file(&s, cfg).ok_or_else(|| {
@@ -185,6 +187,21 @@ pub(crate) async fn identity(cfg: &Config, listener: &TcpListener) -> Result<Ide
         }
         None => {
             let me = decide(cfg, listener).await?;
+            // One that joins has the cluster's.
+            let groups = me.founding.groups.saturating_sub(1);
+            if groups == 0 {
+                return Err(unavailable("a peer's cluster has no groups"));
+            }
+            if cfg.groups != 0 && cfg.groups != groups {
+                return Err(Error::InvalidArgument(format!(
+                    "the cluster has {groups} groups, not {}: start this node with that \
+                     many, or without saying how many",
+                    cfg.groups
+                )));
+            }
+            cfg.groups = groups;
+            cfg.check()?;
+            check_groups(cfg)?;
             let mut text = format!("{}\nreplicas {}\n", me.id, me.founding.factor);
             if me.id == cfg.id {
                 let slots: Vec<String> = me.founding.slots.iter().map(u64::to_string).collect();
@@ -217,7 +234,7 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
     match while_answering(listener, reply, probe_until_decided(cfg, &mine)).await {
         Start::Found(founding) => {
             tracing::info!(node = cfg.id, "founding the cluster");
-            let room = cfg.groups as usize * founding.factor;
+            let room = (founding.groups as usize - 1) * founding.factor;
             if founding.slots.len() > room {
                 tracing::warn!(
                     nodes = founding.slots.len(),
@@ -231,7 +248,9 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 founding,
             })
         }
-        Start::Join | Start::Wait => {
+        // Invariant: it does not return before there is something to do.
+        Start::Wait => unreachable!("still waiting for the peers"),
+        Start::Join(groups) => {
             use std::hash::BuildHasher;
             let r = std::collections::hash_map::RandomState::new().hash_one(
                 std::time::SystemTime::now()
@@ -246,7 +265,8 @@ async fn decide(cfg: &Config, listener: &TcpListener) -> Result<Identity, Error>
                 replica = id,
                 "data is empty and the cluster exists: joining as a new replica"
             );
-            Ok(Identity { id, founding: mine })
+            let founding = Founding { groups, ..mine };
+            Ok(Identity { id, founding })
         }
     }
 }
@@ -257,7 +277,7 @@ fn question(cfg: &Config) -> ipb::PeerProbe {
         slot: cfg.id,
         id: 0,
         joining: false,
-        groups: cfg.all_groups(),
+        groups: cfg.founding_groups(),
         addr: String::new(),
     }
 }
@@ -290,7 +310,7 @@ async fn probe_until_decided(cfg: &Config, mine: &Founding) -> Start {
     loop {
         let replies = probe_all(&addrs, &ask).await;
         let replies: Replies = slots.iter().copied().zip(replies).collect();
-        match decide_start(cfg.id, &replies, mine) {
+        match decide_start(cfg.id, &replies, mine, cfg.groups == 0) {
             Start::Wait => {
                 let n = replies.values().flatten().count();
                 let differ = replies.values().flatten().filter(|r| !mine.is_that_of(r));
@@ -517,7 +537,7 @@ mod tests {
         let d = |replies: &[Option<ipb::PeerProbeReply>]| {
             // Nodes 1 and 2.
             let replies = (1..).zip(replies.iter().cloned()).collect();
-            decide_start(3, &replies, &founding(&mine))
+            decide_start(3, &replies, &founding(&mine), false)
         };
         assert_eq!(
             d(&[r(State::Empty, &mine), r(State::Founding, &mine)]),
@@ -525,10 +545,10 @@ mod tests {
         );
         assert_eq!(d(&[r(State::Empty, &mine), None]), Start::Wait);
         assert_eq!(d(&[r(State::Founding, &mine), None]), Start::Wait);
-        assert_eq!(d(&[None, r(State::Formed, &[])]), Start::Join);
+        assert_eq!(d(&[None, r(State::Formed, &[])]), Start::Join(13));
         assert_eq!(
             d(&[r(State::Founding, &mine), r(State::Formed, &[])]),
-            Start::Join
+            Start::Join(13)
         );
         assert_eq!(
             d(&[r(State::Empty, &[1, 2, 3, 4]), r(State::Empty, &mine)]),
@@ -556,7 +576,7 @@ mod tests {
             ..founding(&mine)
         };
         let formed = Some(two.reply(State::Formed, 1, false));
-        assert_eq!(d(&[formed, None]), Start::Join);
+        assert_eq!(d(&[formed, None]), Start::Join(13));
     }
 
     /// The peers changed before the cluster formed: what a founder recorded
@@ -569,9 +589,17 @@ mod tests {
         let one = Some(was.reply(State::Founding, 1, false));
         let empty = Some(now.reply(State::Empty, 0, false));
         let d = |slot, replies: &[(u64, Option<ipb::PeerProbeReply>)]| {
-            decide_start(slot, &replies.iter().cloned().collect(), &now)
+            decide_start(slot, &replies.iter().cloned().collect(), &now, false)
         };
         let known = [(1, one.clone()), (2, empty.clone())];
+        // With no number of groups in its settings, it takes the recorded one.
+        let five = Founding {
+            groups: 5,
+            ..now.clone()
+        };
+        let any = |any| decide_start(3, &known.iter().cloned().collect(), &five, any);
+        assert_eq!(any(true), Start::Found(was.clone()));
+        assert_eq!(any(false), Start::Wait);
         // Node 4, which is not a founder, need not be up.
         assert_eq!(d(3, &known), Start::Found(was));
         assert_eq!(
@@ -621,7 +649,10 @@ mod tests {
     // spec: R-REPL-4a
     #[test]
     fn the_node_file_keeps_what_the_cluster_was_founded_with() {
-        let cfg = Config::default();
+        let cfg = Config {
+            groups: 3,
+            ..Config::default()
+        };
         let read = |text: &str| parse_node_file(text, &cfg);
         let me = read("4\nreplicas 2\nfounders 1 4 9\n").unwrap();
         assert_eq!((me.id, me.founding.factor), (4, 2));

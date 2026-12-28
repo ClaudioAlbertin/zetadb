@@ -50,8 +50,8 @@ pub struct Config {
     pub tuning: Tuning,
     /// The groups keyspaces are spread over, besides the meta group: the
     /// same on every node and fixed when the cluster is created. A node
-    /// refuses to start on data written with another count. Provisional:
-    /// splits (M4) replace it.
+    /// refuses to start on data written with another count. 0 is as many as the
+    /// cluster has, and for a new one as many as nodes that found it (E-0322).
     pub groups: u32,
     /// How many nodes hold a replica of each group (R-HA-1), or all nodes
     /// if there are fewer. The cluster is founded with it: give every node
@@ -134,7 +134,17 @@ impl Config {
     /// Every group of the cluster: the meta group (group 0, R-PART-6) and
     /// those that keyspaces are spread over.
     pub(crate) fn all_groups(&self) -> u32 {
+        // Invariant: a node settles the count before it opens its data.
+        assert!(self.groups > 0, "the number of groups is not settled");
         self.groups + 1
+    }
+
+    /// Every group of a cluster that this node founds.
+    pub(crate) fn founding_groups(&self) -> u32 {
+        match self.groups {
+            0 => (self.peers.len() as u32).clamp(1, MAX_GROUPS - 1) + 1,
+            n => n + 1,
+        }
     }
 
     /// Refuse settings a node cannot run with.
@@ -180,7 +190,7 @@ impl Config {
                 MAX_VALUE_BYTES >> 20
             )));
         }
-        if self.groups == 0 || self.groups >= MAX_GROUPS {
+        if self.groups >= MAX_GROUPS {
             return Err(Error::InvalidArgument(format!(
                 "a cluster has 1 to {} groups",
                 MAX_GROUPS - 1
@@ -226,7 +236,7 @@ impl Default for Config {
             max_feed_reads: 4,
             tick: Duration::from_millis(100),
             tuning: Tuning::default(),
-            groups: 12,
+            groups: 0,
             replication_factor: 3,
             replica_threads: 0,
             admin: None,
@@ -378,11 +388,21 @@ mod tests {
             c.check()
         };
         assert_eq!(with(&|_| ()), Ok(()));
-        // The meta group comes on top (R-PART-5, R-PART-6).
-        assert_eq!(Config::default().groups, 12);
+        // The meta group comes on top (R-PART-5, R-PART-6), beside one for each
+        // founder unless told otherwise.
+        let founded = |peers: u64, groups| {
+            let peers = (1..=peers).map(|id| (id, String::new())).collect();
+            let c = Config {
+                peers,
+                groups,
+                ..Config::default()
+            };
+            c.founding_groups()
+        };
+        assert_eq!([founded(0, 0), founded(1, 0), founded(5, 0)], [2, 2, 6]);
+        assert_eq!(founded(3, 12), 13);
         assert_eq!(with(&|c| c.groups = MAX_GROUPS - 1), Ok(()));
-        let refused: [&dyn Fn(&mut Config); 9] = [
-            &|c| c.groups = 0,
+        let refused: [&dyn Fn(&mut Config); 8] = [
             &|c| c.groups = MAX_GROUPS,
             &|c| c.max_client_conns = 0,
             &|c| c.input_queue = 0,

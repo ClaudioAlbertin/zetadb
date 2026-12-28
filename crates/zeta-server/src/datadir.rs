@@ -120,8 +120,12 @@ pub(crate) fn pair_log_dir(cfg: &Config) -> Result<(), Error> {
 
 /// Refuse to start on data written with another number of groups: the
 /// keyspaces would map to other groups. The count is kept in the data
-/// directory's `GROUPS` file, written before any data is.
-pub(crate) fn check_groups(cfg: &Config) -> Result<(), Error> {
+/// directory's `GROUPS` file, written before any data is. Settings that name no
+/// count take that one; on a node that is still to found or join a cluster they
+/// stay without, until it knows ([`identity`](crate::join::identity)).
+pub(crate) fn check_groups(cfg: &mut Config) -> Result<(), Error> {
+    // Until then, it may be started again with other settings.
+    let settled = has_data(cfg) || cfg.data.join(NODE_FILE).exists();
     let path = cfg.data.join("GROUPS");
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => Some(s.trim().parse::<u32>().map_err(|_| {
@@ -131,7 +135,8 @@ pub(crate) fn check_groups(cfg: &Config) -> Result<(), Error> {
         // (`lost+found` on a fresh volume, a `GROUPS.tmp` from a crash
         // during the first start) is not.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if has_data(cfg) {
+            // One that has only recorded what it founds goes by its settings.
+            if has_data(cfg) || settled && cfg.groups == 0 {
                 return Err(Error::Corruption(format!(
                     "{} holds data but no GROUPS file, which says how many groups it has",
                     cfg.data.display()
@@ -142,15 +147,16 @@ pub(crate) fn check_groups(cfg: &Config) -> Result<(), Error> {
         Err(e) => return Err(unavailable(e)),
     };
     match existing {
-        // A node that is still to found or join a cluster may be started again
-        // with other settings.
-        Some(n) if n != cfg.groups && (has_data(cfg) || cfg.data.join(NODE_FILE).exists()) => {
-            Err(Error::InvalidArgument(format!(
-                "the data in {} has {n} groups, not {}",
-                cfg.data.display(),
-                cfg.groups
-            )))
+        Some(n) if settled && cfg.groups == 0 => {
+            cfg.groups = n;
+            Ok(())
         }
+        _ if cfg.groups == 0 => Ok(()),
+        Some(n) if n != cfg.groups && settled => Err(Error::InvalidArgument(format!(
+            "the data in {} has {n} groups, not {}",
+            cfg.data.display(),
+            cfg.groups
+        ))),
         Some(n) if n == cfg.groups => Ok(()),
         _ => {
             use std::io::Write;

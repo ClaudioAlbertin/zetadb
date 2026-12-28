@@ -739,8 +739,10 @@ same account then never conflict.
 Cost: a transaction within one group costs about as much as a single
 write. One across groups takes an extra round of messages between the
 groups.
-Keyspaces are placed in groups by the cluster; you do not choose. With the
-default of 12 groups, two keyspaces are usually in different ones.
+Keyspaces are placed in groups by the cluster; you do not choose. A cluster has as
+many groups as it was created with nodes unless told otherwise, so with three nodes
+two keyspaces are often in different ones. An operator can bring them together
+([running a Zeta cluster](cluster.md#routine-operations)).
 
 ## Read modes
 

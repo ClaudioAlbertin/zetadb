@@ -51,7 +51,9 @@ docker run -d --name zeta -p 127.0.0.1:7400:7400 -v zeta:/data \
 ```
 
 A single node is one replica of every group. It is durable on its own
-disk but has no failover. Use it for development and tests.
+disk but has no failover. Use it for development and tests. It has one group. If it is
+to [grow](#routine-operations) into a cluster, start it with as many `--groups` as that will have
+nodes: with one, a single node leads all writes, however many there are.
 
 ## A cluster you manage yourself
 
@@ -97,7 +99,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--groups N` | 12 | How many groups keyspaces are spread over, each with its own leader. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. More groups let more nodes lead writes at once; at most 1,022. It cannot change after the cluster is created, until groups split by themselves (planned). |
+| `--groups N` | as many as nodes | How many groups keyspaces are spread over, each with its own leader. One for each node is best for most: every node leads one, and more would only make more transactions cross groups. Tell all nodes that found the cluster the same, or none of them; a node that joins later, or starts again, need not be told. A cluster that is to grow much may be created with more. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. At most 1,022. It cannot change after the cluster is created, until groups split by themselves (planned). |
 | `--replication-factor N` | 3 | On how many nodes each group is kept, or on all of them if there are fewer. It counts when the cluster is created; after that, [`zeta replication N`](#routine-operations) changes it. With 3, any one node may be lost; with 5, any two. More nodes than that spread the groups between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
@@ -128,7 +130,7 @@ clusters; nodes may differ while you change them with a rolling restart:
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
 | `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
 | `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
-| `--follower-log-size SIZE` | 1GiB | Log kept, per group, for a follower that is behind. One further behind gets a copy of the whole group instead. It is held in memory too: while a follower is down, a node whose groups are all busy may come to hold this much for each, 12 GiB with the defaults. With less than the write buffer, that is written out earlier. |
+| `--follower-log-size SIZE` | 1GiB | Log kept, per group, for a follower that is behind. One further behind gets a copy of the whole group instead. It is held in memory too: while a follower is down, a node whose groups are all busy may come to hold this much for each, 3 GiB with three groups. With less than the write buffer, that is written out earlier. |
 | `--history DURATION` | 30s | How long overwritten and deleted versions are kept, for reads `AsOf` a timestamp and for scans; at least `10s`. Longer takes more disk where records are overwritten often. |
 | `--scan-idle-timeout DURATION` | 1m | How long a scan's snapshot is kept after its last page. |
 | `--scan-max-age DURATION` | 1h | How long a scan may take in all. While it runs, no version newer than its snapshot is removed from the disk. |
@@ -150,8 +152,9 @@ A cluster may have more nodes than each group has replicas. Of five nodes
 with the default factor of 3, each then holds three fifths of the groups, so
 the cluster stores and serves more than three nodes could. Clients need not
 know: every node serves every request, and passes on what it does not hold.
-With `R` groups and a factor of `F`, up to `R × F` nodes hold data, 36 by
-default; create a cluster that is to have more with more `--groups`.
+With `R` groups and a factor of `F`, up to `R × F` nodes hold data, and `R` lead
+writes: 9 and 3 for a cluster created with three nodes. The number of groups does not
+grow with the cluster yet, so create one that is to have more with more `--groups`.
 
 Replicas spread by themselves, one at a time, when nodes are
 [added or removed](#routine-operations): every node gets about as many, and if
@@ -206,7 +209,7 @@ Values:
 |---|---|---|
 | `replicas` | 3 | Nodes. Can grow, never shrink (the chart refuses). |
 | `storage.size`, `storage.className` | 10Gi, the cluster default | Each node's volume. |
-| `groups` | 12 | Fixed at creation; the chart refuses a change. |
+| `groups` | empty: as many as `replicas` at creation | Fixed at creation; the chart refuses a change. |
 | `replicationFactor` | 3 | On how many nodes each group is kept. It counts when the cluster is created, and the chart refuses another later: [`zeta replication N`](#routine-operations) changes it. |
 | `changes` | true | Change feeds on by default for new keyspaces. |
 | `cdcRetention` | unset (24h) | How long change feeds keep deletions (`--cdc-retention`). |

@@ -126,14 +126,14 @@ fn unavailable(e: impl std::fmt::Display) -> Error {
 impl Server {
     /// Open the node's data, start the replica thread and accept
     /// connections.
-    pub async fn start(cfg: Config) -> Result<Server, Error> {
+    pub async fn start(mut cfg: Config) -> Result<Server, Error> {
         cfg.check()?;
         check_log_dir(&cfg)?;
         pair_log_dir(&cfg)?;
         if cfg.data.join(REMOVED_FILE).exists() {
             return Err(removed_error(cfg.id));
         }
-        check_groups(&cfg)?;
+        check_groups(&mut cfg)?;
         // One for the log even in the same directory, so that each counts
         // and times its own work (R-OBS-1).
         let vfs = Arc::new(vfs::DirVfs::open(&cfg.data).map_err(unavailable)?);
@@ -147,7 +147,7 @@ impl Server {
         // it decides to found one: listen first (E-0114).
         let listener = TcpListener::bind(cfg.listen).await.map_err(unavailable)?;
         let addr = listener.local_addr().map_err(unavailable)?;
-        let Identity { id, founding } = identity(&cfg, &listener).await?;
+        let Identity { id, founding } = identity(&mut cfg, &listener).await?;
         // A node that founds the cluster creates its groups with their
         // first members; one that joins creates them with none, and waits to
         // be added (R-REPL-4).
@@ -380,6 +380,11 @@ impl Server {
     /// an existing cluster with empty data (E-0114).
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// How many groups the cluster has for keyspaces, besides the meta group.
+    pub fn groups(&self) -> u32 {
+        self.ctx.cfg.groups
     }
 
     /// The number of the node leading a group as far as this node knows, 0

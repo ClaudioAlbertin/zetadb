@@ -16,10 +16,12 @@ replicas: 3
 # over them.
 replicationFactor: 3
 
-# Groups that keyspaces are spread over, fixed when the cluster is created
-# (provisional, until groups split by themselves). Zeta's own meta group,
-# group 0 in the metrics, comes on top.
-groups: 12
+# Groups that keyspaces are spread over, fixed when the cluster is created. As
+# many as `replicas` then, if this is empty: more of them only make transactions
+# cross groups more often. If the cluster is to grow, set as many as it will have
+# nodes, as each group has one leader. Zeta's own meta group, group 0 in the
+# metrics, comes on top.
+groups: ""
 
 # Whether a keyspace created without saying keeps a change feed (CDC,
 # SPEC R-CDC-5). A keyspace can still choose for itself when created.

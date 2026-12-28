@@ -208,9 +208,10 @@ Still to do:
   place in one step (E-0267).
   A keyspace's data, its shard, can be moved to another group on the same nodes
   while it is used, by command (E-0321, R-PART-8), on the branch of the experiment.
-  Next (`proposals/shards-and-groups.md`, §8): as many groups as nodes, a report of which
-  transactions cross groups, and groups that begin and end while a cluster
-  runs. Then splits (M4).
+  A new cluster has as many groups as nodes, and `zeta shards report` says which
+  transactions cross groups and which moves would help (E-0322, R-OBS-7).
+  Next (`proposals/shards-and-groups.md`, §8): groups that begin and end while a
+  cluster runs, so that their number follows that of the nodes. Then splits (M4).
 - **Routing.** Smart client routing, with forwarding by any node (R-WIRE-2).
 - **Transactions.**
   - One order that all groups agree on before a transaction runs, instead of

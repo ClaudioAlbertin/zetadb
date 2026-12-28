@@ -1704,7 +1704,8 @@ async fn any_node_forwards_to_the_group_leader() {
     );
 }
 
-/// A node started with another group count is refused by its peers, and
+/// A node told another group count than the cluster's does not join it. One with
+/// data of another count is refused by its peers, and
 /// refuses them: it would place keyspaces in other groups. The others,
 /// a quorum, run without it. (Nodes that would found a cluster together wait
 /// until they agree.)
@@ -1723,6 +1724,14 @@ async fn a_node_with_another_group_count_is_kept_out() {
     group_leaders(&nodes, 4).await;
     nodes.remove(&3).unwrap().kill();
     std::fs::remove_dir_all(data.join("n3")).unwrap();
+    assert!(matches!(
+        Server::start(cfg(3, 2)).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(!data.join("n3").join("NODE").exists());
+    let id = 3 | 7u64 << zeta_server::SLOT_BITS;
+    std::fs::write(data.join("n3").join("NODE"), format!("{id}\nreplicas 3\n")).unwrap();
+    std::fs::write(data.join("n3").join("GROUPS"), "2\n").unwrap();
     let other = start_again(|| cfg(3, 2)).await;
     let leaders = group_leaders(&nodes, 4).await;
     assert!(leaders.iter().all(|l| *l != 3), "{leaders:?}");
@@ -2647,7 +2656,8 @@ async fn a_cluster_grows_by_a_node() {
         .collect();
     let three: BTreeMap<u64, String> = peers.range(1..=3).map(|(k, v)| (*k, v.clone())).collect();
     let cfg = |id, peers: &BTreeMap<u64, String>| Config {
-        groups: 2,
+        // As many as there are founders: the fourth takes that from them.
+        groups: 0,
         // Room for the fourth node in every group.
         replication_factor: 4,
         admin: Some("127.0.0.1:0".parse().unwrap()),
@@ -2663,12 +2673,47 @@ async fn a_cluster_grows_by_a_node() {
     assert_eq!(zeta_server::slot_of(fourth.id()), 4);
     wait_ready(&fourth, "the added node").await;
     nodes.insert(4, fourth);
+    let counts: Vec<u32> = nodes.values().map(Server::groups).collect();
+    assert_eq!(counts, [3; 4]);
 
     // Four voters: losing one leaves a quorum of three.
     nodes.remove(&1).unwrap().kill();
     let c = Client::connect(nodes[&4].addr).await.unwrap();
     write_range(&c, 300, 400).await;
     check_values(&c, 400).await;
+}
+
+/// A node on its own has one group unless told otherwise, and keeps to that as
+/// it becomes a cluster: neither it nor the one that joins needs to be told.
+// spec: R-PART-5, R-REPL-4a
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_node_becomes_a_cluster() {
+    let data = temp_path();
+    let two: BTreeMap<u64, String> = (1..=2)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let one = two.range(..=1).map(|(k, v)| (*k, v.clone())).collect();
+    let cfg = |id, peers: &BTreeMap<u64, String>| Config {
+        groups: 0,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, peers, &data)
+    };
+    let alone = Server::start(cfg(1, &one)).await.unwrap();
+    assert_eq!(alone.groups(), 1);
+    let c = Client::connect(alone.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 100).await;
+    alone.stop().await;
+
+    let first = Server::start(cfg(1, &two)).await.unwrap();
+    let second = Server::start(cfg(2, &two)).await.unwrap();
+    wait_ready(&second, "the added node").await;
+    assert_eq!((first.groups(), second.groups()), (1, 1));
+    let c = Client::connect(second.addr).await.unwrap();
+    write_range(&c, 100, 200).await;
+    check_values(&c, 200).await;
+    first.kill();
+    second.kill();
 }
 
 /// Five nodes with three replicas of each group: every node serves every
