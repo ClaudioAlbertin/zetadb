@@ -50,6 +50,7 @@ mod read;
 mod request;
 mod tasks;
 mod trace;
+mod usage;
 pub mod vfs;
 pub mod zone;
 
@@ -285,6 +286,7 @@ impl Server {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
             coordinating: Semaphore::new(order::MAX_COORDINATED),
+            usage: usage::Usage::new(),
             order: Arc::new(crate::order::Clients::new(cfg.id)),
             feed_reads: AtomicU64::new(0),
             hlc,

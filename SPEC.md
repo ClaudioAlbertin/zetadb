@@ -1646,6 +1646,13 @@ The system tolerates, with no data loss:
   it left out. Exporting never holds up a request, and what is dropped is
   counted. No key or value is exported. Recording spans allocates, which
   R-EXEC-2 rules out otherwise: only with a collector.
+- **R-OBS-7** [PROPOSED] (E-0322) **What shards are used for** can be asked of a
+  cluster (`zeta shards report`): how much each group has to do, which keyspaces
+  transactions use together and whether they cross groups, and which moves of a
+  shard would save work or relieve the busiest group, each with what it changes.
+  It is counted from a sample of the requests, over the last ten to twenty
+  minutes, in memory of limited size. It names nodes that did not answer. Zeta
+  acts on none of it: a person does (R-PART-8).
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.
 

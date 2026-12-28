@@ -2,6 +2,7 @@ package zeta
 
 import (
 	"context"
+	"time"
 
 	pb "github.com/ClaudioAlbertin/zetadb/clients/go/internal/zetapb"
 )
@@ -114,6 +115,113 @@ func (a Admin) Shards(ctx context.Context) ([]Shard, error) {
 		}
 		req = &pb.ShardsRequest{After: out[len(out)-1].Keyspace}
 	}
+}
+
+// ShardReport is what the shards are used for: see [Admin.ShardReport]. All
+// rates are per second, estimated from a sample of the requests.
+type ShardReport struct {
+	// Over is how far back it goes: ten to twenty minutes, or since the nodes
+	// started.
+	Over time.Duration
+	// Together has the keyspaces that transactions use together, most used
+	// first, 100 at most.
+	Together []Together
+	Groups   []GroupUse
+	// Moves are those of one shard that would save work, or take it off the
+	// group that has the most: ten at most, the best first. Each supposes
+	// that nothing else moves.
+	Moves []ShardAdvice
+	// Other counts requests on too many keyspaces, or combinations of them, to
+	// tell apart: they are in none of the other figures.
+	Other float64
+	// Silent are the nodes that did not say what they counted, by slot.
+	Silent []uint64
+}
+
+// Together is keyspaces that transactions use together.
+type Together struct {
+	Keyspaces    []string
+	Transactions float64
+	// Groups are those that have them. The transactions cross if there are
+	// several.
+	Groups []uint32
+}
+
+// GroupUse is what a group has to do.
+type GroupUse struct {
+	Group uint32
+	Reads float64
+	// Writes counts writes and transactions, and Crossing those of them that
+	// cross to other groups.
+	Writes, Crossing float64
+	// Work is its part of the work that writes make for all groups, 0 to 1.
+	// One that crosses counts twice in each of its groups.
+	Work float64
+}
+
+// ShardAdvice is a move of a shard that would help, and what it changes.
+type ShardAdvice struct {
+	Keyspace string
+	From, To uint32
+	// Crossing is how many transactions cross groups in the whole cluster, now
+	// and after it.
+	Crossing, CrossingAfter float64
+	// WorkAfter is the work that writes make for all groups after it, where 1
+	// is what it is now.
+	WorkAfter float64
+	// Busiest is how much of that the group with the most has, now and after
+	// it.
+	Busiest, BusiestAfter float64
+}
+
+// ShardReport tells what the keyspaces are used for: how much each group has to
+// do, which keyspaces transactions use together, and which moves would help.
+// Nothing moves by itself.
+func (a Admin) ShardReport(ctx context.Context) (*ShardReport, error) {
+	resp, err := a.c.toMeta(ctx, &pb.Request{Op: &pb.Request_Shards{Shards: &pb.ShardsRequest{
+		Use: pb.ShardUse_CLUSTER,
+	}}})
+	if err != nil {
+		return nil, err
+	}
+	r := resp.GetShards().GetReport()
+	if r == nil {
+		return nil, unexpectedResponse()
+	}
+	out := &ShardReport{
+		Over:   time.Duration(r.GetOverMs()) * time.Millisecond,
+		Other:  r.GetOther(),
+		Silent: r.GetSilent(),
+	}
+	for _, t := range r.GetTogether() {
+		out.Together = append(out.Together, Together{
+			Keyspaces:    t.GetKeyspaces(),
+			Transactions: t.GetWrites(),
+			Groups:       t.GetGroups(),
+		})
+	}
+	for _, g := range r.GetGroups() {
+		out.Groups = append(out.Groups, GroupUse{
+			Group:    g.GetGroup(),
+			Reads:    g.GetReads(),
+			Writes:   g.GetWrites(),
+			Crossing: g.GetCrossing(),
+			Work:     g.GetWork(),
+		})
+	}
+	for _, m := range r.GetMoves() {
+		out.Moves = append(out.Moves, ShardAdvice{
+			Keyspace:      m.GetKeyspace(),
+			From:          m.GetFrom(),
+			To:            m.GetTo(),
+			Crossing:      m.GetCrossing(),
+			CrossingAfter: m.GetCrossingAfter(),
+			WorkAfter:     m.GetWorkAfter(),
+			Busiest:       m.GetBusiest(),
+			BusiestAfter:  m.GetBusiestAfter(),
+		})
+	}
+	return out, nil
 }
 
 // MoveShard moves a keyspace's shard to another group. It returns once it is

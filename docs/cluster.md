@@ -449,7 +449,8 @@ start the new node with the next id and the full peer list including
 itself, then restart the existing nodes one at a time with the new list
 so they can reach it. The new node serves at once, by passing requests on, and
 takes over replicas from the others, one after the other, until every node has
-about as many. `zeta nodes` shows how many each has.
+about as many. `zeta nodes` shows how many each has. The number of groups stays, and
+with it the number of nodes that lead writes.
 
 **Removing nodes.** A node that is down is still a member: the cluster
 waits for it, and does not copy its data elsewhere. To take nodes out for good,
@@ -489,6 +490,32 @@ one that crosses groups, so keyspaces that are often used together do
 well in one; a busy one may do better in a group of its own, as each
 group has one leader. Zeta moves none by itself: what a transaction costs
 changes only when you decide so.
+
+`zeta shards report` helps to decide. It says how much each group has to do, which
+keyspaces are used together in transactions, and which moves would help:
+
+```
+Per second, over the last minute:
+
+GROUP     READS    WRITES  CROSSING  PART OF WORK
+    1         0      2226         0           2 %
+    2         7     27679     27668          49 %
+    3       111     27668     27668          49 %
+
+Used together in transactions:
+    27668  accounts, transfers: cross groups 2, 3
+
+Moves that would help, each on its own:
+  zeta shards move accounts 3
+    work for all groups 100 % -> 26 %, crossing 27668 -> 0, busiest group 49 % -> 25 %
+```
+
+The figures are estimates from one request in 16 of the last ten to twenty minutes, or
+since the nodes started. A node counts up to 4,096 combinations of up to 16 keyspaces in ten minutes;
+if there are more, the report says how much it left out. The work is that of writes, where a transaction that crosses counts twice in
+each of its groups. Every move is judged alone, so after one, ask again: keyspaces in three
+groups take two moves. A move that gathers much in one group saves work, but that group's
+leader then does what is left: look at both numbers.
 
 - Both groups must have their replicas on the same nodes, as they always do when
   there are no more nodes than the replication factor. Zeta refuses it otherwise.

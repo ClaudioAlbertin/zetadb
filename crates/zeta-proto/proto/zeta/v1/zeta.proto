@@ -427,6 +427,15 @@ message ShardsRequest {
   // List those of the keyspaces that come after this one by name, 1,000 at
   // most. Not with `move`, which is answered with that shard.
   string after = 2;
+  // Say instead what the shards are used for, and which moves would help: with
+  // `report` only. NODE is what one node counted, for another one to add up.
+  ShardUse use = 3;
+}
+
+enum ShardUse {
+  SHARD_USE_UNSPECIFIED = 0;
+  CLUSTER = 1;
+  NODE = 2;
 }
 
 message MoveShard {
@@ -438,6 +447,60 @@ message ShardsResponse {
   repeated Shard shards = 1;
   // There are more, after the last of these.
   bool more = 2;
+  ShardReport report = 3;
+}
+
+// What the shards are used for (R-OBS-7), counted from one request in 16, over
+// the last ten to twenty minutes or since a node started. All rates are per
+// second.
+message ShardReport {
+  uint64 over_ms = 1;
+  // The keyspaces that transactions use together, most used first, 100 at most.
+  repeated Together together = 2;
+  repeated GroupUse groups = 3;
+  // Moves of one shard that would save work, or take it off the group that has
+  // the most: ten at most, the best first. Each supposes that nothing
+  // else moves.
+  repeated ShardAdvice moves = 4;
+  // Requests on too many keyspaces, or combinations of them, to count each. They
+  // are in none of the other figures.
+  double other = 5;
+  // The nodes that did not say what they counted, by slot.
+  repeated uint64 silent = 6;
+}
+
+message Together {
+  repeated string keyspaces = 1;
+  double reads = 2;
+  double writes = 3;
+  // Those that have them now. The transactions cross if there are several.
+  repeated uint32 groups = 4;
+}
+
+message GroupUse {
+  uint32 group = 1;
+  double reads = 2;
+  // Writes and transactions, and those of them that cross to other groups.
+  double writes = 3;
+  double crossing = 4;
+  // Its part of the work that writes make for all groups, 0 to 1. One that
+  // crosses counts twice in each of its groups.
+  double work = 5;
+}
+
+message ShardAdvice {
+  string keyspace = 1;
+  uint32 from = 2;
+  uint32 to = 3;
+  // Transactions that cross groups in the whole cluster, now and after it.
+  double crossing = 4;
+  double crossing_after = 5;
+  // The work that writes make for all groups after it, where 1 is what it is
+  // now.
+  double work_after = 6;
+  // How much of that the group with the most has, now and after it.
+  double busiest = 7;
+  double busiest_after = 8;
 }
 
 message Shard {

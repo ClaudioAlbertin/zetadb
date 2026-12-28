@@ -2,7 +2,7 @@
 
 use crate::{Error, raw};
 
-pub use crate::raw::{Node, Shard};
+pub use crate::raw::{GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
 
 /// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).
 #[derive(Clone)]
@@ -53,6 +53,13 @@ impl Admin {
     /// Every keyspace's shard, by name, and which group has it.
     pub async fn shards(&self) -> Result<Vec<Shard>, Error> {
         Ok(self.raw.shards().await?)
+    }
+
+    /// What the keyspaces are used for: how much each group has to do, which
+    /// keyspaces transactions use together, and which moves would help. Nothing
+    /// moves by itself.
+    pub async fn shard_report(&self) -> Result<ShardReport, Error> {
+        Ok(self.raw.shard_report().await?)
     }
 
     /// Move a keyspace's shard to another group. Returns once it is there.

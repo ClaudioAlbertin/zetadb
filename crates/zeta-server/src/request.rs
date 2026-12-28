@@ -159,6 +159,9 @@ pub(crate) const INSTALL_RETRY: Duration = Duration::from_millis(500);
 /// The most shards in one answer.
 const MAX_SHARDS: usize = 1_000;
 
+/// How long another node has to say what it counted.
+const REPORT_WAIT: Duration = Duration::from_secs(2);
+
 /// Keyspaces one topology request may ask the groups of.
 const MAX_PLACEMENTS: usize = 64;
 
@@ -323,6 +326,7 @@ pub(crate) async fn run(
     {
         return Err(Error::KeyspaceNotFound(k.to_string()));
     }
+    let used = crate::usage::Usage::sample(&op);
     // The first keyspace it names keeps the session.
     let shard = wire::request_keyspace(&op).and_then(|k| ctx.shard(k));
     let origin = origin.zip(shard);
@@ -337,7 +341,7 @@ pub(crate) async fn run(
         no_forward,
         deadline,
     };
-    match op {
+    let served = match op {
         Op::Topology(t) => topology(ctx, t, deadline).await,
         Op::Get(g) => call.get(g).await,
         Op::GetBy(g) => call.get_by(g).await,
@@ -374,7 +378,14 @@ pub(crate) async fn run(
             call.check_sizes(op.longest_key(), op.longest_value(), call.leads())?;
             call.write(op, origin, bytes).await
         }
+    };
+    // A weaker read that this node had to pass on counts on both.
+    if let Some(used) = used
+        && served.is_ok()
+    {
+        ctx.usage.count(used);
     }
+    served
 }
 
 /// A request running on this node, and what running it needs whatever its
@@ -698,14 +709,27 @@ impl Call<'_> {
         ))
     }
 
-    /// Move a shard, or list them.
+    /// Move a shard, list them, or say what they are used for.
     async fn shards(self, s: pb::ShardsRequest) -> Result<pb::Response, Error> {
+        let report = match s.r#use() {
+            pb::ShardUse::Unspecified => None,
+            pb::ShardUse::Node => Some(self.ctx.usage.counted()),
+            pb::ShardUse::Cluster if !self.leads() => return self.redirect().await,
+            pb::ShardUse::Cluster => Some(self.shard_report().await?),
+        };
+        if report.is_some() {
+            let shards = pb::ShardsResponse {
+                report,
+                ..Default::default()
+            };
+            return Ok(response(0, pb::response::Result::Shards(shards)));
+        }
         let shards = match s.r#move {
             Some(m) => {
                 let shard = self.move_shard(m.keyspace, m.group).await?;
                 pb::ShardsResponse {
                     shards: vec![shard],
-                    more: false,
+                    ..Default::default()
                 }
             }
             None if !self.leads() => return self.redirect().await,
@@ -722,10 +746,70 @@ impl Call<'_> {
                         .take(MAX_SHARDS)
                         .map(|d| shard_to_pb(d))
                         .collect(),
+                    report: None,
                 }
             }
         };
         Ok(response(0, pb::response::Result::Shards(shards)))
+    }
+
+    /// What the shards are used for, as all nodes counted it (R-OBS-7).
+    async fn shard_report(&self) -> Result<pb::ShardReport, Error> {
+        read_permit(self.ctx, self.group, self.deadline).await?;
+        let asked = pb::ShardsRequest {
+            r#use: pb::ShardUse::Node as i32,
+            ..Default::default()
+        };
+        let asked = pb::Request {
+            op: Some(pb::request::Op::Shards(asked)),
+            ..Default::default()
+        };
+        let mut nodes = tokio::task::JoinSet::new();
+        let others = node_list(self.ctx).nodes.into_iter();
+        for n in others.filter(|n| n.member && n.slot != self.ctx.cfg.id) {
+            let (ctx, req) = (self.ctx.clone(), asked.clone());
+            let deadline = self.deadline.min(Instant::now() + REPORT_WAIT);
+            nodes.spawn(async move {
+                let r = match n.live {
+                    true => ctx.forwarder.forward(&n.addr, req, deadline).await.ok(),
+                    false => None,
+                };
+                match r.and_then(|r| r.result) {
+                    Some(pb::response::Result::Shards(s)) => (n.slot, s.report),
+                    _ => (n.slot, None),
+                }
+            });
+        }
+        let (mut counted, mut silent) = (vec![self.ctx.usage.counted()], Vec::new());
+        while let Some(r) = nodes.join_next().await {
+            // Invariant: none of them panics or is cancelled.
+            match r.expect("a node was asked") {
+                (_, Some(r)) => counted.push(r),
+                (slot, None) => silent.push(slot),
+            }
+        }
+        silent.sort_unstable();
+        let dir = self.db.directory();
+        let table = self.db.placement();
+        let groups: Vec<u32> = (1..self.ctx.cfg.all_groups()).collect();
+        // Away from the network threads: there may be thousands of keyspaces.
+        let work = move || {
+            let all = dir.keyspaces.by_name.values();
+            let at = |d: &Arc<zeta_core::catalog::KeyspaceDef>| crate::usage::Place {
+                group: d.group,
+                moving: d.moving.is_some(),
+            };
+            let place = all.map(|d| (d.name.clone(), at(d))).collect();
+            let on: Vec<_> = groups.iter().map(|g| table.settled_on(*g)).collect();
+            // Groups count from 1.
+            let on = |g: u32| on.get(g as usize - 1).and_then(Option::as_ref);
+            let near = |a, b| on(a).is_some() && on(a) == on(b);
+            crate::usage::report(counted, &place, &groups, near)
+        };
+        let report = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        Ok(pb::ShardReport { silent, ..report })
     }
 
     /// Move the shard of `keyspace` to group `to`, and wait until it is there.

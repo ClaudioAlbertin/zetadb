@@ -37,6 +37,8 @@ pub(crate) struct Ctx {
     /// Turns to coordinate a transaction across groups
     /// (`order::MAX_COORDINATED`).
     pub(crate) coordinating: Semaphore,
+    /// What the keyspaces are used for.
+    pub(crate) usage: crate::usage::Usage,
     /// Requests waiting for ordered groups.
     pub(crate) order: Arc<crate::order::Clients>,
     /// Change feed pages being read (R-CDC-6).

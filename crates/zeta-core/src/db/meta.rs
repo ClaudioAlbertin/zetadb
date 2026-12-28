@@ -223,11 +223,7 @@ impl Db {
             return bad("the meta group neither gives nor gets data".into());
         }
         let table = self.placement();
-        let on = |g: u32| {
-            let p = table.groups.get(&g).filter(|p| p.done == p.version)?;
-            Some(p.replicas.iter().map(|r| r.node).collect::<BTreeSet<_>>())
-        };
-        match (on(def.group), on(to)) {
+        match (table.settled_on(def.group), table.settled_on(to)) {
             (Some(a), Some(b)) if a == b => {}
             (Some(_), Some(_)) => {
                 return bad(format!(

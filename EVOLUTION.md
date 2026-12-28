@@ -9530,3 +9530,51 @@ hand-over: the first group finishes what it has, logs that it gives the shard, a
   5 s at the end of some runs, but has not hit this case, with or without the fix, so the fix rests on reading the code. Two more were in what surrounds the replicas: a read that took the catalog after the data, and an index that was
   reported as created by the group that had just given the shard away.
 - **What is left behind** (#216). If a node no longer has a replica of the group that owns a shard, but had the data from an earlier owner, nothing deletes that data there.
+
+## E-0322 · 2026-12-28 · Decision · As many groups as nodes, and a report instead of automatic moves
+
+Affects: R-PART-5, R-PART-8, R-OBS-7 (new), R-REPL-4a; step 4 of `proposals/shards-and-groups.md`. On the branch of the experiment only.
+
+A new cluster has one group for each node that founds it, where it had twelve. More groups only spread leaders, and since data moves between groups
+without a copy, there is no need to keep some in reserve. They do cost: more transactions cross. Measured natively on one laptop with a RAM disk, 32 connections with 32
+requests each (1,024 at once), values of 128 bytes, 20,000 records, medians.
+
+Three nodes, five runs of 3 s:
+
+| Load | 3 groups: k/s, p50, p99 | 6 groups | 12 groups |
+|---|---|---|---|
+| W1, 12 keyspaces | 187.6, 5.7, 11.4 ms | 180.0, 5.8, 9.2 ms | 172.5, 5.8, 12.6 ms |
+| W2, 12 keyspaces | 85.2, 11.3, 27.4 ms | 79.1, 11.6, 44.3 ms | 75.3, 9.6, 64.0 ms |
+| W7 | 46.2, 17.2, 53.9 ms | 46.3, 17.7, 52.5 ms | 45.2, 18.2, 52.1 ms |
+| W8 | 17.6, 52.3, 279 ms | 17.9, 49.1, 344 ms | 17.2, 50.6, 328 ms |
+
+One node, three runs:
+
+| Load | 1 group: k/s, p50, p99 | 3 groups | 12 groups |
+|---|---|---|---|
+| W1, 12 keyspaces | 284.9, 3.1, 12.4 ms | 286.2, 3.2, 12.3 ms | 285.9, 3.1, 12.6 ms |
+| W2, 12 keyspaces | 111.8, 9.3, 14.9 ms | 137.4, 7.1, 16.6 ms | 130.9, 6.2, 29.5 ms |
+| W7 | 103.6, 10.1, 16.0 ms | 64.1, 14.5, 32.8 ms | 63.5, 14.6, 33.4 ms |
+| W8 | 43.2, 24.0, 39.5 ms | 28.9, 37.0, 53.1 ms | 31.7, 33.2, 51.6 ms |
+
+- **One group is not best for everything on one node:** single writes over many keyspaces (W2) reach 19 % less than with three, as each group is worked on by one thread.
+  Transactions gain far more, so one is the default.
+- **The number is not a constant of three,** because a node on its own would then pay for groups it has no use for, and of five nodes two would lead nothing. So nodes have to learn it: one that joins
+  has a longer list of peers than the founders had, and would count wrong. It takes the number from the cluster.
+- **A cluster that began as one node keeps one group,** and so one leader for all writes, until groups can begin and end while it runs (step 5). The guide says so.
+
+Which keyspaces belong together only shows in use. Zeta reports it, with what each move would change, and moves nothing itself: a system that rearranges
+itself changes its performance when nobody expects it. Following the report, on three nodes with three groups, same conditions, five runs of 3 s:
+
+| Load | As placed: k/s, p50, p99 | After the moves it names | One group from the start |
+|---|---|---|---|
+| W7 (one move) | 46.7, 18.1, 49.1 ms | 72.6, 13.9, 21.9 ms | 78.6, 12.7, 21.0 ms |
+| W8 (two moves) | 19.9, 50.7, 97.6 ms | 32.9, 30.7, 48.9 ms | 35.7, 28.0, 45.4 ms |
+
+What remains, 8 %, was not looked into; the runs after the moves also had more data, as they came second.
+
+- **A move is judged by the work it saves,** not by the transactions that stop crossing. W8 uses four keyspaces in three groups: no single move stops the crossing, so a report by
+  that measure named none. Fewer groups in a transaction is already less work.
+- **A crossing transaction is taken to cost twice as much in each of its groups.** That is a rough figure from W7 and W8, good enough to rank moves.
+- **Counting costs nothing that shows:** W1 on one node 270.5 k/s without and 268.4 k/s with it, W2 134.3 and 133.2, within the spread of the runs.
+- **A review found** that writes of a batch counted twice, and requests that had to be tried again several times. Now a request counts where it was served, once it was.

@@ -4,7 +4,7 @@
 //! members towards its entry, and each node takes up and deletes replicas by
 //! it. Every node reads its own copy, which may be behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -74,6 +74,13 @@ impl Placement {
         let on = |r: &&PlacedReplica| r.id & ((1 << SLOT_BITS) - 1) == slot;
         let all = self.groups.values().flat_map(Placed::all);
         all.filter(on).count()
+    }
+
+    /// The nodes that `group` has its replicas on, unless some are on their way
+    /// or it has none yet.
+    pub fn settled_on(&self, group: u32) -> Option<BTreeSet<u64>> {
+        let p = self.groups.get(&group).filter(|p| p.done == p.version)?;
+        Some(p.replicas.iter().map(|r| r.node).collect())
     }
 
     /// How many groups have yet to carry out their entry.

@@ -3199,7 +3199,8 @@ async fn subscription(moves: bool) {
     let mut resumed = false;
     let mut events = 0u64;
     let started = std::time::Instant::now();
-    while watermarks.len() < 12 {
+    // Long enough for several moves, too.
+    while watermarks.len() < 12 || moves && started.elapsed() < Duration::from_secs(1) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "watermarks keep coming"
@@ -3283,6 +3284,83 @@ async fn subscription(moves: bool) {
         );
         assert_eq!(decode_number(&r.value), Some(*v), "{ks} {pk:?}");
     }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// Keyspaces that transactions use together but that lie apart are in the
+/// report, with the move that brings them together.
+// spec: R-OBS-7
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_names_the_move_that_helps() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let cfg = |id| Config {
+        groups: 3,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    for ks in ["accounts", "transfers", "other"] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let add = |ks: &str| WriteOp::Add {
+        keyspace: ks.into(),
+        pk: tuple![1u64],
+        delta: 1,
+        min: None,
+        max: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    let txn = Txn {
+        conditions: vec![],
+        ops: vec![add("accounts"), add("transfers")],
+    };
+    for _ in 0..1_000 {
+        let r = c.txn(&txn).await.unwrap();
+        assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+    }
+    // Each write of a batch counts once, though a batch is a request too.
+    for i in 0..40u64 {
+        let put = |k| WriteOp::Put {
+            keyspace: "other".into(),
+            pk: tuple![i, k],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        };
+        let all: Vec<_> = (0..100u64).map(put).collect();
+        for r in c.batch(&all).await {
+            r.unwrap();
+        }
+    }
+    let r = c.shard_report().await.unwrap();
+    assert!(r.silent.is_empty(), "{r:?}");
+    let [t] = &r.together[..] else {
+        panic!("{r:?}");
+    };
+    assert_eq!((t.keyspaces.len(), t.groups.len()), (2, 2), "{r:?}");
+    let writes: f64 = r.groups.iter().map(|g| g.writes).sum();
+    // A transaction is in both of its groups' figures. 4,000 of the others.
+    let others = writes / t.transactions - 2.0;
+    assert!((2.5..6.5).contains(&others), "{r:?}");
+    let best = &r.moves[0];
+    assert!(best.crossing > 0.0 && best.crossing_after == 0.0, "{r:?}");
+    c.move_shard(&best.keyspace, best.to).await.unwrap();
+    let r = c.shard_report().await.unwrap();
+    assert_eq!(r.together[0].groups, [best.to]);
+    assert!(r.moves.iter().all(|m| m.crossing_after == 0.0), "{r:?}");
+
+    // One node is gone: the report says so.
+    nodes.remove(&3).unwrap().kill();
+    let r = c.with_timeout(Duration::from_secs(20)).shard_report().await;
+    assert_eq!(r.unwrap().silent, [3]);
     for (_, n) in nodes {
         n.kill();
     }

@@ -110,6 +110,71 @@ pub struct Shard {
     pub moving_to: Option<u32>,
 }
 
+/// What the shards are used for ([`Client::shard_report`]). All rates are per
+/// second, estimated from a sample of the requests.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ShardReport {
+    /// How far back it goes: ten to twenty minutes, or since the nodes started.
+    pub over: Duration,
+    /// The keyspaces that transactions use together, most used first, 100 at
+    /// most.
+    pub together: Vec<Together>,
+    pub groups: Vec<GroupUse>,
+    /// Moves of one shard that would save work, or take it off the group that
+    /// has the most: ten at most, the best first. Each supposes that
+    /// nothing else moves.
+    pub moves: Vec<ShardAdvice>,
+    /// Requests on too many keyspaces, or combinations of them, to tell apart:
+    /// they are in none of the other figures.
+    pub other: f64,
+    /// The nodes that did not say what they counted, by slot.
+    pub silent: Vec<u64>,
+}
+
+/// Keyspaces that transactions use together.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Together {
+    pub keyspaces: Vec<String>,
+    pub transactions: f64,
+    /// The groups that have them. The transactions cross if there are several.
+    pub groups: Vec<u32>,
+}
+
+/// What a group has to do.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GroupUse {
+    pub group: u32,
+    pub reads: f64,
+    /// Writes and transactions.
+    pub writes: f64,
+    /// Those of them that cross to other groups.
+    pub crossing: f64,
+    /// Its part of the work that writes make for all groups, 0 to 1. One that
+    /// crosses counts twice in each of its groups.
+    pub work: f64,
+}
+
+/// A move of a shard that would help, and what it changes.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ShardAdvice {
+    pub keyspace: String,
+    pub from: u32,
+    pub to: u32,
+    /// Transactions that cross groups in the whole cluster, now and after it.
+    pub crossing: f64,
+    pub crossing_after: f64,
+    /// The work that writes make for all groups after it, where 1 is what it is
+    /// now.
+    pub work_after: f64,
+    /// How much of that the group with the most has, now and after it.
+    pub busiest: f64,
+    pub busiest_after: f64,
+}
+
 struct Shared {
     seeds: Vec<String>,
     /// The latest timestamp any request of this client was served at
@@ -382,6 +447,58 @@ impl Client {
                 return Ok(out);
             }
         }
+    }
+
+    /// What the shards are used for, and which moves would help (R-OBS-7).
+    pub async fn shard_report(&self) -> Result<ShardReport, Error> {
+        let req = pb::ShardsRequest {
+            r#use: pb::ShardUse::Cluster as i32,
+            ..Default::default()
+        };
+        let r = match self.call(pb::request::Op::Shards(req)).await? {
+            pb::response::Result::Shards(s) => s.report,
+            _ => None,
+        };
+        let r = r.ok_or_else(|| unavailable("unexpected response type"))?;
+        Ok(ShardReport {
+            over: Duration::from_millis(r.over_ms),
+            together: r
+                .together
+                .into_iter()
+                .map(|t| Together {
+                    keyspaces: t.keyspaces,
+                    transactions: t.writes,
+                    groups: t.groups,
+                })
+                .collect(),
+            groups: r
+                .groups
+                .into_iter()
+                .map(|g| GroupUse {
+                    group: g.group,
+                    reads: g.reads,
+                    writes: g.writes,
+                    crossing: g.crossing,
+                    work: g.work,
+                })
+                .collect(),
+            moves: r
+                .moves
+                .into_iter()
+                .map(|m| ShardAdvice {
+                    keyspace: m.keyspace,
+                    from: m.from,
+                    to: m.to,
+                    crossing: m.crossing,
+                    crossing_after: m.crossing_after,
+                    work_after: m.work_after,
+                    busiest: m.busiest,
+                    busiest_after: m.busiest_after,
+                })
+                .collect(),
+            other: r.other,
+            silent: r.silent,
+        })
     }
 
     /// Move the shard of `keyspace` to `group` (R-PART-8). Returns once it is

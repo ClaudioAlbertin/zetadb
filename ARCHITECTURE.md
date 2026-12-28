@@ -9,6 +9,7 @@
 
 - A keyspace can be moved from one group to another while it is used
   (`zeta shards move`), without its data being copied (R-PART-8).
+  `zeta shards report` says which moves would help (R-OBS-7).
 - A cluster has one node or several, normally 3 or more, and a fixed number
   of groups. Each is a Raft group, on `--replication-factor`
   nodes (3 by default); all groups on a node share one log and one engine.
@@ -279,6 +280,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
 | `leads.rs` | which node leads each group, and telling the others |
+| `usage.rs` | what the keyspaces are used for, and which moves of shards would help |
 | `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the group's leader |
 | `read.rs` | read modes, and the permission a strong read needs |
@@ -304,6 +306,14 @@ its periodic work. The rest:
   the process uses. A test checks each
   metric's name, that its labels are among those allowed, and that
   [docs/cluster.md](docs/cluster.md) mentions it.
+- **What shards are used for** (`usage.rs`, R-OBS-7). The node that runs a request
+  counts one in 16 of those it served under the set of keyspaces it names, at most 4,096
+  sets in each period of ten minutes, of which it keeps the last and the current one. For a
+  report, the meta group's leader asks every member with a `ShardsRequest` for what
+  it counted, adds it up, and works out for each keyspace what a move would change, to
+  the groups it is used together with and to the one with the least to do. A
+  transaction that crosses counts twice in each of its groups, which is about what it
+  costs.
 - **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
   timeline in a task-local value, to which whatever runs it adds the time
   spent waiting, so that no function passes it on. Parts that run side by side
@@ -2094,7 +2104,7 @@ a varint takes 8 or 9 bytes.
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
-| `shards` | 30 | lists each keyspace's group, up to 1,000 at a time, or moves one and answers once it is there (R-PART-8); goes to the meta group |
+| `shards` | 30 | lists each keyspace's group, up to 1,000 at a time, or moves one and answers once it is there (R-PART-8), or says what they are used for and which moves would help (R-OBS-7); goes to the meta group, but for `use = NODE`, with which its leader asks each node what it counted |
 
 Other details:
 
@@ -2141,6 +2151,7 @@ refuses or delays work instead of running out of memory.
 | Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
+| What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-group transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |

@@ -1098,6 +1098,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 | `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |
+| `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
 | `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. When that helps, and what it needs, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent
