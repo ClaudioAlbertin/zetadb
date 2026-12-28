@@ -35,8 +35,11 @@ connections among the clients. From E-0194 to E-0306, `CONNECTIONS` and
     placement driver runs beside the stores with 1 CPU and 1 GiB of its own.
   - FoundationDB: a commit is acknowledged only after its transaction log is
     fsynced. This is the only mode it has; there is no setting to weaken it.
-    One `fdbserver` process, `single` redundancy (one process holds no
-    replica), `ssd` storage engine, 1 GiB of page cache.
+    One node, `single` redundancy (one node holds no replica), `ssd` storage
+    engine, 1 GiB of page cache. The results below are of one `fdbserver`
+    process and a client with one network thread, which held it back: each
+    uses at most one core. The script now runs a process per core and as many
+    network threads as the load generator has cores, not measured yet.
   - MariaDB (from 2026-12-21): InnoDB's redo log flushed on every commit
     (MyRocks was set up beside it until E-0195, and never measured). Galera (on request) acknowledges once
     every node has a commit but only one has it on disk, a weaker promise
