@@ -9700,3 +9700,26 @@ Affects: R-TXN-3, R-TXN-6, R-CONS-1, R-PERF-1. On the branch of the experiment o
 | W8 | 1.5, 6.0, 3,324 ms | 19.8, 51.2, 87 ms | 1.2, 8.1, 3,564 ms | 19.9, 50.2, 89 ms |
 
 So ordering is worth nothing within one group, where it now costs little, and 2 to 16 times across groups. It is what makes more than one group usable for data that is used together, though one group is still faster for it where one node is enough.
+
+## E-0326 · 2026-12-28 · Dead end · Two ways to look up a unique key more cheaply, which insert no faster
+
+Affects: R-PERF-1. On the branch of the experiment only.
+
+**Context.** Inserts with a unique key are 11 % slower than with locks (E-0325). In a profile of them, 4.4 % of all CPU went to asking the bloom filter of each run for keys that none of them has, and each such key is looked up twice: once to know what the insert has to wait for, once by the insert.
+
+**Trials,** each on top of the one before:
+
+1. A filter that keeps all bits of a key in one cache line, as in E-0170. That entry measured keys that exist, where the filter matters little.
+2. The insert is told that the first lookup found nobody, and does not look again.
+
+In Docker on the SSD, one node, 2 CPUs and 2 GiB, 4 CPUs for the load, 1,024 requests at once (32 connections with 32 each), values of 128 bytes, 20,000 records, medians of five runs of 3 s in turn, no errors. Each cell is k/s, p50, p99:
+
+| Load | Without either | 1 | 1 and 2 |
+|---|---|---|---|
+| W1 | 230.5, 2.6, 18 ms | 236.3, 2.5, 19 ms | |
+| W2 | 97.9, 9.2, 34 ms | 97.8, 9.2, 36 ms | 98.8, 9.1, 33 ms |
+| W8 | 37.5, 25.1, 61 ms | 37.9, 25.0, 62 ms | 38.3, 24.9, 59 ms |
+
+**Result.** Neither is above the noise, so neither was kept. With 20,000 records to begin with, the runs are small. A larger set was not measured.
+
+**The higher p99 of writes** since ordering (E-0325) is mostly the limit on CPUs. The kernel stops a container that has used up its share, and the replica thread now takes about 20 to 30 % more CPU for each write, so that happens more often: 51 times against 31 in a run of W2. With two cores of its own instead of a share, single runs of 5 s gave a p99 of 20 ms against 18 in W2, and 20 against 17 in W3. What is left to win in writes is therefore CPU on that thread.
