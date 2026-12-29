@@ -51,6 +51,7 @@ fn options(rng: &mut SimRng) -> LsmOptions {
         size_ratio: rng.range(2, 5),
         // From none at all to everything, through constant eviction.
         cache_bytes: *rng.choose(&[0, 16 << 10, 256 << 10, 64 << 20]),
+        min_blob_bytes: *rng.choose(&[64, 512, usize::MAX]),
         ..LsmOptions::default()
     }
 }
@@ -1638,6 +1639,37 @@ fn blob_values_are_whole_through_every_run() {
             while lsm.background_work().unwrap() {}
             check(&lsm, &model, &format!("at tag {tag}"));
         }
+    }
+}
+
+/// The setting says from what size values go to blob files, a changed one only of
+/// what is flushed from then on, and all stay readable.
+// spec: R-K8S-4, R-STOR-3
+#[test]
+fn a_setting_says_which_values_go_to_blob_files() {
+    let vfs = SimVfs::new();
+    let values = |tag: u64| [99, 100, 700].map(|n| (format!("{tag}-{n}").into_bytes(), vec![7; n]));
+    let mut stored = Model::new();
+    // What the blob files hold after each flush, under the setting before it.
+    for (tag, least, held) in [(1, 512, 700), (2, 100, 1500), (3, usize::MAX, 1500)] {
+        let opts = LsmOptions {
+            min_blob_bytes: least,
+            ..LsmOptions::default()
+        };
+        let lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts).unwrap();
+        lsm.write(|w| {
+            for (k, v) in values(tag) {
+                w.insert(&k, &v)?;
+                stored.insert(k, v);
+            }
+            Ok(())
+        })
+        .unwrap();
+        lsm.freeze(tag);
+        lsm.make_room().unwrap();
+        while lsm.background_work().unwrap() {}
+        assert_eq!(lsm.blob_stats().2, held, "values from {least} bytes on");
+        assert_eq!(full(&lsm.read()), stored);
     }
 }
 

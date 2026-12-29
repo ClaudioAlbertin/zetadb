@@ -1685,3 +1685,17 @@ An outside review suggested them from the code. Each was built, tested, and take
 - Only a change in the keyspace ends the wait: any write to the group moves the watermark.
 - The node that sees the change also sends it. A separate "wait" request would add a round trip, and the next node asked might not have the change yet.
 - Subscriptions to several keyspaces still poll. Their watermarks need all feeds at one timestamp, so holding one delays the others, and nobody has measured a need (#16).
+
+## E-0340 · 2026-12-29 · Decision · From what size values are kept apart is a setting, and stays 512 bytes
+
+[PROPOSED] Refines E-0102: `--large-value-size`, as what it trades depends on the workload. Docker, SSD, one node of 2 CPUs and 2 GiB, 200 MiB of data (at 256 bytes 800,000 records), 2,048 at once, two runs of 20 s; k/s apart and in the blocks:
+
+| Value | Scans | Mixed | Overwrites |
+|---|---|---|---|
+| 256 B | 14.8, 20.0 | 101, 115 | 119, 87 |
+| 512 B | 14.7, 19.7 | 103, 103 | 111, 64 |
+| 1 KiB | 12.9, 15.3 | 92, 85 | 92, 35 |
+| 2 KiB | 10.5, 10.6 | 77, 50 | 72, 13 |
+
+- What decides is what merges rewrite, which grows with the value and the data: with a write buffer of 2 MiB for 400 MiB, an overwrite of 512 bytes wrote 3.1 KB apart and 7.7 KB in the blocks, one of 1 KiB 3.8 and 14.7 KB.
+- A RAM disk hides this: there 1 KiB in the blocks lost only a fifth of the overwrites.

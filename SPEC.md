@@ -1052,7 +1052,7 @@ leveled, as in RocksDB (E-0057); pacing it deterministically per batch of
 writes, as in (a), is still to do (ROADMAP).
 
 [PROPOSED] **Large values are kept apart from the tree** (E-0102): values
-of 512 bytes or more are written once to a blob file when their memtable
+of 512 bytes or more, a setting, are written once to a blob file when their memtable
 is flushed, and the tree holds a checksummed pointer, so compaction moves
 keys and pointers rather than large values. Only the value goes there: a record's
 version, index keys and expiry stay in the tree, so a write that replaces or
@@ -1063,8 +1063,10 @@ together, in a few kilobytes at a time, rather than one read per value.
 Garbage in blob files is collected
 by compaction: a compaction copies the live values out of files at least
 half garbage, within a bounded budget, and a file nothing points to is
-removed once a durable manifest no longer names it. The threshold is a
-constant, not a setting (R-K8S-4).
+removed once a durable manifest no longer names it. The threshold is a setting
+(R-K8S-4, E-0340), as what it trades depends on the workload: a larger one keeps
+values beside their neighbours, which scans read faster, and has compaction
+rewrite them. A change applies to what is flushed from then on.
 
 ---
 
@@ -1624,9 +1626,9 @@ The system tolerates, with no data loss:
   - [PROPOSED] (E-0227) So is what a node takes on and how long it keeps
     things, where the default is a choice and not a necessity: client
     connections, requests at once per node and per connection, memory for
-    waiting writes, change feed pages at once, the write buffer, the log
-    kept for a follower, the history, and how long a scan may be idle and
-    last. Each node goes by its own, so they can be changed with a rolling
+    waiting writes, change feed pages at once, the write buffer, from what
+    size values are kept apart (E-0340), the log kept for a follower, the
+    history, and how long a scan may be idle and last. Each node goes by its own, so they can be changed with a rolling
     restart. A node refuses to start with values that contradict each
     other. What must be equal on every node, or is part of the replicated
     state, is not a setting yet: the election timeout, the clock

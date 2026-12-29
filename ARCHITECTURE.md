@@ -1168,7 +1168,7 @@ flowchart TD
   AP["apply"] --> AM["active memtable<br/>B-tree, versions tagged<br/>with a commit sequence number"]
   AM -->|"freeze: memtable full or checkpoint"| FM["frozen memtables<br/>at most max_frozen"]
   FM -->|"flush: keys, small values,<br/>pointers to big values"| L0["level 0<br/>runs overlap, newest first"]
-  FM -->|"flush: values of 512 B or more"| BLOB[("blob file<br/>one per flush")]
+  FM -->|"flush: values of 512 B or more, by default"| BLOB[("blob file<br/>one per flush")]
   L0 -->|"at 4-12 runs: merge all of them<br/>with the level-1 runs they overlap"| L1["level 1<br/>disjoint runs, 4 memtables in size"]
   L1 -->|"over target: push one run down"| L2["level 2<br/>size_ratio times larger"]
   L2 --> LN["... level n"]
@@ -1339,7 +1339,7 @@ flowchart LR
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
-- Values of 512 bytes or more go to a blob file at flush, one per flush,
+- Values of 512 bytes or more (`--large-value-size`) go to a blob file at flush, one per flush,
   written in key order and synced like runs, before the runs that point to
   them (E-0102). A run entry of kind 3 holds what stays of the value, then a
   24-byte pointer: blob file number, offset, length, CRC32C of the rest. Of a
@@ -1378,7 +1378,7 @@ flowchart LR
   to is removed after the manifest that drops it is durable. Runs hold
   their blob files open, so readers of older versions can still read them.
 - Cursors read ahead on a cache miss: one block, then twice as many at
-  each further miss, up to 64 blocks (256 KiB) in one read. Merges read
+  each further miss, up to 64 blocks or 256 KiB in one read. Merges read
   the same way but leave the block cache alone.
 
 #### Compaction (E-0057)
