@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, mpsc as smpsc};
 use std::time::{Duration, Instant};
 
@@ -351,6 +351,28 @@ pub(crate) async fn accept_connections(listener: TcpListener, ctx: Arc<Ctx>) {
 const KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The most bytes that reads of one connection may have waiting to be sent.
+/// What would come on top is dropped and refused, so that a client that asks for
+/// much and takes nothing cannot fill the memory.
+const MAX_UNSENT: usize = 128 << 20;
+
+/// The size of the answer to a read; 0 for any other, which is small.
+fn read_bytes(resp: &pb::Response) -> usize {
+    use pb::response::Result as R;
+    match &resp.result {
+        Some(R::Get(_) | R::GetMany(_) | R::Scan(_) | R::Changes(_)) => resp.encoded_len(),
+        _ => 0,
+    }
+}
+
+/// An answer on its way to the socket.
+struct Reply {
+    id: u64,
+    resp: pb::Response,
+    /// What of it counts towards [`MAX_UNSENT`].
+    bytes: usize,
+}
+
 async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
@@ -397,20 +419,25 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let mut first = Some(first);
     let (rd, mut wr) = stream.into_split();
     let mut rd = BufReader::with_capacity(256 << 10, rd);
-    let (resp_tx, mut resp_rx) =
-        mpsc::channel::<(u64, pb::Response)>(ctx.cfg.max_inflight_per_conn);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<Reply>(ctx.cfg.max_inflight_per_conn);
+    let unsent = Arc::new(AtomicUsize::new(0));
+    let sent = unsent.clone();
     let gauges = ctx.gauges.clone();
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
-        while let Some((id, resp)) = resp_rx.recv().await {
+        while let Some(r) = resp_rx.recv().await {
             // A log entry answers many requests at once: let the others that
             // it woke add theirs, so that one write takes them all.
             tokio::task::yield_now().await;
-            wire::response_frame(&mut buf, id, resp);
+            let mut bytes = r.bytes;
+            wire::response_frame(&mut buf, r.id, r.resp);
             // Coalesce whatever else is ready into the same write.
             while buf.len() < (256 << 10) {
                 match resp_rx.try_recv() {
-                    Ok((id, resp)) => wire::response_frame(&mut buf, id, resp),
+                    Ok(r) => {
+                        bytes += r.bytes;
+                        wire::response_frame(&mut buf, r.id, r.resp);
+                    }
                     Err(_) => break,
                 }
             }
@@ -419,6 +446,7 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             }
             gauges.traffic.sent(link, buf.len());
             wire::clear_buffer(&mut buf, 1 << 20);
+            sent.fetch_sub(bytes, Relaxed);
         }
     });
     // Whether this is a peer's connection: it said hello.
@@ -510,6 +538,9 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             // Anything else here breaks the protocol: drop the connection.
             _ => break,
         };
+        // From here on, and not once there is a place: the sender counts that
+        // time too (R-API-3).
+        let began = Instant::now();
         // A place for its answer. So the connection has no more requests in
         // hand, answers it has yet to send included.
         let slot = match resp_tx.clone().try_reserve_owned() {
@@ -536,18 +567,23 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
                 result: Some(pb::response::Result::Error(e)),
                 ..Default::default()
             };
-            slot.send((req.id, resp));
+            slot.send(Reply {
+                id: req.id,
+                resp,
+                bytes: 0,
+            });
             continue;
         };
         let asked = Asked {
             op: metrics::op_index(req.op.as_ref()),
             trace: Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
             id: req.id,
-            began: Instant::now(),
+            began,
             raw,
             from,
             link,
             slot,
+            unsent: unsent.clone(),
             working,
         };
         if let Some((asked, req)) = direct::start(asked, req) {
@@ -569,7 +605,9 @@ pub(crate) struct Asked {
     raw: Bytes,
     from: SocketAddr,
     link: Link,
-    slot: mpsc::OwnedPermit<(u64, pb::Response)>,
+    slot: mpsc::OwnedPermit<Reply>,
+    /// The bytes that its connection has waiting ([`MAX_UNSENT`]).
+    unsent: Arc<AtomicUsize>,
 }
 
 impl Asked {
@@ -619,6 +657,12 @@ impl Asked {
     pub(crate) fn finish(self, r: Result<pb::Response, Error>, done: &Finished) {
         let ctx = self.working.ctx();
         let mut resp = r.unwrap_or_else(|e| error_response(&e));
+        let mut bytes = read_bytes(&resp);
+        if bytes > 0 && self.unsent.fetch_add(bytes, Relaxed) > MAX_UNSENT {
+            self.unsent.fetch_sub(bytes, Relaxed);
+            bytes = 0;
+            resp = error_response(&ctx.gauges.refuse(Refused::Unsent, None));
+        }
         let code = match &resp.result {
             Some(pb::response::Result::Error(e)) => Some(e.code),
             _ => None,
@@ -627,7 +671,11 @@ impl Asked {
         if let Link::Nodes = self.link {
             resp.timing = Some(done.timing(ctx.cfg.id));
         }
-        self.slot.send((self.id, resp));
+        self.slot.send(Reply {
+            id: self.id,
+            resp,
+            bytes,
+        });
         trace::log_if_slow(ctx, self.from, self.op, &self.raw, code, done);
         // Another node that sent it here exports it.
         if let (Link::Clients, Some(e)) = (self.link, &ctx.exporter) {
@@ -643,6 +691,177 @@ fn undecodable() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeta_client::raw::Client;
+    use zeta_core::tuple;
+
+    /// A node with 4 MiB of records in keyspace `k`, and a connection to it.
+    async fn node_with_large_records(cfg: crate::Config) -> (crate::Server, Client, TcpStream) {
+        let server = crate::Server::start(crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tick: Duration::from_millis(10),
+            groups: 1,
+            ..cfg
+        })
+        .await
+        .unwrap();
+        let c = Client::connect(server.addr).await.unwrap();
+        c.create_keyspace("k", &[]).await.unwrap();
+        for i in 0..4u64 {
+            c.put("k", tuple![i], vec![7; 1 << 20]).await.unwrap();
+        }
+        let conn = TcpStream::connect(server.addr).await.unwrap();
+        (server, c, conn)
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("zeta-{name}-{}", std::process::id()))
+    }
+
+    /// Requests for all of those records, one for each id.
+    fn scans(ids: std::ops::Range<u64>) -> BytesMut {
+        let all = std::ops::Bound::Unbounded;
+        let mut buf = BytesMut::new();
+        for id in ids {
+            let scan = pb::ScanRequest {
+                keyspace: "k".into(),
+                start: Some(wire::bound_to_pb(&all)),
+                end: Some(wire::bound_to_pb(&all)),
+                limit: 1000,
+                ..Default::default()
+            };
+            let req = pb::Request {
+                timeout_ms: 60_000,
+                op: Some(pb::request::Op::Scan(scan)),
+                ..Default::default()
+            };
+            wire::request_frame(&mut buf, id, true, req);
+        }
+        buf
+    }
+
+    async fn answer(conn: &mut TcpStream) -> (u64, pb::response::Result) {
+        let frame = read_frame(conn, |_| 8 << 20).await.unwrap();
+        match pb::Frame::decode(frame).unwrap().body {
+            Some(pb::frame::Body::Response(r)) => (r.id, r.result.unwrap()),
+            other => panic!("not a response: {other:?}"),
+        }
+    }
+
+    /// A client asks for many large pages at once and reads none. The node keeps
+    /// only so many for it and refuses the others, and serves it again once it
+    /// has taken those.
+    // spec: R-LAT-2, R-LAT-3
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_takes_no_answers_is_refused_more() {
+        const ASKED: u64 = 200;
+        let data = temp_dir("unsent");
+        let cfg = crate::Config {
+            data: data.clone(),
+            ..crate::Config::default()
+        };
+        let (server, _c, mut conn) = node_with_large_records(cfg).await;
+        let ctx = server.ctx.clone();
+        conn.write_all(&scans(0..ASKED)).await.unwrap();
+        // All run although it takes nothing.
+        let refused = || {
+            let mut all = ctx.gauges.refusals();
+            all.find(|(why, _)| *why == "unsent").unwrap().1
+        };
+        let mut before = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = refused();
+            if now > 0 && now == before && ctx.requests.load(Relaxed) == 0 {
+                break;
+            }
+            before = now;
+        }
+        assert_eq!(ctx.requests.load(Relaxed), 0);
+
+        let mut ids = Vec::new();
+        let mut pages = 0;
+        for i in 0..=ASKED {
+            if i == ASKED {
+                conn.write_all(&scans(ASKED..ASKED + 1)).await.unwrap();
+            }
+            let (id, result) = answer(&mut conn).await;
+            ids.push(id);
+            match result {
+                pb::response::Result::Scan(_) => pages += 1,
+                pb::response::Result::Error(e) => {
+                    assert!(i < ASKED && e.code() == pb::ErrorCode::Overloaded, "{e:?}");
+                }
+                r => panic!("{r:?}"),
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..=ASKED).collect::<Vec<_>>());
+        // Some more than fit went into the sockets' buffers.
+        let fit = MAX_UNSENT / (4 << 20);
+        assert!((fit..fit + 32).contains(&pages), "{pages} pages");
+        assert_eq!(refused(), ASKED + 1 - pages as u64);
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// A write that waits for the connection's other requests is not run once
+    /// its deadline has passed: that time counts.
+    // spec: R-API-3
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_waits_for_its_connection_can_be_too_late() {
+        const SCANS: u64 = 12;
+        let data = temp_dir("late");
+        let cfg = crate::Config {
+            data: data.clone(),
+            max_inflight_per_conn: 1,
+            ..crate::Config::default()
+        };
+        let (server, c, mut conn) = node_with_large_records(cfg).await;
+        // Two writes after each scan. The sockets do not have room for all the
+        // answers: while one of a scan's is sent, that of the first write takes
+        // the only place, and the second write waits.
+        let mut buf = BytesMut::new();
+        for i in 0..3 * SCANS {
+            if i % 3 == 0 {
+                buf.extend_from_slice(&scans(i..i + 1));
+                continue;
+            }
+            let put = zeta_core::WriteOp::Put {
+                keyspace: "k".into(),
+                pk: tuple![100 + i],
+                value: vec![1],
+                keys: None,
+                cond: None,
+                ttl_ms: None,
+            };
+            let put = pb::Request {
+                timeout_ms: 500,
+                op: Some(wire::write_op_to_pb(&put)),
+                ..Default::default()
+            };
+            wire::request_frame(&mut buf, 100 + i, true, put);
+        }
+        conn.write_all(&buf).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut late = 0;
+        for _ in 0..3 * SCANS {
+            let (id, result) = answer(&mut conn).await;
+            let ran = match result {
+                pb::response::Result::Scan(_) => continue,
+                pb::response::Result::Write(_) => true,
+                pb::response::Result::Error(e) => {
+                    assert_eq!(e.code(), pb::ErrorCode::DeadlineExceeded);
+                    late += 1;
+                    false
+                }
+                r => panic!("{r:?}"),
+            };
+            assert_eq!(c.get("k", &tuple![id]).await.unwrap().is_some(), ran);
+        }
+        assert_eq!(late, 1);
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(data);
+    }
 
     /// A peer that closes its end, as a restarting one does, is redialed
     /// at once, before anything is sent to it (E-0112).

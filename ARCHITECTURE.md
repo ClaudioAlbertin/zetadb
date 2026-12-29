@@ -2234,6 +2234,7 @@ refuses or delays work instead of running out of memory.
 | Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the group goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record (in an ordered group, plus all of its versions that have not settled, E-0309) | connection closed |
 | Requests per connection whose answer is not on its way out | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
+| Answers to reads per connection, not yet written to its socket | 128 MiB (`MAX_UNSENT`), and one more answer | `Overloaded`, without a hint; what was read is dropped |
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |
