@@ -60,7 +60,7 @@ fn id_of(m: &Message) -> Option<Id> {
 
 const SHARDS: usize = 64;
 
-type Shard = Mutex<Map<u64, Waiter>>;
+type Shard = Mutex<Map<Id, Waiter>>;
 
 /// Who waits for what the groups say.
 enum Waiter {
@@ -72,6 +72,7 @@ enum Waiter {
 impl Waiter {
     /// Have a task take over from the connection, and tell it this.
     fn give_to_task(&mut self, tell: impl FnOnce(&Waiting)) -> Option<Wake> {
+        // Invariant: what a connection has is of one group (`send_direct`).
         let waiting = Arc::new(Waiting::new(1));
         tell(&waiting);
         match std::mem::replace(self, Waiter::Task(waiting.clone())) {
@@ -247,7 +248,9 @@ impl Waiting {
     }
 }
 
-/// This node's requests that wait for ordered groups, by nonce.
+/// This node's requests that wait for ordered groups. By the whole ID: nonces
+/// begin at 0 again when the node restarts, and an answer to one from before
+/// may still come.
 pub(crate) struct Clients {
     pub(crate) node: u64,
     next: AtomicU64,
@@ -268,8 +271,8 @@ impl Clients {
         }
     }
 
-    fn shard(&self, nonce: u64) -> &Shard {
-        &self.waiting[(nonce >> NODE_BITS) as usize % SHARDS]
+    fn shard(&self, id: Id) -> &Shard {
+        &self.waiting[(id.nonce >> NODE_BITS) as usize % SHARDS]
     }
 
     /// Hand each message to the request it is for, if that still waits.
@@ -286,12 +289,12 @@ impl Clients {
     /// Returns those to wake.
     fn hand(&self, all: Vec<Message>) -> impl Iterator<Item = Wake> {
         all.into_iter().filter_map(|m| {
-            let nonce = id_of(&m)?.nonce;
+            let id = id_of(&m)?;
             // Invariant: no code panics while holding this lock.
-            let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
-            match shard.get_mut(&nonce)? {
+            let mut shard = self.shard(id).lock().expect("order lock poisoned");
+            match shard.get_mut(&id)? {
                 Waiter::Task(w) => w.tell(m).map(Wake::Task),
-                Waiter::Connection(_) if is_last(&m) => match shard.remove(&nonce) {
+                Waiter::Connection(_) if is_last(&m) => match shard.remove(&id) {
                     Some(Waiter::Connection(w)) => Some(Wake::Answer(w, m)),
                     _ => None,
                 },
@@ -313,39 +316,35 @@ impl Clients {
         }
     }
 
-    fn nonce(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed) << NODE_BITS | self.node
-    }
-
-    pub(crate) fn id(&self, ctx: &Ctx) -> Id {
+    /// A new one, for a transaction that starts at `birth`.
+    pub(crate) fn id(&self, birth: u64) -> Id {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
         Id {
-            birth: ctx.hlc.now(),
-            nonce: self.nonce(),
+            birth,
+            nonce: n << NODE_BITS | self.node,
         }
-    }
-
-    fn insert(&self, nonce: u64, w: Waiter) {
-        // Invariant: no code panics while holding this lock.
-        let mut shard = self.shard(nonce).lock().expect("order lock poisoned");
-        shard.insert(nonce, w);
     }
 
     /// Send one that no task waits for to its group, which this node leads.
     pub(crate) fn send_direct(&self, ctx: &Ctx, w: Box<InHand>) {
         let (id, order) = (w.id(), w.order());
-        let (group, turn) = (order.groups[0], order.turn.clone());
+        let turn = order.turn.clone();
+        // Invariant: `direct` gives back what is of several groups.
+        let [group] = order.groups[..] else {
+            panic!("sent past the task that waits for several groups");
+        };
         let part = order.part(0, id);
         // Held until it is known whether it was sent: nobody gives it to a task
         // before, its answer finds it, and `stop` comes either before or after.
         // Invariant: no code panics while holding this lock.
-        let mut shard = self.shard(id.nonce).lock().expect("order lock poisoned");
+        let mut shard = self.shard(id).lock().expect("order lock poisoned");
         let sent = match self.stopped.load(Ordering::SeqCst) {
             true => Err(Error::NotLeader { leader: None }),
             false => send(ctx, group, part, &turn),
         };
         match sent {
             Ok(()) => {
-                shard.insert(id.nonce, Waiter::Connection(w));
+                shard.insert(id, Waiter::Connection(w));
             }
             Err(e) => {
                 drop(shard);
@@ -354,18 +353,21 @@ impl Clients {
         }
     }
 
-    fn register(&self, groups: usize) -> Registered<'_> {
-        let nonce = self.nonce();
+    fn register(&self, birth: u64, groups: usize) -> Registered<'_> {
+        let id = self.id(birth);
         let waiting = Arc::new(Waiting::new(groups));
-        self.insert(nonce, Waiter::Task(waiting.clone()));
-        self.registered(nonce, waiting)
+        // Invariant: no code panics while holding this lock.
+        let mut shard = self.shard(id).lock().expect("order lock poisoned");
+        shard.insert(id, Waiter::Task(waiting.clone()));
+        drop(shard);
+        self.registered(id, waiting)
     }
 
     /// The end of a task for one that was given to it.
-    pub(crate) fn registered(&self, nonce: u64, waiting: Arc<Waiting>) -> Registered<'_> {
+    pub(crate) fn registered(&self, id: Id, waiting: Arc<Waiting>) -> Registered<'_> {
         Registered {
             clients: self,
-            nonce,
+            id,
             waiting,
         }
     }
@@ -374,14 +376,13 @@ impl Clients {
 /// A request that was sent to its groups.
 pub(crate) struct Before<'a> {
     pub(crate) me: Registered<'a>,
-    pub(crate) id: Id,
     /// Who led each of them just before ([`Ctx::led_by`]).
     pub(crate) by: Vec<(u64, u64)>,
 }
 
 pub(crate) struct Registered<'a> {
     clients: &'a Clients,
-    nonce: u64,
+    id: Id,
     waiting: Arc<Waiting>,
 }
 
@@ -400,9 +401,9 @@ impl Registered<'_> {
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
-        let shard = self.clients.shard(self.nonce);
+        let shard = self.clients.shard(self.id);
         let mut shard = shard.lock().expect("order lock poisoned");
-        shard.remove(&self.nonce);
+        shard.remove(&self.id);
     }
 }
 
@@ -456,6 +457,7 @@ fn send(ctx: &Ctx, group: u32, m: Message, turn: &Arc<Turn>) -> Result<(), Error
     let Some(p) = ctx.peer(node) else {
         return Err(Error::NotLeader { leader: None });
     };
+    turn.sent_away();
     p.send(PeerMsg::Part(group, m, turn.deadline()));
     Ok(())
 }
@@ -688,14 +690,11 @@ async fn attempts(
         }
         let before = sent.take();
         let new = before.is_none();
-        let Before { me, id, by } = before.unwrap_or_else(|| {
-            let me = ctx.order.register(groups.len());
-            let birth = ctx.hlc.now();
-            let nonce = me.nonce;
-            let by = leaders();
-            let id = Id { birth, nonce };
-            Before { me, id, by }
+        let Before { me, by } = before.unwrap_or_else(|| Before {
+            me: ctx.order.register(ctx.hlc.now(), groups.len()),
+            by: leaders(),
         });
+        let id = me.id;
         if new && ctx.order.stopped.load(Ordering::SeqCst) {
             return Err(match first {
                 true => Error::NotLeader { leader: None },
@@ -897,9 +896,9 @@ mod tests {
     use zeta_client::raw::Client;
     use zeta_core::{Txn, WriteOp, tuple};
 
-    fn answer(nonce: u64, from: u32) -> Message {
+    fn answer(id: Id, from: u32) -> Message {
         Message::Answer {
-            id: Id { birth: 1, nonce },
+            id,
             from,
             answer: Answer::Never,
         }
@@ -917,8 +916,8 @@ mod tests {
     #[test]
     fn a_node_that_stops_takes_no_answer_away() {
         let clients = Clients::new(1);
-        let me = clients.register(2);
-        clients.tell_from_outside(vec![answer(me.nonce, 1), answer(me.nonce, 0)]);
+        let me = clients.register(1, 2);
+        clients.tell_from_outside(vec![answer(me.id, 1), answer(me.id, 0)]);
         clients.stop();
         let Some(News::All(all)) = now(&me) else {
             panic!("the answers are gone");
@@ -931,18 +930,15 @@ mod tests {
     #[test]
     fn no_answer_is_lost_among_much_else() {
         let clients = Clients::new(1);
-        let me = clients.register(2);
-        let id = Id {
-            birth: 1,
-            nonce: me.nonce,
-        };
+        let me = clients.register(1, 2);
+        let id = me.id;
         assert!(now(&me).is_none());
-        clients.tell(vec![answer(me.nonce, 0)]);
+        clients.tell(vec![answer(me.id, 0)]);
         assert!(now(&me).is_none());
         assert_eq!(me.said(), [0]);
         clients.tell((0..40).map(|_| Message::NotYet { id, from: 0 }).collect());
         // Again, as if it had been asked twice.
-        clients.tell(vec![answer(me.nonce, 0), answer(me.nonce, 1)]);
+        clients.tell(vec![answer(me.id, 0), answer(me.id, 1)]);
         assert!(matches!(now(&me), Some(News::All(all)) if all.len() == 2));
         for _ in 0..MAX_OTHER {
             assert!(matches!(now(&me), Some(News::Other(_))));
@@ -953,18 +949,31 @@ mod tests {
         assert!(now(&me).is_none());
     }
 
+    /// Nonces begin again when a node restarts, and what a group says of one from
+    /// before the restart comes late.
+    // spec: R-API-5, R-TXN-6
+    #[test]
+    fn an_answer_from_before_a_restart_is_for_nobody() {
+        let before = Clients::new(1);
+        let old = before.register(1, 1);
+        let clients = Clients::new(1);
+        let me = clients.register(2, 1);
+        assert_eq!(old.id.nonce, me.id.nonce);
+        clients.tell(vec![answer(old.id, 0)]);
+        assert!(now(&me).is_none());
+        clients.tell(vec![answer(me.id, 0)]);
+        assert!(matches!(now(&me), Some(News::All(_))));
+    }
+
     /// The first group knows the reply, and both refuse the copy, before the
     /// request gets to look.
     // spec: R-API-5, R-API-6
     #[test]
     fn a_reply_goes_before_what_the_groups_say_of_a_copy() {
         let clients = Clients::new(1);
-        let me = clients.register(2);
-        let id = Id {
-            birth: 1,
-            nonce: me.nonce,
-        };
-        clients.tell(vec![answer(me.nonce, 0), answer(me.nonce, 1)]);
+        let me = clients.register(1, 2);
+        let id = me.id;
+        clients.tell(vec![answer(me.id, 0), answer(me.id, 1)]);
         let not_yet = |_| Message::NotYet { id, from: 0 };
         clients.tell((0..MAX_OTHER).map(not_yet).collect());
         let reply = Ok(TxnOutcome::Committed(Vec::new()));
@@ -1013,6 +1022,17 @@ mod tests {
                 })
                 .into(),
         };
+        // A shard can move just after a request seemed to be of one group.
+        let here = |op| {
+            let a = ctx.locate("a").unwrap();
+            crate::direct::prepare_here(&ctx, a, op).unwrap().is_some()
+        };
+        assert!(!here(zeta_proto::pb::request::Op::Txn(
+            zeta_proto::txn_to_pb(&txn())
+        )));
+        assert!(here(zeta_proto::write_op_to_pb(&txn().ops[0])));
+        assert!(!here(zeta_proto::write_op_to_pb(&txn().ops[1])));
+
         let others = ctx.coordinating.acquire_many(MAX_COORDINATED as u32);
         let others = others.await.unwrap();
         let hasty = c.with_timeout(Duration::from_millis(400));
@@ -1287,7 +1307,41 @@ mod tests {
         })
         .await;
         assert_eq!(ctx.admission.bytes(), 0);
-        drop((leader, other));
+
+        // A write that this node sent to the leader, which goes away: it may
+        // have run there.
+        let (gone, left) = match leader.ctx.leads(1) {
+            true => (leader, other),
+            false => (other, leader),
+        };
+        let ctx = left.ctx.clone();
+        until("no leader is known", || ctx.leader(1) == gone.ctx.cfg.id).await;
+        let put = zeta_proto::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![3u64],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
+        let mut gone = Some(gone);
+        let mut errors = Vec::new();
+        for _ in 0..500 {
+            let p = crate::request::prepare(&ctx, 1, put.clone()).unwrap();
+            let now = Instant::now();
+            let order = Order::new(p, None, now + Duration::from_millis(500), now);
+            match order.run(&ctx, None, None).await {
+                // It takes a moment to end, and answers until then.
+                Ok(_) => gone.take().into_iter().for_each(crate::Server::kill),
+                Err(e) if gone.is_none() => errors.push(Some(e)),
+                Err(_) => {}
+            }
+            if errors.iter().any(is_unknown) || errors.len() == 5 {
+                break;
+            }
+        }
+        assert!(errors.iter().any(is_unknown), "{errors:?}");
+        left.stop().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -107,6 +107,11 @@ pub(crate) fn prepare(ctx: &Ctx, group: u32, op: pb::request::Op) -> Result<Prep
 }
 
 impl Prepared {
+    /// Whether `group` has every keyspace it names.
+    pub(crate) fn is_all_in(&self, group: u32) -> bool {
+        matches!(&self.parts[..], [only] if only.group == group)
+    }
+
     /// What of it is over the operator's limits on keys to store and on values
     /// (R-DATA-8). Checked here rather than as the log is applied: nodes may
     /// differ in them while they are being changed. So only the node that runs
@@ -130,11 +135,17 @@ pub(crate) fn respond(outcome: TxnOutcome, ts: u64, txn: bool) -> Result<pb::Res
         return Ok(response(ts, R::Txn(wire::txn_outcome_to_pb(outcome))));
     }
     match outcome {
-        TxnOutcome::Committed(mut o) => Ok(response(
-            ts,
-            R::Write(wire::write_outcome_to_pb(o.remove(0))),
-        )),
-        TxnOutcome::Aborted(mut failed) => Err(failed.remove(0).1),
+        TxnOutcome::Committed(o) => match <[_; 1]>::try_from(o) {
+            Ok([o]) => Ok(response(ts, R::Write(wire::write_outcome_to_pb(o)))),
+            // A remembered reply, to a transaction.
+            Err(_) => Err(Error::InvalidArgument(
+                "sequence number already used by another kind of request".into(),
+            )),
+        },
+        TxnOutcome::Aborted(failed) => {
+            // Invariant: one that aborts says why.
+            Err(failed.into_iter().next().expect("a reason").1)
+        }
     }
 }
 
@@ -1125,5 +1136,24 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
         nodes,
         replication_factor: placement.factor,
         groups: placement.in_use,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeta_core::WriteOutcome;
+
+    /// A faulty client gives a write the number of a transaction. The reply that
+    /// is remembered answers it only if it is that of one write.
+    // spec: R-API-6
+    #[test]
+    fn a_write_takes_no_reply_that_does_not_fit() {
+        let one = || WriteOutcome::Deleted { existed: true };
+        let write = |outs| respond(TxnOutcome::Committed(outs), 1, false);
+        assert!(write(vec![one()]).is_ok());
+        for outs in [vec![], vec![one(), one()]] {
+            assert!(matches!(write(outs), Err(Error::InvalidArgument(_))));
+        }
     }
 }

@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use zeta_core::{Error, TxnOutcome, layout};
-use zeta_proto::{self as wire, pb};
+use zeta_proto::{self as wire, pb, pb::request::Op};
 use zeta_replica::intake::{self, Shell as _};
 use zeta_replica::order::{Id, Message};
 
 use crate::ctx::Ctx;
 use crate::net::Asked;
 use crate::order::{self, Before, Order, Waiting};
-use crate::request::{self, moved, prepare, respond};
+use crate::request::{self, Prepared, moved, prepare, respond};
 use crate::trace::{self, Finished};
 use crate::usage::{Usage, Used};
 
@@ -43,7 +43,6 @@ enum From {
 
 /// The group that has all of a write or transaction, if this node leads it.
 fn led_here(ctx: &Ctx, req: &pb::Request) -> Option<u32> {
-    use pb::request::Op;
     let group = match req.op.as_ref()? {
         Op::Txn(t) => {
             let mut all = wire::txn_keyspaces(t).map(|k| ctx.locate(k));
@@ -70,14 +69,14 @@ pub(crate) fn start(asked: Asked, req: pb::Request) -> Option<(Asked, pb::Reques
     };
     let mut asked = asked;
     match take(&mut asked, req, group) {
-        Ok(Taken {
+        Ok(Some(Taken {
             order,
             txn,
             used,
             wait,
-        }) => {
+        })) => {
             let ctx = asked.ctx().clone();
-            let id = ctx.order.id(&ctx);
+            let id = ctx.order.id(ctx.hlc.now());
             let by = ctx.led_by(group);
             let w = InHand {
                 asked,
@@ -92,6 +91,7 @@ pub(crate) fn start(asked: Asked, req: pb::Request) -> Option<(Asked, pb::Reques
                 None => ctx.order.send_direct(&ctx, Box::new(w)),
             }
         }
+        Ok(None) => asked.again(),
         Err(e) => {
             let done = Finished::of(asked.trace, asked.began, Instant::now(), []);
             asked.finish(Err(e), &done);
@@ -117,26 +117,35 @@ struct Taken {
     wait: Option<u64>,
 }
 
-fn take(asked: &mut Asked, req: pb::Request, group: u32) -> Result<Taken, Error> {
+/// Prepare it, unless a shard has moved since [`led_here`] and it is not all in
+/// `group` any more.
+pub(crate) fn prepare_here(ctx: &Ctx, group: u32, op: Op) -> Result<Option<Prepared>, Error> {
+    let p = prepare(ctx, group, op)?;
+    Ok(p.is_all_in(group).then_some(p))
+}
+
+fn take(asked: &mut Asked, req: pb::Request, group: u32) -> Result<Option<Taken>, Error> {
     let ctx = asked.ctx().clone();
     let deadline = request::deadline(asked.began, &req);
     // Invariant: it was looked at in `led_here`.
     let op = req.op.expect("an operation");
     let used = Usage::sample(&op);
     let origin = request::origin_of(&ctx, &op, req.origin)?;
-    let p = prepare(&ctx, group, op)?;
+    let Some(p) = prepare_here(&ctx, group, op)? else {
+        return Ok(None);
+    };
     if let Some(over) = p.too_large(&ctx) {
         return Err(Error::LimitExceeded(over));
     }
     let (now, by) = (ctx.since_epoch(asked.began), ctx.since_epoch(deadline));
     let (held, wait) = intake::admit_after(&*ctx, now, group, p.bytes, by)?;
     asked.working.hold(held);
-    Ok(Taken {
+    Ok(Some(Taken {
         txn: p.txn,
         order: Order::new(p, origin, deadline, asked.began),
         used,
         wait,
-    })
+    }))
 }
 
 impl InHand {
@@ -208,8 +217,7 @@ impl InHand {
                         None
                     }
                     From::Sent(waiting) => Some(Before {
-                        me: ctx.order.registered(id.nonce, waiting),
-                        id,
+                        me: ctx.order.registered(id, waiting),
                         by: vec![by],
                     }),
                 };
