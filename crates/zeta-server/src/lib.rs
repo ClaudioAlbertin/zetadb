@@ -295,6 +295,7 @@ impl Server {
             usage: usage::Usage::new(),
             order: Arc::new(crate::order::Clients::new(cfg.id)),
             feed_reads: AtomicU64::new(0),
+            feed_waits: Semaphore::new(cfg.max_feed_waits()),
             hlc,
             dbs,
             input: input.clone(),

@@ -108,6 +108,14 @@ impl Config {
         zeta_proto::max_request_bytes(self.max_value_bytes)
     }
 
+    /// The most requests on the node that wait for a change feed to have
+    /// something (R-CDC-6). Each holds a place among those that its connection and the
+    /// node may have in hand: half of them stay free for others, whichever
+    /// connections these came on.
+    pub(crate) fn max_feed_waits(&self) -> usize {
+        self.max_inflight_per_conn.min(self.input_queue) / 2
+    }
+
     /// Room for some of the largest requests in a budget of `bytes` that
     /// all of them share.
     pub(crate) fn request_budget(&self, bytes: usize) -> usize {

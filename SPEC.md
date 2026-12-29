@@ -788,6 +788,14 @@ version.
     resolved, and sends one it cannot to the leader as R-WIRE-2 does. A
     node reads a bounded number of pages at once and refuses others as
     `OVERLOADED`. A page is bounded in entries and in bytes (§2.3).
+  - [PROPOSED] (E-0339) A request may let the node **wait for a change**, up
+    to a time it gives, which the node limits. The answer then holds the first changes to come, or
+    none and the latest watermark. Only this request waits: the node remembers
+    nothing once it has answered (R-CDC-7). A bounded number wait at once, and
+    others are answered at once. A subscription to one keyspace asks this way
+    once nothing is new, so that a change arrives within some 10 ms
+    *(tbd)*. One to several polls, at most 200 ms apart *(tbd)*, since its
+    watermarks need all of them at one timestamp.
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
   stays stateless: it keeps no subscriptions and no consumer positions, and a
   consumer resumes by presenting the last cursor it processed. Durable named
@@ -1690,7 +1698,7 @@ The system tolerates, with no data loss:
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, the transactions before a
   strong read, a timestamp to be
-  resolved, a keyspace to be installed, and the network to another node. The
+  resolved or a feed to have a change, a keyspace to be installed, and the network to another node. The
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
   logs alone, at level DEBUG, on every node it ran on. The line says which operation it was,
@@ -1698,7 +1706,8 @@ The system tolerates, with no data loss:
   ran it, how that node spent its time; a group that gave no answer in
   time is named. The lines of one request share a trace
   id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
-  that only waited for the timestamp they asked for are not slow. A malformed
+  that only waited for the timestamp or the change they asked for are not
+  slow, and that time is not part of the request's duration (R-OBS-1). A malformed
   id is ignored: a request never fails for it.
 - **R-OBS-6** [PROPOSED] (E-0244) With the address of an OpenTelemetry
   collector, nodes **export traces** over OTLP. A request that is part of an

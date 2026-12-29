@@ -1452,6 +1452,10 @@ impl Driver {
             s.commit.store(x.committed(), Ordering::Relaxed);
             s.applied.store(x.applied(), Ordering::Relaxed);
             s.last_index.store(x.last_index(), Ordering::Relaxed);
+            let mark = x.db().write_mark();
+            if s.write_mark.swap(mark, Ordering::Relaxed) != mark {
+                s.written.notify_waiters();
+            }
             s.lease.store(x.lease_ticks_left(), Ordering::Relaxed);
             let leader = x.leader_id();
             // The leader before the term: whoever finds this node leading

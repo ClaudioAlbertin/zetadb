@@ -232,6 +232,12 @@ message ChangesRequest {
   // Where a round starting with this page ends; absent: the replica's
   // resolved timestamp.
   optional fixed64 upto = 9;
+  // If there is no change yet, wait for one for up to this long, but no more
+  // than 10 s or half of what is left of the request's timeout. The answer
+  // then holds the first that come, or none and the latest watermark. It comes
+  // at once if the node has too many such requests waiting (R-CDC-6), or if
+  // `upto` says where the round ends.
+  uint32 wait_ms = 10;
 }
 
 message ChangeEvent {

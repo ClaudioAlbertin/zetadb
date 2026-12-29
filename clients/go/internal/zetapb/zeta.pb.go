@@ -2167,7 +2167,13 @@ type ChangesRequest struct {
 	Limit uint32 `protobuf:"varint,8,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Where a round starting with this page ends; absent: the replica's
 	// resolved timestamp.
-	Upto          *uint64 `protobuf:"fixed64,9,opt,name=upto,proto3,oneof" json:"upto,omitempty"`
+	Upto *uint64 `protobuf:"fixed64,9,opt,name=upto,proto3,oneof" json:"upto,omitempty"`
+	// If there is no change yet, wait for one for up to this long, but no more
+	// than 10 s or half of what is left of the request's timeout. The answer
+	// then holds the first that come, or none and the latest watermark. It comes
+	// at once if the node has too many such requests waiting (R-CDC-6), or if
+	// `upto` says where the round ends.
+	WaitMs        uint32 `protobuf:"varint,10,opt,name=wait_ms,json=waitMs,proto3" json:"wait_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2276,6 +2282,13 @@ func (x *ChangesRequest) GetLimit() uint32 {
 func (x *ChangesRequest) GetUpto() uint64 {
 	if x != nil && x.Upto != nil {
 		return *x.Upto
+	}
+	return 0
+}
+
+func (x *ChangesRequest) GetWaitMs() uint32 {
+	if x != nil {
+		return x.WaitMs
 	}
 	return 0
 }
@@ -5610,7 +5623,7 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x03end\x18\x04 \x01(\v2\x0e.zeta.v1.BoundR\x03end\x12\x18\n" +
 	"\areverse\x18\x05 \x01(\bR\areverse\x12\x14\n" +
 	"\x05limit\x18\x06 \x01(\rR\x05limit\x12\x16\n" +
-	"\x06cursor\x18\a \x01(\fR\x06cursor\"\xc2\x02\n" +
+	"\x06cursor\x18\a \x01(\fR\x06cursor\"\xdb\x02\n" +
 	"\x0eChangesRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12$\n" +
 	"\x05start\x18\x02 \x01(\v2\x0e.zeta.v1.BoundR\x05start\x12 \n" +
@@ -5620,7 +5633,9 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\ttimestamp\x18\x06 \x01(\x06H\x00R\ttimestamp\x12\x18\n" +
 	"\x06cursor\x18\a \x01(\fH\x00R\x06cursor\x12\x14\n" +
 	"\x05limit\x18\b \x01(\rR\x05limit\x12\x17\n" +
-	"\x04upto\x18\t \x01(\x06H\x01R\x04upto\x88\x01\x01B\x06\n" +
+	"\x04upto\x18\t \x01(\x06H\x01R\x04upto\x88\x01\x01\x12\x17\n" +
+	"\await_ms\x18\n" +
+	" \x01(\rR\x06waitMsB\x06\n" +
 	"\x04fromB\a\n" +
 	"\x05_upto\"~\n" +
 	"\vChangeEvent\x12\x1e\n" +

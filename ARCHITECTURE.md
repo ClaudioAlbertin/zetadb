@@ -2063,13 +2063,27 @@ redirects or forwards it to the leader, which waits as for an `as_of`
 read. A node reads at most four pages at once and answers others
 `OVERLOADED`.
 
+**Waiting for a change** (E-0339). A request with `wait_ms` whose page would
+be empty is held. The replica thread wakes the group's `GroupStatus::written`
+after each pass that wrote anything, and the request reads again from where it
+was. Most writes to a group may be for other keyspaces, so after each that
+brought nothing it first pauses, 5 ms and then 10 ms. It waits at most
+10 s, and at most half of what is left of its deadline. While it waits it
+has no place among the pages being read, but one among the waiting requests:
+half as many as one connection, or the node, may have in hand
+(`Config::max_feed_waits`), so that a client's feeds never fill its connection. With none free it is answered
+at once. The time counts as the stage `resolve`, which is left out of the
+request's duration.
+
 #### Subscriptions over several keyspaces (client `subscribe`)
 
 The client's `subscribe` reads several keyspaces a page at a time (256
-entries per page), each page from the next node in turn that holds the group. It polls with a
-pause doubling up to 200 ms after each round in which no keyspace had anything. One page at most is read at a
-time, in a task of its own: a caller that gives up on an event before the page
-is here leaves it to the next call (E-0249).
+entries per page), each page from the next node in turn that holds the group.
+After a round that brought no change it asks again after a pause, doubling up to
+200 ms from one request to the next. With a single keyspace, that request lets
+the node wait up to a second, and a node that did is asked again at once. One
+page at most is read at a time, in a task of its own: a caller that gives up on
+an event before the page is here leaves it to the next call (E-0249).
 
 A watermark is only meaningful if every keyspace stands at it. Each
 keyspace is exact at its own watermark only, and a feed holds each
@@ -2088,9 +2102,12 @@ flowchart TD
 
 - The subscription's cursor holds each keyspace's position, not the key
   bounds, so it resumes only with the same bounds.
+- T is what the round before found, so the first round after a pause does not
+  see what came during it. If that round finds that the groups have moved on,
+  another follows at once.
 - A page that moves through entries counts as progress even if the bounds
-  leave them all out. Only a round ending where the last did makes the
-  client pause.
+  leave them all out. A later watermark alone does not: any write to the group
+  moves it.
 
 #### Delete markers and their purge (R-CDC-5, E-0141, E-0153)
 
@@ -2275,7 +2292,7 @@ refuses or delays work instead of running out of memory.
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
-| Client feed poll | pause doubling from 5 ms to 200 ms after each round of all its keyspaces that brought nothing | — |
+| Client feed poll | pause doubling from 5 ms to 200 ms from one request to the next, after a round of all its keyspaces that brought no change; with one keyspace the node waits up to 1 s | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |

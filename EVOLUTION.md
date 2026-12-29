@@ -1677,3 +1677,11 @@ An outside review suggested them from the code. Each was built, tested, and take
 - A follower that confirms what is on its disk before it applies anything (#241), and one that joins entries as leaders do (#249): both on branch `claude/follower-changes`, correct in the simulator. Docker, SSD, three nodes of 2 CPUs and 2 GiB, 1 KiB, 200,000 records, two runs of 20 s taking turns: W2 and W7 in one group, with 32 and with 2,048 at once, and W7, W7z and W8 across three groups with 2,048, all within the spread of the runs. The nodes shared one machine and one SSD, so its fsyncs decided; servers of their own may show more.
 - Loading a record before the write that replaces it is applied: since E-0336 there is little to load. With 900 µs added to each read of the disk by the replica thread and data four times the memory, overwrites fell only from 64.0 to 61.3 k/s.
 - The memtable that hands out references (E-0335) is back: scans of recent writes take a half to a seventh of the time.
+
+## E-0339 · 2026-12-29 · Decision · A change feed's request waits at the node, in place of push
+
+[PROPOSED] Clients polled quiet feeds every 200 ms, and without any pause while other keyspaces of the group were busy, since each write moved the watermark. Push was the plan (E-0140), but it needs a new kind of frame and state for each subscriber, which R-CDC-7 rules out, and is no quicker than a request that the node holds until there is a change.
+
+- Only a change in the keyspace ends the wait: any write to the group moves the watermark.
+- The node that sees the change also sends it. A separate "wait" request would add a round trip, and the next node asked might not have the change yet.
+- Subscriptions to several keyspaces still poll. Their watermarks need all feeds at one timestamp, so holding one delays the others, and nobody has measured a need (#16).

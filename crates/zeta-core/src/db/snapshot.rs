@@ -553,6 +553,7 @@ impl Db {
         *w = state;
         changing.whole(self.sys);
         stage.reserved = None;
+        self.count_commit();
         Ok(None)
     }
 

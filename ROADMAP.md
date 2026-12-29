@@ -15,7 +15,7 @@ deterministic simulation, grows with the code from the start.
 | 1 | Single-node MVP: data model, storage, wire protocol | first pass done (2026-12-16) |
 | 2 | Replication: one Raft group over 3 nodes, log-based write path | first pass done (2026-12-16) |
 | 3 | Multiple groups, timestamps and transactions | mostly done (2026-12-28): groups whose number can change, routing, cross-group transactions, the meta group; splits to do |
-| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test; server push for change feeds to do |
+| 4 | Read modes and change data capture | begun (2026-12-19): HLC, MVCC, snapshot reads and scans, read modes and follower reads, change data capture with its conformance test, and feeds that wait for a change |
 | 5 | Kubernetes and operations | begun (2026-12-18) |
 | 6 | Performance and hardening | — |
 
@@ -284,7 +284,8 @@ Still to do:
     watermarks; retention of delete markers (R-CDC-1..6). Reading in the
     core (E-0136), on the wire, served by any replica (E-0140), and
     retention by time, size or both (E-0141, E-0228) are done.
-    Left (T-064): server push instead of polling.
+    A node holds a request until there is a change, in place of polling
+    (E-0339). Left: the same for subscriptions to several keyspaces (#16).
   - ~~CDC conformance tests (R-VER-7)~~: done (E-0142).
 
 ## Stage 5 — Kubernetes and operations

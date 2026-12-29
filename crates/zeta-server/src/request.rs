@@ -12,12 +12,15 @@ use bytes::Bytes;
 use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
-use zeta_core::{At, Db, Error, Origin, Record, ScanRequest, Tuple, TxnOutcome, coord, layout};
+use zeta_core::{
+    At, ChangesFrom, Db, Error, Origin, Record, ScanRequest, Tuple, TxnOutcome, coord, layout,
+};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
 
 use crate::ctx::Ctx;
+use crate::metrics::Refused;
 use crate::net::{decode_node_frame, error_response};
 use crate::order::{self, Records};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
@@ -274,6 +277,15 @@ async fn run_waiting(
 
 /// The longest pause between two looks at whether a timestamp is resolved.
 const MAX_RESOLVE_PAUSE: Duration = Duration::from_millis(8);
+
+/// The longest a request waits for a feed to have something. Its place is taken
+/// even if its connection is gone.
+const MAX_FEED_WAIT: Duration = Duration::from_secs(10);
+
+/// The shortest and the longest pause of a feed that waits for something new,
+/// after a write that was not for it.
+const FEED_PAUSE: Duration = Duration::from_millis(5);
+const MAX_FEED_PAUSE: Duration = Duration::from_millis(10);
 
 /// How long a group's leader waits for an install it proposed before it
 /// proposes another.
@@ -819,26 +831,71 @@ impl Call<'_> {
     }
 
     async fn changes(self, c: pb::ChangesRequest) -> Result<pb::Response, Error> {
-        let req = wire::changes_request_from_pb(c)?;
-        // On a budget, so that feeds never crowd out foreground requests
-        // (R-CDC-6). The permit covers the read only, not a forward.
-        let read = {
-            let _permit = FeedPermit::take(self.ctx)?;
-            let db = self.db.clone();
-            let read = from_disk(self.ctx, self.deadline, req, move |req| db.changes(req));
-            trace::wait(Stage::Read, read).await
+        let wait = Duration::from_millis(c.wait_ms.into());
+        let mut req = wire::changes_request_from_pb(c)?;
+        // Nothing more comes once a round is where it is to end.
+        let wait = if req.upto.is_none() {
+            wait
+        } else {
+            Duration::ZERO
         };
-        match read {
-            // A page reports its watermark, not a timestamp.
-            Ok(p) => Ok(response(
-                0,
-                pb::response::Result::Changes(wire::changes_page_to_pb(p)),
-            )),
-            // Behind the cursor or the round's end: the leader waits for
-            // it; any other replica sends it there.
-            Err(Error::NotResolved { .. }) if !self.leads() => self.redirect().await,
-            Err(e) => Err(e),
-        }
+        // With time left to read and to answer.
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
+        let until = now + wait.min(MAX_FEED_WAIT).min(left / 2);
+        let written = &self.ctx.status[self.group as usize].written;
+        let mut place = None;
+        let mut pause = Duration::ZERO;
+        let page = loop {
+            // From before the read, so that no write after it goes unnoticed.
+            let news = written.notified();
+            // On a budget, so that feeds never crowd out foreground requests
+            // (R-CDC-6). The permit covers the read only, not a forward.
+            let read = match FeedPermit::take(self.ctx) {
+                Some(_permit) => {
+                    let (db, req) = (self.db.clone(), req.clone());
+                    let read = from_disk(self.ctx, self.deadline, req, move |req| db.changes(req));
+                    trace::wait(Stage::Read, read).await
+                }
+                // One write woke many: in turn.
+                None if place.is_some() && Instant::now() < self.deadline => {
+                    pause = (pause * 2).clamp(FEED_PAUSE, MAX_FEED_PAUSE);
+                    trace::wait(Stage::Resolve, tokio::time::sleep(pause)).await;
+                    continue;
+                }
+                None => Err(self.ctx.gauges.refuse(Refused::FeedReads, Some(5))),
+            };
+            let page = match read {
+                Ok(p) => p,
+                // Behind the cursor or the round's end: the leader waits for
+                // it; any other replica sends it there.
+                Err(Error::NotResolved { .. }) if !self.leads() => return self.redirect().await,
+                Err(e) => return Err(e),
+            };
+            let nothing = page.changes.is_empty() && page.watermark.is_some();
+            if !nothing || Instant::now() >= until {
+                break page;
+            }
+            if place.is_none() {
+                place = self.ctx.feed_waits.try_acquire().ok();
+                if place.is_none() {
+                    break page;
+                }
+            }
+            // Not again what it has seen, such as changes of other keys.
+            req.from = ChangesFrom::Cursor(page.cursor);
+            // A group may write much that is not for this feed: look less often
+            // each time that it was not.
+            let quiet = async {
+                tokio::time::sleep(pause).await;
+                news.await;
+            };
+            let _ = trace::wait(Stage::Resolve, tokio::time::timeout_at(until.into(), quiet)).await;
+            pause = (pause * 2).clamp(FEED_PAUSE, MAX_FEED_PAUSE);
+        };
+        // A page reports its watermark, not a timestamp.
+        let page = wire::changes_page_to_pb(page);
+        Ok(response(0, pb::response::Result::Changes(page)))
     }
 
     /// Delete the first records of a range of keys, as many as fit in a

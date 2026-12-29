@@ -408,8 +408,9 @@ impl Db {
     }
 
     /// Changes whenever this group writes. Two equal ones under the writer
-    /// lock say that it did not in between.
-    fn write_mark(&self) -> u64 {
+    /// lock, or on the thread that applies its log, say that it did not in
+    /// between.
+    pub fn write_mark(&self) -> u64 {
         self.commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 

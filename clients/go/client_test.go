@@ -1290,6 +1290,81 @@ func TestImpatientLoopsGetTheEvents(t *testing.T) {
 	assert.Less(t, polls.Load(), int32(30), "it still pauses between polls")
 }
 
+// Once a keyspace has nothing new, the node waits for something, and is asked
+// again as soon as it answers.
+// spec: R-CDC-6
+func TestAQuietFeedLetsTheNodeWait(t *testing.T) {
+	t.Parallel()
+	asked := feedPolls(t, 300*time.Millisecond, "k")
+	assert.Zero(t, asked[0], "the first watermark comes at once")
+	for _, ms := range asked[1:] {
+		require.EqualValues(t, 1000, ms)
+	}
+	// Two at once and then one every 300 ms, for 1.5 s.
+	assert.GreaterOrEqual(t, len(asked), 3)
+	assert.LessOrEqual(t, len(asked), 8)
+}
+
+// Several keyspaces with nothing new are asked for again after a pause, also if
+// other writes to their groups keep moving their watermarks. So is one, if the
+// node does not wait.
+// spec: R-CDC-6
+func TestAMovingWatermarkIsNothingNew(t *testing.T) {
+	t.Parallel()
+	asked := feedPolls(t, 0, "a", "b")
+	for _, ms := range asked {
+		require.Zero(t, ms)
+	}
+	assert.GreaterOrEqual(t, len(asked), 6)
+	assert.Less(t, len(asked), 100)
+	asked = feedPolls(t, 0, "k")
+	assert.GreaterOrEqual(t, len(asked), 4)
+	assert.Less(t, len(asked), 25)
+}
+
+// feedPolls returns how long each request let the node wait, over 1.5 s of
+// subscribing to keyspaces that never change, though their watermarks do. The
+// node answers one that it may wait for after held.
+func feedPolls(t *testing.T, held time.Duration, keyspaces ...string) []uint32 {
+	t.Helper()
+	var mu sync.Mutex
+	var asked []uint32
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		page := req.GetChanges()
+		if page == nil { // The client also lists the nodes.
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		mu.Lock()
+		asked = append(asked, page.WaitMs)
+		now := uint64(len(asked))
+		mu.Unlock()
+		if page.WaitMs > 0 {
+			time.Sleep(held)
+		}
+		watermark := now
+		if page.Upto != nil {
+			watermark = *page.Upto
+		}
+		return &pb.Response{Result: &pb.Response_Changes{Changes: &pb.ChangesResponse{
+			Watermark: &watermark,
+			Resolved:  now,
+		}}}
+	})
+	sub := connect(t, addr).Subscribe(t.Context(), keyspaces, FromBeginning())
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	for ev, err := range sub.Events(ctx) {
+		if err != nil {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			break
+		}
+		require.IsType(t, &Watermark{}, ev)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return slices.Clone(asked)
+}
+
 // Loops over feeds that end sooner than the server answers still get what
 // comes, each page for the keyspace it was asked for: a loop goes on with the
 // page the last one asked for, and none asks for another meanwhile.

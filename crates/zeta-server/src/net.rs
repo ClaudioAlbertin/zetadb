@@ -667,7 +667,7 @@ impl Asked {
             Some(pb::response::Result::Error(e)) => Some(e.code),
             _ => None,
         };
-        ctx.metrics.record(self.op, done.took(), code);
+        ctx.metrics.record(self.op, done.busy(), code);
         if let Link::Nodes = self.link {
             resp.timing = Some(done.timing(ctx.cfg.id));
         }

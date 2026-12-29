@@ -406,7 +406,8 @@ for ev, err := range sub.Events(ctx) {
   if unset, or once the `Subscription` is garbage collected.
 - One goroutine at a time may use a `Subscription`. It needs no closing.
 
-[Change feeds](client-rust.md#change-feeds) explains watermarks and resuming.
+[Change feeds](client-rust.md#change-feeds) explains watermarks, resuming and
+[what a subscription costs](client-rust.md#what-it-costs).
 
 ## Bulk operations
 

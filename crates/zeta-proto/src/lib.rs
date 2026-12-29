@@ -297,9 +297,11 @@ pub fn changes_request_to_pb(r: &zeta_core::ChangesRequest) -> pb::ChangesReques
         }),
         limit: r.limit,
         upto: r.upto,
+        wait_ms: 0,
     }
 }
 
+/// Without how long the page may wait, which is for the server.
 pub fn changes_request_from_pb(r: pb::ChangesRequest) -> Result<zeta_core::ChangesRequest, Error> {
     use pb::changes_request::From as F;
     use zeta_core::ChangesFrom;
