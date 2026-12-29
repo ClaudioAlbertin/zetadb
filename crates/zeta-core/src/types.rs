@@ -364,6 +364,18 @@ impl Record {
     }
 }
 
+/// A record where it is stored, for a reader that copies it only once.
+#[derive(Debug)]
+pub struct RecordRef<'a> {
+    /// The encoded primary key.
+    pub pk: &'a [u8],
+    pub value: &'a [u8],
+    pub version: u64,
+    /// The index keys: each index's name and the encoded key, sorted.
+    pub keys: Vec<(&'a str, &'a [u8])>,
+    pub expires_at_ms: Option<u64>,
+}
+
 /// An ordered range over the primary key or a secondary index (R-DATA-6).
 ///
 /// Bounds are tuples, possibly shorter than the keys they bound, with prefix

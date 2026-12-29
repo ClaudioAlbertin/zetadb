@@ -56,6 +56,7 @@ use manifest::Manifest;
 use memtable::{Memtable, Sorted};
 pub use run::{BLOB_POINTER, Parts, whole};
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
+pub(crate) use run::{Found, Kept, load};
 pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView, Writes};
 

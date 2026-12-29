@@ -5074,8 +5074,9 @@ async fn scan_page(
     let r = raw_request(&mut s, &req, false).await;
     match r.result {
         Some(R::Scan(p)) => {
-            let value = |i: pb::ScanItem| i.record.unwrap().value[..].try_into().unwrap();
-            let values = p.items.into_iter().map(|i| u64::from_be_bytes(value(i)));
+            let value = |i| wire::scan_item_from_pb(i).unwrap().record.value;
+            let number = |v: Vec<u8>| u64::from_be_bytes(v.try_into().unwrap());
+            let values = p.items.into_iter().map(|i| number(value(i)));
             Ok((r.ts, values.collect(), p.cursor))
         }
         Some(R::Error(e)) => Err(wire::error_from_pb(e)),

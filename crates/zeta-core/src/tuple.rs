@@ -20,6 +20,7 @@
 //! sorts after every possible continuation of a tuple, which makes prefix
 //! upper bounds easy.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -49,6 +50,25 @@ pub enum Component {
     Uuid([u8; 16]),
     /// Microseconds since the Unix epoch.
     Timestamp(i64),
+}
+
+/// A component where its encoding lies: copied only if it has escaped bytes.
+#[derive(Clone, Debug)]
+pub enum ComponentRef<'a> {
+    Bytes(Cow<'a, [u8]>),
+    String(Cow<'a, str>),
+    /// Any other, which takes no memory of its own.
+    Plain(Component),
+}
+
+impl From<ComponentRef<'_>> for Component {
+    fn from(c: ComponentRef<'_>) -> Component {
+        match c {
+            ComponentRef::Bytes(b) => Component::Bytes(b.into_owned()),
+            ComponentRef::String(s) => Component::String(s.into_owned()),
+            ComponentRef::Plain(c) => c,
+        }
+    }
 }
 
 impl Component {
@@ -307,9 +327,31 @@ impl Tuple {
         let mut pos = 0;
         let mut out = Vec::new();
         while pos < bytes.len() && bytes[pos] >= TAG_NULL {
-            out.push(decode_component(bytes, &mut pos)?);
+            out.push(decode_component(bytes, &mut pos)?.into());
         }
         Ok((Tuple(out), pos))
+    }
+
+    /// The components of a whole encoded tuple, without copying them.
+    pub fn components(bytes: &[u8]) -> impl Iterator<Item = Result<ComponentRef<'_>>> {
+        let mut pos = 0;
+        std::iter::from_fn(move || {
+            let c = (pos < bytes.len()).then(|| decode_component(bytes, &mut pos))?;
+            if c.is_err() {
+                pos = bytes.len();
+            }
+            Some(c)
+        })
+    }
+
+    /// The length of the encoded tuple that `bytes` begins with, which ends as in
+    /// [`Tuple::decode_prefix`].
+    pub fn prefix_len(bytes: &[u8]) -> Result<usize> {
+        let mut pos = 0;
+        while pos < bytes.len() && bytes[pos] >= TAG_NULL {
+            decode_component(bytes, &mut pos)?;
+        }
+        Ok(pos)
     }
 
     /// The first component of an encoding, if it is a `U64`, without
@@ -323,20 +365,24 @@ impl Tuple {
 }
 
 /// The component at `pos`, which must be at a component's tag.
-fn decode_component(bytes: &[u8], pos: &mut usize) -> Result<Component> {
+fn decode_component<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<ComponentRef<'a>> {
     let tag = bytes[*pos];
     *pos += 1;
     let pos = &mut *pos;
-    Ok({
+    Ok(ComponentRef::Plain({
         match tag {
             TAG_NULL => Component::Null,
             TAG_FALSE => Component::Bool(false),
             TAG_TRUE => Component::Bool(true),
-            TAG_BYTES => Component::Bytes(decode_escaped(bytes, pos)?),
-            TAG_STRING => Component::String(
-                String::from_utf8(decode_escaped(bytes, pos)?)
-                    .map_err(|_| corrupt("invalid utf-8 in string component"))?,
-            ),
+            TAG_BYTES => return Ok(ComponentRef::Bytes(decode_escaped(bytes, pos)?)),
+            TAG_STRING => {
+                let bad = "invalid utf-8 in string component";
+                let s = match decode_escaped(bytes, pos)? {
+                    Cow::Borrowed(b) => std::str::from_utf8(b).ok().map(Cow::Borrowed),
+                    Cow::Owned(b) => String::from_utf8(b).ok().map(Cow::Owned),
+                };
+                return Ok(ComponentRef::String(s.ok_or_else(|| corrupt(bad))?));
+            }
             TAG_I64 => Component::I64((take8(bytes, pos)? ^ (1 << 63)) as i64),
             TAG_TIMESTAMP => Component::Timestamp((take8(bytes, pos)? ^ (1 << 63)) as i64),
             TAG_U64 => Component::U64(take8(bytes, pos)?),
@@ -351,7 +397,7 @@ fn decode_component(bytes: &[u8], pos: &mut usize) -> Result<Component> {
             }
             _ => return Err(corrupt("unknown component tag")),
         }
-    })
+    }))
 }
 
 fn take8(bytes: &[u8], pos: &mut usize) -> Result<u64> {
@@ -362,18 +408,22 @@ fn take8(bytes: &[u8], pos: &mut usize) -> Result<u64> {
     Ok(u64::from_be_bytes(s.try_into().expect("slice of length 8")))
 }
 
-fn decode_escaped(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+fn decode_escaped<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<Cow<'a, [u8]>> {
+    let mut out = Cow::Borrowed(&[][..]);
     loop {
         let rest = &bytes[*pos..];
         let zero = rest.iter().position(|b| *b == 0x00);
         let zero = zero.ok_or_else(|| corrupt("unterminated bytes component"))?;
-        out.extend_from_slice(&rest[..zero]);
         *pos += zero + 1;
+        if out.is_empty() {
+            out = Cow::Borrowed(&rest[..zero]);
+        } else {
+            out.to_mut().extend_from_slice(&rest[..zero]);
+        }
         if bytes.get(*pos) != Some(&0xFF) {
             return Ok(out);
         }
-        out.push(0x00);
+        out.to_mut().push(0x00);
         *pos += 1;
     }
 }

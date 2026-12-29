@@ -807,24 +807,24 @@ impl Call<'_> {
             cursor,
             req,
             |_| Records::All,
-            async |ctx, req, at| from_disk(ctx, deadline, req, move |req| at.scan(req)).await,
-            |page| {
-                if page.cursor.is_some() && cursor.is_none() {
-                    db.hold_snapshot(page.ts, hlc.now());
+            async |ctx, req, at| {
+                let ts = at.ts();
+                let page = move |req: &ScanRequest| {
+                    let mut items = wire::ScanItems::default();
+                    let next = at.scan_each(req, |key, r| items.add(key, r, req.limit))?;
+                    Ok((items.into_items(), next))
+                };
+                Ok((from_disk(ctx, deadline, req, page).await?, ts))
+            },
+            |((items, next), ts)| {
+                if next.is_some() && cursor.is_none() {
+                    db.hold_snapshot(ts, hlc.now());
                 }
-                let items = page
-                    .items
-                    .into_iter()
-                    .map(|i| pb::ScanItem {
-                        key: Some(wire::tuple_into_pb(i.key)),
-                        record: Some(wire::record_to_pb(i.record)),
-                    })
-                    .collect();
                 let scan = pb::ScanResponse {
                     items,
-                    cursor: page.cursor.map(Bytes::from).unwrap_or_default(),
+                    cursor: next.map(Bytes::from).unwrap_or_default(),
                 };
-                response(page.ts, pb::response::Result::Scan(scan))
+                response(ts, pb::response::Result::Scan(scan))
             },
         )
         .await

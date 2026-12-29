@@ -510,6 +510,64 @@ fn a_page_goes_on_after_a_large_expired_record() {
     assert_eq!(found, [tuple![3u64]]);
 }
 
+/// Pages by an index end as those by primary key do, also where the values lie in a
+/// blob file and are read many at a time: for their size, for the expired records
+/// passed over, and not at a first one that has expired.
+// spec: R-API-8, R-API-9, R-LAT-3
+#[test]
+fn pages_by_an_index_end_for_their_size_and_for_expired_records() {
+    let mut l = Log::new();
+    let mut write = |pk: u64, len: usize, ttl_ms| {
+        let op = WriteOp::Put {
+            keyspace: "a".into(),
+            pk: tuple![pk],
+            value: vec![pk as u8; len],
+            keys: Some(unique(pk)),
+            cond: None,
+            ttl_ms,
+        };
+        l.write(0, op).unwrap();
+    };
+    // Large, first and last expired; then more expired ones than a page passes over,
+    // with one between them.
+    for pk in 0..12 {
+        write(pk, 1 << 20, (pk == 0 || pk == 11).then_some(100));
+    }
+    for pk in 12..1_500 {
+        write(pk, 600, (pk != 800).then_some(100));
+    }
+    l.db.checkpoint().unwrap();
+    while l.db.background_work().unwrap() {}
+    // Reads as of then, before anything is deleted.
+    let ts = hlc::from_millis(START_MS + 200);
+    l.db.stamp_next(ts);
+    let at = l.db.as_of(ts).unwrap();
+    for reverse in [false, true] {
+        let pages = |index: Option<&str>| {
+            let mut req = ScanRequest::prefix("a", index, tuple![], 1000);
+            req.reverse = reverse;
+            let mut pages = Vec::new();
+            loop {
+                let page = at.scan(&req).unwrap();
+                pages.push(page.items.into_iter().map(|i| i.record).collect::<Vec<_>>());
+                match page.cursor {
+                    Some(c) => req.cursor = Some(c),
+                    None => return pages,
+                }
+            }
+        };
+        let by_index = pages(Some("uniq"));
+        assert_eq!(by_index, pages(None), "reverse {reverse}");
+        let mut found: Vec<_> = by_index.iter().flatten().map(|r| r.pk.clone()).collect();
+        if reverse {
+            found.reverse();
+        }
+        let want = (1..11).chain([800]).map(|pk: u64| tuple![pk]);
+        assert_eq!(found, want.collect::<Vec<_>>());
+        assert!(by_index.iter().all(|p| p.len() <= 4), "4 MiB fill a page");
+    }
+}
+
 /// Of more expired records than an entry may delete, it deletes the
 /// earliest, and later entries the rest: 16 and one per operation, or
 /// 1000 when the entry carries nothing. Reads find none of them.

@@ -38,7 +38,7 @@ pub const DEFAULT_MAX_VALUE_BYTES: usize = 1 << 20;
 /// A page of a scan, a `get_many` or a change feed ends once it holds this
 /// much, whatever its limit: more would hold up what else the node does.
 pub const MAX_SCAN_BYTES: usize = 4 << 20;
-/// What a page counts for an entry it found nothing to return for.
+/// What a page counts for each entry besides what it returns for it.
 pub(crate) const EMPTY_ENTRY_BYTES: usize = 64;
 /// Expired records that a scan's page passes over at most.
 pub(crate) const MAX_PASSED: u32 = 1000;

@@ -4,6 +4,8 @@ fn main() {
         // Map protobuf `bytes` to `bytes::Bytes` so that values are sliced
         // out of the receive buffer without copying (R-WIRE-1).
         .bytes(["."])
+        // Written by hand, so that scans encode records from where they are stored.
+        .extern_path(".zeta.v1.ScanResponse", "crate::scan::ScanResponse")
         .compile_protos(
             &[
                 "proto/zeta/v1/zeta.proto",

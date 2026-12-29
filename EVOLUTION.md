@@ -1699,3 +1699,13 @@ An outside review suggested them from the code. Each was built, tested, and take
 
 - What decides is what merges rewrite, which grows with the value and the data: with a write buffer of 2 MiB for 400 MiB, an overwrite of 512 bytes wrote 3.1 KB apart and 7.7 KB in the blocks, one of 1 KiB 3.8 and 14.7 KB.
 - A RAM disk hides this: there 1 KiB in the blocks lost only a fifth of the overwrites.
+
+## E-0341 · 2026-12-29 · Discovery · A scan loads its records' values together
+
+Values that point reads cached lie anywhere in memory, and an index scan waited for each in turn: 11.7 k/s against 17 k/s if scans had cached them. Now it looks up to 64 records up first and loads their values at once. Docker, SSD, one node, 1 KiB, 2,048 at once, after point reads: 9.0 k/s, 11.7 with records encoded from where they are stored, 13.4 with this too.
+
+Tried and left out:
+
+- Block look-ups without a lock (`arc-swap`): 1 to 2 % less CPU, as 128 shards rarely collide.
+- Huge pages for jemalloc: 4 %.
+- Several threads for a scan's reads of the disk: a lone scan took half as long, but with 8 or more at once scans were up to a third slower unless two tuned limits said when to do it (#37).

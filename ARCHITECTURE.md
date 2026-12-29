@@ -1029,7 +1029,13 @@ read modes is how the node knows its snapshot is fresh enough.
 
 The read runs on the request's own task, concurrently with everything
 else. Index scans read the index entries in order, then fetch each
-record by primary key from the same snapshot.
+record by primary key from the same snapshot. Records whose value lies in a blob
+file wait until up to 64 of them, or as many as the page may hold, are looked up
+(`Batch` in `db/read.rs`). Then the processor loads their values, which lie
+anywhere in memory, many at once rather than one after another (E-0341).
+A scan encodes each record into the answer from where the engine holds it
+(`At::scan_each`, `ScanItems` in `zeta-proto`), rather than building a `Record` and a
+message from it first.
 
 A read that needs the disk does not hold up the thread it came to, which has
 other requests to serve (`request.rs`, `from_disk`). It runs there first, with
@@ -2286,7 +2292,7 @@ refuses or delays work instead of running out of memory.
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied. A write that was sent on to another node before may have been, so its outcome is unknown |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
-| Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
+| Scan page | The limit asked for, 4 MiB of records (as encoded, and 64 bytes more for each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Reads that wait for the disk (`MAX_DISK_READS`) | 64 per node, up to 16 of them for one `get_many` | the others wait their turn, until their deadline |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |

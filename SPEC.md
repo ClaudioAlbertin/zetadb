@@ -638,8 +638,7 @@ keeps the guarantee of R-CONS-1.
   - **Framing.** Each direction of a connection is one endless protobuf
     message, `Stream { repeated Frame frame = 1; }`: every frame is the
     byte 0x0A (field 1, length-delimited), its length as a varint, then
-    one `Frame`, whose `oneof` holds a request or a response. Nothing is
-    encoded by hand. A request carries its own `id`, which its response
+    one `Frame`, whose `oneof` holds a request or a response. A request carries its own `id`, which its response
     echoes; frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
@@ -659,9 +658,10 @@ keeps the guarantee of R-CONS-1.
     decode the messages, and clients in any language get generated code.
   - **Large blobs.** Values are carried as protobuf `bytes` fields. The server
     reads them in place from the receive buffer and never copies them.
-  - **Server-side decoding.** On the hot path the server MAY use a decoder that
-    is hand-written or generated for zero allocation, provided it accepts
-    exactly the protobuf wire format (R-EXEC-2).
+  - **Hand-written code.** On the hot path the server MAY use a decoder or an
+    encoder that is hand-written or generated for zero allocation, provided it
+    accepts exactly the protobuf wire format, or writes the very bytes that a
+    generated encoder would (R-EXEC-2). It encodes the records of a scan so.
   - **Evolution.** The protocol evolves by protobuf's own rules: field numbers
     are never reused, and unknown fields are ignored.
   - **Between nodes.** Nodes read and write the same stream, with frames

@@ -1738,13 +1738,14 @@ pub(crate) mod tests {
                 // Every other one is empty.
                 for _ in 0..scan.limit.min(2) {
                     let pk = Some(wire::tuple_to_pb(&crate::key![i64::from(at)]));
-                    items.push(pb::ScanItem {
+                    let item = pb::ScanItem {
                         key: pk.clone(),
                         record: Some(pb::Record {
                             pk,
                             ..Default::default()
                         }),
-                    });
+                    };
+                    items.push(prost::Message::encode_to_vec(&item).into());
                     at += 1;
                 }
                 cursor = if at == 10 { vec![] } else { vec![at] };

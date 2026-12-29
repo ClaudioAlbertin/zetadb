@@ -1520,6 +1520,47 @@ impl Found<'_> {
     }
 }
 
+/// A value found, kept to be read later: its start in a buffer of the caller's, and
+/// what lies in a blob file.
+pub struct Kept {
+    start: std::ops::Range<usize>,
+    rest: Option<BlobValue>,
+}
+
+impl Found<'_> {
+    pub fn keep(&self, buf: &mut Vec<u8>) -> Result<Kept> {
+        let from = buf.len();
+        buf.extend_from_slice(self.start());
+        let rest = match self {
+            Found::Whole(_) => None,
+            Found::Split(_, ptr, run) => Some(run.blob_value(ptr, &[], BlobRead::Point)?),
+        };
+        let start = from..buf.len();
+        Ok(Kept { start, rest })
+    }
+}
+
+impl Kept {
+    pub fn parts<'a>(&'a self, buf: &'a [u8]) -> Parts<'a> {
+        (
+            &buf[self.start.clone()],
+            self.rest.as_ref().map_or(&[], BlobValue::data),
+        )
+    }
+}
+
+/// Have the processor load all of `values`. They lie anywhere in memory, so it would
+/// wait for each in turn if they were used one after another; here it loads many
+/// at once, as none depends on another.
+pub fn load<'a>(values: impl Iterator<Item = &'a Kept>) {
+    const CACHE_LINE: usize = 64;
+    let rest = values.filter_map(|v| v.rest.as_ref());
+    let sum = rest
+        .flat_map(|v| v.data().iter().step_by(CACHE_LINE))
+        .fold(0u8, |sum, b| sum ^ b);
+    std::hint::black_box(sum);
+}
+
 pub fn blob_name(prefix: &str, num: u64) -> String {
     format!("{prefix}-{num:016x}.blob")
 }
