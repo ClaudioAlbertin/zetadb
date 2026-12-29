@@ -1720,3 +1720,11 @@ After overwrites, scans stalled for up to 9 s: a node with 2 GiB and a cache of 
 The first fix took 2,048 scans at once after overwrites from 8.7 to 12.1 k/s, p99 from 1.2 to 0.2 s (Docker, SSD). With both, the peak fell from 2,044 to 1,322 MiB. At 32 at once nothing changed.
 
 Left out, as they saved 5 % at most: fewer arenas for jemalloc (`narenas:8`), returning memory sooner (`dirty_decay_ms`), no padding of large allocations (`disable_cache_oblivious`). An arena for each CPU took more.
+
+## E-0343 · 2026-12-29 · Decision · A group's log is cut at the size of the write buffer, unless a follower is behind
+
+The owner approved it. A group cut its log only at half of `--follower-log-size`, so 512 MiB stayed in memory although nobody was behind: each cut had cost a sync of the log. It no longer does, so a checkpoint cuts a log once it is as large as the write buffer, 64 MiB.
+
+- **Cost:** a follower does not know what others need. If it becomes the leader while another is behind by more than that, that one needs a snapshot, where up to 512 MiB would have done before. A steady leader keeps what is needed.
+- **Test changed:** a simulation allowed 12 log files at its end. More seeds broke that with the old rule too (#257), so it now waits for at most 5.
+- **Rejected:** a limit in time, as memory would grow with the write rate; another setting.

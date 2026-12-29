@@ -2349,7 +2349,9 @@ fn run(
     }
     // The shared log stays bounded, the quiet group included: the groups
     // keep at most their limits' worth of entries (twice, for snapshot
-    // fetches and lagging followers), in a few segments.
+    // fetches and lagging followers), in a few segments. An entry that was
+    // replaced holds its segment until the group has written past it, which
+    // takes an idle group a while (#257).
     let segments_of = |sim: &Sim, id: u64| {
         use zeta_core::vfs::Vfs;
         let files = sim.nodes[(id - 1) as usize].log_vfs.list().unwrap();
@@ -2357,7 +2359,13 @@ fn run(
     };
     for id in 1..=sim.count() {
         use zeta_core::vfs::Vfs;
-        let segments = segments_of(&sim, id);
+        let mut segments = segments_of(&sim, id);
+        assert!(segments <= 32, "{ctx}: node {id}: {segments} log segments");
+        let until = sim.now + 60_000;
+        while segments > 5 && sim.now < until {
+            sim.step();
+            segments = segments_of(&sim, id);
+        }
         let n = &sim.nodes[(id - 1) as usize];
         if !n.log_vfs.same(&n.vfs) {
             // With the log on a disk of its own, each kind of file stays
@@ -2374,7 +2382,7 @@ fn run(
             );
         }
         eprintln!("{ctx}: node {id}: {segments} log segments");
-        assert!(segments <= 12, "{ctx}: node {id}: {segments} log segments");
+        assert!(segments <= 5, "{ctx}: node {id}: {segments} log segments");
     }
     let mut installs = 0;
     for r in GROUPS {
