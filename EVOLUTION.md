@@ -1655,3 +1655,11 @@ An outside review suggested them from the code. Each was built, tested, and take
 - With 32 at once, transfers looked 20 % slower and inserts 18 % faster in those runs. Three runs of 60 s showed neither.
 - Not measured, and where they might still pay: data larger than memory (#238), and thousands of keyspaces.
 - Not a dead end, though taken out with them: a memtable that hands out references instead of copies. No scan (W4) was measured here, and the review measured scans of the engine alone up to a hundred times faster with large values and a small limit (#37).
+
+## E-0336 · 2026-12-29 · Decision · Only a record's value goes to the blob file
+
+[PROPOSED] Refines E-0102, which moved the whole record, so every overwrite read the old value for its version, index keys and expiry (#188). Those now stay in the run beside the pointer (run format 5).
+
+- One node, Docker, SSD, 2 CPUs, 1 KiB, 2,048 at once, k/s before and after, each run twice. Overwrites: 65.4 and 65.8 to 105.6 and 107.0 with all data in the cache (200,000 records); 24.0 and 46.7 to 69.5 and 67.8 with four times the memory (4,000,000 records, 1 GiB, 256 MiB of it cache).
+- The price is larger runs, so that a read passes more blocks. In the cache, scans of 100 records lose 7 % (10.9 to 10.1) and point reads 1 to 2 %. With four times the memory point reads lose about 12 %.
+- Rejected: a copy of those fields in the run while the blob keeps the whole record. Readers would stay simpler, but they would be stored twice.

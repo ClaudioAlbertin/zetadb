@@ -6,13 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::Result;
+use crate::layout::parse_record_key;
 use crate::map::Set;
+use crate::record::Head;
 use crate::vfs::Vfs;
 
 use super::memtable::Memtable;
 use super::merge::{Merge, Retain};
 use super::run::{
     BlobWriter, MIN_BLOB, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob,
+    split_blob,
 };
 use super::{BlobFile, Lsm, Version, attach_blobs, blob_live, new_bytes, run, run_name, se};
 
@@ -90,11 +93,19 @@ impl Drop for RunSink {
 impl Splitter<'_> {
     pub(super) fn add(&mut self, key: &[u8], ts: u64, value: Option<&[u8]>) -> Result<()> {
         match value {
-            Some(v) if self.blobs && v.len() >= MIN_BLOB => {
-                let p = self.blob_out(v)?;
-                self.add_raw(key, ts, Raw::Blob(&p))
+            Some(v) => {
+                // Of a record only its value goes there, so that who needs
+                // the rest reads no blob file.
+                let start = match parse_record_key(key) {
+                    Some(_) if self.blobs && v.len() >= MIN_BLOB => Head::len(v),
+                    _ => 0,
+                };
+                if !self.blobs || v.len() - start < MIN_BLOB {
+                    return self.add_raw(key, ts, Raw::Put(v));
+                }
+                let p = self.blob_out(&v[start..])?;
+                self.add_raw(key, ts, Raw::Blob(&[&v[..start], &p].concat()))
             }
-            Some(v) => self.add_raw(key, ts, Raw::Put(v)),
             None => self.add_raw(key, ts, Raw::Delete),
         }
     }
@@ -129,7 +140,8 @@ impl Splitter<'_> {
     /// Add an entry as stored, copying a pointed-to value into this
     /// output's blob file if its file is to be collected.
     fn add_moved(&mut self, key: &[u8], ts: u64, raw: Raw<'_>) -> Result<()> {
-        if let Raw::Blob(p) = raw
+        if let Raw::Blob(v) = raw
+            && let (start, p) = split_blob(v)
             && self.relocate.contains(&blob_target(p).0)
             && self.budget > 0
         {
@@ -154,7 +166,7 @@ impl Splitter<'_> {
             read_blob(&file, p, &mut v)?;
             let np = self.blob_out(&v)?;
             self.buf = v;
-            return self.add_raw(key, ts, Raw::Blob(&np));
+            return self.add_raw(key, ts, Raw::Blob(&[start, &np].concat()));
         }
         self.add_raw(key, ts, raw)
     }

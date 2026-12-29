@@ -14,7 +14,7 @@ use crate::hlc;
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
 use crate::lsm::{ReadView, WriteView};
-use crate::record::StoredRecord;
+use crate::record::Head;
 use crate::types::BatchOp;
 
 use super::order::{Due, stored};
@@ -72,9 +72,7 @@ pub(super) fn expire(
         let bad = |what: &str| Error::Corruption(format!("expiry: {what} {}/{pk_enc:02x?}", ks.id));
         let rkey = layout::record_key(ks.id, pk_enc);
         let (len, at, current) = view
-            .get_ts_with(&rkey, |b| {
-                b.map(|(at, b)| (b.len(), at, StoredRecord::decode(b)))
-            })?
+            .get_start_with(&rkey, |b| b.map(|(at, b, len)| (len, at, Head::decode(b))))?
             .ok_or_else(|| bad("an entry of no record"))?;
         let current = current?;
         if current.expires_at_ms != Some(t) {
@@ -262,7 +260,7 @@ impl Db {
         let mut records = std::collections::BTreeSet::new();
         self.scan_all(&view, |k, _, v| {
             if let Some((ks, pk_enc)) = layout::parse_record_key(k)
-                && let Some(t) = StoredRecord::decode(v)?.expires_at_ms
+                && let Some(t) = Head::decode(v)?.expires_at_ms
             {
                 records.insert((t, ks, pk_enc.to_vec()));
             }

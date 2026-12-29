@@ -1041,7 +1041,9 @@ writes, as in (a), is still to do (ROADMAP).
 [PROPOSED] **Large values are kept apart from the tree** (E-0102): values
 of 512 bytes or more are written once to a blob file when their memtable
 is flushed, and the tree holds a checksummed pointer, so compaction moves
-keys and pointers rather than values. Values are never rewritten for
+keys and pointers rather than large values. Only the value goes there: a record's
+version, index keys and expiry stay in the tree, so a write that replaces or
+deletes a record, or checks its version, does not read the old value. Values are never rewritten for
 order (E-0172, reversing E-0165): each file holds its values in key
 order, so a scan reads the values a file holds for its next keys
 together, in a few kilobytes at a time, rather than one read per value.

@@ -4,9 +4,11 @@
 #![allow(dead_code)]
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use zeta_core::model::Model;
 use zeta_core::rng::SimRng;
+use zeta_core::vfs::{SimVfs, VfsFile};
 use zeta_core::*;
 
 /// Multiplier for iteration counts. 1 in the quick tier; the full tier sets
@@ -119,7 +121,12 @@ pub fn value(rng: &mut SimRng) -> Vec<u8> {
         zeta_core::encode_number(rng.range(0, 21) as i64 - 10).to_vec()
     } else {
         let n = rng.below(48);
-        rng.bytes(n)
+        let mut v = rng.bytes(n);
+        if n >= 45 {
+            // Large enough for a blob file (R-STOR-3).
+            v.resize(600, 7);
+        }
+        v
     }
 }
 
@@ -478,5 +485,54 @@ pub fn records_diff(
 pub fn assert_same_state(db: &Db, model: &Model, ctx: &str) {
     if let Some(d) = state_diff(db, model) {
         panic!("{ctx}: {d}");
+    }
+}
+
+/// Counts the reads of blob files through a wrapped directory.
+pub struct CountingVfs {
+    pub inner: SimVfs,
+    pub blob_reads: Arc<std::sync::atomic::AtomicU64>,
+}
+
+struct CountingFile {
+    inner: VfsFile,
+    reads: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl zeta_core::vfs::File for CountingFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if let Some(r) = &self.reads {
+            r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write(offset, data)
+    }
+}
+
+impl zeta_core::vfs::Vfs for CountingVfs {
+    fn open(&self, name: &str) -> std::io::Result<VfsFile> {
+        let inner = self.inner.open(name)?;
+        let reads = name.ends_with(".blob").then(|| self.blob_reads.clone());
+        Ok(VfsFile(Arc::new(CountingFile { inner, reads })))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn sync_dir(&self) -> std::io::Result<()> {
+        self.inner.sync_dir()
     }
 }

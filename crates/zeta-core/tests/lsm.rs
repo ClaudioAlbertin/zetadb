@@ -9,11 +9,16 @@
 //! `ZETA_SEED=n` reproduces a run; `ZETA_TEST_SCALE=k` runs k times as many
 //! seeds.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use common::CountingVfs;
+use zeta_core::layout::{FIRST_SHARD, record_key};
 use zeta_core::lsm::{Lsm, LsmOptions, ReadView};
+use zeta_core::record::StoredRecord;
 use zeta_core::rng::SimRng;
 use zeta_core::vfs::{SimVfs, Vfs};
 use zeta_core::{Error, Result};
@@ -1508,9 +1513,16 @@ fn blob_garbage_is_collected() {
             lsm.write(|w| {
                 // A key never overwritten: every blob file keeps some live
                 // values, so only copying them out frees the rest.
-                let k = format!("u{tag:05}").into_bytes();
+                // A record, of which a part stays in the run (E-0336).
+                let k = record_key(FIRST_SHARD, format!("u{tag:05}").as_bytes());
                 let n = rng.range(512, 3000) as usize;
-                let v = rng.bytes(n);
+                let v = StoredRecord {
+                    version: tag,
+                    keys: vec![(1, b"key".to_vec())],
+                    value: rng.bytes(n),
+                    expires_at_ms: None,
+                };
+                let v = v.encode();
                 w.insert(&k, &v)?;
                 model.insert(k, v);
                 for _ in 0..7 {
@@ -1626,58 +1638,6 @@ fn blob_values_are_whole_through_every_run() {
             while lsm.background_work().unwrap() {}
             check(&lsm, &model, &format!("at tag {tag}"));
         }
-    }
-}
-
-/// Counts the reads of blob files through a wrapped directory.
-struct CountingVfs {
-    inner: SimVfs,
-    blob_reads: Arc<std::sync::atomic::AtomicU64>,
-}
-
-struct CountingFile {
-    inner: zeta_core::vfs::VfsFile,
-    reads: Option<Arc<std::sync::atomic::AtomicU64>>,
-}
-
-impl zeta_core::vfs::File for CountingFile {
-    fn len(&self) -> std::io::Result<u64> {
-        self.inner.len()
-    }
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
-        if let Some(r) = &self.reads {
-            r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.inner.read(offset, out)
-    }
-    fn set_len(&self, len: u64) -> std::io::Result<()> {
-        self.inner.set_len(len)
-    }
-    fn sync_data(&self) -> std::io::Result<()> {
-        self.inner.sync_data()
-    }
-    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        self.inner.write(offset, data)
-    }
-}
-
-impl zeta_core::vfs::Vfs for CountingVfs {
-    fn open(&self, name: &str) -> std::io::Result<zeta_core::vfs::VfsFile> {
-        let inner = self.inner.open(name)?;
-        let reads = name.ends_with(".blob").then(|| self.blob_reads.clone());
-        Ok(zeta_core::vfs::VfsFile(Arc::new(CountingFile {
-            inner,
-            reads,
-        })))
-    }
-    fn remove(&self, name: &str) -> std::io::Result<()> {
-        self.inner.remove(name)
-    }
-    fn list(&self) -> std::io::Result<Vec<String>> {
-        self.inner.list()
-    }
-    fn sync_dir(&self) -> std::io::Result<()> {
-        self.inner.sync_dir()
     }
 }
 

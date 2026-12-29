@@ -8,11 +8,11 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::{MAX_KEY_BYTES, MAX_TXN_READ_BYTES, MAX_TXN_WRITTEN_BYTES, check_key_set};
 use crate::lsm::WriteView;
-use crate::record::StoredRecord;
+use crate::record::{Head, StoredRecord};
 use crate::tuple::Tuple;
 use crate::types::{
-    IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome, apply_add,
-    check_add, check_ttl, encode_number,
+    Condition, IndexKey, Target, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    apply_add, check_add, check_ttl, encode_number,
 };
 
 use super::changes::{ChangeAt, note_change, unnote_change};
@@ -61,8 +61,11 @@ pub(crate) fn txn_in(
         }
         match condition_record(w, cat, c, ts) {
             Ok(r) => {
-                if !c.cond.holds(r.as_ref().map(|r| (r.version, &r.value[..]))) {
-                    let current_version = r.map(|r| r.version);
+                if !c
+                    .cond
+                    .holds(r.as_ref().map(|r| (r.head.version, &r.value[..])))
+                {
+                    let current_version = r.map(|r| r.head.version);
                     failed.push((
                         TxnPart::Condition(i),
                         Error::ConditionFailed { current_version },
@@ -96,13 +99,44 @@ pub(crate) fn txn_in(
     Ok(TxnOutcome::Committed(outcomes))
 }
 
-/// The record a transaction condition names, as it is at `ts`.
+/// A stored record.
+struct Stored {
+    head: Head,
+    /// Empty if it was not asked for: a large one takes a read of its own, which
+    /// most writes do not need.
+    value: Vec<u8>,
+    /// The commit timestamp of its version; `None` for this commit's own.
+    at: Option<u64>,
+}
+
+/// The record stored under `rkey`, with its value only if `value` says so.
+fn stored(w: &WriteView, rkey: &[u8], value: bool) -> Result<Option<Stored>> {
+    let found = if value {
+        w.get_ts_with(rkey, |b| {
+            b.map(|(at, b)| {
+                let (head, value) = StoredRecord::decode(b)?.split();
+                Ok(Stored { head, value, at })
+            })
+        })?
+    } else {
+        w.get_start_with(rkey, |b| {
+            b.map(|(at, b, _)| {
+                let (head, value) = (Head::decode(b)?, Vec::new());
+                Ok(Stored { head, value, at })
+            })
+        })?
+    };
+    found.transpose()
+}
+
+/// The record a transaction condition names, as it is at `ts`, with its value
+/// if the condition is about that.
 fn condition_record(
     w: &WriteView,
     cat: &Catalog,
     c: &TxnCondition,
     ts: u64,
-) -> Result<Option<StoredRecord>> {
+) -> Result<Option<Stored>> {
     let ks = cat.get(&c.keyspace)?;
     let pk_enc = match &c.target {
         Target::Pk(pk) => encode_key(pk)?,
@@ -123,11 +157,9 @@ fn condition_record(
             }
         }
     };
-    match w.get(&layout::record_key(ks.id, &pk_enc))? {
-        Some(b) => {
-            let r = StoredRecord::decode(&b)?;
-            Ok((!expired(r.expires_at_ms, ts)).then_some(r))
-        }
+    let value = matches!(c.cond, Condition::ValueIs(_));
+    match stored(w, &layout::record_key(ks.id, &pk_enc), value)? {
+        Some(r) => Ok((!expired(r.head.expires_at_ms, ts)).then_some(r)),
         None if matches!(c.target, Target::Unique { .. }) => Err(Error::Corruption(
             "a unique index entry points to a missing record".into(),
         )),
@@ -216,10 +248,19 @@ pub(super) fn apply(
     }
     // Stateful checks.
     let rkey = layout::record_key(ks.id, &pk_enc);
-    let (mut current, mut current_ts) = w.get_ts_with(&rkey, |b| match b {
-        Some((t, b)) => StoredRecord::decode(b).map(|r| (Some(r), Some(t))),
-        None => Ok((None, None)),
-    })??;
+    // Whether it takes the value there is.
+    let value = matches!(cond, Some(Condition::ValueIs(_)))
+        || match op {
+            WriteOp::Put { .. } | WriteOp::Delete { .. } => false,
+            WriteOp::Add { .. }
+            | WriteOp::SetTtl { .. }
+            | WriteOp::AddKeys { .. }
+            | WriteOp::RemoveKeys { .. } => true,
+        };
+    let (mut current, old_value, mut current_ts) = match stored(w, &rkey, value)? {
+        Some(r) => (Some(r.head), r.value, Some(r.at)),
+        None => (None, Vec::new(), None),
+    };
     let feed_ts = ks.changes.then_some(ts);
     // An expired record is not there (R-API-9): delete it for good.
     if let Some(r) = current.take_if(|r| expired(r.expires_at_ms, ts)) {
@@ -236,7 +277,7 @@ pub(super) fn apply(
         prev: current_ts.map(|t| t.unwrap_or(ts)),
     });
     if let Some(c) = cond
-        && !c.holds(current.as_ref().map(|r| (r.version, &r.value[..])))
+        && !c.holds(current.as_ref().map(|r| (r.version, &old_value[..])))
     {
         return Err(Error::ConditionFailed { current_version });
     }
@@ -256,7 +297,7 @@ pub(super) fn apply(
             ttl_ms,
             ..
         } => {
-            let sum = apply_add(current.as_ref().map(|r| &r.value[..]), *delta, *min, *max)?;
+            let sum = apply_add(current.as_ref().map(|_| &old_value[..]), *delta, *min, *max)?;
             // Only a counter's first add starts its window.
             let new_expiry = if current.is_some() {
                 old_expiry
@@ -284,22 +325,28 @@ pub(super) fn apply(
             });
         }
         WriteOp::SetTtl { ttl_ms, .. } => {
-            let mut cur = current.ok_or(Error::NotFound)?;
-            cur.expires_at_ms = expiry(ttl_ms);
+            let cur = current.ok_or(Error::NotFound)?;
+            let expires_at_ms = expiry(ttl_ms);
             // The same expiry again is no change, for change feeds neither.
-            if cur.expires_at_ms != old_expiry {
+            if expires_at_ms != old_expiry {
                 if let Some(c) = &feed {
                     note_change(w, ks.id, &pk_enc, c, true)?;
                 }
-                move_expiry(w, ks, &pk_enc, old_expiry, cur.expires_at_ms, n)?;
-                w.insert(&rkey, &cur.encode())?;
+                move_expiry(w, ks, &pk_enc, old_expiry, expires_at_ms, n)?;
+                let r = StoredRecord {
+                    version: cur.version,
+                    keys: old_keys,
+                    value: old_value,
+                    expires_at_ms,
+                };
+                w.insert(&rkey, &r.encode())?;
             }
             return Ok(WriteOutcome::Written {
                 version: cur.version,
             });
         }
         WriteOp::AddKeys { .. } | WriteOp::RemoveKeys { .. } => {
-            let cur = current.ok_or(Error::NotFound)?;
+            current.ok_or(Error::NotFound)?;
             let req = request_keys.expect("validated above");
             let mut merged: KeySet = if matches!(op, WriteOp::AddKeys { .. }) {
                 old_keys.iter().chain(req.iter()).cloned().collect()
@@ -313,7 +360,7 @@ pub(super) fn apply(
             merged.sort();
             merged.dedup();
             check_keys_fit(ks, &pk_enc, &merged)?;
-            (merged, Cow::Owned(cur.value), old_expiry)
+            (merged, Cow::Owned(old_value), old_expiry)
         }
         WriteOp::Delete { .. } => {
             let (Some(current), Some(current_ts)) = (current, current_ts) else {
@@ -353,7 +400,7 @@ pub(super) fn delete_record(
     w: &mut WriteView,
     ks: &KeyspaceDef,
     pk_enc: &[u8],
-    current: &StoredRecord,
+    current: &Head,
     current_ts: Option<u64>,
     feed: Option<u64>,
     n: &mut Counters,
@@ -362,7 +409,7 @@ pub(super) fn delete_record(
     update_index_entries(w, ks, pk_enc, &current.keys, &Vec::new())?;
     move_expiry(w, ks, pk_enc, current.expires_at_ms, None, n)?;
     if let Some(ts) = feed {
-        if current_ts.is_none_or(|t| t == ts) && w.get_found(&rkey)?.is_none() {
+        if current_ts.is_none_or(|t| t == ts) && !w.had(&rkey)? {
             // Created by this write and gone again: nothing changed, so
             // the feed stays as the write found it.
             unnote_change(w, ks.id, pk_enc, ts)?;
@@ -424,20 +471,14 @@ fn claim_unique_keys<'a>(
             continue;
         }
         let rkey = layout::record_key(ks.id, &owner);
-        let stored = w.get(&rkey)?;
-        let expiry = stored.map(|b| StoredRecord::decode_expiry(&b));
-        if !expired(expiry.transpose()?.flatten(), ts) {
+        let held = stored(w, &rkey, false)?;
+        let Some(r) = held.filter(|r| expired(r.head.expires_at_ms, ts)) else {
             return Err(Error::UniqueViolation {
                 index: idx.name.clone(),
             });
-        }
-        let (r, at) = w
-            .get_ts_with(&rkey, |b| {
-                b.map(|(at, b)| StoredRecord::decode(b).map(|r| (r, at)))
-            })?
-            .expect("invariant: read just above")?;
+        };
         n.met_expired = true;
-        delete_record(w, ks, &owner, &r, at, feed, n)?;
+        delete_record(w, ks, &owner, &r.head, r.at, feed, n)?;
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES};
-use crate::lsm::ReadView;
+use crate::lsm::{Parts, ReadView, whole};
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
 use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
@@ -339,7 +339,7 @@ impl Db {
         // Where the scan stopped, if it did before its end.
         let mut last_key: Option<Vec<u8>> = None;
         let limit = req.limit as usize;
-        view.scan(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
+        view.scan_parts(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
             let rest = &k[PREFIX_LEN..];
             let item = match idx {
                 None => {
@@ -355,7 +355,11 @@ impl Db {
                     if rest.get(used) != Some(&SEP) {
                         return Err(Error::Corruption("malformed index entry".into()));
                     }
-                    let pk_enc = if i.unique { v } else { &rest[used + 1..] };
+                    let pk_enc = if i.unique {
+                        &whole(v)[..]
+                    } else {
+                        &rest[used + 1..]
+                    };
                     let record = read_record(view, ks, pk_enc)?.ok_or_else(|| {
                         Error::Corruption(format!("index {} points to a missing record", i.name))
                     })?;
@@ -465,15 +469,21 @@ pub(crate) fn read_record(
     ks: &KeyspaceDef,
     pk_enc: &[u8],
 ) -> Result<Option<Record>> {
-    view.get_with(&layout::record_key(ks.id, pk_enc), |b| {
+    view.get_parts_with(&layout::record_key(ks.id, pk_enc), |b| {
         b.map(|b| to_record(ks, Tuple::decode(pk_enc)?, b))
             .transpose()
     })?
 }
 
-/// The record whose stored form is `b`, which is copied only into it.
-fn to_record(ks: &KeyspaceDef, pk: Tuple, b: &[u8]) -> Result<Record> {
-    let s = StoredRecord::decode_in_place(b)?;
+/// The record whose stored form is this, which is copied only into it.
+fn to_record(ks: &KeyspaceDef, pk: Tuple, (start, rest): Parts<'_>) -> Result<Record> {
+    let s = StoredRecord::decode_in_place(start)?;
+    // Only the value may lie apart, and then all of it.
+    let value = match rest {
+        [] => s.value,
+        _ if s.value.is_empty() => rest,
+        _ => return Err(Error::Corruption("a value in two places".into())),
+    };
     let mut keys = Vec::with_capacity(s.keys.len());
     for (id, k) in s.keys {
         keys.push((&ks.index_by_id(id)?.name, k));
@@ -490,7 +500,7 @@ fn to_record(ks: &KeyspaceDef, pk: Tuple, b: &[u8]) -> Result<Record> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Record {
         pk,
-        value: s.value.to_vec(),
+        value: value.to_vec(),
         version: s.version,
         keys,
         expires_at_ms: s.expires_at_ms,

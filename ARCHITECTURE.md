@@ -1289,7 +1289,7 @@ flowchart LR
 #### Runs and blob files
 
 - A run is blocks with a CRC each, then a block index and a bloom filter,
-  which stay in memory, then a footer. The footer names the format, 4, and
+  which stay in memory, then a footer. The footer names the format, 5, and
   runs of any other are refused. The filter has 10 bits per key, and the
   7 that a key sets are all in one cache line, so to ask it waits for memory
   once (E-0329). They follow from the key's XXH3 hash, which has to stay the
@@ -1327,9 +1327,13 @@ flowchart LR
   wait behind (E-0049).
 - Values of 512 bytes or more go to a blob file at flush, one per flush,
   written in key order and synced like runs, before the runs that point to
-  them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob file
-  number, offset, length, CRC32C of the value.
-- Compaction copies pointers only, so after random writes neighbouring
+  them (E-0102). A run entry of kind 3 holds what stays of the value, then a
+  24-byte pointer: blob file number, offset, length, CRC32C of the rest. Of a
+  record only its value goes to the blob file: its version, index keys and
+  expiry stay (`Head`). `get_start_with` reads those alone. Writes use it, unless
+  they need the old value: `Add`, `SetTtl`, `AddKeys`, `RemoveKeys` and a
+  `ValueIs` condition. Readers get a value in its two parts (`Parts`).
+- Compaction copies pointers and what lies beside them only, so after random writes neighbouring
   keys' values lie in about one file per flush.
 - Readers resolve pointers in one way, whatever the cache holds (E-0175).
   A value the block cache holds, keyed by its blob file and offset, is
@@ -2293,6 +2297,7 @@ flowchart LR
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, for good or of one operation alone, and crashes of the machine or the process, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
+| Large values | `zeta-core/tests/blobs.rs` | only what needs a large value reads its blob file |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |

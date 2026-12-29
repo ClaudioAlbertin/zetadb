@@ -12,7 +12,7 @@ use crate::feed::{MarkerSizes, count_markers, store_markers};
 use crate::hlc;
 use crate::layout;
 use crate::lsm::{Lane, Lsm, WriteView, Writes};
-use crate::record::StoredRecord;
+use crate::record::Head;
 use crate::types::{Origin, Target, Txn, TxnOutcome, WriteOp};
 use crate::workers::{Workers, each};
 
@@ -311,8 +311,8 @@ fn delete_expired(
     }
     for (keyspace, pk_enc) in records {
         let Ok(ks) = cat.get(keyspace) else { continue };
-        let found = w.get_ts_with(&layout::record_key(ks.id, &pk_enc), |b| {
-            b.map(|(at, b)| StoredRecord::decode(b).map(|r| (at, r)))
+        let found = w.get_start_with(&layout::record_key(ks.id, &pk_enc), |b| {
+            b.map(|(at, b, _)| Head::decode(b).map(|r| (at, r)))
         })?;
         let Some((at, record)) = found.transpose()? else {
             continue;
