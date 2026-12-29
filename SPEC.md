@@ -229,7 +229,7 @@ value size.
 | Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
-| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
+| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that has expired |
 | Max client sessions (R-API-6), per shard | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
@@ -351,9 +351,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     1024`. It becomes durable together with the request's effects if one group
     has them all, so that a crash keeps both or neither. A request
     whose reply is remembered is not executed again; the remembered reply
-    is returned, whatever the retry contains, except that a write numbered
-    like a remembered transaction, or the reverse, is refused as an invalid
-    argument, since that reply cannot answer it. So a client may retry a
+    is returned, whatever the retry contains, except that one it cannot
+    answer is refused as an invalid argument, such as a single write
+    after a transaction of several. So a client may retry a
     write with an unknown outcome, within its deadline, and it takes
     effect exactly once. Only writes and transactions carry an origin; any
     other request that carries one is refused as an invalid argument.

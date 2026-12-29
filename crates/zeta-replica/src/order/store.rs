@@ -597,9 +597,9 @@ fn reply_from_pb(r: ipb::OrderReply) -> Result<(Origin, TxnOutcome), Error> {
 /// A part with its id, its place and where a session sent it.
 type Part = (Id, Place, Vec<u32>, Arc<Body>, Option<Sent>);
 
-fn body_from(part: &[u8]) -> Result<Arc<Body>, Error> {
+fn txn_from(part: &[u8]) -> Result<Txn, Error> {
     let part = zeta_proto::pb::TxnRequest::decode(part).map_err(|_| bad("a part"))?;
-    Ok(Arc::new(wire::txn_from_pb(part)?.into()))
+    wire::txn_from_pb(part)
 }
 
 fn part_from_pb(p: ipb::OrderPart) -> Result<Part, Error> {
@@ -607,7 +607,7 @@ fn part_from_pb(p: ipb::OrderPart) -> Result<Part, Error> {
         id_from_pb(p.id.ok_or_else(|| bad("a part without an id"))?),
         place_from_pb(p.place)?,
         p.groups,
-        body_from(&p.part)?,
+        Arc::new(txn_from(&p.part)?.into()),
         sent_from_pb(p.origin, p.shares)?,
     ))
 }
@@ -783,7 +783,8 @@ pub fn message_from_pb(m: ipb::OrderMessage) -> Result<Message, Error> {
         M::Part(p) => Message::Part {
             id: id(p.id)?,
             groups: p.groups,
-            part: body_from(&p.part)?,
+            // The leader logs it as it came.
+            part: Arc::new(Body::with(txn_from(&p.part)?, p.part)),
             origin: sent_from_pb(p.origin, p.shares)?,
         },
         M::Replied(r) => Message::Replied {

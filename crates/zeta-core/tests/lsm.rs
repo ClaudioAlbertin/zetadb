@@ -281,7 +281,12 @@ fn run(seed: u64) {
                 // An I/O failure part way through durable work, then the
                 // crash that follows a storage error.
                 faults += 1;
-                vfs.arm_failure_all(rng.range(0, 15));
+                // For good, or once, so that what cleans up succeeds.
+                if rng.chance(1, 2) {
+                    vfs.arm_failure_all(rng.range(0, 15));
+                } else {
+                    vfs.arm_one_failure(rng.range(0, 60));
+                }
                 if rng.chance(1, 3) {
                     tag += 1;
                     let next = snapshot(&mut rng, tag);
@@ -311,7 +316,11 @@ fn run(seed: u64) {
             let before = lsm.durable_tag();
             views.clear();
             drop(lsm);
-            vfs = vfs.crash(&mut rng);
+            // Of the machine, or of the process alone.
+            if rng.chance(2, 3) {
+                vfs = vfs.crash(&mut rng);
+            }
+            vfs.clear_failures();
             lsm = Lsm::open(Arc::new(vfs.clone()), "state", opts.clone())
                 .unwrap_or_else(|e| panic!("{}: reopen: {e}", ctx(step)));
             let after = lsm.durable_tag();
@@ -349,6 +358,94 @@ fn run(seed: u64) {
     while lsm.background_work().unwrap() {}
     assert_eq!(full(&lsm.read()), model, "{}: final state", ctx(3000));
     assert!(seed > 0 || (crashes > 0 && faults > 0 && work > 0 && past > 0));
+}
+
+/// One operation fails and all that follow succeed, at every point of a flush
+/// with the merge after it, and of an install of a new state or of a range.
+/// Whether only the process restarts or the machine loses power, the engine
+/// opens with what was durable or with what was about to be, and still has that
+/// if the power fails right after.
+// spec: R-STOR-3, R-VER-5
+#[test]
+fn one_failed_operation_loses_nothing() {
+    let open = |vfs: &SimVfs| {
+        let opts = LsmOptions {
+            memtable_bytes: 1 << 12,
+            ..LsmOptions::default()
+        };
+        Lsm::open(Arc::new(vfs.clone()), "s", opts)
+    };
+    // In a blob file.
+    let large = |tag: u64| vec![tag as u8; 700];
+    let key = |i: u64| format!("k{i:03}").into_bytes();
+    for work in 0..3 {
+        let mut failures = 0;
+        for at in 0.. {
+            let vfs = SimVfs::new();
+            let lsm = open(&vfs).unwrap();
+            let mut old = Model::new();
+            let mut new = Model::new();
+            for tag in 1..=4 {
+                lsm.write(|w| (0..8).try_for_each(|i| w.insert(&key(tag * 4 + i), &large(tag))))
+                    .unwrap();
+                lsm.freeze(tag);
+                old = std::mem::replace(&mut new, full(&lsm.read()));
+                if tag < 4 || work > 0 {
+                    while lsm.background_work().unwrap() {}
+                    old = new.clone();
+                }
+            }
+            vfs.arm_one_failure(at);
+            let done = match work {
+                0 => loop {
+                    match lsm.background_work() {
+                        Ok(true) => {}
+                        r => break r.map(drop),
+                    }
+                },
+                1 => {
+                    new = Model::from([(b"x".to_vec(), large(9))]);
+                    lsm.replace_all(5, |w| fill(w, &new))
+                }
+                _ => {
+                    let from = key(10);
+                    new.retain(|k, _| *k < from);
+                    new.insert(key(11), large(9));
+                    let mut sink = lsm.range_sink();
+                    old.keys()
+                        .filter(|k| **k >= from)
+                        .try_for_each(|k| match new.get(k) {
+                            Some(v) => lsm.sink_put(&mut sink, k, 9, v),
+                            None => lsm.sink_delete(&mut sink, k, 9),
+                        })
+                        .and_then(|()| lsm.install_range(&[(&from, None)], sink))
+                }
+            };
+            let failed = done.is_err();
+            // One that removes an unused blob file may fail without harm.
+            let reached = !vfs.one_failure_is_armed();
+            assert!(lsm.levels().len() > 1 || failed || work > 0, "no merge");
+            drop(lsm);
+            vfs.clear_failures();
+            let mut rng = SimRng::new(at);
+            let without_power = vfs.crash(&mut rng);
+            for (vfs, how) in [(without_power, "power"), (vfs, "process")] {
+                let ctx = format!("work {work}, operation {at}, {how}");
+                let lsm = open(&vfs).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                let found = full(&lsm.read());
+                assert!(found == new || failed && found == old, "{ctx}");
+                drop(lsm);
+                let lsm =
+                    open(&vfs.crash(&mut rng)).unwrap_or_else(|e| panic!("{ctx}, twice: {e}"));
+                assert!(full(&lsm.read()) == found, "{ctx}, twice");
+            }
+            if !reached {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 5, "work {work}: only {failures} failures");
+    }
 }
 
 fn snapshot(rng: &mut SimRng, tag: u64) -> Model {

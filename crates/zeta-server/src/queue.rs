@@ -181,6 +181,8 @@ pub(crate) struct Turn {
     deadline: Instant,
     /// When a thread took a part of it; `None` if it was given up before.
     taken: OnceLock<Option<Instant>>,
+    /// Whether a part went to another node, which does not say whether it took it.
+    away: AtomicBool,
 }
 
 impl Turn {
@@ -188,6 +190,7 @@ impl Turn {
         Arc::new(Turn {
             deadline,
             taken: OnceLock::new(),
+            away: AtomicBool::new(false),
         })
     }
 
@@ -203,9 +206,15 @@ impl Turn {
         now.is_some() && self.taken.get_or_init(|| now).is_some()
     }
 
-    /// Nobody waits for it any more. Whether no thread took any of it, nor will.
+    /// A part goes to another node.
+    pub(crate) fn sent_away(&self) {
+        self.away.store(true, Ordering::SeqCst);
+    }
+
+    /// Nobody waits for it any more. Whether no thread took any of it, nor will,
+    /// here or elsewhere.
     pub(crate) fn give_up(&self) -> bool {
-        self.taken.get_or_init(|| None).is_none()
+        self.taken.get_or_init(|| None).is_none() && !self.away.load(Ordering::SeqCst)
     }
 
     pub(crate) fn taken(&self) -> Option<Instant> {
@@ -505,6 +514,10 @@ mod tests {
         let turn = soon();
         assert!(turn.give_up());
         assert!(!turn.take());
+        // Another node may have run it.
+        let turn = soon();
+        turn.sent_away();
+        assert!(!turn.give_up() && turn.taken().is_none());
     }
 
     /// A log write that became durable wakes the threads that wait for it and

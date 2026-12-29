@@ -790,7 +790,8 @@ The numbered points below give the details.
    Each succeeds or fails on its own; a transaction is all or nothing.
    Expired requests are dropped before they get a place (R-API-3).
 2. **Encoding off the thread.** Each part is encoded for the log on the
-   tokio task that received it (`Body::encoded`). The leader runs its own
+   tokio task that received it (`Body::encoded`); one that came from another
+   node is logged as it came. The leader runs its own
    parts as they were, without decoding them (E-0095).
    **No task of its own.** The connection registers itself as the one that waits
    for the answer, and the replica thread puts the answer into the connection's
@@ -1468,10 +1469,14 @@ limit.
   history horizon. It is written and fsynced before it is installed.
 - A commit syncs the directory (new runs), writes and syncs the manifest,
   syncs the directory, removes the old manifest and syncs again. So only a
-  crash inside a commit leaves two manifests. A bad checksum on the
-  newest is a torn write only then, and corruption otherwise.
+  crash or a failure inside a commit leaves two manifests. A bad checksum on
+  the newest is a torn write only then, and corruption otherwise.
 - If a commit fails part way, the engine makes nothing more durable until
-  it is reopened.
+  it is reopened. The new manifest may be the live one by then, so the files it
+  names stay.
+- An engine that opens and finds two manifests writes and syncs the newest again
+  (`Manifest::settle`) before it removes the other: it may have read what never
+  reached the disk.
 - After a crash the engine comes back at exactly its durable tag
   (anything the live manifest does not name is deleted), and Raft replays
   the rest.
@@ -1572,7 +1577,8 @@ and learns of the others from it.
 
 - A joining node's probes carry its id and address (`announce` in the
   server). Each receiver records the slot's newest id, and connects to an
-  address it did not start with (a grown cluster).
+  address it did not start with (a grown cluster), or to the new one when such
+  a node comes back under another.
 - Once a tick, each replica thread runs
   `zeta_replica::membership::plan_member_change` (shared with the
   simulator) for the meta group, if it leads that, and proposes at most one
@@ -2043,7 +2049,7 @@ read. A node reads at most four pages at once and answers others
 
 The client's `subscribe` reads several keyspaces a page at a time (256
 entries per page), each page from the next node in turn that holds the group. It polls with a
-pause doubling up to 200 ms while nothing comes. One page at most is read at a
+pause doubling up to 200 ms after each round in which no keyspace had anything. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
 is here leaves it to the next call (E-0249).
 
@@ -2231,6 +2237,7 @@ refuses or delays work instead of running out of memory.
 | Request from a client | Twice the value size and 2 MiB, at least 10 MiB (`max_request_bytes`). A client asks a node for it before it sends more than 10 MiB, and remembers it with the connection; one too large for a node that does not lead the group goes on to the leader (`Conn::takes`) | connection closed |
 | Other frames | 2 GiB, the most a protobuf message can have; read into a buffer that grows as bytes arrive. An append is up to 4 MiB of entries plus one more, a snapshot chunk about 1 MiB plus one record (in an ordered group, plus all of its versions that have not settled, E-0309) | connection closed |
 | Requests per connection whose answer is not on its way out | 1024 (`--max-requests-per-connection`) | server stops reading the socket (TCP backpressure) |
+| Answers to reads per connection, not yet written to its socket | 128 MiB (`MAX_UNSENT`), and one more answer | `Overloaded`, without a hint; what was read is dropped |
 | Client connections per node; those of other nodes do not count | 4096 (`--max-connections`) | `Overloaded` to the first request, without a hint, and the connection is closed |
 | Client requests in flight per node, on any path (lease reads included) | 16384 (`--max-requests`) | `Overloaded`, immediately, without a hint |
 | Replica input queue | the same number | `Overloaded`, immediately; Raft messages are dropped |
@@ -2241,15 +2248,15 @@ refuses or delays work instead of running out of memory.
 | Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB per node (`--follower-log-size`), and what was written since the last checkpoint; up to twice that for each group that sends a snapshot | leader compacts even if a follower then needs a snapshot |
-| Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied |
+| Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied. A write that was sent on to another node before may have been, so its outcome is unknown |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
-| Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over | page ends; cursor returned |
+| Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
-| Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
+| Client feed poll | pause doubling from 5 ms to 200 ms after each round of all its keyspaces that brought nothing | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |
@@ -2285,7 +2292,7 @@ flowchart LR
 | Test | Where | What it proves |
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
-| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
+| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, for good or of one operation alone, and crashes of the machine or the process, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |

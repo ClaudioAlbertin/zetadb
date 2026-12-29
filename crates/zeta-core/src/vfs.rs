@@ -14,7 +14,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::rng::SimRng;
-use crate::simdisk::SimDisk;
+use crate::simdisk::{FailOnce, SimDisk};
 
 /// An open file: positional I/O. Writes are durable only after
 /// `sync_data`.
@@ -98,10 +98,13 @@ struct SimDir {
     /// many operations, and directory operations after `dir_ops_left`.
     armed: Option<u64>,
     dir_ops_left: Option<u64>,
+    /// Set by `arm_one_failure`, and counted by the files too.
+    once: FailOnce,
 }
 
 impl SimDir {
     fn dir_op(&mut self) -> io::Result<()> {
+        self.once.tick()?;
         match &mut self.dir_ops_left {
             Some(0) => Err(io::Error::other("simulated I/O failure")),
             Some(n) => {
@@ -131,17 +134,20 @@ impl SimVfs {
     /// directory entries, each file holding its own crash image.
     pub fn crash(&self, rng: &mut SimRng) -> SimVfs {
         let dir = self.dir();
-        let durable = dir
-            .durable
-            .iter()
-            .map(|(name, disk)| (name.clone(), SimDisk::from_image(disk.crash_image(rng))))
-            .collect::<BTreeMap<_, _>>();
+        let once = FailOnce::default();
+        let mut durable = BTreeMap::new();
+        for (name, disk) in &dir.durable {
+            let after = SimDisk::from_image(disk.crash_image(rng));
+            after.fail_once(&once);
+            durable.insert(name.clone(), after);
+        }
         SimVfs {
             inner: Arc::new(Mutex::new(SimDir {
                 current: durable.clone(),
                 durable,
                 armed: None,
                 dir_ops_left: None,
+                once,
             })),
         }
     }
@@ -164,6 +170,18 @@ impl SimVfs {
         dir.dir_ops_left = Some(ops);
     }
 
+    /// Fail one operation, on any file or on the directory, after the next
+    /// `ops` of all of them. What follows succeeds, such as the clean-up after
+    /// the failure.
+    pub fn arm_one_failure(&self, ops: u64) {
+        self.dir().once.arm(Some(ops));
+    }
+
+    /// Whether that failure is still to come.
+    pub fn one_failure_is_armed(&self) -> bool {
+        self.dir().once.is_armed()
+    }
+
     /// A crash of the process alone: the operating system keeps every file
     /// as written, synced or not; injected failures stop.
     pub fn clear_failures(&self) {
@@ -173,6 +191,7 @@ impl SimVfs {
         }
         dir.armed = None;
         dir.dir_ops_left = None;
+        dir.once.arm(None);
     }
 
     /// Total `sync_data` calls on the files currently present.
@@ -187,6 +206,7 @@ impl Vfs for SimVfs {
         if !dir.current.contains_key(name) {
             dir.dir_op()?;
             let disk = SimDisk::default();
+            disk.fail_once(&dir.once);
             if let Some(ops) = dir.armed {
                 disk.arm_failure(ops);
             }

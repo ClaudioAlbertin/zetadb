@@ -1341,6 +1341,43 @@ func TestImpatientLoopsGetSlowAnswers(t *testing.T) {
 	assert.EqualValues(t, 4, polls.Load(), "polls for 4 pages")
 }
 
+// Keyspaces with nothing new do not hold up one that has: a subscription pauses
+// after a round of all of them, not after each.
+// spec: R-CDC-1
+func TestQuietKeyspacesDoNotHoldUpABusyOne(t *testing.T) {
+	t.Parallel()
+	var e encoder
+	var keyspaces []string
+	for i := range 40 {
+		keyspaces = append(keyspaces, fmt.Sprintf("k%02d", i))
+	}
+	var polls atomic.Uint64
+	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		page := req.GetChanges()
+		if page == nil { // The client also lists the nodes.
+			return refused(pb.ErrorCode_UNAVAILABLE)
+		}
+		watermark := uint64(1)
+		r := &pb.ChangesResponse{Watermark: &watermark, Resolved: 1}
+		// Later than the first few rounds, and so after some pauses.
+		if polls.Add(1) > 300 && page.Keyspace == "k20" {
+			r.Changes = []*pb.ChangeEvent{{Pk: e.tuple(Key(1)), Ts: 1}}
+		}
+		return &pb.Response{Result: &pb.Response_Changes{Changes: r}}
+	})
+	sub := connect(t, addr).Subscribe(t.Context(), keyspaces, FromBeginning())
+	begun := time.Now()
+	for ev, err := range sub.Events(t.Context()) {
+		require.NoError(t, err)
+		if ev, ok := ev.(*Change); ok {
+			require.Equal(t, "k20", ev.Keyspace)
+			break
+		}
+	}
+	// Ten seconds and more with a pause after each.
+	assert.Less(t, time.Since(begun), 5*time.Second)
+}
+
 // A loop that ends with its context or the client says so, whatever became of
 // the page it waited for.
 // spec: R-CDC-1

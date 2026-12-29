@@ -124,7 +124,9 @@ type Subscription struct {
 	emitted uint64
 	// turn is the next keyspace to read a page of.
 	turn int
-	// idle is the pause before the next poll, while nothing new comes.
+	// news says whether the current round has brought anything so far.
+	news bool
+	// idle is the pause after a round that brought nothing.
 	idle time.Duration
 	// nextPoll is when to poll again. A point in time, not a pause: a caller
 	// whose loops end early would start a pause over each time.
@@ -258,18 +260,26 @@ func (s *Subscription) next(ctx context.Context) (Event, error) {
 		if err != nil {
 			return nil, err
 		}
-		if found {
+		s.news = s.news || found
+		var pause time.Duration
+		if s.news {
 			s.idle = 0
-		} else {
+		} else if s.roundIsOver() {
+			// Not between the feeds: a busy one may be next.
 			s.idle = min(max(2*s.idle, 5*time.Millisecond), maxFeedPoll)
+			pause = s.idle
 		}
-		s.nextPoll = time.Now().Add(s.idle)
+		s.nextPoll = time.Now().Add(pause)
 	}
+}
+
+func (s *Subscription) roundIsOver() bool {
+	return !slices.ContainsFunc(s.feeds, func(f *feed) bool { return !f.done })
 }
 
 // step reads one page; it reports whether that brought anything to deliver.
 func (s *Subscription) step(ctx context.Context) (bool, error) {
-	if !slices.ContainsFunc(s.feeds, func(f *feed) bool { return !f.done }) {
+	if s.roundIsOver() {
 		s.startRound()
 	}
 	i := s.turn
@@ -346,6 +356,7 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 // have ended later than asked), and otherwise as far as all their groups
 // have resolved.
 func (s *Subscription) startRound() {
+	s.news = false
 	resolved := s.feeds[0].resolved
 	var ahead *uint64
 	for _, f := range s.feeds {

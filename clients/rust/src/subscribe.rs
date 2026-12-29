@@ -107,6 +107,7 @@ impl Subscribe {
             target: None,
             emitted: 0,
             next: 0,
+            quiet: true,
             idle: Duration::ZERO,
             next_poll: Instant::now(),
         };
@@ -197,7 +198,7 @@ pub struct Watermark {
 /// Feed entries a page visits at most.
 const FEED_PAGE: u32 = 256;
 
-/// The longest pause between polls of a feed with nothing new.
+/// The longest pause after a round in which no feed had anything new.
 const MAX_FEED_POLL: Duration = Duration::from_millis(200);
 
 /// The format of a subscription's cursor.
@@ -227,7 +228,9 @@ pub struct Subscription {
     emitted: u64,
     /// The next keyspace to read a page of.
     next: usize,
-    /// The pause before the next poll, while nothing new comes.
+    /// Whether the current round has brought nothing so far.
+    quiet: bool,
+    /// The pause after a round that brought nothing.
     idle: Duration,
     /// When to poll again. A point in time, not a pause: a caller that keeps
     /// giving up on `next` early would start a pause over each time.
@@ -259,9 +262,18 @@ impl Subscription {
             if self.next_poll > Instant::now() {
                 tokio::time::sleep_until(self.next_poll.into()).await;
             }
-            self.idle = match self.step().await {
-                Ok(true) => Duration::ZERO,
-                Ok(false) => (self.idle * 2).clamp(Duration::from_millis(5), MAX_FEED_POLL),
+            let pause = match self.step().await {
+                Ok(found) => {
+                    self.quiet &= !found;
+                    let over = self.feeds.iter().all(|f| f.done);
+                    if !self.quiet {
+                        self.idle = Duration::ZERO;
+                    } else if over {
+                        self.idle = (self.idle * 2).clamp(Duration::from_millis(5), MAX_FEED_POLL);
+                    }
+                    // Not between the feeds: a busy one may be next.
+                    if over { self.idle } else { Duration::ZERO }
+                }
                 // These go away by themselves.
                 Err(
                     Error::Unavailable(_)
@@ -271,7 +283,7 @@ impl Subscription {
                 ) => MAX_FEED_POLL,
                 Err(e) => return Err(e),
             };
-            self.next_poll = Instant::now() + self.idle;
+            self.next_poll = Instant::now() + pause;
         }
     }
 
@@ -343,6 +355,7 @@ impl Subscription {
     /// history may have ended later than asked), and otherwise as far as
     /// all their groups have resolved.
     fn start_round(&mut self) {
+        self.quiet = true;
         for f in &mut self.feeds {
             f.done = false;
         }

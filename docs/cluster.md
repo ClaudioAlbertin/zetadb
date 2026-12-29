@@ -328,6 +328,7 @@ allows.
 | `pacing` | Storage does not keep up, so far that the write would not have finished by its deadline. |
 | `replication` | Too much is waiting for a majority of nodes to store it: the others, or the network to them, do not keep up. |
 | `transactions` | The node runs 1024 transactions across groups at once. Others wait for their turn, but for no more than half of the time they have. Or a group has too many transactions that wait for one another, single writes included. |
+| `unsent` | A client reads more than it takes: more than 128 MiB of answers wait to be sent to one of its connections. Have it read its answers faster, or ask for less at once. |
 | `forwarding` | Too many requests wait to be sent on to the leader of their group. |
 
 **Where is the bottleneck?**

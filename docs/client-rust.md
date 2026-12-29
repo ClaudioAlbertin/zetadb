@@ -1019,9 +1019,9 @@ this state", which is why events carry state and not diffs.
 ### What it costs
 
 The server keeps no state per subscriber. The client reads the feed a
-page at a time from any replica and polls, waiting up to 200 ms between
-polls while nothing changes, so a change arrives within about that
-time.
+page at a time from any replica and polls. After each round of all its
+keyspaces in which nothing changed it waits, for up to 200 ms, so a change
+arrives within about that time.
 
 ## Bulk operations
 
@@ -1125,7 +1125,7 @@ groups:
 | `KeyspaceNotFound`, `IndexNotFound` | No keyspace or index of that name. | Create it, or fix the name. |
 | `InvalidArgument`, `LimitExceeded(name)` | A malformed request, or one over a [limit](#limits), named in the error. | Fix the request. |
 | `AlreadyExists` | A keyspace or index of that name exists with another definition, or `insert` found a record. | Fix the schema; for a record, application logic. |
-| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, or too many transactions across groups under way, or a group with too many waiting for one another, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
+| `Overloaded { retry_after }` | The node is shedding load; the request did not run. A node with too many requests in hand, too many client connections, too many transactions across groups under way, or a group with too many waiting for one another, or a connection on which too many answers wait to be read, gives no `retry_after`; pacing does. | Back off, for `retry_after` if given, and retry. |
 | `DeadlineExceeded` | The deadline passed. For a write, it was not applied. | Retry, perhaps with a longer deadline. |
 | `Unavailable` | The cluster could not be reached in time. For a write, it was not applied. | Retry. |
 | `UnknownOutcome` | A write was sent and no answer came: it may or may not have been applied. | See [unknown outcomes](#retries-sessions-and-unknown-outcomes): read to find out, or retry with a condition. |

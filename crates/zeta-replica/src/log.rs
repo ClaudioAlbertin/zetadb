@@ -1463,9 +1463,18 @@ impl Storage for RaftLog {
         }
         let from = (low - gr.snap_index - 1) as usize;
         let to = (high - gr.snap_index - 1) as usize;
-        let mut out: Vec<Entry> = gr.entries.range(from..to).cloned().collect();
-        raft::util::limit_size(&mut out, max_size.into());
-        Ok(out)
+        let max = max_size.into().unwrap_or(u64::MAX);
+        // At least one, and no more than fit. The rest is not looked at: a
+        // follower that catches up asks again and again, while other groups
+        // wait for this lock (R-LAT-3).
+        let mut size = 0u64;
+        let fits = |e: &&Entry| {
+            let first = size == 0;
+            size = size.saturating_add(prost::Message::encoded_len(*e) as u64);
+            first || size <= max
+        };
+        let n = gr.entries.range(from..to).take_while(fits).count();
+        Ok(gr.entries.range(from..from + n).cloned().collect())
     }
 
     fn term(&self, idx: u64) -> raft::Result<u64> {
@@ -1535,6 +1544,28 @@ mod tests {
         (log.first()..=log.last())
             .map(|i| (i, log.term(i).unwrap()))
             .collect()
+    }
+
+    /// A follower far behind gets a message's worth at a time, and what comes
+    /// after that costs nothing.
+    // spec: R-REPL-1, R-LAT-3
+    #[test]
+    fn a_read_takes_no_more_than_fits() {
+        let mut log = open(&SimVfs::new());
+        let all: Vec<Entry> = (1..=100).map(|i| ent(i, 1, &[7; 100])).collect();
+        log.append(&all).unwrap();
+        let one = prost::Message::encoded_len(&all[0]) as u64;
+        let read = |low, max| {
+            let ctx = GetEntriesContext::empty(false);
+            log.entries(low, 101, max, ctx).unwrap()
+        };
+        for (max, n) in [(0, 1), (one, 1), (2 * one - 1, 1), (2 * one, 2)] {
+            let got = read(11, Some(max));
+            assert_eq!(got, all[10..10 + n], "at most {max} bytes");
+            assert_eq!(got.capacity(), n);
+        }
+        assert_eq!(read(1, None), all);
+        assert_eq!(read(1, Some(raft::NO_LIMIT)), all);
     }
 
     /// Entries appended together may be large: they go into records that

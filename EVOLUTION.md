@@ -1646,3 +1646,12 @@ The price: two rounds show whether they agree but have no real median, and a dat
 - Docker, one SSD, 2 CPUs and 2 GiB per node, 1 KiB, two runs of 20 s taking turns, main at 4b0f66c (locks) to 7dc563e (order), k/s: with 2,048 at once W7 16.5 to 36.8, W7z 2.0 to 28.3, W8 1.1 to 14.0; with 32 at once 7.5 to 9.4, 2.8 to 8.8, 1.2 to 6.0. Locks also failed up to 1,925 requests in a run, order none.
 - Within one group of three nodes W7 and W8 are about where they were: they wait for the log, not for each other.
 - A full disk looks like a hang: 60 s runs of 16 KiB writes need about 50 GB for three nodes, a full node stops, and without a majority every request waits out its deadline (#237). A run in which a node stopped now fails.
+
+## E-0335 · 2026-12-29 · Dead end · Savings read in the code that W1, W2, W3, W5, W7 and W8 do not show
+
+An outside review suggested them from the code. Each was built, tested, and taken out again, since each adds code: a strong read that looks up only its records (history floor in memory); a new log segment without waiting for the disk; no walk over all keyspaces while the directory is unchanged; no compaction planning while the files are unchanged; Raft messages decoded without copies.
+
+- Point reads 298.8 against 304.1 k/s before, transfers 67.8 against 70.7, inserts 106.0 against 106.6: at best nothing (Docker, SSD, one node, 2 CPUs and 2 GB, 2,048 at once, 1 KiB, 200,000 records, two runs of 20 s).
+- With 32 at once, transfers looked 20 % slower and inserts 18 % faster in those runs. Three runs of 60 s showed neither.
+- Not measured, and where they might still pay: data larger than memory (#238), and thousands of keyspaces.
+- Not a dead end, though taken out with them: a memtable that hands out references instead of copies. No scan (W4) was measured here, and the review measured scans of the engine alone up to a hundred times faster with large values and a small limit (#37).

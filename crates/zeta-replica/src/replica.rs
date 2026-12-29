@@ -2587,7 +2587,7 @@ impl Replica {
             if has_snapshot {
                 // raft-rs moves the applied index to the snapshot's as soon
                 // as this ready is advanced, so it must be durable by then.
-                log.writer().wait_all()?;
+                log.writer().wait_for(job)?;
             }
             let last = log.last();
             let messages = rd.take_persisted_messages();
@@ -2923,8 +2923,8 @@ impl Replica {
         }
         let log = self.node.mut_store();
         log.set_conf_state(conf, index, placed);
-        log.flush()?;
-        log.writer().wait_all()?;
+        let job = log.flush()?;
+        log.writer().wait_for(job)?;
         self.conf_changes += 1;
         Ok(())
     }
