@@ -211,6 +211,22 @@ message ScanRequest {
   bool reverse = 5;
   uint32 limit = 6;
   bytes cursor = 7; // empty: start from the beginning
+  // Only records that pass all of these (R-API-12).
+  repeated Filter filters = 8;
+}
+
+// The keys of one kind within bounds. A record is in it if scanning it would
+// return the record.
+message KeySpan {
+  string index = 1; // empty: the primary key
+  Bound start = 2;
+  Bound end = 3;
+}
+
+// Records in at least one of these spans, or with `not` in none.
+message Filter {
+  repeated KeySpan any = 1;
+  bool not = 2;
 }
 
 // One page of a keyspace's change feed (R-CDC-1..4). Any replica serves

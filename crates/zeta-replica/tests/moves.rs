@@ -417,6 +417,7 @@ fn assert_answers_nothing(db: &Db) {
         reverse: false,
         limit: 10,
         cursor: None,
+        filters: vec![],
     };
     assert!(not_leader(db.scan(&scan).unwrap_err()));
     assert_eq!(db.resolved_ts().unwrap(), 0);

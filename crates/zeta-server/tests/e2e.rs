@@ -273,6 +273,7 @@ async fn concurrent_writers_all_land() {
         reverse: false,
         limit: 1000,
         cursor: None,
+        filters: vec![],
     };
     loop {
         let page = c.scan(&req).await.unwrap();
@@ -2996,6 +2997,7 @@ async fn reads_in_every_mode() {
             reverse: false,
             limit: 10,
             cursor: None,
+            filters: vec![],
         })
         .await
         .unwrap();
@@ -4313,6 +4315,7 @@ async fn a_paged_scan_holds_its_snapshot() {
         reverse: false,
         limit: 3,
         cursor: None,
+        filters: vec![],
     };
     let page = c.scan(&req).await.unwrap();
     assert_eq!(held().await, 1);
@@ -4462,6 +4465,7 @@ async fn follower_reads_go_to_the_clients_zone() {
         reverse: false,
         limit: 2,
         cursor: None,
+        filters: vec![],
     };
     loop {
         let p = bounded.scan(&req).await.unwrap();
@@ -4713,6 +4717,7 @@ async fn batched_writes_load_and_range_deletes() {
                 reverse: false,
                 limit: 1000,
                 cursor: None,
+                filters: vec![],
             };
             let mut n = 0;
             loop {
@@ -5270,6 +5275,7 @@ async fn a_range_delete_step_ending_on_a_prefix_misses_nothing() {
             reverse: false,
             limit: 10,
             cursor: None,
+            filters: vec![],
         })
         .await
         .unwrap();
@@ -5395,6 +5401,83 @@ async fn bulk_writes_of_any_total_size_go_through() {
     assert!(start.elapsed() < Duration::from_secs(2), "without retries");
 }
 
+/// A filter leaves out what scanning its span would not return, and the metrics show
+/// how many records a scan visited for those it returned.
+// spec: R-API-12, R-OBS-1, R-WIRE-6
+#[tokio::test(flavor = "multi_thread")]
+async fn scans_filter_records() {
+    use zeta_client::{Scan, index_prefix, key, key_range};
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let db = zeta_client::Client::connect([server.addr.to_string()])
+        .await
+        .unwrap();
+    db.create_keyspace("k")
+        .index("by")
+        .index("tag")
+        .await
+        .unwrap();
+    let ops = (0..3000i64).map(|i| {
+        zeta_client::Op::put("k", key![i], "")
+            .index_key("by", key![i % 2])
+            .index_key("tag", key![i % 1000])
+    });
+    for r in db.batch().ops(ops).await {
+        r.unwrap();
+    }
+    let all = async |mut scan: Scan| {
+        let mut pks = Vec::new();
+        while let Some(item) = scan.next().await.unwrap() {
+            pks.push(item.record.pk);
+        }
+        pks
+    };
+    let is = |pks: &[i64]| pks.iter().map(|i| key![*i]).collect::<Vec<_>>();
+    let even = || index_prefix("by", key![0]);
+    let tag = |n: i64| index_prefix("tag", key![n]);
+    let low = || key_range(..key![2000]);
+    let scan = || db.scan("k");
+    let of_even = || scan().index_prefix("by", key![0]);
+    let found = all(of_even().filter_any([tag(7), tag(8)])).await;
+    assert_eq!(found, is(&[8, 1008, 2008]));
+    let found = all(of_even().filter(tag(8)).filter(low())).await;
+    assert_eq!(found, is(&[8, 1008]));
+    let admin = server.admin_addr.unwrap();
+    let counts = async || {
+        let (_, page) = admin_get(admin, "/metrics").await;
+        ["visited", "returned"].map(|n| metric(&page, &format!("zeta_scan_records_{n}_total ")))
+    };
+    let before = counts().await;
+    let found = all(scan().filter(tag(8)).reverse().limit(2)).await;
+    assert_eq!(found, is(&[2008, 1008]));
+    let after = counts().await;
+    assert_eq!(after[1] - before[1], 2);
+    assert_eq!(after[0] - before[0], 1992, "2999 to 1008");
+    let found = all(scan().filter_any([tag(7), tag(8)]).filter_not(even())).await;
+    assert_eq!(found, is(&[7, 1007, 2007]));
+    let page = scan().filter(tag(8)).limit(3).page(None).await.unwrap();
+    assert_eq!(page.items.len(), 3);
+    for bad in [
+        scan().filter_any([]),
+        scan().filter(index_prefix("", key![1])),
+    ] {
+        let e = bad.page(None).await.unwrap_err();
+        assert!(matches!(e, zeta_client::Error::InvalidArgument(_)), "{e}");
+    }
+    let e = scan()
+        .filter(index_prefix("none", key![1]))
+        .page(None)
+        .await;
+    assert!(
+        matches!(e, Err(zeta_client::Error::IndexNotFound(_))),
+        "{e:?}"
+    );
+}
+
 /// Pages of large records, or of small ones with large keys, stay within a
 /// response: scans, reads of many records and change feeds all get through
 /// them.
@@ -5444,6 +5527,7 @@ async fn pages_of_large_records_fit_in_a_response() {
         reverse: false,
         limit: 1000,
         cursor: None,
+        filters: vec![],
     };
     let mut seen = 0;
     loop {
@@ -7361,6 +7445,7 @@ async fn scan_pages_across_nodes_are_one_snapshot() {
                 reverse: false,
                 limit: 3,
                 cursor: cursor.into(),
+                filters: vec![],
             });
             let r = read_retrying(addr(id), mode, op, false).await;
             let Some(pb::response::Result::Scan(s)) = r.result else {

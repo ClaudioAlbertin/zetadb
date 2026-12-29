@@ -1279,6 +1279,7 @@ impl Sim {
             reverse: false,
             limit: DELETE_STEP,
             cursor: None,
+            filters: vec![],
         };
         let db = self.store(id).unwrap().replica(group).unwrap().db().clone();
         let page = db.scan(&req).unwrap_or_else(|e| panic!("{ctx}: {e}"));
@@ -1979,6 +1980,7 @@ impl Sim {
                         reverse: false,
                         limit: 1000,
                         cursor,
+                        filters: vec![],
                     }) {
                         Ok(p) => p,
                         Err(Error::KeyspaceNotFound(_)) => break,

@@ -330,6 +330,45 @@ pub fn bound(rng: &mut SimRng) -> Bound<Tuple> {
     }
 }
 
+/// From where to where: half the time a prefix, which finds more.
+fn bounds(rng: &mut SimRng) -> (Bound<Tuple>, Bound<Tuple>) {
+    if rng.chance(1, 2) {
+        let p = small_tuple(rng, 0, 1);
+        (Bound::Included(p.clone()), Bound::Included(p))
+    } else {
+        (bound(rng), bound(rng))
+    }
+}
+
+/// None as often as not, else up to three filters (R-API-12).
+fn filters(rng: &mut SimRng) -> Vec<Filter> {
+    let n = if rng.chance(1, 2) { 0 } else { rng.range(1, 4) };
+    let span = |rng: &mut SimRng| {
+        let index = match rng.below(40) {
+            0..=9 => None,
+            10..=28 => Some("by_t"),
+            29..=38 => Some("uniq"),
+            _ => Some(*rng.choose(&["late", "nope"])),
+        };
+        let (start, end) = bounds(rng);
+        KeySpan {
+            index: index.map(Into::into),
+            start,
+            end,
+        }
+    };
+    (0..n)
+        .map(|_| {
+            let none = rng.chance(1, 100);
+            let n = if none { 0 } else { rng.range(1, 3) };
+            Filter {
+                any: (0..n).map(|_| span(rng)).collect(),
+                not: rng.chance(1, 4),
+            }
+        })
+        .collect()
+}
+
 pub fn scan_request(rng: &mut SimRng) -> ScanRequest {
     let index = match rng.below(4) {
         0 => None,
@@ -355,6 +394,7 @@ pub fn scan_request(rng: &mut SimRng) -> ScanRequest {
             rng.range(1, 6) as u32
         },
         cursor: None,
+        filters: filters(rng),
     }
 }
 
@@ -469,6 +509,7 @@ pub fn records_diff(
                 reverse: false,
                 limit: 7,
                 cursor: None,
+                filters: vec![],
             };
             let got = scan_paged_with(&scan, &req);
             let want = model.scan_all(&req);

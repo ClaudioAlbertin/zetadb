@@ -14,6 +14,7 @@ use crate::tuple::Tuple;
 use crate::types::{IndexKey, Record, RecordRef, ScanItem, ScanPage, ScanRequest};
 
 use super::expiry::{expired, first_of};
+use super::filter::Filters;
 use super::ops::encode_key;
 use super::{APPLIED_INDEX, COMMIT_TS, Db, HISTORY_FLOOR, PIN_MARGIN_MS, as_ref, meta_u64_in};
 
@@ -297,7 +298,7 @@ impl At {
     /// A page of a scan ([`At::scan_each`]).
     pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
         let mut items = Vec::new();
-        let cursor = self.scan_each(req, |key, record| {
+        let scanned = self.scan_each(req, |key, record| {
             let item = ScanItem {
                 key: Tuple::decode(key)?,
                 record: record.to_record()?,
@@ -309,21 +310,21 @@ impl At {
         Ok(ScanPage {
             items,
             ts: self.ts,
-            cursor,
+            cursor: scanned.cursor,
         })
     }
 
     /// Hand the records of a scan's page to `f` where they are stored, each with
     /// the encoded key that matched. `f` says how many bytes the record takes in
-    /// the page, which ends at [`MAX_SCAN_BYTES`]. Returns the page's cursor. A
-    /// cursor asked for must come from a page at the same timestamp. A page
-    /// also ends after passing over [`MAX_PASSED`] expired records, so
-    /// it may be short, or empty, and still have a cursor (R-API-9).
+    /// the page, which ends at [`MAX_SCAN_BYTES`]. A cursor asked for must come from
+    /// a page at the same timestamp. A page also ends after passing over
+    /// [`MAX_PASSED`] records that have expired (R-API-9) or that a filter leaves
+    /// out (R-API-12), so it may be short, or empty, and still have a cursor.
     pub fn scan_each(
         &self,
         req: &ScanRequest,
         mut f: impl FnMut(&[u8], &RecordRef<'_>) -> Result<usize>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Scanned> {
         let (cat, ts) = (&self.cat, self.ts);
         let cursor = match req.cursor.as_deref() {
             None => None,
@@ -338,6 +339,7 @@ impl At {
         };
         let ks = cat.get(&req.keyspace)?;
         let idx: Option<&IndexMeta> = req.index.as_deref().map(|i| ks.index(i)).transpose()?;
+        let filters = Filters::new(ks, &req.filters)?;
         if req.limit == 0 {
             return Err(Error::InvalidArgument(
                 "scan limit must be at least 1".into(),
@@ -357,33 +359,76 @@ impl At {
                 lo = Bound::Excluded(c.to_vec());
             }
         }
-        let mut page = Page::new(req.limit);
+        let mut page = Page::new(req.limit, &filters);
         let mut visit = |page: &mut Page, key: &[u8], r: &RecordRef<'_>| {
             let expired = expired(r.expires_at_ms, ts);
-            let size = if expired { r.value.len() } else { f(key, r)? };
-            Ok(page.add(size, expired))
+            if expired {
+                page.pass(r.value.len());
+            } else {
+                page.add(f(key, r)?);
+            }
+            Ok(page.is_full())
         };
-        // Where the scan stopped, if it did before its end.
+        let bounds = (as_ref(&lo), as_ref(&hi));
+        let cursor = match idx {
+            Some(idx) => self.scan_index(
+                ks,
+                idx,
+                &filters,
+                bounds,
+                req.reverse,
+                &mut page,
+                &mut visit,
+            ),
+            None => self.scan_records(ks, &filters, bounds, req.reverse, &mut page, &mut visit),
+        }?;
+        Ok(Scanned {
+            cursor,
+            visited: page.returned + page.passed,
+        })
+    }
+
+    /// `visit` the records within the bounds that pass the filters, until the page
+    /// is full. Returns its cursor.
+    fn scan_records(
+        &self,
+        ks: &KeyspaceDef,
+        filters: &Filters,
+        (lo, hi): (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        page: &mut Page,
+        visit: &mut Visit<'_>,
+    ) -> Result<Option<Vec<u8>>> {
+        let pk = |k: &[u8]| PREFIX_LEN..k.len() - 1;
+        // A value that lies apart is read only if the record passes.
+        let passes = |k: &[u8], start: &[u8]| {
+            let pk = &k[pk(k)];
+            Ok(filters.may_pass(pk) && filters.pass(pk, start)?)
+        };
         let mut last = None;
-        let (lo, hi) = (as_ref(&lo), as_ref(&hi));
-        if let Some(idx) = idx {
-            return self.scan_index(ks, idx, (lo, hi), req.reverse, &mut page, &mut visit);
-        }
-        self.view.scan_parts(lo, hi, req.reverse, |k, v| {
-            let pk = &k[PREFIX_LEN..k.len() - 1];
-            let full = visit(&mut page, pk, &record_at(ks, pk, v)?)?;
-            last = full.then(|| self.cursor_at(k));
-            Ok(!full)
-        })?;
+        self.view
+            .scan_wanted(lo, hi, reverse, passes, |k, v, passed| {
+                let full = if passed {
+                    let pk = &k[pk(k)];
+                    visit(page, pk, &record_at(ks, pk, v)?)?
+                } else {
+                    page.pass(v.0.len());
+                    page.is_full()
+                };
+                last = full.then(|| self.cursor_at(k));
+                Ok(!full)
+            })?;
         Ok(last)
     }
 
-    /// `visit` the records that the entries of an index within the bounds point to,
-    /// until the page is full. Returns its cursor.
+    /// `visit` the records that the entries of an index within the bounds point to
+    /// and that pass the filters, until the page is full. Returns its cursor.
+    #[allow(clippy::too_many_arguments)]
     fn scan_index(
         &self,
         ks: &KeyspaceDef,
         idx: &IndexMeta,
+        filters: &Filters,
         (lo, hi): (Bound<&[u8]>, Bound<&[u8]>),
         reverse: bool,
         page: &mut Page,
@@ -402,10 +447,19 @@ impl At {
             } else {
                 &rest[key_len + 1..]
             };
+            if !filters.may_pass(pk) {
+                batch.pass(pk.len());
+                last = self.read_full(ks, &mut batch, page, visit, k)?;
+                return Ok(last.is_none());
+            }
             let at = layout::record_key(ks.id, pk);
             let full = self.view.get_found_with(&at, |found| match found {
+                Some((_, found)) if !filters.pass(pk, found.start())? => {
+                    batch.pass(found.start().len());
+                    Ok(false)
+                }
                 // At hand: it need not wait for others, unless some are before it.
-                Some((_, Found::Whole(b))) if batch.entries.is_empty() => {
+                Some((_, Found::Whole(b))) if batch.is_empty() => {
                     visit(page, &rest[..key_len], &record_at(ks, pk, (b, &[]))?)
                 }
                 Some((_, found)) => {
@@ -417,11 +471,11 @@ impl At {
                     idx.name
                 ))),
             })??;
-            if full {
-                last = Some(self.cursor_at(k));
-            } else if batch.is_full(page) {
-                last = self.read_batch(ks, &mut batch, page, visit)?;
-            }
+            last = if full {
+                Some(self.cursor_at(k))
+            } else {
+                self.read_full(ks, &mut batch, page, visit, k)?
+            };
             Ok(last.is_none())
         })?;
         match last {
@@ -430,8 +484,26 @@ impl At {
         }
     }
 
+    /// [`At::read_batch`] once the batch is full, or the page is with what was passed
+    /// over up to the entry `k`.
+    fn read_full(
+        &self,
+        ks: &KeyspaceDef,
+        batch: &mut Batch,
+        page: &mut Page,
+        visit: &mut Visit<'_>,
+        k: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        // Nothing waits, or not enough does yet.
+        if batch.is_empty() && batch.passed == 0 || !batch.is_empty() && !batch.is_full(page) {
+            return Ok(None);
+        }
+        let last = self.read_batch(ks, batch, page, visit)?;
+        Ok(last.or_else(|| page.is_full().then(|| self.cursor_at(k))))
+    }
+
     /// `visit` the records of `batch` and empty it. Returns the page's cursor if it
-    /// is full.
+    /// is full with one of them.
     fn read_batch(
         &self,
         ks: &KeyspaceDef,
@@ -444,9 +516,15 @@ impl At {
             let (k, pk) = (&batch.buf[e.entry.clone()], &batch.buf[e.pk.clone()]);
             let key = &k[PREFIX_LEN..][..e.key_len];
             if visit(page, key, &record_at(ks, pk, e.record.parts(&batch.buf))?)? {
+                // The page did visit them, though the next one does so again.
+                page.passed += batch.passed;
                 return Ok(Some(self.cursor_at(k)));
             }
         }
+        // Last, so that a page never ends for them at a record before them: the next
+        // one would pass over them again.
+        page.bytes += batch.passed * page.each + batch.passed_bytes;
+        page.passed += batch.passed;
         batch.clear();
         Ok(None)
     }
@@ -455,6 +533,14 @@ impl At {
     fn cursor_at(&self, k: &[u8]) -> Vec<u8> {
         [&self.ts.to_be_bytes()[..], k].concat()
     }
+}
+
+/// What a scan's page came to.
+pub struct Scanned {
+    /// Where the next page goes on; `None` if this was the last.
+    pub cursor: Option<Vec<u8>>,
+    /// The records it read, returned or not.
+    pub visited: usize,
 }
 
 /// Takes a record of a scan, with the key that matched, and says whether it ends the
@@ -473,6 +559,9 @@ struct Batch {
     buf: Vec<u8>,
     /// How long the records are together.
     bytes: usize,
+    /// Records passed over since the first of the entries.
+    passed: usize,
+    passed_bytes: usize,
 }
 
 struct BatchEntry {
@@ -503,17 +592,34 @@ impl Batch {
         Ok(())
     }
 
+    /// Count a record that is passed over after `bytes` of it were read.
+    fn pass(&mut self, bytes: usize) {
+        self.passed += 1;
+        self.passed_bytes += bytes;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether to read them now: enough are here, or the page may end with them.
     fn is_full(&self, page: &Page) -> bool {
         self.entries.len() >= BATCH
             || page.returned + self.entries.len() >= page.limit
-            || page.bytes + self.bytes >= MAX_SCAN_BYTES
+            || page.passed + self.passed >= MAX_PASSED
+            || page.bytes
+                + self.bytes
+                + (self.entries.len() + self.passed) * page.each
+                + self.passed_bytes
+                >= MAX_SCAN_BYTES
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.buf.clear();
         self.bytes = 0;
+        self.passed = 0;
+        self.passed_bytes = 0;
     }
 }
 
@@ -522,31 +628,40 @@ struct Page {
     limit: usize,
     returned: usize,
     bytes: usize,
-    /// Expired records passed over, not yet deleted (R-API-9).
-    passed: u32,
+    /// Records passed over: expired ones not yet deleted (R-API-9), and those that
+    /// a filter leaves out (R-API-12).
+    passed: usize,
+    /// What each record counts for besides its bytes, so that neither small ones
+    /// can be too many, nor long filters compared with too many.
+    each: usize,
 }
 
 impl Page {
-    fn new(limit: u32) -> Page {
+    fn new(limit: u32, filters: &Filters) -> Page {
         Page {
             limit: limit as usize,
             returned: 0,
             bytes: 0,
             passed: 0,
+            each: EMPTY_ENTRY_BYTES + filters.size,
         }
     }
 
-    /// Count a record that takes `bytes`, or that has expired and is passed over, and
-    /// a little more for each, so that small ones cannot be too many.
-    /// Returns whether the page ends with it.
-    fn add(&mut self, bytes: usize, expired: bool) -> bool {
-        self.bytes += EMPTY_ENTRY_BYTES + bytes;
-        if expired {
-            self.passed += 1;
-        } else {
-            self.returned += 1;
-        }
-        // Never at the first record if it has expired: when a range is
+    /// Count a record that takes `bytes`.
+    fn add(&mut self, bytes: usize) {
+        self.bytes += self.each + bytes;
+        self.returned += 1;
+    }
+
+    /// Count a record that is passed over after `bytes` of it were read.
+    fn pass(&mut self, bytes: usize) {
+        self.bytes += self.each + bytes;
+        self.passed += 1;
+    }
+
+    /// Whether the page ends here.
+    fn is_full(&self) -> bool {
+        // Never at the first record if it is passed over: when a range is
         // deleted, the next page begins at the same one again.
         let nowhere_yet = self.returned == 0 && self.passed == 1;
         let large = self.bytes >= MAX_SCAN_BYTES && !nowhere_yet;

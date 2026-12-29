@@ -7,8 +7,8 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    BatchOp, Component, Condition, Error, IndexDef, IndexKey, Origin, Record, Target, Tuple, Txn,
-    TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, Error, Filter, IndexDef, IndexKey, KeySpan, Origin, Record,
+    Target, Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
 
 mod scan;
@@ -267,6 +267,37 @@ pub fn bound_from_pb(b: Option<pb::Bound>) -> Result<Bound<Tuple>, Error> {
         Some(Kind::Included(t)) => Bound::Included(tuple_from_pb(Some(t))?),
         Some(Kind::Excluded(t)) => Bound::Excluded(tuple_from_pb(Some(t))?),
     })
+}
+
+/// A scan's filters, or what is wrong with them.
+pub fn filters_from_pb(filters: Vec<pb::Filter>) -> Result<Vec<Filter>, Error> {
+    let span = |s: pb::KeySpan| {
+        Ok(KeySpan {
+            index: (!s.index.is_empty()).then_some(s.index),
+            start: bound_from_pb(s.start)?,
+            end: bound_from_pb(s.end)?,
+        })
+    };
+    let filter = |f: pb::Filter| {
+        Ok(Filter {
+            any: f.any.into_iter().map(span).collect::<Result<_, Error>>()?,
+            not: f.not,
+        })
+    };
+    filters.into_iter().map(filter).collect()
+}
+
+pub fn filters_to_pb(filters: &[Filter]) -> Vec<pb::Filter> {
+    let span = |s: &KeySpan| pb::KeySpan {
+        index: s.index.clone().unwrap_or_default(),
+        start: Some(bound_to_pb(&s.start)),
+        end: Some(bound_to_pb(&s.end)),
+    };
+    let filter = |f: &Filter| pb::Filter {
+        any: f.any.iter().map(span).collect(),
+        not: f.not,
+    };
+    filters.iter().map(filter).collect()
 }
 
 pub fn index_defs_to_pb(defs: &[IndexDef]) -> Vec<pb::IndexDef> {

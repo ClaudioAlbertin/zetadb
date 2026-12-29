@@ -238,6 +238,20 @@ func ExampleClient_Scan_index() {
 	// [1 1003] rug
 }
 
+// User 1's orders with a status.
+func ExampleWhere() {
+	shipped := zeta.Where(zeta.IndexPrefix("status", "shipped"))
+	for item, err := range db.Scan(ctx, "orders", zeta.KeyPrefix(1), shipped, zeta.Reverse()) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%v %s\n", item.Record.PK, item.Record.Value)
+	}
+	// Output:
+	// [1 1003] rug
+	// [1 1001] lamp
+}
+
 func ExampleClient_ScanPage() {
 	var cursor zeta.ScanCursor // Bytes, which a web page can send back.
 	for {

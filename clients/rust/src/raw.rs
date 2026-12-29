@@ -894,6 +894,7 @@ impl Client {
                 .clone()
                 .map(bytes::Bytes::from)
                 .unwrap_or_default(),
+            filters: wire::filters_to_pb(&req.filters),
         });
         match self.call_ts(op).await? {
             (pb::response::Result::Scan(s), ts) => Ok(ScanPage {

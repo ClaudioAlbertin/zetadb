@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -83,6 +84,43 @@ fn put(pk: u64, value: &[u8], key: Option<u64>, ttl_ms: Option<u64>) -> WriteOp 
         keys: key.map(|k| vec![IndexKey::new("uniq", tuple![k])]),
         cond: None,
         ttl_ms,
+    }
+}
+
+/// A scan that filters reads the values of the records it returns, and of no others:
+/// in the order of their primary keys or of an index, filtered on either.
+// spec: R-API-12
+#[test]
+fn a_filtered_scan_reads_no_value_it_leaves_out() {
+    let mut l = Log::new();
+    let value = vec![7u8; 100 << 10];
+    for pk in 0..40 {
+        l.entry(pk, &[BatchOp::Write(put(pk, &value, Some(100 + pk), None))]);
+    }
+    l.flush();
+    let within = |index: Option<&str>, from: u64, to: u64| Filter {
+        any: vec![KeySpan {
+            index: index.map(Into::into),
+            start: Bound::Included(tuple![from]),
+            end: Bound::Excluded(tuple![to]),
+        }],
+        not: false,
+    };
+    for index in [None, Some("uniq")] {
+        for filter in [within(None, 20, 25), within(Some("uniq"), 120, 125)] {
+            let mut req = ScanRequest::prefix("a", index, tuple![], 100);
+            req.filters = vec![filter];
+            for reverse in [false, true] {
+                req.reverse = reverse;
+                let page = l.db.scan(&req).unwrap();
+                assert_eq!(page.cursor, None);
+                let mut pks: Vec<_> = page.items.iter().map(|i| i.record.pk.clone()).collect();
+                pks.sort();
+                assert_eq!(pks, (20..25u64).map(|i| tuple![i]).collect::<Vec<_>>());
+                assert!(page.items.iter().all(|i| i.record.value == value));
+                assert_eq!(l.blob_reads(), 5, "{req:?}");
+            }
+        }
     }
 }
 

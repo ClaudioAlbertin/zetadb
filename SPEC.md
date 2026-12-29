@@ -229,7 +229,7 @@ value size.
 | Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
-| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that has expired |
+| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that it passes over |
 | Max client sessions (R-API-6), per shard | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
@@ -272,7 +272,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
-| `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
+| `scan(ks, index_or_primary, range, dir, limit, cursor?, filters?)` | Ordered iteration (R-DATA-6), without the records that a filter leaves out (R-API-12). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
 | `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). |
@@ -494,6 +494,28 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     feeds (R-CDC-1), unless the expiry is the same as before. Several in
     one entry are changes even if the last restores what the first found:
     a change feed may then deliver the same state again.
+
+- **R-API-12** [PROPOSED] **Filters on scans** (E-0344). A scan may carry
+  filters, which only cut down what its index and bounds find.
+  - **A filter names spans,** each made like a scan's own: an index, or the
+    primary key, with bounds. A record is in a span if scanning that span
+    would return it. So of several keys in one index, one within the bounds
+    is enough.
+  - A filter lets through the records in **at least one** of its spans, or if
+    it is negated those in **none**. Several filters must **all** let a record
+    through.
+  - **Values are opaque** (R-DATA-3), so what is to be filtered on must be in
+    a key. The order, and what is visited, depend on the scan's index and
+    bounds alone; the server chooses no other index (R-DATA-6).
+  - **The limit** counts the records returned, not those visited.
+  - **Bounded work.** A page ends after passing 1000 records that it does not
+    return, expired ones (R-API-9) included, or once it has read 4 MiB, them
+    included. So it may be short or empty and still have a cursor. Client
+    libraries fetch on until they have what was asked for.
+  - A filter is decided before the value is fetched, if that is kept apart
+    from the tree (E-0102), so what it leaves out costs no read of a value.
+  - An unknown index fails with `IndexNotFound`, and a filter without a span
+    with `InvalidArgument`.
 
 ### 3.2 Consistency [PROPOSED]
 

@@ -143,12 +143,19 @@ func (c *Client) GetMany(ctx context.Context, keyspace string, pks []Tuple, opts
 	return out, nil
 }
 
-// ScanOption is [Reverse] or [Limit].
+// ScanOption is [Reverse], [Limit], [Where], [WhereAny] or [WhereNot].
 type ScanOption interface{ applyScan(*scanOptions) }
 
 type scanOptions struct {
 	reverse bool
 	limit   *int
+	filters []filter
+}
+
+// filter keeps the records in at least one of any, or with not those in none.
+type filter struct {
+	any []Span
+	not bool
 }
 
 type scanOption func(*scanOptions)
@@ -160,6 +167,30 @@ func Reverse() ScanOption { return scanOption(func(s *scanOptions) { s.reverse =
 
 // Limit ends a scan after n records.
 func Limit(n int) ScanOption { return scanOption(func(s *scanOptions) { s.limit = &n }) }
+
+// Where leaves out the records that are not in all of these spans: those that
+// scanning one of them would not return. A record with several keys in an index
+// is in a span if one of them is. Several of these options all have to hold.
+//
+// The scan still visits every record in its own span. If a filter leaves out
+// most of them, an index with both keys, such as customer and status, is faster.
+func Where(spans ...Span) ScanOption {
+	return scanOption(func(s *scanOptions) {
+		for _, span := range spans {
+			s.filters = append(s.filters, filter{any: []Span{span}})
+		}
+	})
+}
+
+// WhereAny leaves out the records that are in none of these spans: see [Where].
+func WhereAny(spans ...Span) ScanOption {
+	return scanOption(func(s *scanOptions) { s.filters = append(s.filters, filter{any: spans}) })
+}
+
+// WhereNot leaves out the records that are in this span: see [Where].
+func WhereNot(span Span) ScanOption {
+	return scanOption(func(s *scanOptions) { s.filters = append(s.filters, filter{[]Span{span}, true}) })
+}
 
 // ScanItem is a record that a scan found.
 type ScanItem struct {
@@ -269,6 +300,9 @@ func newScan(keyspace string, what Span, opts []ScanOption) (*pb.ScanRequest, *i
 		if req.Index = *index; req.Index == "" { // It would mean the primary key.
 			return nil, nil, invalid("a scan of an index without a name")
 		}
+	}
+	for _, f := range o.filters {
+		req.Filters = append(req.Filters, e.filter(f))
 	}
 	return req, o.limit, e.err
 }

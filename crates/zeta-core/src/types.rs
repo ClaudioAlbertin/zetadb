@@ -390,9 +390,43 @@ pub struct ScanRequest {
     pub start: Bound<Tuple>,
     pub end: Bound<Tuple>,
     pub reverse: bool,
+    /// How many records a page returns at most, not counting those that a
+    /// filter leaves out.
     pub limit: u32,
     /// Opaque cursor from a previous page.
     pub cursor: Option<Vec<u8>>,
+    /// Only records that pass all of these.
+    pub filters: Vec<Filter>,
+}
+
+/// The keys of one kind within bounds, with the prefix semantics of
+/// [`ScanRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeySpan {
+    /// `None` for the primary key.
+    pub index: Option<String>,
+    pub start: Bound<Tuple>,
+    pub end: Bound<Tuple>,
+}
+
+impl KeySpan {
+    /// Whether a record is in it: whether scanning it would return the record.
+    /// Structural, independent of the byte encoding.
+    pub fn holds(&self, pk: &Tuple, keys: &[IndexKey]) -> bool {
+        let within = |k| in_bounds(k, &self.start, &self.end);
+        match &self.index {
+            None => within(pk),
+            Some(i) => keys.iter().any(|k| &k.index == i && within(&k.key)),
+        }
+    }
+}
+
+/// What a scan returns of the records it visits (R-API-12): those in at least
+/// one of `any`, or with `not` those in none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter {
+    pub any: Vec<KeySpan>,
+    pub not: bool,
 }
 
 impl ScanRequest {
@@ -411,6 +445,7 @@ impl ScanRequest {
             reverse: false,
             limit,
             cursor: None,
+            filters: vec![],
         }
     }
 }

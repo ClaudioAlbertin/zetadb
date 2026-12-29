@@ -1106,6 +1106,10 @@ func TestBadRequestsAreRefused(t *testing.T) {
 	check(c.ScanPage(ctx, "k", nil, nil))
 	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Limit(0)))
 	check(c.ScanPage(ctx, "k", IndexPrefix(""), nil)) // Not the primary key.
+	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Where(IndexPrefix(""))))
+	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, Where(nil)))
+	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, WhereAny()))
+	check(c.ScanPage(ctx, "k", KeyPrefix(), nil, WhereNot(KeyPrefix(int8(1)))))
 	for _, scan := range []iter.Seq2[ScanItem, error]{
 		c.Scan(ctx, "k", KeyPrefix(int8(1))), c.Scan(ctx, "k", KeyPrefix(), Limit(-1)),
 	} {

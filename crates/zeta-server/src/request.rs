@@ -794,6 +794,7 @@ impl Call<'_> {
             reverse: s.reverse,
             limit: s.limit,
             cursor: (!s.cursor.is_empty()).then(|| s.cursor.to_vec()),
+            filters: wire::filters_from_pb(s.filters)?,
         };
         let cursor = req.cursor.as_deref().map(Db::scan_cursor_ts).transpose()?;
         let (db, hlc, deadline) = (self.db, &self.ctx.hlc, self.deadline);
@@ -811,10 +812,12 @@ impl Call<'_> {
                 let ts = at.ts();
                 let page = move |req: &ScanRequest| {
                     let mut items = wire::ScanItems::default();
-                    let next = at.scan_each(req, |key, r| items.add(key, r, req.limit))?;
-                    Ok((items.into_items(), next))
+                    let scanned = at.scan_each(req, |key, r| items.add(key, r, req.limit))?;
+                    Ok((items.into_items(), scanned))
                 };
-                Ok((from_disk(ctx, deadline, req, page).await?, ts))
+                let (items, scanned) = from_disk(ctx, deadline, req, page).await?;
+                ctx.gauges.scans.count(scanned.visited, items.len());
+                Ok(((items, scanned.cursor), ts))
             },
             |((items, next), ts)| {
                 if next.is_some() && cursor.is_none() {
@@ -914,6 +917,7 @@ impl Call<'_> {
             reverse: false,
             limit: zeta_core::limits::MAX_BATCH_OPS as u32,
             cursor: None,
+            filters: vec![],
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.

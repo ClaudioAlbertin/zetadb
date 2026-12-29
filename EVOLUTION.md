@@ -1728,3 +1728,12 @@ The owner approved it. A group cut its log only at half of `--follower-log-size`
 - **Cost:** a follower does not know what others need. If it becomes the leader while another is behind by more than that, that one needs a snapshot, where up to 512 MiB would have done before. A steady leader keeps what is needed.
 - **Test changed:** a simulation allowed 12 log files at its end. More seeds broke that with the old rule too (#257), so it now waits for at most 5.
 - **Rejected:** a limit in time, as memory would grow with the write rate; another setting.
+
+## E-0344 · 2026-12-29 · Decision · A scan's filter is a further span
+
+The owner approved [proposals/scan-filters.md](proposals/scan-filters.md): scans can leave out records by any of their keys (R-API-12).
+
+- **A span, not a language of conditions:** whoever can scan can filter, and the rule is one sentence. Values stay opaque.
+- **No choice of index:** the scan's own decides order and cost, and two counters show when an index is missing.
+- **Rejected:** a limit that counts what is visited, as in DynamoDB, which surprises callers.
+- **Learned while building it:** values wait in batches to be loaded together (E-0341), so what is passed over meanwhile has to count after them. Else a page would end at the first of them, and the next pass over the same thousand records again.

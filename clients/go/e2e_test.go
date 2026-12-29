@@ -514,6 +514,38 @@ func TestBulkAndScans(t *testing.T) {
 	require.EqualValues(t, 2000, must(c.DeleteRange(ctx, "x", zeta.KeyRange(zeta.Unbounded(), zeta.Unbounded())))(t))
 }
 
+// A filter leaves out what scanning its span would not return.
+// spec: R-API-12, R-WIRE-6
+func TestScanFilters(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 1, 1).connect(t), t.Context()
+	require.NoError(t, c.CreateKeyspace(ctx, "k", zeta.Index("by"), zeta.Index("tag")))
+	for i := range 3000 {
+		keys := []zeta.PutOption{zeta.IndexKey("by", i%2), zeta.IndexKey("tag", i%1000)}
+		must(c.Put(ctx, "k", zeta.Key(i), nil, keys...))(t)
+	}
+	scan := func(what zeta.Span, opts ...zeta.ScanOption) (pks []int64) {
+		t.Helper()
+		for item, err := range c.Scan(ctx, "k", what, opts...) {
+			require.NoError(t, err)
+			pks = append(pks, item.Record.PK[0].(int64))
+		}
+		return pks
+	}
+	even, low := zeta.IndexPrefix("by", 0), zeta.KeyRange(zeta.Unbounded(), zeta.Excluded(zeta.Key(2000)))
+	seven, eight := zeta.IndexPrefix("tag", 7), zeta.IndexPrefix("tag", 8)
+	all := zeta.KeyPrefix()
+	require.Equal(t, []int64{8, 1008, 2008}, scan(even, zeta.WhereAny(seven, eight)))
+	require.Equal(t, []int64{8, 1008}, scan(even, zeta.Where(eight, low)))
+	require.Equal(t, []int64{8, 1008}, scan(all, zeta.Where(eight), zeta.Where(low)))
+	require.Equal(t, []int64{2008, 1008}, scan(all, zeta.Where(eight), zeta.Reverse(), zeta.Limit(2)))
+	require.Equal(t, []int64{7, 1007, 2007}, scan(all, zeta.WhereAny(seven, eight), zeta.WhereNot(even)))
+	page := must(c.ScanPage(ctx, "k", all, nil, zeta.Where(eight), zeta.Limit(3)))(t)
+	require.Len(t, page.Items, 3)
+	_, err := c.ScanPage(ctx, "k", all, nil, zeta.Where(zeta.IndexPrefix("none", 1)))
+	require.ErrorIs(t, err, zeta.ErrIndexNotFound)
+}
+
 // A read says on request which snapshot it read, whether it found a record or
 // not, and a read at that timestamp finds the same.
 // spec: R-CONS-4, R-CONS-6

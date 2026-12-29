@@ -1432,6 +1432,16 @@ impl<'a> RunCursor<'a> {
         }
     }
 
+    /// As much of the current entry's value as lies in the run itself.
+    pub fn start(&self) -> Option<&[u8]> {
+        let (b, i) = self.cur.as_ref()?;
+        match b.raw(*i) {
+            Raw::Put(v) => Some(v),
+            Raw::Delete => None,
+            Raw::Blob(v) => Some(split_blob(v).0),
+        }
+    }
+
     /// Read the current entry's blob value, if it has one, for `value`.
     /// The merge calls this only for the entry it returns, so shadowed
     /// versions are never read.

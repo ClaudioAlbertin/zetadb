@@ -20,7 +20,7 @@ use zeta_core::{hlc, layout};
 use crate::admin::readiness;
 use crate::ctx::Ctx;
 use crate::export;
-use crate::metrics::{BOUNDS_NS, GroupStatus, LINKS, Totals, Traffic};
+use crate::metrics::{BOUNDS_NS, GroupStatus, LINKS, Scans, Totals, Traffic};
 use crate::process;
 use crate::vfs::Disk;
 
@@ -308,6 +308,21 @@ fn limits(ctx: &Ctx, page: &mut Page) {
         "Times a connection had its most requests in hand or answers to be sent \
          (--max-requests-per-connection), and was not read further until one was sent.",
         g.conn_waits.load(Ordering::Relaxed),
+    );
+    let scanned = |get: fn(&Scans) -> &AtomicU64| -> u64 {
+        let counts = g.scans.iter().map(get);
+        counts.map(|n| n.load(Ordering::Relaxed)).sum()
+    };
+    page.counter(
+        "zeta_scan_records_visited_total",
+        "Records that scans read, those that a filter left out and expired ones included.",
+        scanned(|s| &s.visited),
+    );
+    page.counter(
+        "zeta_scan_records_returned_total",
+        "Records that scans returned. Far fewer than they visited means that an index is \
+         missing for what they filter on (R-API-12).",
+        scanned(|s| &s.returned),
     );
 }
 

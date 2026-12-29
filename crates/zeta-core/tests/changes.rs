@@ -82,6 +82,7 @@ fn records(model: &Model, start: &Bound<Tuple>, end: &Bound<Tuple>) -> BTreeMap<
         reverse: false,
         limit: 1,
         cursor: None,
+        filters: vec![],
     };
     model
         .scan_all(&req)

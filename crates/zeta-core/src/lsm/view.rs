@@ -242,6 +242,30 @@ impl ReadView {
         self.scan_newest(lo, hi, reverse, |k, _, v| v.map_or(Ok(true), |v| f(k, v)))
     }
 
+    /// As [`ReadView::scan_parts`], but for an entry that `want` refuses, by its
+    /// key and as much of its value as is there without reading a blob file, `f`
+    /// has only that much, and false.
+    pub fn scan_wanted(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        mut want: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+        mut f: impl FnMut(&[u8], Parts<'_>, bool) -> Result<bool>,
+    ) -> Result<()> {
+        let mut merge = self.merge(lo, hi, reverse)?;
+        let mut f = |k: &[u8], v: Option<Parts<'_>>, wanted| match v {
+            Some(v) => f(k, v, wanted),
+            None => Ok(true),
+        };
+        while let Some(go) = merge.next_wanted(&mut want, &mut f)? {
+            if !go? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// As [`ReadView::scan_ts`], deletions included.
     fn scan_newest(
         &self,
@@ -250,6 +274,22 @@ impl ReadView {
         reverse: bool,
         mut f: impl FnMut(&[u8], u64, Option<Parts<'_>>) -> Result<bool>,
     ) -> Result<()> {
+        let mut merge = self.merge(lo, hi, reverse)?;
+        while let Some(go) = merge.next_with(&mut f)? {
+            if !go? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every source's entries within the bounds, in order.
+    fn merge(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<Merge<Source<'_>>> {
         let owned = |b: Bound<&[u8]>| b.map(|x| x.to_vec());
         let (lo, hi) = (owned(lo), owned(hi));
         let v = &self.version;
@@ -288,13 +328,7 @@ impl ReadView {
                 self.ts,
             )));
         }
-        let mut merge = Merge::new(sources, reverse, false)?;
-        while let Some(go) = merge.next_with(&mut f)? {
-            if !go? {
-                break;
-            }
-        }
-        Ok(())
+        Merge::new(sources, reverse, false)
     }
 }
 

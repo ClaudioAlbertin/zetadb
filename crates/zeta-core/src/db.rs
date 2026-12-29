@@ -27,6 +27,7 @@ use crate::{layout, session};
 mod batch;
 mod changes;
 mod expiry;
+mod filter;
 mod meta;
 mod nodes;
 mod ops;
