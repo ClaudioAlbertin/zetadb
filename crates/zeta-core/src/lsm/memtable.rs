@@ -22,10 +22,10 @@ use bytes::{Bytes, BytesMut};
 use super::view::Written;
 
 /// A value, or `None` for a deletion (a tombstone).
-pub type Slot = Option<Vec<u8>>;
+pub type Slot = Option<Bytes>;
 /// One entry as sources yield it: a key, its version's commit timestamp,
-/// and its value or tombstone.
-pub type Entry = (Vec<u8>, u64, Slot);
+/// and its value or tombstone. Key and value share the memtable's memory.
+pub type Entry = (Bytes, u64, Slot);
 
 /// Rough memory per entry in the map besides its key and value: the key's
 /// handle and inline head (48 bytes), one inline version (48) and the
@@ -558,8 +558,8 @@ impl Memtable {
     }
 
     /// Up to `max` entries visible at `seq` and `ts` within the bounds, in
-    /// order: each key's newest such version. Copies them out, so no lock
-    /// is held while the caller works.
+    /// order: each key's newest such version. No lock is held while the
+    /// caller works with them.
     pub fn chunk(
         &self,
         lo: Bound<&[u8]>,
@@ -588,7 +588,7 @@ impl Memtable {
                 ))
             });
             let pick = |(k, vs): (&Key, &Versions)| {
-                visible(vs, seq, ts).map(|(t, v)| (k.bytes.to_vec(), t, v))
+                visible(vs, seq, ts).map(|(t, v)| (k.bytes.clone(), t, v))
             };
             let left = max - found.len();
             if reverse {
@@ -662,7 +662,7 @@ fn visible(versions: &Versions, seq: u64, ts: u64) -> Option<(u64, Slot)> {
         .iter()
         .rev()
         .find(|(s, t, _)| *s <= seq && *t <= ts)
-        .map(|(_, t, v)| (*t, v.as_deref().map(<[u8]>::to_vec)))
+        .map(|(_, t, v)| (*t, v.clone()))
 }
 
 #[cfg(test)]

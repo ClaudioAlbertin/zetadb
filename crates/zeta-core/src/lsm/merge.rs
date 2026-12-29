@@ -61,9 +61,9 @@ impl<'a> MemCursor<'a> {
             }
             if let Some((k, _, _)) = chunk.last() {
                 if self.reverse {
-                    self.hi = Bound::Excluded(k.clone());
+                    self.hi = Bound::Excluded(k.to_vec());
                 } else {
-                    self.lo = Bound::Excluded(k.clone());
+                    self.lo = Bound::Excluded(k.to_vec());
                 }
             }
             self.buf.extend(chunk);
@@ -215,7 +215,7 @@ pub(super) enum Source<'a> {
 impl Cursor for Source<'_> {
     fn key(&self) -> Option<&[u8]> {
         match self {
-            Source::Mem(m) => m.cur.as_ref().map(|(k, _, _)| k.as_slice()),
+            Source::Mem(m) => m.cur.as_ref().map(|(k, _, _)| &k[..]),
             Source::Run(r) => r.key(),
             Source::Level(l) => l.cur.as_ref()?.key(),
         }
