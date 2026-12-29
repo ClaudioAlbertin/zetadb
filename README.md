@@ -166,20 +166,20 @@ One Zeta node against one Postgres 17, each in a container with 2 CPUs and
 2 GiB, both confirming a write only once it is on disk. Operations per second,
 with p99 latency in brackets:
 
-| | Zeta | Postgres 17 | Zeta ÷ Postgres |
-|---|---|---|---|
-| Place an order (a transaction on contended records) | 18.3 k (8.5 ms) | 2.0 k (388 ms) | 9.2× |
-| Transfer between accounts | 28.4 k (5.2 ms) | 15.2 k (36 ms) | 1.9× |
-| Point read | 189.6 k (1.0 ms) | 71.6 k (1.8 ms) | 2.6× |
-| Insert with 2 indexes | 33.6 k (5.6 ms) | 24.1 k (23 ms) | 1.4× |
-| Update | 27.1 k (12 ms) | 10.1 k (39 ms) | 2.7× |
-| Mixed, 70% reads | 46.8 k (5.6 ms) | 34.7 k (34 ms) | 1.35× |
-| Scan of 100 records via an index | 5.9 k (22 ms) | 7.9 k (83 ms) | 0.75× |
+| | Zeta, 32 at once | Postgres, 32 at once | Zeta, 2,048 at once | Postgres, 2,048 at once |
+|---|---|---|---|---|
+| Place an order (a transaction on contended records) | 14.1 k (4.8 ms) | 2.5 k (148 ms) | 33.1 k (113 ms) | 2.5 k (1,516 ms) |
+| Transfer between accounts | 20.0 k (3.3 ms) | 16.5 k (4.1 ms) | 79.9 k (71 ms) | 16.3 k (172 ms) |
+| Point read | 147.6 k (0.6 ms) | 94.6 k (0.9 ms) | 309.5 k (30 ms) | 182.6 k (75 ms) |
+| Insert with 2 indexes | 25.4 k (3.7 ms) | 16.7 k (4.4 ms) | 109.8 k (51 ms) | 11.8 k (422 ms) |
+| Update | 27.0 k (2.7 ms) | 8.0 k (11 ms) | 101.2 k (61 ms) | 9.4 k (272 ms) |
+| Mixed, 70% reads | 41.2 k (3.2 ms) | 33.7 k (6.5 ms) | 80.8 k (81 ms) | 37.3 k (95 ms) |
+| Scan of 100 records via an index | 10.3 k (5.5 ms) | 10.6 k (68 ms) | 12.1 k (202 ms) | 11.0 k (392 ms) |
 
-One run on 2026-12-21, with 200,000 records of 1 KiB and 64 clients, each with
-one request outstanding. Transactions are written the way each database's
-applications usually write them. Write results vary between runs with the
-disk's sync latency. [BENCHMARKS.md](BENCHMARKS.md) has the method, the results
+Medians of two runs of 20 s on 2026-12-29, with 200,000 records of 1 KiB, over
+32 connections with 1 or 64 requests in flight on each. Transactions are
+written the way each database's applications usually write them. Write results
+vary between runs with the disk's sync latency. [BENCHMARKS.md](BENCHMARKS.md) has the method, the results
 on three nodes, and MariaDB, Redis, TiKV and FoundationDB.
 
 ## How it works

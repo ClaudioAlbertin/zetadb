@@ -2,7 +2,7 @@
 
 What Zeta does next to other databases and storage engines. Only results that still say something are here. Why things were measured, and what followed from it, is in [EVOLUTION.md](EVOLUTION.md).
 
-**There is no comparison with today's method yet** (R-PERF-5, E-0306, E-0332): two rounds of 20 s for each workload. It is to come (#62). The results below are older and were measured in other ways, so compare numbers only within a table.
+**Only Zeta and Postgres have been compared with today's method** (R-PERF-5, E-0306, E-0332): two rounds of 20 s for each workload. The other databases are to come (#62). The results after the first table are older and were measured in other ways, so compare numbers only within a table.
 
 To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks what to run ("Benchmarks" in [CLAUDE.md](CLAUDE.md)). Raw rows go to `bench-results/`, which git ignores. Only those of the tables here are kept, added with `git add -f`, and a new table takes the place of the old one along with its rows. Older sections and rows are in the history of git, up to commit 4b0f66c.
 
@@ -43,6 +43,31 @@ To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks w
   every server's fsync latency and CPU steal (`bench-results/<time>.servers.ndjson`); steal
   is averaged over a whole target, with starting and loading, so it
   understates bursts. None of the results below are remote.
+
+## Zeta and Postgres (2026-12-29)
+
+A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32 or 2,048 at once. 200,000 records of 1 KiB, medians of two rounds of 20 s after 3 s of warm-up, all on one SSD. The setups for small and large values are left out. Thousands of operations per second, with p99 in ms in brackets. No request failed.
+
+| | W1 | W2 | W3 | W4 | W5 | W7 | W8 |
+|---|---|---|---|---|---|---|---|
+| **32 at once** | | | | | | | |
+| **Zeta, 1 node** | 147.6 (0.6) | 25.4 (3.7) | 27.0 (2.7) | 10.3 (5.5) | 41.2 (3.2) | 20.0 (3.3) † | 14.1 (4.8) † |
+| Postgres 17, 1 node | 94.6 (0.9) | 16.7 (4.4) | 8.0 (11) | 10.6 (68) | 33.7 (6.5) | 16.5 (4.1) | 2.5 (148) |
+| **Zeta, 3 nodes** † | 143.8 (0.7) | 12.5 (6.9) | 12.5 (5.9) | 10.6 (5.5) | 28.4 (5.6) | 11.5 (9.2) | 9.7 (7.0) |
+| **Zeta, 3 nodes, across groups** † | | | | | | 10.0 (9.5) | 6.5 (17) |
+| Postgres 17, quorum of 3 | 91.8 (1.0) | 9.2 (8.0) | 3.7 (34) | 11.3 (67) | 17.2 (16) | 8.1 (8.4) | 1.2 (309) |
+| **2,048 at once** | | | | | | | |
+| **Zeta, 1 node** | 309.5 (30) | 109.8 (51) | 101.2 (61) | 12.1 (202) | 80.8 (81) | 79.9 (71) † | 33.1 (113) † |
+| Postgres 17, 1 node | 182.6 (75) | 11.8 (422) | 9.4 (272) | 11.0 (392) | 37.3 (95) | 16.3 (172) | 2.5 (1,516) |
+| **Zeta, 3 nodes** † | 321.1 (28) | 87.6 (52) | 80.8 (94) | 11.9 (468) | 67.2 (115) | 65.1 (80) | 27.7 (149) |
+| **Zeta, 3 nodes, across groups** † | | | | | | 36.3 (106) | 15.0 (300) |
+| Postgres 17, quorum of 3 | 182.3 (76) | 9.1 (297) | 3.7 (765) | 11.7 (359) | 17.5 (221) | 8.0 (373) | 1.2 (3,114) |
+
+- **† One build earlier:** measured on b165167, before the block cache dropped the data of deleted files (E-0342). The other rows of Zeta have that change.
+- **Across groups:** the keyspaces of a transaction lie in three groups, each led by a different node.
+- **Where Postgres is level or ahead:** scans at 32 at once on one node are level. On three nodes it scans 7 % faster at 32 at once, and at 2,048 its p99 for scans is lower. Its p99 for transfers on three nodes is lower at 32 at once.
+- **At 2,048 at once, latency includes waiting in line,** above all for Postgres, which runs one request at a time on each connection.
+- **Raw rows:** `bench-results/20261229-200231.jsonl` (Postgres), `20261229-203038.jsonl` (†) and `20261229-220954.jsonl` (Zeta, 1 node, both builds).
 
 ## All databases (2026-12-21)
 
