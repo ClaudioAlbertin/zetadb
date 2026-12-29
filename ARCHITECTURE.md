@@ -147,6 +147,7 @@ the snapshot is fresh enough (§3.4).
 | replica threads | One per core, but no more than 8, or than the groups that the node founded its cluster with if those are more. A group belongs to the thread its number modulo theirs says, also one that begins later. Each gathers what its groups have to log, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
+| disk-read threads | At most 64 of the runtime's threads for blocking work. A read that needs the disk waits on one (§3.4). |
 | apply threads | Half as many `zeta-apply` threads as cores, and none with a single core (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per group (§3.2). |
@@ -1029,6 +1030,19 @@ read modes is how the node knows its snapshot is fresh enough.
 The read runs on the request's own task, concurrently with everything
 else. Index scans read the index entries in order, then fetch each
 record by primary key from the same snapshot.
+
+A read that needs the disk does not hold up the thread it came to, which has
+other requests to serve (`request.rs`, `from_disk`). It runs there first, with
+file reads that fail rather than wait (`vfs::without_waiting`; on Linux
+`preadv2` with `RWF_NOWAIT`, so what the page cache has is read in place). If one
+failed, it runs again, on the same snapshot, on one of up to 64 threads that may
+wait (`MAX_DISK_READS`). For a `get_many`, up to 16 of them each take the next
+record that none has begun, and the answer ends where reading them in turn would
+have ended it. The
+engine knows nothing of this. Other systems cannot tell what is in memory, so
+there every read of a file goes to those threads. On a Linux file system without
+`RWF_NOWAIT`, such as a container's own overlay, reads wait where they are. So do the few lookups of a group's own
+state before a read, such as how far it has applied its log.
 
 #### Strong reads: lease, gate and permit
 
@@ -2257,6 +2271,7 @@ refuses or delays work instead of running out of memory.
 | One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
+| Reads that wait for the disk (`MAX_DISK_READS`) | 64 per node, up to 16 of them for one `get_many` | the others wait their turn, until their deadline |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
@@ -2459,7 +2474,7 @@ request cannot affect is skipped.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]` runs `SETUPS` (the four of
-  R-PERF-5 by default, or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
+  R-PERF-5 by default; `disk`, with data larger than memory; or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
   (default 2) of 20 s for each workload, in which the targets take turns. A target that fails is
   reported at the end, and the others still run. `RATE` offers Zeta a fixed
   rate instead, and `VARIANTS=1` adds Postgres's other ways of placing an order. Each database's setup is

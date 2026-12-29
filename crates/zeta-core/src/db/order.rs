@@ -230,7 +230,7 @@ impl Db {
 
     /// The state at `ts`, which may be above the commit timestamp. The caller
     /// knows that all the transactions on what it reads have run up to there.
-    pub fn as_of(&self, ts: u64) -> Result<At<'_>> {
+    pub fn as_of(&self, ts: u64) -> Result<At> {
         let (cat, view) = self.state();
         if self.holds_nothing(&view)? {
             return Err(Error::NotLeader { leader: None });
@@ -238,7 +238,8 @@ impl Db {
         if ts < self.floor_in(&view)? {
             return Err(Error::SnapshotExpired);
         }
-        Ok(self.at_view(cat, view.at(ts), ts))
+        let view = view.at(ts);
+        Ok(At { cat, view, ts })
     }
 
     /// Whether the session that `o` was sent in is known.

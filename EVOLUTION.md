@@ -1663,3 +1663,11 @@ An outside review suggested them from the code. Each was built, tested, and take
 - One node, Docker, SSD, 2 CPUs, 1 KiB, 2,048 at once, k/s before and after, each run twice. Overwrites: 65.4 and 65.8 to 105.6 and 107.0 with all data in the cache (200,000 records); 24.0 and 46.7 to 69.5 and 67.8 with four times the memory (4,000,000 records, 1 GiB, 256 MiB of it cache).
 - The price is larger runs, so that a read passes more blocks. In the cache, scans of 100 records lose 7 % (10.9 to 10.1) and point reads 1 to 2 %. With four times the memory point reads lose about 12 %.
 - Rejected: a copy of those fields in the run while the blob keeps the whole record. Readers would stay simpler, but they would be stored twice.
+
+## E-0337 · 2026-12-29 · Decision · Reads that need the disk leave the network threads
+
+[PROPOSED] A read that missed every cache held up all requests of its thread (#239). It now runs again on one of up to 64 threads that may wait.
+
+- One node, Docker, SSD, 2 CPUs and 1 GiB, 256 MiB of it cache, 1 KiB, 4,000,000 records, W1 for 20 s. With 900 µs added to each read of the disk, as a network volume takes: 2,048 at once 29.4 to 81.8 k/s; at 3,000 a second p99 61.3 to 5.6 ms.
+- On the SSD itself, which answers in about a tenth of that, there is little to win: 2,048 at once 91.8 to 94.6 k/s with p99 113 to 200 ms, as reads now queue for a thread; at 30,000 a second p99 4.9 and 2.3 to 2.6 and 1.9 ms, p50 0.14 to 0.23 ms.
+- For about 30 s after loading so much, the container host stalls for 2 s, load generator included. Runs at a fixed rate need `WARMUP=30`.

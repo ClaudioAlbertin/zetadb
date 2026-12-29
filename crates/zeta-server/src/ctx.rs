@@ -34,6 +34,8 @@ pub(crate) struct Ctx {
     pub(crate) requests: AtomicUsize,
     /// Client connections that may still be opened.
     pub(crate) client_conns: Arc<Semaphore>,
+    /// Turns to wait for the disk (`request::MAX_DISK_READS`).
+    pub(crate) disk_reads: Arc<Semaphore>,
     /// Turns to coordinate a transaction across groups
     /// (`order::MAX_COORDINATED`).
     pub(crate) coordinating: Semaphore,

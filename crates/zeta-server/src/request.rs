@@ -2,12 +2,17 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{self, Relaxed},
+};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message as _;
-use zeta_core::{At, Db, Error, Origin, Record, ScanRequest, TxnOutcome, coord, layout};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::JoinHandle;
+use zeta_core::{At, Db, Error, Origin, Record, ScanRequest, Tuple, TxnOutcome, coord, layout};
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
@@ -18,7 +23,7 @@ use crate::order::{self, Records};
 use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
 use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect};
 use crate::trace::{self, Stage};
-use crate::{metrics, unavailable};
+use crate::{metrics, unavailable, vfs};
 
 /// Execute one request, which came at `began`.
 ///
@@ -496,6 +501,144 @@ pub(crate) async fn run(
     served
 }
 
+/// What `read` finds of what is `asked`. It runs here if it finds all in memory,
+/// and else on a thread that may wait for the disk, so that the requests which this
+/// thread serves do not (R-LAT-1).
+async fn from_disk<A, T>(
+    ctx: &Ctx,
+    deadline: Instant,
+    asked: A,
+    read: impl Fn(&A) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error>
+where
+    A: Send + 'static,
+    T: Send + 'static,
+{
+    match vfs::without_waiting(|| read(&asked)) {
+        Some(r) => r,
+        None => {
+            let turn = disk_turn(ctx, deadline).await?;
+            found(on_disk(turn, move || read(&asked))).await
+        }
+    }
+}
+
+/// Wait until fewer than [`MAX_DISK_READS`] wait for the disk, but not past the
+/// deadline (R-API-3).
+async fn disk_turn(ctx: &Ctx, deadline: Instant) -> Result<OwnedSemaphorePermit, Error> {
+    let turn = ctx.disk_reads.clone().acquire_owned();
+    let turn = tokio::time::timeout_at(deadline.into(), turn).await;
+    // Invariant: it is never closed.
+    let turn = turn.map_err(|_| Error::DeadlineExceeded)?;
+    Ok(turn.expect("an open semaphore"))
+}
+
+/// Start `read` on a thread that may wait for the disk.
+fn on_disk<T: Send + 'static>(
+    turn: OwnedSemaphorePermit,
+    read: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> JoinHandle<Result<T, Error>> {
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        read()
+    })
+}
+
+/// What a read that [`on_disk`] started found.
+async fn found<T>(read: JoinHandle<Result<T, Error>>) -> Result<T, Error> {
+    let r = read.await;
+    r.map_err(|e| Error::Storage(format!("a read ended: {e}")))?
+}
+
+/// Records that several threads read, each the next one that none has begun.
+struct Many {
+    keyspace: String,
+    pks: Vec<Tuple>,
+    at: At,
+    next: AtomicUsize,
+    /// What those read so far take.
+    bytes: AtomicUsize,
+}
+
+impl Many {
+    /// What an answer holds: well within a frame, keys included. The client asks
+    /// for the rest at the same timestamp (R-API-8).
+    const BUDGET: usize = zeta_core::limits::MAX_SCAN_BYTES;
+
+    /// Read until they fill an answer. Whoever takes one reads it, so all that
+    /// are read follow each other.
+    fn read(&self) -> Result<Vec<(usize, Option<Record>)>, Error> {
+        let mut out = Vec::new();
+        while self.bytes.load(Relaxed) < Self::BUDGET {
+            let i = self.next.fetch_add(1, Relaxed);
+            let Some(pk) = self.pks.get(i) else { break };
+            let r = self.at.get(&self.keyspace, pk)?;
+            self.bytes
+                .fetch_add(r.as_ref().map_or(0, Record::size), Relaxed);
+            out.push((i, r));
+        }
+        Ok(out)
+    }
+}
+
+/// The records under `pks`, as many of the first as fit an answer. If some are on
+/// disk, as many threads read them as are free, but at least one.
+async fn many_from_disk(
+    ctx: &Ctx,
+    deadline: Instant,
+    keyspace: String,
+    pks: Vec<Tuple>,
+    at: At,
+) -> Result<Vec<Option<Record>>, Error> {
+    let all = || at.get_many(&keyspace, &pks, Many::BUDGET);
+    if let Some(r) = vfs::without_waiting(all) {
+        return r;
+    }
+    let most = pks.len().min(MANY_PARTS);
+    let many = Arc::new(Many {
+        keyspace,
+        pks,
+        at,
+        next: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+    });
+    let first = disk_turn(ctx, deadline).await?;
+    let free = std::iter::from_fn(|| ctx.disk_reads.clone().try_acquire_owned().ok());
+    let reads: Vec<_> = std::iter::once(first)
+        .chain(free)
+        .take(most)
+        .map(|turn| {
+            let many = many.clone();
+            on_disk(turn, move || many.read())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for read in reads {
+        out.extend(found(read).await?);
+    }
+    Ok(fitting(out, Many::BUDGET))
+}
+
+/// Of records that follow each other, given in any order, the first until they take
+/// `budget`: what reading one after another would have ended with. Threads that read
+/// at once pass it by up to a record each.
+fn fitting(mut records: Vec<(usize, Option<Record>)>, budget: usize) -> Vec<Option<Record>> {
+    records.sort_unstable_by_key(|(i, _)| *i);
+    let mut bytes = 0;
+    let first = records.into_iter().take_while(|(_, r)| {
+        let fits = bytes < budget;
+        bytes += r.as_ref().map_or(0, Record::size);
+        fits
+    });
+    first.map(|(_, r)| r).collect()
+}
+
+/// Reads that wait for the disk at once: as many as keep an NVMe drive busy.
+pub(crate) const MAX_DISK_READS: usize = 64;
+
+/// The most threads that read the records of one request for many.
+const MANY_PARTS: usize = 16;
+
 /// A request running on this node, and what running it needs whatever its
 /// operation.
 struct Call<'a> {
@@ -530,14 +673,15 @@ impl Call<'_> {
         .await
     }
 
-    /// Read in the request's mode with `at`, from a snapshot this replica has,
-    /// or send the request to the leader. `cursor` is the timestamp a scan goes
-    /// on at.
-    async fn read<T>(
+    /// Read what `asked` says in the request's mode with `read`, from a
+    /// snapshot this replica has, or send the request to the leader. `records` says
+    /// which records it is about, and `cursor` is the timestamp a scan goes on at.
+    async fn read<A: Send + Sync + 'static, T: Send + 'static>(
         self,
         cursor: Option<u64>,
-        records: Records<'_>,
-        at: impl Fn(At<'_>) -> Result<T, Error>,
+        asked: A,
+        records: impl FnOnce(&A) -> Records<'_>,
+        read: impl AsyncFnOnce(&Arc<Ctx>, A, At) -> Result<T, Error>,
         respond: impl FnOnce(T) -> pb::Response,
     ) -> Result<pb::Response, Error> {
         let exact = cursor.or(match self.mode {
@@ -554,20 +698,28 @@ impl Call<'_> {
             Fresh::At(snapshot) => snapshot,
             Fresh::Strong => {
                 let ts =
-                    order::read_ts(self.ctx, self.group, records, exact, self.deadline).await?;
+                    order::read_ts(self.ctx, self.group, records(&asked), exact, self.deadline)
+                        .await?;
                 self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return Box::pin(self.redirect()).await,
         };
-        Ok(respond(trace::time(Stage::Read, || at(snapshot))?))
+        let read = read(self.ctx, asked, snapshot);
+        Ok(respond(trace::wait(Stage::Read, read).await?))
     }
 
     async fn get(self, g: pb::GetRequest) -> Result<pb::Response, Error> {
         let pk = wire::tuple_from_pb(g.pk)?;
+        let deadline = self.deadline;
         self.read(
             None,
-            Records::Of(&g.keyspace, std::slice::from_ref(&pk)),
-            |at| Ok((at.get(&g.keyspace, &pk)?, at.ts())),
+            (g.keyspace, pk),
+            |(keyspace, pk)| Records::Of(keyspace, std::slice::from_ref(pk)),
+            async |ctx, asked, at| {
+                let ts = at.ts();
+                let get = move |(keyspace, pk): &(String, Tuple)| at.get(keyspace, pk);
+                Ok((from_disk(ctx, deadline, asked, get).await?, ts))
+            },
             record_response,
         )
         .await
@@ -575,10 +727,18 @@ impl Call<'_> {
 
     async fn get_by(self, g: pb::GetByRequest) -> Result<pb::Response, Error> {
         let key = wire::tuple_from_pb(g.key)?;
+        let deadline = self.deadline;
         self.read(
             None,
-            Records::By(&g.keyspace, &g.index, &key),
-            |at| Ok((at.get_by(&g.keyspace, &g.index, &key)?, at.ts())),
+            (g.keyspace, g.index, key),
+            |(keyspace, index, key)| Records::By(keyspace, index, key),
+            async |ctx, asked, at| {
+                let ts = at.ts();
+                let get = move |(keyspace, index, key): &(String, String, Tuple)| {
+                    at.get_by(keyspace, index, key)
+                };
+                Ok((from_disk(ctx, deadline, asked, get).await?, ts))
+            },
             record_response,
         )
         .await
@@ -590,13 +750,15 @@ impl Call<'_> {
             .into_iter()
             .map(|t| wire::tuple_from_pb(Some(t)))
             .collect::<Result<Vec<_>, _>>()?;
-        // Well within a frame, keys included: the client asks for the
-        // rest at the same timestamp (R-API-8).
-        let budget = zeta_core::limits::MAX_SCAN_BYTES;
+        let deadline = self.deadline;
         self.read(
             None,
-            Records::Of(&g.keyspace, &pks),
-            |at| Ok((at.get_many(&g.keyspace, &pks, budget)?, at.ts())),
+            (g.keyspace, pks),
+            |(keyspace, pks)| Records::Of(keyspace, pks),
+            async |ctx, (keyspace, pks), at| {
+                let ts = at.ts();
+                Ok((many_from_disk(ctx, deadline, keyspace, pks, at).await?, ts))
+            },
             |(records, ts)| {
                 let records = records
                     .into_iter()
@@ -622,7 +784,7 @@ impl Call<'_> {
             cursor: (!s.cursor.is_empty()).then(|| s.cursor.to_vec()),
         };
         let cursor = req.cursor.as_deref().map(Db::scan_cursor_ts).transpose()?;
-        let (db, hlc) = (self.db, &self.ctx.hlc);
+        let (db, hlc, deadline) = (self.db, &self.ctx.hlc, self.deadline);
         // Each page holds the scan's snapshot on this node for a while
         // longer (E-0152); the client sends the pages after the first
         // to one node.
@@ -631,8 +793,9 @@ impl Call<'_> {
         }
         self.read(
             cursor,
-            Records::All,
-            |at| at.scan(&req),
+            req,
+            |_| Records::All,
+            async |ctx, req, at| from_disk(ctx, deadline, req, move |req| at.scan(req)).await,
             |page| {
                 if page.cursor.is_some() && cursor.is_none() {
                     db.hold_snapshot(page.ts, hlc.now());
@@ -661,7 +824,9 @@ impl Call<'_> {
         // (R-CDC-6). The permit covers the read only, not a forward.
         let read = {
             let _permit = FeedPermit::take(self.ctx)?;
-            trace::time(Stage::Read, || self.db.changes(&req))
+            let db = self.db.clone();
+            let read = from_disk(self.ctx, self.deadline, req, move |req| db.changes(req));
+            trace::wait(Stage::Read, read).await
         };
         match read {
             // A page reports its watermark, not a timestamp.
@@ -696,7 +861,8 @@ impl Call<'_> {
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
         let ts = order::read_ts(self.ctx, self.group, Records::All, None, self.deadline).await?;
-        let page = self.db.as_of(ts)?.scan(&req)?;
+        let at = self.db.as_of(ts)?;
+        let page = from_disk(self.ctx, self.deadline, req, move |req| at.scan(req)).await?;
         // The next step starts at the last key, not after it: under a
         // scan's prefix bounds, "after (1)" would skip (1, x) too. The
         // key itself is deleted by then, or has expired. Not the last
@@ -1143,6 +1309,31 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
 mod tests {
     use super::*;
     use zeta_core::WriteOutcome;
+
+    /// However many records threads have read at once, an answer holds as many as
+    /// if they had been read one after another, and at least one.
+    // spec: R-API-8
+    #[test]
+    fn an_answer_ends_with_the_record_that_fills_it() {
+        let record = |size: usize| Record {
+            pk: Tuple::default(),
+            value: vec![0; size],
+            version: 1,
+            keys: vec![],
+            expires_at_ms: None,
+        };
+        // 0 stands for one that is not there.
+        let answer = |sizes: &[usize]| -> Vec<usize> {
+            let all = sizes.iter().map(|&s| (s > 0).then(|| record(s)));
+            // Whoever began last may end first.
+            let read = all.enumerate().rev().collect();
+            let got = fitting(read, 1000).into_iter();
+            got.map(|r| r.map_or(0, |r| r.value.len())).collect()
+        };
+        assert_eq!(answer(&[5000, 5001, 5002]), [5000]);
+        assert_eq!(answer(&[600, 0, 601, 602]), [600, 0, 601]);
+        assert_eq!(answer(&[1, 0, 2]), [1, 0, 2]);
+    }
 
     /// A faulty client gives a write the number of a transaction. The reply that
     /// is remembered answers it only if it is that of one write.

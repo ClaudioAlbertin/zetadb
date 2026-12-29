@@ -331,7 +331,7 @@ Still to do:
   2 to 64 (R-PERF-4): benchmark at several core counts, and remove the
   shared resources each count exposes (T-040). Begun ahead of the stage:
   replica threads that each run several groups (E-0103) and strong reads off the
-  replica threads (E-0104); next, applying on its own thread (T-039) for
+  replica threads (E-0104) and, if they need the disk, off the network threads (E-0337); next, applying on its own thread (T-039) for
   a single hot group.
 - **Gates.** Latency gates and the accelerated soak (R-PERF-3). The
   extended tier's fuzzing on fresh seeds exists (`scripts/test-extended.sh`,
