@@ -229,7 +229,7 @@ value size.
 | Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
-| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first |
+| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that has expired |
 | Max client sessions (R-API-6), per shard | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |

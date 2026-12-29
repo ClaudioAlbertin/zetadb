@@ -368,7 +368,11 @@ impl Db {
             } else {
                 items.push(item);
             }
-            let full = items.len() >= limit || bytes >= MAX_SCAN_BYTES || passed >= MAX_PASSED;
+            // Never at the first record if it has expired: when a range is
+            // deleted, the next page begins at the same one again.
+            let nowhere_yet = items.is_empty() && passed == 1;
+            let large = bytes >= MAX_SCAN_BYTES && !nowhere_yet;
+            let full = items.len() >= limit || large || passed >= MAX_PASSED;
             if full {
                 last_key = Some(k.to_vec());
             }

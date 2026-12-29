@@ -479,6 +479,37 @@ fn a_scan_passes_over_expired_records_a_page_at_a_time() {
     }
 }
 
+/// A page does not end for its size at a first record that has expired. A range
+/// is deleted by going on at the last key passed, so that would get no further.
+// spec: R-API-8, R-API-9
+#[test]
+fn a_page_goes_on_after_a_large_expired_record() {
+    let mut l = Log::new();
+    for pk in [1, 2] {
+        let mut op = put(pk, Some(100));
+        if let WriteOp::Put { value, .. } = &mut op {
+            *value = vec![0; 5 << 20];
+        }
+        l.write(0, op).unwrap();
+    }
+    l.write(0, put(3, None)).unwrap();
+    // Reads as of then, before anything is deleted.
+    let ts = hlc::from_millis(START_MS + 200);
+    l.db.stamp_next(ts);
+    let mut req = ScanRequest::prefix("a", None, tuple![], 1000);
+    let mut found = Vec::new();
+    for pages in 1.. {
+        assert!(pages <= 3, "no progress from {:?}", req.start);
+        let page = l.db.as_of(ts).unwrap().scan(&req).unwrap();
+        found.extend(page.items.into_iter().map(|i| i.record.pk));
+        let Some(c) = page.cursor else { break };
+        req.start = std::ops::Bound::Included(Db::scan_cursor_pk(&c).unwrap());
+    }
+    // Nothing deleted it here, so the next page begins at it again.
+    found.dedup();
+    assert_eq!(found, [tuple![3u64]]);
+}
+
 /// Of more expired records than an entry may delete, it deletes the
 /// earliest, and later entries the rest: 16 and one per operation, or
 /// 1000 when the entry carries nothing. Reads find none of them.
