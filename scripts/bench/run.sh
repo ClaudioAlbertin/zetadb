@@ -19,6 +19,10 @@
 #                  busy     32x64x1024   as much as the database can do
 #                  small    32x64x128
 #                  large    32x64x16384
+#                On request, for Zeta alone:
+#                  disk     32x64x1024, 4,000,000 records on nodes of 1 GiB
+#                           with a 256 MiB cache: data that does not fit in
+#                           memory. Loading it takes most of the run.
 #                CONNECTIONS is over all the target's nodes; each keeps
 #                INFLIGHT requests out (zeta-bench --help says how each
 #                target handles more than one).
