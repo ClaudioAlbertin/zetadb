@@ -790,7 +790,8 @@ The numbered points below give the details.
    Each succeeds or fails on its own; a transaction is all or nothing.
    Expired requests are dropped before they get a place (R-API-3).
 2. **Encoding off the thread.** Each part is encoded for the log on the
-   tokio task that received it (`Body::encoded`). The leader runs its own
+   tokio task that received it (`Body::encoded`); one that came from another
+   node is logged as it came. The leader runs its own
    parts as they were, without decoding them (E-0095).
    **No task of its own.** The connection registers itself as the one that waits
    for the answer, and the replica thread puts the answer into the connection's
