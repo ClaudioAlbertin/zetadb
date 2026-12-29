@@ -188,7 +188,8 @@ Still to do:
 ## Stage 3 — Multiple groups, timestamps and transactions
 
 - **Groups.** Groups, the directory of keyspaces in a meta group, and
-  splits and merges on command (R-PART-1..2; automatic ones perhaps later, E-0327). The plan is in
+  splits and merges on command (R-PART-1..2; not built yet, and automatic
+  ones perhaps later, E-0327). The plan is in
   `proposals/multi-raft.md`, steps M1 to M6. M1, one log shared by
   every group on a node, is done (E-0078). M2's storage half is done:
   each group has its own keys and state in the shared engine,

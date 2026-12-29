@@ -1638,3 +1638,11 @@ Write benchmarks run at least 20 s: level 0 merges every 6 to 15 s saturate a 2-
 The comparison took 15 hours with four setups and three rounds of a minute (E-0306), so it was never run. The owner chose shorter runs: every tier now measures each workload in two rounds of 20 s, and the comparison leaves out the setups for small and large values unless asked for them (R-PERF-5). `full` keeps all four. By count that is about 3 hours for the comparison and 50 minutes for `full`, neither measured yet.
 
 The price: two rounds show whether they agree but have no real median, and a database that puts work off for longer than 20 s looks better than it is. Less than 20 s was not considered (E-0332). Where the rounds disagree, or for a difference below 10 %, three rounds of 60 s decide.
+
+## E-0334 · 2026-12-28 · Experiment · Across groups order beats locks by 1.3 to 14 times, and `full` measures it now
+
+`full` kept all data in one group, so it could not see what ordering is for (R-TXN-6). The new target `zeta3x` runs W7, W7z and W8 on three nodes with three groups, where every transaction crosses groups.
+
+- Docker, one SSD, 2 CPUs and 2 GiB per node, 1 KiB, two runs of 20 s taking turns, main at 4b0f66c (locks) to 7dc563e (order), k/s: with 2,048 at once W7 16.5 to 36.8, W7z 2.0 to 28.3, W8 1.1 to 14.0; with 32 at once 7.5 to 9.4, 2.8 to 8.8, 1.2 to 6.0. Locks also failed up to 1,925 requests in a run, order none.
+- Within one group of three nodes W7 and W8 are about where they were: they wait for the log, not for each other.
+- A full disk looks like a hang: 60 s runs of 16 KiB writes need about 50 GB for three nodes, a full node stops, and without a majority every request waits out its deadline (#237). A run in which a node stopped now fails.

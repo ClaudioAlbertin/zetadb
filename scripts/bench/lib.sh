@@ -218,6 +218,20 @@ client() {
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
     --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
+  all_up "$label"
+}
+
+# Fail, with its last words, if a node stopped during the run: its numbers
+# are of a database that was partly down. A full disk does that.
+all_up() { # label
+  local n down
+  down=$(docker ps -a --filter "label=$TAG" --filter status=exited --format '{{.Names}}')
+  [ -n "$down" ] || return 0
+  for n in $down; do
+    echo "NODE STOPPED during $1: $n. Its last lines:" >&2
+    docker logs --tail 5 "$n" >&2 || true
+  done
+  return 1
 }
 
 # Put standard input into a file that the load generator sees as

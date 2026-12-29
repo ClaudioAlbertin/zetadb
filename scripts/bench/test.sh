@@ -94,6 +94,17 @@ newer 8x2x1024 w7
 build 8x2x1024 w7
 newer 8x2x1024 w7"
 
+# Transactions across groups: three groups, and only W7, W7z and W8.
+target=zeta3x run ROUNDS=1 SETUPS=typical,small WORKLOADS=w1,w7,w8 || fail "failed: $(cat "$tmp/out")"
+[ "$(grep -c -- "--groups 3" "$tmp/log")" = 3 ] || fail "not three nodes with three groups"
+expect "across groups" "build 32x1x1024 w7,w8"
+
+# Bash has a variable of its own called GROUPS.
+target=zeta1r run ROUNDS=1 SETUPS=typical WORKLOADS=w7 || fail "failed: $(cat "$tmp/out")"
+[ "$(grep -o -- "--groups [0-9]*" "$tmp/log" | tr '\n' ' ')" = "--groups 1 --groups 6 " ] || fail "not one group, then six"
+expect "over several groups" "build 32x1x1024 w7
+build 32x1x1024 w7"
+
 # A fixed rate is one round of `busy`.
 run RATE=500 WORKLOADS=w1 || fail "failed: $(cat "$tmp/out")"
 grep -q -- "--rate 500 " "$tmp/log" || fail "RATE does not reach the load generator"
@@ -153,6 +164,21 @@ if run ROUNDS=1 SETUPS=small,large WORKLOADS=w1; then fail "a failed target coun
 mv "$tmp/docker.ok" "$tmp/path/docker"
 grep -q "FAILED: zeta1 (small, round 1)" "$tmp/out" || fail "does not name the failed target: $(cat "$tmp/out")"
 expect "a run with a failure" "build 32x64x16384 w1"
+
+# So is a target if one of its nodes stopped, whatever the load generator says.
+mv "$tmp/path/docker" "$tmp/docker.ok"
+cat >"$tmp/path/docker" <<EOF
+#!/bin/sh
+case "\$*" in *status=exited*) echo zeta-n1 ;; "logs --tail"*) echo "No space left on device" ;; esac
+exec "$tmp/docker.ok" "\$@"
+EOF
+chmod +x "$tmp/path/docker"
+if run ROUNDS=1 SETUPS=typical WORKLOADS=w1; then fail "a run counts although a node stopped"; fi
+mv "$tmp/docker.ok" "$tmp/path/docker"
+for want in "NODE STOPPED during zeta-1node: zeta-n1" "No space left on device" "FAILED: zeta1 (typical, round 1)"; do
+  grep -qF "$want" "$tmp/out" || fail "does not say \"$want\": $(cat "$tmp/out")"
+done
+: >"$tmp/log"
 
 # do.sh stops before it creates or contacts any server.
 if ZETA_BIN="$tmp/build" scripts/bench/do.sh session zeta1 >"$tmp/out" 2>&1; then fail "do.sh took ZETA_BIN"; fi

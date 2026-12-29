@@ -4,8 +4,11 @@
 # zeta3    three nodes: a write is acknowledged once two of the three have
 #          it fsynced. This and the other plain targets keep every keyspace
 #          in one group (`--groups 1`), as the results in BENCHMARKS.md do.
+# zeta3x   three nodes with three groups, W7, W7z and W8 only: their keyspaces
+#          lie in different groups, so every transaction crosses groups.
+#          zeta3 runs the same within one group.
 # zeta3r   (on request) three nodes with the records over 12 keyspaces, run
-#          once per group count in GROUPS (default "1 6"); the leaders of
+#          once per group count in GROUP_COUNTS (default "1 6"); the leaders of
 #          several groups spread over the nodes (R-PART-5). Only the group
 #          count differs. W7 and W8 keyspaces may lie in different groups, so
 #          their transactions may span groups.
@@ -54,6 +57,16 @@ run_zeta3() {
   stop zeta-n1 zeta-n2 zeta-n3
 }
 
+run_zeta3x() {
+  local WORKLOADS=$WORKLOADS
+  WORKLOADS=$(only '^w(7|7z|8)$' "$WORKLOADS")
+  [ -n "$WORKLOADS" ] || return 0
+  echo "== Zeta, 3 nodes, 3 groups, transactions across them"
+  start_zeta 3 --groups 3
+  run_bench zeta zeta-3node-across --url "$ZETA3"
+  stop zeta-n1 zeta-n2 zeta-n3
+}
+
 run_zeta3mem() {
   echo "== Zeta, 3 nodes, --ack memory"
   start_zeta 3 --groups 1 --ack memory
@@ -65,8 +78,8 @@ run_ranged() { # nodes
   local n=$1 i r url nodes=()
   for i in $(seq 1 "$n"); do nodes+=("zeta-n$i"); done
   url=$(printf '%s:7400,' "${nodes[@]}")
-  for r in ${GROUPS:-1 6}; do
-    [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "GROUPS holds group counts, not $r" >&2; exit 2; }
+  for r in ${GROUP_COUNTS:-1 6}; do
+    [[ $r =~ ^[1-9][0-9]*$ ]] || { echo "GROUP_COUNTS holds group counts, not $r" >&2; exit 2; }
     echo "== Zeta, $n node(s), 12 keyspaces, $r group(s)"
     start_zeta "$n" --groups "$r"
     # A client sends its requests to the groups' leaders, at most one node

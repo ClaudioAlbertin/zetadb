@@ -219,7 +219,7 @@ full *test* tiers.
 | When | Command |
 |---|---|
 | While working on a change that may affect performance | `scripts/test-perf.sh quick AREA`: a few workloads, Zeta alone, minutes |
-| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, Zeta alone, about 50 minutes |
+| Before merging such a change | `scripts/test-perf.sh full`: every setup and workload, also transactions across groups, Zeta alone, about an hour |
 | Only when the human asks | `scripts/test-perf.sh comparison`: with the other databases, about 3 hours |
 
 - **What may affect performance:** the path of a read, write or transaction;
