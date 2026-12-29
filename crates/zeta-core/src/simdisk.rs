@@ -7,6 +7,7 @@
 //!
 //! Failure injection: `arm_failure(n)` makes every I/O operation after the
 //! next `n` fail, which lets a test stop the engine in the middle of a commit.
+//! [`FailOnce`] makes a single one fail, after which what cleans up succeeds.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,6 +19,38 @@ use crate::vfs::File;
 use crate::rng::SimRng;
 
 const SECTOR: usize = 512;
+
+/// A countdown shared by the files of a directory: one operation fails when it
+/// runs out, and those after it succeed.
+#[derive(Clone, Default)]
+pub(crate) struct FailOnce(Arc<Mutex<Option<u64>>>);
+
+impl FailOnce {
+    /// Fail the operation after the next `ops`, or none.
+    pub(crate) fn arm(&self, ops: Option<u64>) {
+        *self.0.lock().expect("countdown mutex poisoned") = ops;
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.0.lock().expect("countdown mutex poisoned").is_some()
+    }
+
+    /// Count an operation.
+    pub(crate) fn tick(&self) -> io::Result<()> {
+        let mut left = self.0.lock().expect("countdown mutex poisoned");
+        match &mut *left {
+            Some(0) => {
+                *left = None;
+                Err(io_err("simulated single I/O failure"))
+            }
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct SimDisk {
@@ -32,6 +65,7 @@ struct State {
     fail_after: Option<u64>,
     ops: u64,
     failed: bool,
+    once: FailOnce,
     syncs: u64,
 }
 
@@ -65,6 +99,11 @@ impl SimDisk {
 
     fn st(&self) -> MutexGuard<'_, State> {
         self.inner.lock().expect("simdisk mutex poisoned")
+    }
+
+    /// Count this disk's operations towards a failure shared with others.
+    pub(crate) fn fail_once(&self, once: &FailOnce) {
+        self.st().once = once.clone();
     }
 
     /// Fail every I/O operation after the next `ops` operations.
@@ -122,6 +161,7 @@ fn io_err(msg: &str) -> io::Error {
 impl State {
     fn tick(&mut self) -> io::Result<()> {
         self.ops += 1;
+        self.once.tick()?;
         if let Some(n) = self.fail_after
             && self.ops > n
         {

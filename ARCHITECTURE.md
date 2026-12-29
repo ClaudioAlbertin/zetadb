@@ -1466,10 +1466,14 @@ limit.
   history horizon. It is written and fsynced before it is installed.
 - A commit syncs the directory (new runs), writes and syncs the manifest,
   syncs the directory, removes the old manifest and syncs again. So only a
-  crash inside a commit leaves two manifests. A bad checksum on the
-  newest is a torn write only then, and corruption otherwise.
+  crash or a failure inside a commit leaves two manifests. A bad checksum on
+  the newest is a torn write only then, and corruption otherwise.
 - If a commit fails part way, the engine makes nothing more durable until
-  it is reopened.
+  it is reopened. The new manifest may be the live one by then, so the files it
+  names stay.
+- An engine that opens and finds two manifests writes and syncs the newest again
+  (`Manifest::settle`) before it removes the other: it may have read what never
+  reached the disk.
 - After a crash the engine comes back at exactly its durable tag
   (anything the live manifest does not name is deleted), and Raft replays
   the rest.
@@ -2283,7 +2287,7 @@ flowchart LR
 | Test | Where | What it proves |
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
-| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, and crashes, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
+| LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, for good or of one operation alone, and crashes of the machine or the process, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |

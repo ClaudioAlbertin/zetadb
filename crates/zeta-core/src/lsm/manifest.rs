@@ -64,6 +64,18 @@ impl Manifest {
         Ok(())
     }
 
+    /// Make a manifest durable that a crash may have left unsynced, by writing
+    /// what it holds once more: a system that failed to sync a file may take it
+    /// for clean.
+    pub(super) fn settle(vfs: &dyn Vfs, name: &str) -> Result<()> {
+        let f = vfs.open(name).map_err(se)?;
+        let mut b = vec![0u8; f.len().map_err(se)? as usize];
+        f.read(0, &mut b).map_err(se)?;
+        f.write(0, &b).map_err(se)?;
+        f.sync_data().map_err(se)?;
+        vfs.sync_dir().map_err(se)
+    }
+
     /// `None` if the file is torn or not a manifest.
     pub(super) fn read(vfs: &dyn Vfs, name: &str) -> Result<Option<Manifest>> {
         let f = vfs.open(name).map_err(se)?;

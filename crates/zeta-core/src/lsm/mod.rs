@@ -485,6 +485,11 @@ impl Lsm {
                 )));
             }
         }
+        // Two manifests: a crash, or a failure, inside a commit. The live one
+        // may not be durable, and has to be before its predecessor goes.
+        if let [_, .., _] = manifests[..] {
+            Manifest::settle(&*vfs, &format!("{mprefix}{live:016x}"))?;
+        }
         // Remove whatever the live manifest does not name: runs from
         // unfinished flushes or merges, and older manifests.
         let rprefix = format!("{prefix}-");
@@ -1025,6 +1030,10 @@ impl Lsm {
     /// result and make it durable, then install it. Commits are serialized,
     /// and only they change runs and the durable tag, so the manifest
     /// matches what is installed even if a writer freezes meanwhile.
+    ///
+    /// If it fails, the new manifest may be there all the same, and be the one
+    /// that the next start finds. So no file it names may be removed then:
+    /// opening the engine removes those that turn out to be of no use.
     fn commit(&self, install: impl Fn(&Version) -> Version) -> Result<()> {
         let mut ms = self.manifest.lock().expect("manifest lock poisoned");
         self.check_failed()?;
@@ -1067,8 +1076,8 @@ impl Lsm {
         let name = format!("{}-MANIFEST-{num:016x}", self.prefix);
         // The runs' directory entries are durable before the manifest that
         // names them; the new manifest is durable before the old one goes.
-        self.vfs.sync_dir().map_err(se)?;
         let durable = || -> Result<()> {
+            self.vfs.sync_dir().map_err(se)?;
             m.write(&*self.vfs, &name)?;
             self.vfs.sync_dir().map_err(se)?;
             if ms.live > 0 {
@@ -1193,15 +1202,6 @@ impl Lsm {
         }
     }
 
-    /// Commit a change that adds `new` runs; if it fails, remove them.
-    fn commit_or_remove(
-        &self,
-        new: &[Arc<Run>],
-        install: impl Fn(&Version) -> Version,
-    ) -> Result<()> {
-        self.commit(install).inspect_err(|_| self.discard(new))
-    }
-
     /// Remove runs that were written but not installed.
     fn discard(&self, new: &[Arc<Run>]) {
         for r in new {
@@ -1300,7 +1300,7 @@ impl Lsm {
                 st = self.flushed.wait(st).expect("flush lock poisoned");
             }
         }
-        self.commit_or_remove(&new, |v| Version {
+        self.commit(|v| Version {
             mem: v.mem.clone(),
             frozen: v
                 .frozen
@@ -1625,7 +1625,8 @@ impl Lsm {
         let _w = self.write.lock().expect("write lock poisoned");
         let _s = self.swap.write().expect("swap lock poisoned");
         let old: Vec<Arc<Run>> = self.version().runs().cloned().collect();
-        // On failure, the sink's drop removes the new runs.
+        // From here on, the sink's drop must not remove them.
+        sink.created.clear();
         self.commit(|_| Version {
             mem: Arc::new(Memtable::sized(self.opts.memtable_bytes)),
             frozen: Vec::new(),
@@ -1637,7 +1638,6 @@ impl Lsm {
             },
             durable_tag: tag,
         })?;
-        sink.created.clear();
         self.seq.fetch_add(1, Ordering::AcqRel);
         for r in old {
             self.vfs
@@ -1704,13 +1704,12 @@ impl Lsm {
                 "a memtable holds keys in a span; flush it first".into(),
             ));
         }
-        // On failure, the sink's drop removes the new runs.
+        // From here on, the sink's drop must not remove them.
+        sink.created.clear();
         self.commit(|v| {
             let l0 = new.iter().chain(v.l0.iter()).cloned().collect();
             v.with_runs(l0, v.levels.clone())
-        })?;
-        sink.created.clear();
-        Ok(())
+        })
     }
 
     /// Counts for tests and metrics: frozen memtables, runs, and entries

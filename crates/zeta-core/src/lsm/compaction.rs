@@ -308,11 +308,10 @@ impl Compaction<'_> {
             }
             cur.with_runs(l0, levels)
         };
+        lsm.commit(install)?;
         if self.trivial {
-            lsm.commit(install)?;
             return Ok(());
         }
-        lsm.commit_or_remove(&new, install)?;
         lsm.stats
             .compacted_bytes
             .fetch_add(new_bytes(&new, inputs), Ordering::Relaxed);
