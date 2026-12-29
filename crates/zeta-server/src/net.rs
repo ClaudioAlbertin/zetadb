@@ -202,6 +202,10 @@ pub(crate) fn spawn_peer(
                     while rx.try_recv().is_ok() {
                         gauges.dropped(Dropped::Unreachable);
                     }
+                    // The node has another address by now.
+                    if rx.is_closed() {
+                        return;
+                    }
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(1));
                     continue;

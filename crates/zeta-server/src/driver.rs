@@ -619,8 +619,10 @@ impl Driver {
         if generation != self.book_seen {
             self.book_seen = generation;
             for (slot, (addr, tx)) in self.book.snapshot() {
-                self.addrs.entry(slot).or_insert(addr);
-                self.peers.entry(slot).or_insert(tx);
+                // None of those this node started with is in the book. One that
+                // is may have come back under another address.
+                self.addrs.insert(slot, addr);
+                self.peers.insert(slot, tx);
             }
         }
         // Invariant: no code panics while holding this lock.

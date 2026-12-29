@@ -123,8 +123,7 @@ pub(crate) type Members = Arc<std::sync::Mutex<BTreeMap<u64, (u64, Instant)>>>;
 /// reconnected there.
 #[derive(Default)]
 pub(crate) struct PeerBook {
-    /// Bumped on each addition: replica threads copy the book only when
-    /// it changed.
+    /// Bumped on each change: replica threads copy the book only then.
     pub(crate) generation: AtomicU64,
     peers: std::sync::Mutex<BTreeMap<u64, (String, Peer)>>,
 }

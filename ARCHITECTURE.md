@@ -1574,7 +1574,8 @@ and learns of the others from it.
 
 - A joining node's probes carry its id and address (`announce` in the
   server). Each receiver records the slot's newest id, and connects to an
-  address it did not start with (a grown cluster).
+  address it did not start with (a grown cluster), or to the new one when such
+  a node comes back under another.
 - Once a tick, each replica thread runs
   `zeta_replica::membership::plan_member_change` (shared with the
   simulator) for the meta group, if it leads that, and proposes at most one

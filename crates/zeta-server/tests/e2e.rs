@@ -2573,7 +2573,8 @@ async fn a_node_that_lost_its_data_rejoins_as_a_new_replica() {
 }
 
 /// A node added to a cluster joins it, though the others started without
-/// its address: it announces the address while joining.
+/// its address: it announces the address while joining, and again when it comes
+/// back under another one.
 // spec: R-REPL-4a, R-K8S-6
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_grows_by_a_node() {
@@ -2603,10 +2604,18 @@ async fn a_cluster_grows_by_a_node() {
     let counts: Vec<u32> = nodes.values().map(Server::groups).collect();
     assert_eq!(counts, [3; 4]);
 
+    nodes.remove(&4).unwrap().kill();
+    write_range(&c, 300, 350).await;
+    let mut moved = peers.clone();
+    moved.insert(4, format!("127.0.0.1:{}", free_port()));
+    let fourth = start_again(|| cfg(4, &moved)).await;
+    wait_ready(&fourth, "the node with another address").await;
+    nodes.insert(4, fourth);
+
     // Four voters: losing one leaves a quorum of three.
     nodes.remove(&1).unwrap().kill();
     let c = Client::connect(nodes[&4].addr).await.unwrap();
-    write_range(&c, 300, 400).await;
+    write_range(&c, 350, 400).await;
     check_values(&c, 400).await;
 }
 
