@@ -840,6 +840,8 @@ version.
   | small values | 32 × 64 | 128 B | W1–W5 |
   | large values | 32 × 64 | 16 KiB | W1–W5 |
 
+  - **Data larger than memory** is a setup of its own, for Zeta alone:
+    4,000,000 records of 1 KiB on nodes of 1 GiB, 32 × 64.
   - **Connections** are network connections to the whole database, not client
     objects, and about as many for each. They are counted during the run and
     recorded with the result. A database whose client library decides the number
@@ -953,6 +955,9 @@ Latency targets, measured at the server and excluding the client's network hop:
 - **R-EXEC-1** **Thread-per-core** and shared-nothing. Each core owns its
   partitions, its I/O queue and its memory. Cores exchange messages; they do not
   take shared locks on hot paths.
+  - [PROPOSED] A read that has to wait for the disk does so on a thread for
+    that, of which there is a bounded number, not on one that serves other
+    requests (R-LAT-1, E-0337).
 - **R-EXEC-2** Memory is allocated **at startup**, sized from configured
   limits. No allocation on the hot path after startup. Exceeding capacity
   sheds load (R-LAT-2); it does not grow memory.

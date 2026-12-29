@@ -1671,3 +1671,9 @@ An outside review suggested them from the code. Each was built, tested, and take
 - One node, Docker, SSD, 2 CPUs and 1 GiB, 256 MiB of it cache, 1 KiB, 4,000,000 records, W1 for 20 s. With 900 µs added to each read of the disk, as a network volume takes: 2,048 at once 29.4 to 81.8 k/s; at 3,000 a second p99 61.3 to 5.6 ms.
 - On the SSD itself, which answers in about a tenth of that, there is little to win: 2,048 at once 91.8 to 94.6 k/s with p99 113 to 200 ms, as reads now queue for a thread; at 30,000 a second p99 4.9 and 2.3 to 2.6 and 1.9 ms, p50 0.14 to 0.23 ms.
 - For about 30 s after loading so much, the container host stalls for 2 s, load generator included. Runs at a fixed rate need `WARMUP=30`.
+
+## E-0338 · 2026-12-29 · Dead end · Quicker followers, and old records loaded early, bring nothing measurable
+
+- A follower that confirms what is on its disk before it applies anything (#241), and one that joins entries as leaders do (#249): both on branch `claude/follower-changes`, correct in the simulator. Docker, SSD, three nodes of 2 CPUs and 2 GiB, 1 KiB, 200,000 records, two runs of 20 s taking turns: W2 and W7 in one group, with 32 and with 2,048 at once, and W7, W7z and W8 across three groups with 2,048, all within the spread of the runs. The nodes shared one machine and one SSD, so its fsyncs decided; servers of their own may show more.
+- Loading a record before the write that replaces it is applied: since E-0336 there is little to load. With 900 µs added to each read of the disk by the replica thread and data four times the memory, overwrites fell only from 64.0 to 61.3 k/s.
+- The memtable that hands out references (E-0335) is back: scans of recent writes take a half to a seventh of the time.
