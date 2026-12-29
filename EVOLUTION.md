@@ -1638,3 +1638,11 @@ Write benchmarks run at least 20 s: level 0 merges every 6 to 15 s saturate a 2-
 The comparison took 15 hours with four setups and three rounds of a minute (E-0306), so it was never run. The owner chose shorter runs: every tier now measures each workload in two rounds of 20 s, and the comparison leaves out the setups for small and large values unless asked for them (R-PERF-5). `full` keeps all four. By count that is about 3 hours for the comparison and 50 minutes for `full`, neither measured yet.
 
 The price: two rounds show whether they agree but have no real median, and a database that puts work off for longer than 20 s looks better than it is. Less than 20 s was not considered (E-0332). Where the rounds disagree, or for a difference below 10 %, three rounds of 60 s decide.
+
+## E-0335 · 2026-12-29 · Dead end · Five savings read in the code that no benchmark shows
+
+An outside review suggested them from the code. Each was built, tested, and taken out again, since each adds code: a strong read that looks up only its records (history floor in memory); a new log segment without waiting for the disk; no walk over all keyspaces while the directory is unchanged; no compaction planning while the files are unchanged; memtable entries and Raft messages without copies.
+
+- Point reads 298.8 against 304.1 k/s before, transfers 67.8 against 70.7, inserts 106.0 against 106.6: at best nothing (Docker, SSD, one node, 2 CPUs and 2 GB, 2,048 at once, 1 KiB, 200,000 records, two runs of 20 s).
+- With 32 at once, transfers looked 20 % slower and inserts 18 % faster in those runs. Three runs of 60 s showed neither.
+- Not measured, and where they might still pay: data larger than memory (#238), and thousands of keyspaces.
