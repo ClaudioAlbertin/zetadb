@@ -1019,9 +1019,9 @@ this state", which is why events carry state and not diffs.
 ### What it costs
 
 The server keeps no state per subscriber. The client reads the feed a
-page at a time from any replica and polls, waiting up to 200 ms between
-polls while nothing changes, so a change arrives within about that
-time.
+page at a time from any replica and polls. After each round of all its
+keyspaces in which nothing changed it waits, for up to 200 ms, so a change
+arrives within about that time.
 
 ## Bulk operations
 

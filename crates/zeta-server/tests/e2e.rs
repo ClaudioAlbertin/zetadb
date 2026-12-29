@@ -3110,6 +3110,43 @@ async fn a_subscription_goes_on_while_shards_move() {
     subscription(true).await;
 }
 
+/// Keyspaces with nothing new do not hold up one that has: a subscription
+/// pauses after a round of all of them, not after each.
+// spec: R-CDC-1
+#[tokio::test(flavor = "multi_thread")]
+async fn quiet_keyspaces_do_not_hold_up_a_busy_one() {
+    use zeta_client::{Event, SubscribeFrom};
+    let (server, c) = start().await;
+    let names: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+    for ks in &names {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let mut sub = c
+        .api()
+        .subscribe(names.iter().map(String::as_str), SubscribeFrom::Now)
+        .await
+        .unwrap();
+    let mut longest = Duration::ZERO;
+    for i in 0..3u64 {
+        // It pauses for longer each time that nothing comes.
+        let quiet = tokio::time::sleep(Duration::from_millis(1500));
+        tokio::pin!(quiet);
+        loop {
+            tokio::select! {
+                _ = &mut quiet => break,
+                e = sub.next() => assert!(matches!(e.unwrap(), Event::Watermark(_))),
+            }
+        }
+        let written = std::time::Instant::now();
+        c.put(&names[20], tuple![i], [1]).await.unwrap();
+        while matches!(sub.next().await.unwrap(), Event::Watermark(_)) {}
+        longest = longest.max(written.elapsed());
+    }
+    // Up to eight seconds with a pause after each.
+    assert!(longest < Duration::from_secs(2), "{longest:?}");
+    server.kill();
+}
+
 async fn subscription(moves: bool) {
     use zeta_client::{Change, Event, SubscribeFrom};
     let data = temp_path();

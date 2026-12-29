@@ -2046,7 +2046,7 @@ read. A node reads at most four pages at once and answers others
 
 The client's `subscribe` reads several keyspaces a page at a time (256
 entries per page), each page from the next node in turn that holds the group. It polls with a
-pause doubling up to 200 ms while nothing comes. One page at most is read at a
+pause doubling up to 200 ms after each round in which no keyspace had anything. One page at most is read at a
 time, in a task of its own: a caller that gives up on an event before the page
 is here leaves it to the next call (E-0249).
 
@@ -2253,7 +2253,7 @@ refuses or delays work instead of running out of memory.
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
-| Client feed poll | pause doubling from 5 ms to 200 ms while nothing comes | — |
+| Client feed poll | pause doubling from 5 ms to 200 ms after each round of all its keyspaces that brought nothing | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |
