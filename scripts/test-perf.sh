@@ -14,8 +14,9 @@
 #                                       network       W1, W2, W7
 #                                       replication   W2, W7, three nodes
 #   scripts/test-perf.sh full         before merging: Zeta alone, one node
-#                                     and three, every setup and workload;
-#                                     about 50 minutes
+#                                     and three, every setup and workload,
+#                                     and transactions across groups;
+#                                     about an hour
 #   scripts/test-perf.sh comparison [TARGET...]
 #                                     on request: Zeta and every database it
 #                                     is compared with (R-PERF-1), every
@@ -59,7 +60,7 @@ case "${1:-}" in
     export WORKLOADS=${WORKLOADS:-$workloads} SETUPS=${SETUPS:-typical,busy}
     ;;
   full)
-    targets=(zeta1 zeta3)
+    targets=(zeta1 zeta3 zeta3x)
     export WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w7z,w8}
     ;;
   comparison)

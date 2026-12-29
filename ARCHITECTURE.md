@@ -1289,9 +1289,11 @@ flowchart LR
 #### Runs and blob files
 
 - A run is blocks with a CRC each, then a block index and a bloom filter,
-  which stay in memory, then a footer. The filter has 10 bits per key, and the
+  which stay in memory, then a footer. The footer names the format, 4, and
+  runs of any other are refused. The filter has 10 bits per key, and the
   7 that a key sets are all in one cache line, so to ask it waits for memory
-  once (E-0329). A block holds
+  once (E-0329). They follow from the key's XXH3 hash, which has to stay the
+  same as files depend on it. A block holds
   at most 4 KiB, unless one entry is larger: an entry that would overflow
   a block starts the next, and one larger than 4 KiB has a block of its
   own. Each block starts on a 4 KiB boundary of its file, zeros filling
