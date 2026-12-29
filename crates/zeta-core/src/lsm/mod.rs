@@ -55,7 +55,7 @@ pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
 use memtable::{Memtable, Sorted};
 pub use run::{BLOB_POINTER, Parts, whole};
-use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
+use run::{BlobRef, BlockCache, OpenFile, Run, RunWriter, blob_name};
 pub(crate) use run::{Found, Kept, load};
 pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView, Writes};
@@ -358,7 +358,7 @@ pub(crate) type Prefix = [u8; 4];
 pub type Span<'a> = (&'a [u8], Option<&'a [u8]>);
 
 struct BlobFile {
-    file: crate::vfs::VfsFile,
+    file: Arc<OpenFile>,
     /// Bytes of values written to it (0 while it is being written).
     total: u64,
     /// Being written, or written but not yet in a manifest: not to be
@@ -448,7 +448,7 @@ impl Lsm {
             blob_files.insert(
                 *num,
                 BlobFile {
-                    file,
+                    file: Arc::new(OpenFile::new(*num, file, cache.clone())),
                     total: *total,
                     pending: false,
                 },

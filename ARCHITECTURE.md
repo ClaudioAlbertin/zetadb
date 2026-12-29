@@ -1342,6 +1342,10 @@ flowchart LR
 - The block cache is first in, first out, split by hash into up to 128
   shards of at least 4 MiB, each behind its own mutex (E-0168): 64 for
   the default 256 MiB. A block larger than a shard is not cached.
+  Each entry counts 64 bytes more, for its places in the map and the queue.
+  Entries are kept by file: once a merge has replaced a run or a blob file and
+  the last reader of it is done, all that is cached of it goes at once
+  (`OpenFile`, E-0342).
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).

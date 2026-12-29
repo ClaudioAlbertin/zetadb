@@ -1709,3 +1709,14 @@ Tried and left out:
 - Block look-ups without a lock (`arc-swap`): 1 to 2 % less CPU, as 128 shards rarely collide.
 - Huge pages for jemalloc: 4 %.
 - Several threads for a scan's reads of the disk: a lone scan took half as long, but with 8 or more at once scans were up to a third slower unless two tuned limits said when to do it (#37).
+
+## E-0342 · 2026-12-29 · Discovery · The cache was full of deleted files' blocks
+
+After overwrites, scans stalled for up to 9 s: a node with 2 GiB and a cache of 1 GiB needed 3 GiB, for 200 MiB of data. A heap profile showed why:
+
+- 540 MiB were blocks of files that merges had deleted. They stayed cached until newer ones pushed them out, and now go with the last reader of their file.
+- 530 MiB were the log, held in memory too and cut only at half of `--follower-log-size`.
+
+The first fix took 2,048 scans at once after overwrites from 8.7 to 12.1 k/s, p99 from 1.2 to 0.2 s (Docker, SSD). With both, the peak fell from 2,044 to 1,322 MiB. At 32 at once nothing changed.
+
+Left out, as they saved 5 % at most: fewer arenas for jemalloc (`narenas:8`), returning memory sooner (`dirty_decay_ms`), no padding of large allocations (`disable_cache_oblivious`). An arena for each CPU took more.
