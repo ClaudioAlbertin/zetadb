@@ -31,7 +31,7 @@ MODES (how load is offered; the default is a closed loop):
                       tests of one target: steadiness, overload, failover.
 
 OPTIONS:
-    --workload LIST     w1,w2,w3,w4,w5,w7,w7z,w8 (default w1,w2,w3,w4,w5)
+    --workload LIST     w1,w2,w3,w4,w5,w7,w7z,w8,w9 (default w1,w2,w3,w4,w5)
     --duration S        measured seconds per run (default 60)
     --warmup S          unmeasured seconds before each (default 3)
     --connections N     connections to the target, over all its nodes
@@ -48,7 +48,7 @@ OPTIONS:
                         transaction has the connection to itself; MariaDB
                         runs one at a time. Connections x K is
                         the most requests out at once
-    --records N         records, and W7 accounts (default 200000)
+    --records N         records, W7 accounts and W9 tasks (default 200000)
     --value-size B      value bytes (default 1024). From 16384 on, W4 reads 10
                         records rather than 100
     --no-load           use the data already there

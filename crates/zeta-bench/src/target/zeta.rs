@@ -7,6 +7,9 @@
 //! `accounts` and transfers in `transfers`. A write is acknowledged once a
 //! majority of the group's replicas has it on disk.
 //!
+//! W9 keeps tasks in `tasks`, with an index `by_tenant` and one `by_status`. It
+//! scans the first and filters on the second (R-API-12).
+//!
 //! W8 keeps prices in `items`, stock in `stock`, credit in `customers`
 //! (both numbers that `add` changes) and orders in `orders` and
 //! `order_lines`. An order reads its items' prices (`get_many`, no
@@ -18,17 +21,18 @@
 //! retried.
 
 use zeta_client::{
-    BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, key,
+    BatchOp, Client, Error, Op as Write, TxnPart, decode_number, encode_number, index_prefix, key,
 };
 
 use super::{Ledger, Shop, TIMEOUT, Target, kv};
 use crate::cli::{Config, Placement};
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 const KS: &str = "bench";
+const TASKS: &str = "tasks";
 const ACCOUNTS: &str = "accounts";
 const TRANSFERS: &str = "transfers";
 const ITEMS_KS: &str = "items";
@@ -167,6 +171,11 @@ impl Target for Zeta {
                 .await
                 .expect("create keyspace");
         }
+        c.create_keyspace(TASKS)
+            .index("by_tenant")
+            .index("by_status")
+            .await
+            .expect("create keyspace");
         for name in [
             ACCOUNTS,
             TRANSFERS,
@@ -223,6 +232,19 @@ impl Target for Zeta {
                 .page(None)
                 .await
                 .map(|_| ()),
+            Op::AddTask(id) => c
+                .insert(TASKS, key![id], value)
+                .index_key("by_tenant", key![id / PER_TENANT])
+                .index_key("by_status", key![id % STATUSES])
+                .await
+                .map(|_| ()),
+            Op::Tasks { tenant, status } => c
+                .scan(TASKS)
+                .index_prefix("by_tenant", key![tenant])
+                .filter(index_prefix("by_status", key![status]))
+                .page(None)
+                .await
+                .map(|p| assert_eq!(p.items.len(), MATCHES, "tenant {tenant}")),
             Op::Transfer {
                 id,
                 debit,

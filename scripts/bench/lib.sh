@@ -13,7 +13,7 @@ else
   SETUPS=${SETUPS:-typical,busy,small,large} ROUNDS=${ROUNDS:-2}
 fi
 # What the caller set; use_setup derives the rest per setup.
-WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
+WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8,w9}
 RECORDS_GIVEN=${RECORDS:-}
 DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-3}
@@ -42,8 +42,8 @@ check_settings() { # targets...
   local s t
   [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS is a number, not $ROUNDS" >&2; exit 2; }
   for s in ${SETUPS//,/ }; do use_setup "$s"; done
-  [[ $WORKLOADS_GIVEN =~ ^w([1-5]|7|7z|8)(,w([1-5]|7|7z|8))*$ ]] ||
-    { echo "WORKLOADS holds w1 to w5, w7, w7z and w8, not $WORKLOADS_GIVEN" >&2; exit 2; }
+  [[ $WORKLOADS_GIVEN =~ ^w([1-5]|7|7z|8|9)(,w([1-5]|7|7z|8|9))*$ ]] ||
+    { echo "WORKLOADS holds w1 to w5, w7, w7z, w8 and w9, not $WORKLOADS_GIVEN" >&2; exit 2; }
   # Between databases a fixed rate says little: one that suits the slowest
   # leaves the others idle (E-0306).
   for t in "$@"; do
@@ -97,10 +97,11 @@ use_build() { # directory
 
 # Measure a setup: one of the four that results are published for (SPEC
 # §4.1), or CONNECTIONSxINFLIGHTxBYTES. Sets WORKLOADS to those of the
-# caller's that it runs, perhaps none: away from 1 KiB only W1-W5, the
+# caller's that it runs, perhaps none: away from 1 KiB only W1-W5 and W9, the
 # workloads whose values have that size (W7 and W8 rows have their own
 # shape). Unless set, RECORDS keeps the data near 200 MiB, as 200,000
-# records of 1 KiB, so it stays within the cache at every size.
+# records of 1 KiB, so it stays within the cache at every size. W9, the last,
+# adds as much again for itself.
 use_setup() {
   local s=$1 records=
   MEM=${MEM_GIVEN:-2g} CACHE_MB=${CACHE_GIVEN:-1024}
@@ -117,7 +118,7 @@ use_setup() {
   CONNECTIONS=${BASH_REMATCH[1]} INFLIGHT=${BASH_REMATCH[2]} VALUE_SIZE=${BASH_REMATCH[3]}
   RECORDS=${RECORDS_GIVEN:-${records:-$((200000 * 1024 / VALUE_SIZE))}}
   WORKLOADS=$WORKLOADS_GIVEN
-  [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w[1-5]$' "$WORKLOADS")
+  [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w([1-5]|9)$' "$WORKLOADS")
 }
 
 # The workloads of a comma-separated list that match a pattern.

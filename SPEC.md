@@ -867,8 +867,8 @@ version.
   |---|---|---|---|
   | typical | 32 × 1 | 1 KiB | all |
   | busy | 32 × 64 | 1 KiB | all |
-  | small values | 32 × 64 | 128 B | W1–W5 |
-  | large values | 32 × 64 | 16 KiB | W1–W5 |
+  | small values | 32 × 64 | 128 B | W1–W5, W9 |
+  | large values | 32 × 64 | 16 KiB | W1–W5, W9 |
 
   - **Data larger than memory** is a setup of its own, for Zeta alone:
     4,000,000 records of 1 KiB on nodes of 1 GiB, 32 × 64.
@@ -911,6 +911,7 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at. A database without transactions across records (ScyllaDB) does this and W8 step by step, undoing on failure, and results say so (E-0306) |
 | W7z | W7 with the accounts drawn from a Zipf distribution, so a few are hot; for Zeta alone, and on request |
 | W8 [PROPOSED] | Place an order: read the prices of 1–5 items, check their stock and the customer's credit, take the stock, charge the customer and record the order and its lines, all or nothing. Items are drawn from a Zipf distribution, so a few are hot. Each system places it the way an application on it is normally written; for Postgres and MariaDB that is an interactive transaction that locks the rows it changes. Afterwards the stock taken and the credit spent must match the orders (E-0161) |
+| W9 [PROPOSED] | Filtered index scan: of a tenant's 100 tasks, read the 10 in one status, with an index on the tenant and none on both. The tasks are records of their own, as many as the others and loaded only when W9 begins, so the workloads before it run on the same data as without it. A database that filters does so itself; for one that does not (TiKV, FoundationDB), the client keeps the status in the index entry and reads only the tasks that match (E-0344) |
 
 W6 was never built. W7 with its accounts and transfers in several groups
 takes its place.

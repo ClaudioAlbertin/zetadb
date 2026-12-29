@@ -24,8 +24,8 @@ use foundationdb::{Database, FdbBindingError, KeySelector, RangeOption};
 use super::{Ledger, Shop, TIMEOUT, Target, kv};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 pub struct Fdb {
@@ -127,6 +127,42 @@ impl Target for Fdb {
                         .iter()
                         .map(|e| trx.get(&kv::rec(kv::tenant_id(e.key())), true))
                         .collect();
+                    for r in reads {
+                        assert!(r.await?.is_some(), "dangling index entry");
+                    }
+                    Ok(())
+                }
+                .await
+            }
+            Op::AddTask(id) => {
+                db.run(|trx, _| {
+                    let value = &value;
+                    async move {
+                        trx.set(&kv::task(id), value);
+                        let status = kv::nums(&[id % STATUSES]);
+                        trx.set(&kv::task_of(id / PER_TENANT, id), &status);
+                        Ok::<_, FdbBindingError>(())
+                    }
+                })
+                .await
+            }
+            Op::Tasks { tenant, status } => {
+                async {
+                    let trx = db.create_trx()?;
+                    let (begin, end) = (kv::task_of(tenant, 0), kv::task_of(tenant + 1, 0));
+                    let mut opt = RangeOption::from((
+                        KeySelector::first_greater_or_equal(&begin[..]),
+                        KeySelector::first_greater_or_equal(&end[..]),
+                    ));
+                    opt.limit = Some(PER_TENANT as usize);
+                    opt.mode = StreamingMode::Exact;
+                    let kvs = trx.get_range(&opt, 1, true).await?;
+                    let reads: Vec<_> = kvs
+                        .iter()
+                        .filter(|e| kv::num(e.value(), 0) == status)
+                        .map(|e| trx.get(&kv::task(kv::tenant_id(e.key())), true))
+                        .collect();
+                    assert_eq!(reads.len(), MATCHES, "tenant {tenant}");
                     for r in reads {
                         assert!(r.await?.is_some(), "dangling index entry");
                     }

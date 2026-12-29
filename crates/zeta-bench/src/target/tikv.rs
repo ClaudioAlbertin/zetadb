@@ -24,8 +24,8 @@ use tikv_client::{
 use super::{Ledger, MAX_ATTEMPTS, Shop, TIMEOUT, Target, kv};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 pub struct Tikv {
@@ -99,6 +99,29 @@ impl Target for Tikv {
                         })
                         .collect();
                     let _ = s.batch_get(ids).await?.count();
+                }
+                Op::AddTask(id) => {
+                    let mut t = c.begin_optimistic().await?;
+                    t.insert(kv::task(id), value.clone()).await?;
+                    let status = kv::nums(&[id % STATUSES]);
+                    t.put(kv::task_of(id / PER_TENANT, id), status).await?;
+                    t.commit().await?;
+                }
+                Op::Tasks { tenant, status } => {
+                    let ts = c.current_timestamp().await?;
+                    let mut s = c.snapshot(ts, TransactionOptions::new_optimistic());
+                    let of = kv::task_of(tenant, 0)..kv::task_of(tenant + 1, 0);
+                    let ids: Vec<_> = s
+                        .scan(of, PER_TENANT as u32)
+                        .await?
+                        .filter(|p| kv::num(&p.1, 0) == status)
+                        .map(|p| {
+                            let k: Vec<u8> = p.0.into();
+                            kv::task(kv::tenant_id(&k))
+                        })
+                        .collect();
+                    let n = s.batch_get(ids).await?.count();
+                    assert_eq!(n, MATCHES, "tenant {tenant}");
                 }
                 Op::Transfer { .. } | Op::Order { .. } => unreachable!("run above"),
             }

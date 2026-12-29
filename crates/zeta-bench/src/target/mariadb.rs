@@ -12,6 +12,9 @@
 //! default would reset it each time it is handed back, clearing them, and
 //! make every request prepare its statement again.
 //!
+//! W9 is the Postgres target's: an index on `(tenant, id)` and a condition on the
+//! status.
+//!
 //! W8 places an order as the Postgres target's `lock` style does: an
 //! interactive transaction that locks the customer and the items' stock
 //! (`SELECT ... FOR UPDATE`, in item order), checks them in the
@@ -32,8 +35,8 @@ use mysql_async::{Conn, Pool, PoolConstraints, PoolOpts, Row, Value};
 use super::{Ledger, MAX_ATTEMPTS, Shop, Target};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 /// MariaDB's ER_CONSTRAINT_FAILED: a CHECK constraint refused a row.
@@ -70,7 +73,9 @@ impl Target for MariaDb {
     async fn setup(cfg: &Config) {
         let mut c = pool(cfg, 1).get_conn().await.expect("connect to mariadb");
         let statements = [
-            "DROP TABLE IF EXISTS bench, accounts, transfers",
+            "DROP TABLE IF EXISTS bench, accounts, transfers, task",
+            "CREATE TABLE task (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL, status BIGINT NOT NULL,
+                 value MEDIUMBLOB NOT NULL, INDEX task_tenant (tenant, id))",
             "DROP TABLE IF EXISTS item, stock, customer, orders, order_line",
             "CREATE TABLE item (id BIGINT PRIMARY KEY, price BIGINT NOT NULL)",
             "CREATE TABLE stock (item BIGINT PRIMARY KEY, qty BIGINT NOT NULL CHECK (qty >= 0))",
@@ -151,6 +156,25 @@ impl Target for MariaDb {
                 .exec::<Row, _, _>(self.scan.as_str(), (t as i64,))
                 .await
                 .map(|_| ()),
+            Op::AddTask(id) => {
+                c.exec_drop(
+                    "INSERT INTO task (id, tenant, status, value) VALUES (?, ?, ?, ?)",
+                    (
+                        id as i64,
+                        (id / PER_TENANT) as i64,
+                        (id % STATUSES) as i64,
+                        value,
+                    ),
+                )
+                .await
+            }
+            Op::Tasks { tenant, status } => c
+                .exec::<Row, _, _>(
+                    "SELECT id, tenant, status, value FROM task WHERE tenant = ? AND status = ? ORDER BY id",
+                    (tenant as i64, status as i64),
+                )
+                .await
+                .map(|r| assert_eq!(r.len(), MATCHES, "tenant {tenant}")),
             Op::Transfer {
                 id,
                 debit,

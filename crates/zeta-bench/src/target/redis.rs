@@ -6,6 +6,9 @@
 //! takes one round trip, like the other systems. A write is acknowledged
 //! once in the append-only file (the scripts set `appendfsync always`).
 //!
+//! W9's tasks are hashes `k:{id}` (val, status), with a sorted set `u:{tenant}`
+//! of a tenant's. The script asks each for its status, and reads those that match.
+//!
 //! W7 and W8 are Lua scripts too, Redis's own way to run logic atomically. A
 //! transfer checks the payer's balance `a:{id}`, then moves the money and
 //! writes the transfer as a hash `x:{id}`. An order reads
@@ -24,8 +27,8 @@ use redis::{AsyncConnectionConfig, Script};
 use super::{Ledger, Shop, TIMEOUT, Target};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 pub struct Redis {
@@ -33,6 +36,8 @@ pub struct Redis {
     insert: Script,
     update: Script,
     scan: Script,
+    add_task: Script,
+    tasks: Script,
     transfer: Script,
     order: Script,
     /// The W7 accounts.
@@ -91,6 +96,21 @@ impl Target for Redis {
                  return out",
                 scan_records(cfg.value_size) - 1
             )),
+            // KEYS: task, tenant set. ARGV: id, status, value.
+            add_task: Script::new(
+                "redis.call('HSET', KEYS[1], 'status', ARGV[2], 'val', ARGV[3])
+                 return redis.call('ZADD', KEYS[2], ARGV[1], ARGV[1])",
+            ),
+            // KEYS: tenant set. ARGV: status.
+            tasks: Script::new(
+                "local out = {}
+                 for _, id in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+                   if redis.call('HGET', 'k:' .. id, 'status') == ARGV[1] then
+                     table.insert(out, redis.call('HGETALL', 'k:' .. id))
+                   end
+                 end
+                 return out",
+            ),
             // KEYS: payer, payee, transfer. ARGV: amount, payer, payee.
             // Returns 1 if made, 0 if declined.
             transfer: Script::new(
@@ -161,6 +181,23 @@ impl Target for Redis {
                 .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
                 .await
                 .map(|_| ()),
+            Op::AddTask(id) => self
+                .add_task
+                .key(format!("k:{id}"))
+                .key(format!("u:{}", id / PER_TENANT))
+                .arg(id)
+                .arg(id % STATUSES)
+                .arg(value)
+                .invoke_async::<i64>(&mut c)
+                .await
+                .map(|_| ()),
+            Op::Tasks { tenant, status } => self
+                .tasks
+                .key(format!("u:{tenant}"))
+                .arg(status)
+                .invoke_async::<Vec<Vec<Vec<u8>>>>(&mut c)
+                .await
+                .map(|r| assert_eq!(r.len(), MATCHES, "tenant {tenant}")),
             // Made (1) or declined (0), both valid outcomes.
             Op::Transfer {
                 id,

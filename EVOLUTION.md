@@ -1737,3 +1737,5 @@ The owner approved [proposals/scan-filters.md](proposals/scan-filters.md): scans
 - **No choice of index:** the scan's own decides order and cost, and two counters show when an index is missing.
 - **Rejected:** a limit that counts what is visited, as in DynamoDB, which surprises callers.
 - **Learned while building it:** values wait in batches to be loaded together (E-0341), so what is passed over meanwhile has to count after them. Else a page would end at the first of them, and the next pass over the same thousand records again.
+
+W9 measures it. Its tasks have a table of their own, loaded only when it begins, so that the workloads before it keep their data and their numbers.

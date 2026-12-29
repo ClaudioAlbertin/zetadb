@@ -373,6 +373,12 @@ fn tables(results: &[Value]) -> String {
         out += "ScyllaDB has no transactions across records: it runs w7 and w8 step by step,\n\
                 and others can see one half done.\n";
     }
+    let picks =
+        |v: &&Value| matches!(v["target"].as_str(), Some("tikv" | "fdb")) && v["workload"] == "w9";
+    if results.iter().any(picks) {
+        out += "TiKV and FoundationDB do not filter: in w9 their client picks the tasks by index\n\
+                entries that hold the status, and reads only those that match.\n";
+    }
     if builds.len() > 1 {
         for (i, b) in builds.iter().enumerate() {
             out += &format!("[{}]: {b}\n", i + 1);
@@ -484,6 +490,16 @@ mod tests {
         assert!(!tables(&[v.clone()]).contains("step by step"));
         v["target"] = json!("scylla");
         assert!(tables(&[v]).contains("step by step"));
+    }
+
+    // spec: R-PERF-5
+    #[test]
+    fn a_database_that_does_not_filter_is_marked() {
+        let mut v = result("a", "x", 1, 0);
+        v["workload"] = json!("w9");
+        assert!(!tables(&[v.clone()]).contains("do not filter"));
+        v["target"] = json!("tikv");
+        assert!(tables(&[v]).contains("do not filter"));
     }
 
     // spec: R-PERF-5

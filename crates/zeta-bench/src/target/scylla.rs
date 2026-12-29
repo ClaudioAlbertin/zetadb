@@ -9,6 +9,8 @@
 //!
 //! - W1 reads a record by key. W4 finds a tenant's records with ScyllaDB's own
 //!   index on `tenant`, in no particular order.
+//! - W9 does the same and has ScyllaDB leave out the tasks in another status
+//!   (`ALLOW FILTERING`).
 //! - W2 claims the unique external id with `IF NOT EXISTS`, then writes the
 //!   record. W3 is one `UPDATE ... IF EXISTS`.
 //! - W7 and W8 change several partitions, which ScyllaDB cannot do at once.
@@ -53,14 +55,16 @@ use zeta_core::rng::SimRng;
 use super::{Ledger, Shop, TIMEOUT, Target};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 pub struct Scylla {
     s: Arc<Session>,
     read: PreparedStatement,
     scan: PreparedStatement,
+    add_task: PreparedStatement,
+    tasks: PreparedStatement,
     claim: PreparedStatement,
     insert: PreparedStatement,
     update: PreparedStatement,
@@ -246,16 +250,19 @@ impl Scylla {
         }
     }
 
-    /// W4. Tried again when ScyllaDB refuses it, as it does with reads once
-    /// its queue is full; the wait counts as latency.
-    async fn scan(&self, tenant: i64) -> Result<(), String> {
+    /// W4 or W9: how many rows `ps` returns for a tenant. Tried again when ScyllaDB
+    /// refuses it, as it does with reads once its queue is full; the wait counts as
+    /// latency.
+    async fn scan(
+        &self,
+        ps: &PreparedStatement,
+        tenant: i64,
+        values: impl SerializeRow + Copy,
+    ) -> Result<usize, String> {
         let mut pauses = Pauses::new(tenant as u64);
         loop {
-            match self.rows(&self.scan, (tenant,)).await {
-                Ok(r) if r.rows_num() == 0 => {
-                    return Err(format!("tenant {tenant} has no records"));
-                }
-                Ok(_) => return Ok(()),
+            match self.rows(ps, values).await {
+                Ok(r) => return Ok(r.rows_num()),
                 Err(e) => pauses.next(Some(e)).await?,
             }
             self.retries.fetch_add(1, Ordering::Relaxed);
@@ -422,6 +429,9 @@ impl Target for Scylla {
             "CREATE TABLE zeta.bench (id bigint PRIMARY KEY, tenant bigint, ext text, value blob)"
                 .to_string(),
             "CREATE INDEX ON zeta.bench (tenant)".to_string(),
+            "CREATE TABLE zeta.task (id bigint PRIMARY KEY, tenant bigint, status bigint, value blob)"
+                .to_string(),
+            "CREATE INDEX ON zeta.task (tenant)".to_string(),
             "CREATE TABLE zeta.ext (ext text PRIMARY KEY, id bigint)".to_string(),
             "CREATE TABLE zeta.transfers (id bigint PRIMARY KEY, debit bigint, credit bigint, \
              amount bigint, state text)"
@@ -455,6 +465,16 @@ impl Target for Scylla {
         Scylla {
             read: prepare(&s, "SELECT value FROM zeta.bench WHERE id = ?").await,
             scan: prepare(&s, &scan).await,
+            add_task: prepare(
+                &s,
+                "INSERT INTO zeta.task (id, tenant, status, value) VALUES (?, ?, ?, ?)",
+            )
+            .await,
+            tasks: prepare(
+                &s,
+                "SELECT id, value FROM zeta.task WHERE tenant = ? AND status = ? ALLOW FILTERING",
+            )
+            .await,
             claim: prepare(
                 &s,
                 "INSERT INTO zeta.ext (ext, id) VALUES (?, ?) IF NOT EXISTS",
@@ -507,7 +527,23 @@ impl Target for Scylla {
                     .map(|_| ())
             }
             Op::Update(id) => self.update(id as i64, &value).await,
-            Op::Scan(t) => self.scan(t as i64).await,
+            Op::Scan(t) => match self.scan(&self.scan, t as i64, (t as i64,)).await? {
+                0 => Err(format!("tenant {t} has no records")),
+                _ => Ok(()),
+            },
+            Op::AddTask(id) => {
+                let (tenant, status) = ((id / PER_TENANT) as i64, (id % STATUSES) as i64);
+                self.execute(&self.add_task, (id as i64, tenant, status, &value))
+                    .await
+                    .map(|_| ())
+            }
+            Op::Tasks { tenant, status } => {
+                let (tenant, status) = (tenant as i64, status as i64);
+                match self.scan(&self.tasks, tenant, (tenant, status)).await? {
+                    MATCHES => Ok(()),
+                    n => Err(format!("tenant {tenant}: {n} tasks")),
+                }
+            }
             Op::Transfer {
                 id,
                 debit,

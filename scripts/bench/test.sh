@@ -77,10 +77,10 @@ $(loads)"
 # By default the four setups, two rounds of each, W7 and W8 only at 1 KiB.
 : >"$tmp/log"
 run || fail "failed: $(cat "$tmp/out")"
-one="build 32x1x1024 w1,w2,w3,w4,w5,w7,w8
-build 32x64x1024 w1,w2,w3,w4,w5,w7,w8
-build 32x64x128 w1,w2,w3,w4,w5
-build 32x64x16384 w1,w2,w3,w4,w5"
+one="build 32x1x1024 w1,w2,w3,w4,w5,w7,w8,w9
+build 32x64x1024 w1,w2,w3,w4,w5,w7,w8,w9
+build 32x64x128 w1,w2,w3,w4,w5,w9
+build 32x64x16384 w1,w2,w3,w4,w5,w9"
 expect "the default run" "$one
 $one"
 

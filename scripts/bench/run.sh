@@ -30,7 +30,7 @@
 #   ROUNDS       default 2: every setup and target runs once per round, so
 #                that a drift of the machine meets all of them alike. The
 #                table shows the median and the range.
-#   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8; also w7z. W7, W7z
+#   WORKLOADS    default w1,w2,w3,w4,w5,w7,w8,w9; also w7z. W7, W7z
 #                and W8 run only with values of 1 KiB.
 #   DURATION     measured seconds per workload and round (default 20: in
 #                less, a database may do none of the work it puts off,
