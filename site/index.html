@@ -742,7 +742,7 @@ for ev, err := range sub.Events(ctx) {
   var TXN={Transfers:1,'Hot transfers':1,Checkout:1};
   function pill(n){return TXN[n]?'<span class="txn">transaction</span>':''}
   function ib(n,t){return '<button type="button" class="ib" data-w="'+n+'">'+t+'</button>'}
-  var nodes=0,load=0,wl=0,m='ops',pb=$$('#pc [data-p]');
+  var nodes=0,load=0,wl=D.findIndex(function(w){return w[0]==='Mixed'}),m='ops',pb=$$('#pc [data-p]');
   function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v).toLocaleString('en'))+' ms':v.toFixed(1)+' k/s'}
   function bars(){var lat=m==='p99',h='';
     D.forEach(function(w){var z=w[2+nodes][0][1+load][+lat],p=w[2+nodes][1][1+load][+lat],mx=Math.max(z,p),r=lat?p/z:z/p,lo=r<1;if(lo)r=1/r;
@@ -792,7 +792,7 @@ for ev, err := range sub.Events(ctx) {
   pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;redraw()}});
   $$('#pcn button').forEach(function(b){b.onclick=function(){nodes=+b.dataset.v;redraw()}});
   $$('#pcl button').forEach(function(b){b.onclick=function(){load=+b.dataset.v;redraw()}});
-  $('#pcw select').innerHTML=D.map(function(w,i){return '<option value="'+i+'">'+w[0]+'</option>'}).join('');
+  $('#pcw select').innerHTML=D.map(function(w,i){return '<option value="'+i+'">'+w[0]+'</option>'}).join('');$('#pcw select').value=wl;
   $('#pcw select').onchange=function(){wl=+this.value;redraw()};draw();
   /* a workload's details: shown while its name and description are hovered or focused, by a tap until the next one */
   (function(){var tip=document.createElement('div'),cur=null,was=null,t=0;tip.className='tip';tip.id='wtip';tip.setAttribute('role','tooltip');tip.hidden=true;document.body.appendChild(tip);
