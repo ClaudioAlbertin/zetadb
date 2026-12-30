@@ -1766,7 +1766,7 @@ impl Replica {
                 .pins_oldest_segment(self.tuning.max_log_bytes)
     }
 
-    /// The most log to keep for followers that are behind: twice the usual
+    /// The log size past which a checkpoint compacts it: twice the usual
     /// while a follower fetches a snapshot from this leader (E-0077).
     fn max_log(&self) -> u64 {
         if self.pin_in_use().is_some() && self.is_leader() {
@@ -3309,10 +3309,9 @@ impl Replica {
         // has installed it: the leader keeps them.
         let pin = self.pin_in_use().filter(|_| self.is_leader());
         let max_log = self.max_log();
-        // A group of a shared log compacts once its log is as large as what
-        // calls for a checkpoint: all of it is in memory too. One that writes
-        // little keeps what it has, for a follower that missed some of it,
-        // instead of sending it everything (E-0343).
+        // A group of a shared log compacts only once its log has grown:
+        // each compaction syncs the shared log, and thousands of groups
+        // compacting after every flush would each cost an fsync.
         let pins_log = self.pins_log();
         if pins_log && !self.paused() && self.db.applied_index() < self.applied {
             // The state records the index of commands only, and the log
@@ -3325,7 +3324,7 @@ impl Replica {
                 .map_err(io_err)?;
         }
         let small = if self.shared {
-            log_bytes < t.checkpoint_bytes.min(max_log / 2) && !pins_log
+            log_bytes < max_log / 2 && !pins_log
         } else {
             self.applied_bytes < t.checkpoint_bytes && log_bytes < max_log
         };

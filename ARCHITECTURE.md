@@ -940,14 +940,10 @@ node (`LogStore`) shared by all Raft groups:
 #### Checkpoints and log compaction
 
 Every 64 MiB of applied log (or as much as `--write-buffer-size`), a checkpoint makes the state durable, and
-the log is compacted up to the newest durable index, for each group whose part
-of it has grown as large as that (E-0343). The log is held in memory too, so
-this bounds what each group takes while nobody is behind. Many groups that each
-write less than that can still fill the node's limit together. On the leader the
+the log is compacted up to the newest durable index. On the leader the
 log is also kept for what followers still need, unless the group's part of it
-exceeds 1 GiB (`--follower-log-size`), or the node's whole log does and the
-group keeps its oldest segment. A follower does not know what others need: if
-it becomes the leader while another is behind, that one may need a snapshot.
+exceeds 1 GiB, or the node's whole log does and the group keeps its oldest
+segment.
 A checkpoint only freezes the memtable; a storage thread flushes it
 (§3.5), so apply never waits for it. (It used to wait about 190 ms, with
 redb: E-0037.)

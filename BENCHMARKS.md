@@ -39,7 +39,7 @@ To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks w
 
 ## All databases (2026-12-30)
 
-A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32 or 2,048 at once. 200,000 records of 1 KiB, 20 s for each workload after 3 s of warm-up, all on one SSD. **One round only,** to spare the disk; Postgres's W1 to W8 are the medians of two rounds of the day before. The setups for small and large values are left out. Thousands of operations per second, with p99 in ms in brackets.
+A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32 or 2,048 at once. 200,000 records of 1 KiB, 20 s for each workload after 3 s of warm-up, all on one SSD. **One round only,** to spare the disk; Postgres's W1 to W8 are the medians of two rounds of the day before. The setups for small and large values are left out. Zeta's build cut its log at 64 MiB, which was taken back afterwards: it keeps up to 512 MiB for now, and so takes more memory than it did here (E-0343). Thousands of operations per second, with p99 in ms in brackets.
 
 | | W1 | W2 | W3 | W4 | W5 | W7 | W7z | W8 | W9 |
 |---|---|---|---|---|---|---|---|---|---|
