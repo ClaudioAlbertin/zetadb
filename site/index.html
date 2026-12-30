@@ -180,7 +180,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .tag3{font:500 12.5px/1 var(--sans);color:var(--paper);border-radius:99px;padding:5px 10px;background:rgba(13,15,20,.92);border:1px solid var(--c,var(--line))}
 .tag3.info{background:#2a3040;border:0;border-radius:6px;padding:6px 9px}
 .tag3.info::after{content:"";position:absolute;left:50%;top:100%;height:var(--stem,0);border-left:1px solid var(--mute)}
-.tag3.bad{color:var(--bg);background:var(--bad);border-color:var(--bad)}
+.tag3.bad{color:#e9a3a3;border-color:transparent;font-size:12px}
 .tag3.good{color:var(--bg);background:var(--ok)}
 .power{pointer-events:auto;font:500 12.5px/1 var(--sans);color:var(--mute);background:rgba(18,21,28,.92);border:1px solid var(--line);border-radius:7px;padding:7px 10px;cursor:pointer}
 .power:hover{color:var(--paper);border-color:var(--mute)}
@@ -273,14 +273,21 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-.lat{position:relative;height:210px}
+.lat{position:relative;height:330px;touch-action:pan-y}
 .lat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.lat .at{position:absolute;top:0;left:0;pointer-events:none;background:#1a1f2b;border:1px solid #323a4b;border-radius:8px;padding:8px 11px;font-size:12.5px;line-height:1.55;color:var(--mute);white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.lat .at b{color:var(--paper);font:500 12.5px var(--mono);display:inline-block;min-width:4.6em}
+.lath{display:flex;flex-wrap:wrap;gap:4px 18px;justify-content:space-between;align-items:baseline}
+.lath span{font-size:13px;color:var(--mute);margin-left:16px}
+.lath i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px}
+.lat .at i{display:inline-block;width:12px;height:2px;border-radius:1px;vertical-align:middle;margin-right:7px}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
 .list li::before{content:"";position:absolute;left:0;top:21px;width:10px;height:2px;background:var(--acc)}
 .list li b{color:var(--paper);font-weight:500}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;margin-top:40px}
-@media(max-width:860px){.split{grid-template-columns:1fr}}
+.split.big{grid-template-columns:1.25fr 1fr}
+@media(max-width:860px){.split,.split.big{grid-template-columns:1fr}}
 details{margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow:hidden}
 details summary{cursor:pointer;padding:16px 22px;font:600 15.5px var(--sans);background:var(--bg2);align-items:center;list-style:none;display:flex;justify-content:space-between;gap:12px}
 details summary::-webkit-details-marker{display:none}
@@ -678,11 +685,10 @@ for ev, err := range sub.Events(ctx) {
   <div class="eyebrow">Stability</div>
   <h2>Steady under pressure.</h2>
   <p class="sub">In many databases, one heavy query or one slow client can stall everyone. Zeta is built so they can't.</p>
-  <div class="split">
+  <div class="split big">
     <div class="lab" id="tl">
-      <h3>Latency over time</h3>
-      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat."><canvas></canvas></div>
-      <div class="lg"><span><i style="background:#9AA0AE"></i>a typical database</span><span><i style="background:#4C6FFF"></i>Zeta</span></div>
+      <div class="lath"><h3>Latency over time</h3><div><span style="margin-left:0"><i style="background:#8b91a1"></i>a typical database</span><span><i style="background:#6a87ff"></i>Zeta</span></div></div>
+      <div class="lat" role="img" aria-label="Illustration: a typical database's latency climbs to a second during an unindexed query, a stalled client and maintenance, while Zeta's stays at a few milliseconds."><canvas></canvas><div class="at" hidden></div></div>
       <div class="cap" style="font-size:12.5px;color:var(--dim);margin:0">An illustration, not measured data.</div>
     </div>
     <ul class="list">
@@ -951,42 +957,55 @@ for ev, err := range sub.Events(ctx) {
       setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
         next=n+8200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;if(!k&&up.join()==='1,1,1')k=1;up=tour[k].slice();go()},300)}})();
 
-  /* latency over time, drawn live: the newest value is the dot at the right edge */
-  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=14.4,last=0,WIN=15,PER=5,DT=.05,lab=['unindexed query','stalled client','maintenance'],at=[1.1,1.75,.45];
-    function n1(t){return Math.sin(t*2.3)*.5+Math.sin(t*4.1+1)*.3+Math.sin(t*6.7+2)*.2}
-    function n2(t){return Math.sin(t*15.1)*.5+Math.sin(t*24.7+1)*.35+Math.sin(t*9.3+2)*.4}
-    function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
-    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=25+3*n1(t),e;
-      if(k===0&&p<2.2){e=sm(p/.35)*sm((2.2-p)/.35);v+=e*(44+7*n2(t))}            /* a scan hogs the machine for a while */
-      else if(k===1&&p<2.1){e=Math.pow(Math.min(1,p/1.85),2.2)*sm((2.1-p)/.22);v+=e*(60+3*n2(t))} /* requests pile up behind held locks */
-      else if(k===2&&p<.9)v+=52*Math.pow(Math.sin(Math.PI*p/.9),2);              /* a burst of maintenance */
-      return v}
-    function zt(t){return 9+1.1*n1(t*1.3+9)}
-    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-14,B=H-20,g,i;
+  /* latency over time, built like the diagram above: a plate on which two rows of columns move along, one column for each quarter of a second. Both databases are equally fast until something goes wrong, which it does every five seconds */
+  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),tip=$('.at',m),T=14.9,last=0,run=false,px=null,DT=.25,UP=-.14,ZX=.3,ZY=.58,DEEP=84,ROW=[[9,30],[42,63]],
+      WHY=[['unindexed query',1,3],['stalled client',1,2.5],['maintenance',1,3]],TOPS=[.0025,1.15];
+    function own(i){i=Math.sin(i*127.1+3)*43758.5453;return .0066+.002*(i-Math.floor(i))}
+    function took(d,i){var t=i*DT,n=Math.floor(t/5),k=(n%3+3)%3,p=t-n*5,w=WHY[k],q=p-w[1],e=.8+(own(i*7)-.0066)*200;if(!d&&q>=0&&p<w[2]){
+        if(k===0)return e*(q<1.25?.09+.5*q/1.25:.5*(2.1-q)/.85); /* the others queue, and then the queue drains */
+        if(k===1)return .16+.62*q;                               /* nobody gets on until the client is back */
+        return e*[.16,.42,.012,.3,.5,.014,.2,.4][Math.round(q/DT)]} /* writes stop, again and again */
+      return own(i)}
+    function mix(a,b,f){return a.map(function(v,i){return v+(b[i]-v)*f})}
+    function ink(c,a){return 'rgba('+c.map(Math.round).join()+','+(a===undefined?1:a)+')'}
+    var BG=[13,15,20],GREY=[139,145,161],RED=[240,124,124],BLUE=[106,135,255],PAPER=[243,241,236];
+    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,OX=46,LEN=W-OX-DEEP*ZX-3,WIN=LEN/30,HI=H-34-DEEP*ZY+LEN*UP-14,OY=H-14-DEEP*ZY,i,d;
       if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
-      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
-      function X(t){return R-(T-t)/WIN*R}function Y(v){return B-v/100*(B-14)}
-      cx.lineWidth=1;cx.strokeStyle='rgba(255,255,255,.055)';for(i=1;i<4;i++){var gy=Math.round(Y(i*25))+.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(R,gy);cx.stroke()}
-      cx.strokeStyle='#2c3240';cx.beginPath();cx.moveTo(0,B+.5);cx.lineTo(R,B+.5);cx.stroke();
-      /* sampled at fixed times and joined by curves, so the lines slide without shimmering */
-      function path(f){var i0=Math.floor((T-WIN)/DT)-1,px=X(i0*DT),py=Y(f(i0*DT)),x,y;cx.beginPath();cx.moveTo(px,py);for(var i=i0+1;i*DT<T;i++){x=X(i*DT);y=Y(f(i*DT));cx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2);px=x;py=y}cx.quadraticCurveTo(px,py,R,Y(f(T)))}
-      cx.lineJoin=cx.lineCap='round';
-      path(typ);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(24));g.addColorStop(0,'rgba(240,124,124,.26)');g.addColorStop(1,'rgba(240,124,124,0)');cx.fillStyle=g;cx.fill();
-      path(typ);g=cx.createLinearGradient(0,Y(70),0,Y(32));g.addColorStop(0,'#f07c7c');g.addColorStop(1,'#8b91a1');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
-      path(zt);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();cx.fillStyle='rgba(76,111,255,.14)';cx.fill();
-      path(zt);cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();
-      var ph=RM?0:T%1.8/1.8,h=Math.max(0,Math.min(1,(typ(T)-34)/30)),mx=function(a,b){return Math.round(a+(b-a)*h)};
-      [[typ,mx(195,240)+','+mx(199,124)+','+mx(209,124)],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
-        cx.fillStyle='rgba('+d[1]+','+.35*(1-ph)+')';cx.beginPath();cx.arc(R,y,3.5+7*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
-      /* the past fades out on the left */
-      cx.save();cx.globalCompositeOperation='destination-in';g=cx.createLinearGradient(0,0,W*.16,0);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'#000');cx.fillStyle=g;cx.fillRect(0,0,W,H);cx.restore();
-      /* a cause is named over its peak once that is drawn, and fades before it would be cut off */
-      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';cx.fillStyle='#e9a3a3';
-      for(var c=Math.floor((T-WIN)/PER);c<=Math.floor(T/PER);c++){var k=(c%3+3)%3,x=X(c*PER+at[k]),ls=W<400?lab[k].split(' '):[lab[k]],hw=Math.max.apply(0,ls.map(function(l){return cx.measureText(l).width}))/2;
-        cx.globalAlpha=Math.max(0,Math.min(1,(W-4-x-hw)/28,(x-hw-W*.04)/28));ls.forEach(function(l,i){cx.fillText(l,x,12+(i+(ls.length<2&&W<400?1:0))*14)})}
-      cx.globalAlpha=1;cx.font='400 12px Inter, system-ui, sans-serif';cx.fillStyle='#7d8396';cx.textAlign='right';cx.fillText('now',W-2,H-4)}
-    function step(t){if(!run)return;T+=Math.min(100,t-last)/1000;last=t;draw();requestAnimationFrame(step)}
-    draw();addEventListener('resize',draw);
+      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);cx.lineJoin='round';
+      function P(x,y,z){return [OX+x+z*ZX,OY+x*UP+z*ZY-y]}
+      function face(q,fill,line,w){cx.beginPath();q.forEach(function(p){cx.lineTo(p[0],p[1])});cx.closePath();if(fill){cx.fillStyle=fill;cx.fill()}if(line){cx.strokeStyle=line;cx.lineWidth=w||1;cx.stroke()}}
+      function box(x,w,h,z,c,a,hot){var X=x+w,l=ink(mix(BG,c,.45),a);
+        face([P(x,h,z[0]),P(x,h,z[1]),P(x,0,z[1]),P(x,0,z[0])],ink(mix(BG,c,.42),a),l);face([P(x,h,z[1]),P(X,h,z[1]),P(X,0,z[1]),P(x,0,z[1])],ink(mix(BG,c,.62),a),l);
+        face([P(x,h,z[0]),P(X,h,z[0]),P(X,h,z[1]),P(x,h,z[1])],ink(hot?mix(c,PAPER,.6):c,a),l)}
+      function high(v){return Math.max(2,(Math.log(v)-Math.log(TOPS[0]))/(Math.log(TOPS[1])-Math.log(TOPS[0]))*HI)}
+      function X(t){return LEN-(T-t)/WIN*LEN}
+      function flat(t,x,z,c,al,size){cx.save();cx.transform(1,UP,ZX,ZY,OX,OY);cx.font='600 '+size+'px "JetBrains Mono", ui-monospace, Menlo, monospace';cx.textAlign=al;cx.fillStyle=c;cx.fillText(t,x,z);cx.restore()}
+      /* the plate */
+      face([P(0,0,DEEP),P(LEN,0,DEEP),P(LEN,-7,DEEP),P(0,-7,DEEP)],'#10131a','#3a4152');face([P(0,0,0),P(0,0,DEEP),P(0,-7,DEEP),P(0,-7,0)],'#0e1117','#3a4152');face([P(0,0,0),P(LEN,0,0),P(LEN,0,DEEP),P(0,0,DEEP)],'#151a24','#3a4152');
+      /* the scale, on a wall behind it */
+      cx.font='400 11.5px Inter, system-ui, sans-serif';cx.textAlign='right';[[.01,'10 ms'],[.1,'100 ms'],[1,'1 s']].forEach(function(q){var h=high(q[0]),a=P(0,h,0),b=P(LEN,h,0);cx.strokeStyle='rgba(255,255,255,.09)';cx.lineWidth=1;cx.beginPath();cx.moveTo(a[0],a[1]);cx.lineTo(b[0],b[1]);cx.stroke();cx.fillStyle='#7d8396';cx.fillText(q[1],a[0]-6,a[1]+4)});
+      /* where something is wrong: on the plate, and up the wall */
+      var bad=[];for(i=Math.floor((T-WIN)/5)-1;i<=Math.floor(T/5);i++){var w=WHY[(i%3+3)%3],a=X(i*5+w[1]),b=X(i*5+w[2]);if(a<LEN&&b>0)bad.push([Math.max(0,a),Math.min(LEN,b),w[0],i])}
+      bad.forEach(function(q){face([P(q[0],0,0),P(q[1],0,0),P(q[1],0,DEEP),P(q[0],0,DEEP)],'rgba(240,124,124,.2)');var g=cx.createLinearGradient(0,P(q[0],HI,0)[1],0,P(q[0],0,0)[1]);g.addColorStop(0,'rgba(240,124,124,.03)');g.addColorStop(1,'rgba(240,124,124,.17)');face([P(q[0],HI,0),P(q[1],HI,0),P(q[1],0,0),P(q[0],0,0)],g)});
+      /* the columns: what is further away first */
+      var i0=Math.floor((T-WIN)/DT),i1=Math.floor(T/DT),wide=DT/WIN*LEN,at=px===null?null:Math.max(i0+1,Math.min(i1-1,Math.floor((T-(LEN-(px-OX-12))/LEN*WIN)/DT)));
+      for(d=0;d<2;d++)for(i=i1;i>=i0;i--){var x=X(i*DT),w=Math.min(wide-1.6,LEN-x),v=took(d,i);if(w<.5||x<0)continue;
+        box(x,w,high(v)*Math.min(1,(T-i*DT)/DT*.6+.4),ROW[d],d?BLUE:mix(GREY,RED,Math.max(0,Math.min(1,Math.log(v/.012)/2.2))),Math.min(1,x/46),i===at)}
+      flat(Math.round(WIN)+' s ago',7,78,'#8a90a2','left',12.5);flat('now',LEN-6,78,'#8a90a2','right',12.5);
+      /* what it is, over the highest column of each */
+      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';bad.forEach(function(q){var c=(X(q[3]*5+WHY[(q[3]%3+3)%3][1])+X(q[3]*5+WHY[(q[3]%3+3)%3][2]))/2,h=cx.measureText(q[2]).width/2+9,p=P(c,HI,0),a=Math.max(0,Math.min(1,(LEN+16-c-h*.6)/24,(c-h*.4)/24));if(!a)return;var x=Math.max(h+1,Math.min(W-h-1,p[0])),y=p[1]-10;
+        cx.globalAlpha=a;cx.fillStyle='#2b2027';cx.strokeStyle='rgba(240,124,124,.45)';cx.lineWidth=1;cx.beginPath();if(cx.roundRect)cx.roundRect(x-h,y-11,h*2,22,6);else cx.rect(x-h,y-11,h*2,22);cx.fill();cx.stroke();cx.fillStyle='#f0b3b3';cx.fillText(q[2],x,y+4)});cx.globalAlpha=1;
+      /* what is under the pointer */
+      tip.hidden=at===null;if(at===null)return;tip.textContent='';
+      [['a typical database','#c3c7d1'],['Zeta','#6a87ff']].forEach(function(q,d){var l=document.createElement('div'),i=document.createElement('i'),b=document.createElement('b');i.style.background=q[1];b.textContent=Math.round(took(d,at)*1000)+' ms';l.append(i,b,q[0]);tip.appendChild(l)});
+      var w=tip.offsetWidth,x=P(X(at*DT),0,0)[0];tip.style.transform='translate('+Math.round(Math.max(0,x+40+w>W?x-14-w:x+40))+'px,'+Math.round(H*.36)+'px)'}
+    /* it stands still while someone reads a value */
+    function step(t){if(!run)return;if(px===null){T+=Math.min(100,t-last)/1000;draw()}last=t;requestAnimationFrame(step)}
+    function point(e){px=e.clientX-m.getBoundingClientRect().left;draw()}
+    function leave(){if(px!==null){px=null;draw()}}
+    m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')point(e)});m.addEventListener('pointerleave',function(e){if(e.pointerType==='mouse')leave()});
+    m.addEventListener('click',point);document.addEventListener('pointerdown',function(e){if(!m.contains(e.target))leave()});
+    draw();addEventListener('resize',draw);if(document.fonts&&document.fonts.ready)document.fonts.ready.then(draw);
     if(!RM&&'IntersectionObserver' in window)new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.1}).observe(m)})();
 
   /* accordions slide open and shut, quickly */
