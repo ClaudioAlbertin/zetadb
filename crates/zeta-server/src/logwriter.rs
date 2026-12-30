@@ -24,8 +24,8 @@ const MAX_BATCH: usize = 256;
 /// A write and fsync of the log that takes this long is worth a line: a
 /// disk at its limit, or a failing one.
 const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
-/// How long a peak of the log's lag counts for write pacing: the pacer's
-/// adjustment period.
+/// How long a peak of the log's lag counts for write pacing: longer than most
+/// fsyncs, each of which makes it jump.
 const PEAK_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 
 pub struct ThreadWriter {

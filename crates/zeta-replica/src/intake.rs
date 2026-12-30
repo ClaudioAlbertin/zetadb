@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
-use zeta_core::lsm::pace::{Debt, Pacer};
+use zeta_core::lsm::pace::{Debt, PERIOD_NS, Pacer, Turn};
 use zeta_core::{BatchOp, Error, Origin};
 
 use crate::replica::{Prepared, Reply};
@@ -30,10 +30,10 @@ pub trait Shell: Sync {
     /// Wait until `at`. It may take longer, as with any timer.
     fn sleep_until(&self, at: u64) -> impl Future<Output = ()> + Send;
 
-    /// Wait until `at` for a write's turn in the pacer: a
-    /// [`Shell::sleep_until`] that may be accounted for.
-    fn wait_turn(&self, at: u64) -> impl Future<Output = ()> + Send {
-        self.sleep_until(at)
+    /// Run `f`, a write's wait for its turn in the pacer, which may be accounted
+    /// for.
+    fn pacing<T>(&self, f: impl Future<Output = T> + Send) -> impl Future<Output = T> + Send {
+        f
     }
 
     /// Whether this node leads `group`, as far as it knows.
@@ -219,24 +219,24 @@ pub async fn admit<S: Shell>(
     deadline: u64,
 ) -> Result<Reserved<'_>, Error> {
     let (held, wait) = admit_after(s, s.now(), group, bytes, deadline)?;
-    if let Some(at) = wait {
-        s.wait_turn(at).await;
+    if let Some(paced) = wait {
+        turn(s, paced).await?;
     }
     Ok(held)
 }
 
-/// The same for whoever cannot wait here, `now`: also returns until when to
-/// wait, if storage cannot take it yet.
+/// The same for whoever cannot wait here, `now`: also returns what to wait for
+/// with [`turn`], if storage cannot take it yet.
 pub fn admit_after<S: Shell>(
     s: &S,
     now: u64,
     group: u32,
     bytes: usize,
     deadline: u64,
-) -> Result<(Reserved<'_>, Option<u64>), Error> {
+) -> Result<(Reserved<'_>, Option<Paced>), Error> {
     let held = Reserved::new(s.admission(), bytes);
     let held = held.ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    let wait = turn(s, now, group, bytes, deadline)?;
+    let wait = pace(s, now, group, bytes, deadline)?;
     Ok((held, wait))
 }
 
@@ -253,7 +253,9 @@ pub async fn enqueue<S: Unordered>(
 ) -> Result<S::Answer, Error> {
     let held =
         Reserved::new(s.admission(), bytes).ok_or_else(|| s.refuse(Limit::WaitingBytes, None))?;
-    pace(s, group, bytes, deadline).await?;
+    if let Some(paced) = pace(s, s.now(), group, bytes, deadline)? {
+        turn(s, paced).await?;
+    }
     let w = Write {
         group,
         // Encoded here, on this task, not on the replica thread.
@@ -269,48 +271,71 @@ pub async fn enqueue<S: Unordered>(
     send_admitted(s, bytes, || s.send(w))
 }
 
-/// Wait until storage can take a write of `bytes` (R-LAT-4). A write may
-/// wait at most half the time left before its deadline, leaving the other
-/// half for its commit; one that would have to wait longer is rejected at
-/// once with `Overloaded`, unexecuted, and takes no share of the rate.
-/// Only the leader paces: a follower forwards nothing and answers
-/// `NotLeader` without delay.
-async fn pace<S: Shell>(s: &S, group: u32, bytes: usize, deadline: u64) -> Result<(), Error> {
-    if let Some(at) = turn(s, s.now(), group, bytes, deadline)? {
-        s.wait_turn(at).await;
-    }
-    Ok(())
+/// A write in line in the pacer, and until when it waits there.
+#[derive(Debug)]
+pub struct Paced {
+    turn: Turn,
+    until: u64,
 }
 
-/// Until when [`pace`] waits, if it has to.
-fn turn<S: Shell>(
+/// Admit a write of `bytes` to storage (R-LAT-4), with its place in line if it
+/// has to wait. A write may wait at most half the time left before its
+/// deadline, leaving the other half for its commit; one that would have to
+/// wait longer is rejected at once with `Overloaded`, unexecuted, and takes no
+/// share of the rate. Only the leader paces: a follower forwards nothing and
+/// answers `NotLeader` without delay.
+fn pace<S: Shell>(
     s: &S,
     now: u64,
     group: u32,
     bytes: usize,
     deadline: u64,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<Paced>, Error> {
     if !s.leads(group) {
         return Ok(None);
     }
     // A commit waits for a quorum, so writes go no faster than the slower
     // of this node's storage and the quorum's (T-022). The groups share
     // the node's engine, and so one pacer, fed one debt for the node.
-    let debt = s.debt();
-    let left = deadline.saturating_sub(now);
-    match s.pacer().admit(now, bytes as u64, debt, left / 2) {
-        // The hint: when the writes admitted so far will have gone.
-        None => {
-            let ms = s
-                .pacer()
-                .backlog(now)
-                .div_ceil(1_000_000)
-                .clamp(1, u32::MAX as u64) as u32;
-            Err(s.refuse(Limit::Pacing, Some(ms)))
-        }
-        Some(0) => Ok(None),
-        Some(w) => Ok(Some(now + w)),
+    let most = deadline.saturating_sub(now) / 2;
+    match s.pacer().admit(now, bytes as u64, s.debt(), most) {
+        Ok(turn) => Ok(turn.map(|turn| Paced {
+            turn,
+            until: now + most,
+        })),
+        Err(wait) => Err(behind(s, wait)),
     }
+}
+
+/// Wait for a write's turn. It asks again and again, as the turn moves with how
+/// far storage is behind. If it has not come when half of the write's time is
+/// over, the write is rejected with `Overloaded` after all, unexecuted.
+pub async fn turn<S: Shell>(s: &S, paced: Paced) -> Result<(), Error> {
+    let Paced { turn, until } = paced;
+    let wait = async {
+        loop {
+            let now = s.now();
+            let wait = s.pacer().wait(now, &turn, s.debt());
+            if wait == 0 || until <= now {
+                return wait;
+            }
+            s.sleep_until((now + wait.min(PERIOD_NS)).min(until)).await;
+        }
+    };
+    match s.pacing(wait).await {
+        0 => Ok(()),
+        wait => {
+            s.pacer().give_up(turn);
+            Err(behind(s, wait))
+        }
+    }
+}
+
+/// The error for a write that storage could not take for another `wait`: the
+/// hint when to try again.
+fn behind<S: Shell>(s: &S, wait: u64) -> Error {
+    let ms = wait.div_ceil(1_000_000).clamp(1, u32::MAX as u64);
+    s.refuse(Limit::Pacing, Some(ms as u32))
 }
 
 /// Queue a client request of `bytes` for its replica thread with `send`, if

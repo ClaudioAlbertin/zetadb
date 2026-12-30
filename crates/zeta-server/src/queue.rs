@@ -414,8 +414,8 @@ impl Shell for Ctx {
         tokio::time::sleep_until((self.epoch + Duration::from_nanos(at)).into())
     }
 
-    fn wait_turn(&self, at: u64) -> impl Future<Output = ()> + Send {
-        trace::wait(Stage::Pacing, self.sleep_until(at))
+    fn pacing<T>(&self, f: impl Future<Output = T> + Send) -> impl Future<Output = T> + Send {
+        trace::wait(Stage::Pacing, f)
     }
 
     fn leads(&self, group: u32) -> bool {
@@ -632,8 +632,9 @@ mod tests {
     }
 
     /// While storage is behind, a write that could not commit by its deadline
-    /// is refused well before it, told when to come back, and never executed;
-    /// those already waiting their turn are still committed.
+    /// is refused well before it, told when to come back, and never executed: at
+    /// once, or when its turn has not come after half of its time. Others whose turn
+    /// comes are still committed.
     ///
     /// Storage is behind because the test starts a compaction and holds it.
     /// Only one runs in the background, so runs pile up in level 0. Tiny memtables under full load would
@@ -718,7 +719,8 @@ mod tests {
                 Err(Error::Overloaded { retry_after_ms }) => {
                     assert!(!stored, "{pk:?} was refused and executed");
                     let took = end - began;
-                    assert!(took < TIMEOUT / 2, "{pk:?} was refused after {took:?}");
+                    let most = TIMEOUT * 3 / 4;
+                    assert!(took < most, "{pk:?} was refused after {took:?}");
                     assert!(retry_after_ms.is_some(), "no hint when to retry");
                 }
                 Err(Error::DeadlineExceeded) => assert!(!stored, "{pk:?}"),

@@ -309,7 +309,7 @@ Compaction does less work per second than the writes demand, so reordering only 
 
 ## E-0071 · 2026-12-17 · Decision · Pace writes to what storage absorbs
 
-The leader paces writes (R-LAT-4, provisional; `lsm/pace.rs`, RocksDB-style delayed writes). Past 8 level-0 runs or the frozen-memtable limit, the admitted rate starts at 80% of the arrival rate, falls 20% per 100 ms while debt grows, rises 25% while it shrinks, never below 1 MiB/s. It waits on the request's task, never the replica thread, at most half the time to the deadline, else answers `Overloaded` unexecuted. Engine hard limits remain.
+Superseded by E-0345. The leader paces writes (R-LAT-4, provisional; `lsm/pace.rs`, RocksDB-style delayed writes). Past 8 level-0 runs or the frozen-memtable limit, the admitted rate starts at 80% of the arrival rate, falls 20% per 100 ms while debt grows, rises 25% while it shrinks, never below 1 MiB/s. It waits on the request's task, never the replica thread, at most half the time to the deadline, else answers `Overloaded` unexecuted. Engine hard limits remain.
 
 Why: compaction cannot keep up at 5 M keys (E-0069). Pacing at 8 runs cut the 5 M overwrite worst from 11.2-11.7 s to 178 ms and about doubled point reads (21-23 k → 50 k), at lower throughput (146-147 k → 83 k) and more write amplification (3.1x against 1.6-2.6x). Limits of 12 and 16 brought stalls back (1.8 s, 11.1 s). Without pacing even 1 M keys is a coin toss (528 k/s, or 190 k/s with 3.2 s stalls).
 
@@ -1739,3 +1739,12 @@ The owner approved [proposals/scan-filters.md](proposals/scan-filters.md): scans
 - **Learned while building it:** values wait in batches to be loaded together (E-0341), so what is passed over meanwhile has to count after them. Else a page would end at the first of them, and the next pass over the same thousand records again.
 
 W9 measures it. Its tasks have a table of their own, loaded only when it begins, so that the workloads before it keep their data and their numbers.
+
+## E-0345 · 2026-12-30 · Reversal · Write pacing goes by how much room is left
+
+E-0071's pacer lowered the rate only while the debt grew and started late, so under overload writes still stopped. Now they go ahead at the rate of the last ten seconds, times the room left before the hard limit over the room used.
+
+- **Overloaded node** (write buffer of 2 MiB, 128 B values, 200,000 records, 2,048 at once, one node with 2 CPUs and 2 GiB, Docker, SSD, median of three runs of 20 s): p99 of inserts 684 to 240 ms, of updates 525 to 206 ms, with no fewer of either.
+- **Normal load does not notice:** without any pacing, storage got at most 18 % of the way to the limit.
+- **Dead ends:** a turn fixed on arrival, as writes in line then went on however far storage fell behind; leaving the place of one that gives up empty, which held the others up for seconds; spacing every single write, which cost a fifth of the updates.
+- 5, 10 or 20 seconds made no difference in the simulation.
