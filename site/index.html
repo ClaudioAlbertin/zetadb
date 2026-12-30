@@ -430,7 +430,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg></a>
-  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a><a href="#inside">Inside</a></div>
+  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#inside">Inside</a><a href="#engineering">Engineering</a></div>
   <a class="gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
   <span class="pill">early development</span>
 </div></nav>
@@ -700,6 +700,32 @@ for ev, err := range sub.Events(ctx) {
   </div>
 </div></section>
 
+<section id="inside"><div class="wrap">
+  <div class="eyebrow">Inside</div>
+  <h2>See what happens to your data.</h2>
+  <p class="sub">Follow one request at a time. Start with the big picture, and look closer wherever you like: into a site, its threads and files, and down to single bytes. Point at anything to see what it is, and click it to zoom in.</p>
+</div>
+<div class="c3" id="c3"><div class="box">
+  <div class="tabs" role="group" aria-label="What to follow"><button type="button" data-v="write" aria-pressed="true">A write</button><button type="button" data-v="read" aria-pressed="false">A read</button><button type="button" data-v="scan" aria-pressed="false">A scan</button><button type="button" data-v="txn" aria-pressed="false">A transaction</button><button type="button" data-v="outage" aria-pressed="false">An outage</button><button type="button" data-v="node" aria-pressed="false">Threads and network</button><button type="button" data-v="data" aria-pressed="false">How data is stored</button><button type="button" data-v="live" aria-pressed="false">Live</button></div>
+  <div class="stage">
+    <canvas role="img" aria-label="Diagram in three dimensions: your application above three sites. Each site is a stack of layers: network, threads, the memtable with the Raft log beside it, and three levels of files with the blob files beside them. The text beside it says what each step shows."></canvas>
+    <div class="over"></div>
+    <div class="saying"><div aria-live="polite"><small></small><b></b><p></p></div><button type="button" class="closer" hidden></button><button type="button" class="leave" hidden>Zoom out</button></div>
+    <div class="tip" hidden><b></b><p></p><small></small></div>
+    <div class="zoom"><button type="button" data-z="1" aria-label="Zoom in">+</button><button type="button" data-z="-1" aria-label="Zoom out">−</button><button type="button" data-z="0" aria-label="Reset the view">⌂</button></div>
+    <p class="sorry" hidden>Your browser can't draw this diagram, as it needs WebGL 2. The steps are described below.</p>
+  </div>
+  <ol class="steps"></ol>
+  <div class="legend" hidden><span><i style="background:#6A87FF"></i>users</span><span><i style="background:#E0A060"></i>orders</span><span><i style="background:#63CFA6"></i>events</span><span><i style="background:#F3F1EC"></i>not on disk yet</span><span><i style="background:#F2E27A"></i>election</span></div>
+  <div class="bar"><div class="go"><button type="button" class="back">Back</button><button type="button" class="play" aria-label="Play"><svg viewBox="0 0 12 12" aria-hidden="true"><path class="pl" d="M2 0l10 6-10 6z"/><path class="pa" d="M1 0h3.5v12H1zM7.5 0h3.5v12H7.5z"/></svg></button><button type="button" class="next">Next</button></div>
+    <div class="seg pace" role="group" aria-label="Speed"><button type="button" data-x=".5" aria-pressed="false">½×</button><button type="button" data-x="1" aria-pressed="true">1×</button><button type="button" data-x="2" aria-pressed="false">2×</button></div>
+    <div class="seg depth" role="group" aria-label="Level of detail"><button type="button" data-l="1" aria-pressed="true">Big picture</button><button type="button" data-l="2" aria-pressed="false">Inside</button><button type="button" data-l="3" aria-pressed="false">Under the hood</button></div>
+    <span class="count" hidden></span></div>
+</div>
+<details class="layers"><summary>What each layer is for</summary><div class="in"><dl></dl></div></details>
+<p class="note">How Zeta works, not how fast it is. Times are not to scale: what takes a millisecond takes about a second here, except for elections, which really take a second or two. Files, blocks and the numbers in them are examples, and much smaller than real ones.</p>
+</div></section>
+
 <section id="engineering"><div class="wrap">
   <div class="eyebrow">Engineering</div>
   <h2>The principles behind it.</h2>
@@ -732,32 +758,6 @@ for ev, err := range sub.Events(ctx) {
     <div><b>Ordered keys</b><span>Typed tuples encode to bytes that sort correctly, scanned by plain byte comparison.</span></div>
   </div>
   <p class="more">Go deeper: the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/SPEC.md">specification</a>, the <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/ARCHITECTURE.md">architecture</a>, and <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/EVOLUTION.md">every decision and why</a>.</p>
-</div></section>
-
-<section id="inside"><div class="wrap">
-  <div class="eyebrow">Inside</div>
-  <h2>See what happens to your data.</h2>
-  <p class="sub">Follow one request at a time. Start with the big picture, and look closer wherever you like: into a site, its threads and files, and down to single bytes. Point at anything to see what it is, and click it to zoom in.</p>
-</div>
-<div class="c3" id="c3"><div class="box">
-  <div class="tabs" role="group" aria-label="What to follow"><button type="button" data-v="write" aria-pressed="true">A write</button><button type="button" data-v="read" aria-pressed="false">A read</button><button type="button" data-v="scan" aria-pressed="false">A scan</button><button type="button" data-v="txn" aria-pressed="false">A transaction</button><button type="button" data-v="outage" aria-pressed="false">An outage</button><button type="button" data-v="node" aria-pressed="false">Threads and network</button><button type="button" data-v="data" aria-pressed="false">How data is stored</button><button type="button" data-v="live" aria-pressed="false">Live</button></div>
-  <div class="stage">
-    <canvas role="img" aria-label="Diagram in three dimensions: your application above three sites. Each site is a stack of layers: network, threads, the memtable with the Raft log beside it, and three levels of files with the blob files beside them. The text beside it says what each step shows."></canvas>
-    <div class="over"></div>
-    <div class="saying"><div aria-live="polite"><small></small><b></b><p></p></div><button type="button" class="closer" hidden></button><button type="button" class="leave" hidden>Zoom out</button></div>
-    <div class="tip" hidden><b></b><p></p><small></small></div>
-    <div class="zoom"><button type="button" data-z="1" aria-label="Zoom in">+</button><button type="button" data-z="-1" aria-label="Zoom out">−</button><button type="button" data-z="0" aria-label="Reset the view">⌂</button></div>
-    <p class="sorry" hidden>Your browser can't draw this diagram, as it needs WebGL 2. The steps are described below.</p>
-  </div>
-  <ol class="steps"></ol>
-  <div class="legend" hidden><span><i style="background:#6A87FF"></i>users</span><span><i style="background:#E0A060"></i>orders</span><span><i style="background:#63CFA6"></i>events</span><span><i style="background:#F3F1EC"></i>not on disk yet</span><span><i style="background:#F2E27A"></i>election</span></div>
-  <div class="bar"><div class="go"><button type="button" class="back">Back</button><button type="button" class="play" aria-label="Play"><svg viewBox="0 0 12 12" aria-hidden="true"><path class="pl" d="M2 0l10 6-10 6z"/><path class="pa" d="M1 0h3.5v12H1zM7.5 0h3.5v12H7.5z"/></svg></button><button type="button" class="next">Next</button></div>
-    <div class="seg pace" role="group" aria-label="Speed"><button type="button" data-x=".5" aria-pressed="false">½×</button><button type="button" data-x="1" aria-pressed="true">1×</button><button type="button" data-x="2" aria-pressed="false">2×</button></div>
-    <div class="seg depth" role="group" aria-label="Level of detail"><button type="button" data-l="1" aria-pressed="true">Big picture</button><button type="button" data-l="2" aria-pressed="false">Inside</button><button type="button" data-l="3" aria-pressed="false">Under the hood</button></div>
-    <span class="count" hidden></span></div>
-</div>
-<details class="layers"><summary>What each layer is for</summary><div class="in"><dl></dl></div></details>
-<p class="note">How Zeta works, not how fast it is. Times are not to scale: what takes a millisecond takes about a second here, except for elections, which really take a second or two. Files, blocks and the numbers in them are examples, and much smaller than real ones.</p>
 </div></section>
 
 <section id="status"><div class="wrap">
