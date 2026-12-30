@@ -1748,3 +1748,13 @@ E-0071's pacer lowered the rate only while the debt grew and started late, so un
 - **Normal load does not notice:** without any pacing, storage got at most 18 % of the way to the limit.
 - **Dead ends:** a turn fixed on arrival, as writes in line then went on however far storage fell behind; leaving the place of one that gives up empty, which held the others up for seconds; spacing every single write, which cost a fifth of the updates.
 - 5, 10 or 20 seconds made no difference in the simulation.
+
+## E-0348 · 2026-12-30 · Decision · Strong scans run on every replica
+
+An experiment without leaders did twice as many scans, as all three nodes ran them. The owner approved taking that over (R-HA-7, #267).
+
+- **Result** (three nodes, 2 CPUs each, 2,048 requests at once): scans +89 %, filtered scans +118 %, W5 +22 %. With 32 at once a scan of one record does 37 % less, and scans beside transfers across groups 21 % less.
+- **Only scans.** For a single record, asking the leader costs as much as reading it.
+- **An index with the timestamp.** In an idle group a follower learns only once a second that nothing comes before a timestamp.
+- **The cursor names the node,** which holds the snapshot. A hash of the scan sent all scans of one shape to one node.
+- **Given up:** a strong scan whose pages a load balancer spreads has only the history window, unless the leader served its first page.

@@ -551,8 +551,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     snapshot on the node that serves it for 60 s more
     (`--scan-idle-timeout`), so a scan runs as long as its pages come less
     than a minute apart, up to an hour in all (`--scan-max-age`).
-    The client sends every page of a scan, the first included, to one
-    node, picked from what the scan asks for. A node holds at most 4096 snapshots; a scan
+    The client sends every page of a scan to the node it sent the first to,
+    which its cursor names, while that node is live. A node holds at most 4096 snapshots; a scan
     it cannot hold, or whose node is lost, has only the history window. A
     snapshot nobody holds costs no history beyond the window.
 - **R-CONS-3** **Read modes.** Every read (`get`, `get_by`, `scan`) takes a
@@ -561,18 +561,19 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
   | Mode | Guarantee | Served by |
   |---|---|---|
-  | `strong` (default) | R-CONS-1: serializable, and sees every write acknowledged before the read began. | The group's leaseholder (R-HA-2). |
+  | `strong` (default) | R-CONS-1: serializable, and sees every write acknowledged before the read began. | The group's leaseholder (R-HA-2); a scan by any replica (R-HA-7). |
   | `session` | Read-your-writes and monotonic reads within a client session. | Any replica that has applied the session's latest commit timestamp. |
   | `bounded(max_staleness)` | A consistent snapshot no older than `max_staleness`. | The nearest replica that is fresh enough. |
   | `as_of(ts)` | A consistent snapshot at exactly `ts`. | Any replica that has closed `ts`. |
 
-  - [PROPOSED] **Nearest** (E-0155). A client sends reads in every mode
-    but `strong` to the live nodes, as the meta group's leader lists them
+  - [PROPOSED] **Nearest** (E-0155). A client sends scans, and reads in every
+    mode but `strong`, to the live nodes, as the meta group's leader lists them
     (R-K8S-3), that hold the group (R-WIRE-2), in turn. One told the zone it
     runs in sends them to those in that zone, while there are any. While no
     live node is known to hold the group, any will do. It lists the nodes
     again every 10 s while it sends such reads, and uses its seeds until it
-    has the first list. A node that is not fresh enough, or does not hold
+    has the first list. One it cannot reach gets none until it lists them
+    again. A node that is not fresh enough, or does not hold
     the group, sends the read on to the leader.
 
 - **R-CONS-4** **Non-strong reads are always consistent snapshots.** They are
@@ -594,9 +595,9 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     read's snapshot, or for a write the commit timestamp or a later one
     of its group. Any replica serves a non-strong read from a snapshot at
     or below its resolved timestamp: `session` and `bounded` at the
-    resolved timestamp itself, if fresh enough. One that cannot sends the
-    read to the leader as R-WIRE-2 does any request (a redirect or a
-    forward). The leader serves a `session` or `bounded` read it is not
+    resolved timestamp itself, if fresh enough. One that cannot serves a scan
+    as R-HA-7 says, and sends any other read to the leader as R-WIRE-2 does
+    any request (a redirect or a forward). The leader serves a `session` or `bounded` read it is not
     fresh enough for as a strong read, and makes an `as_of` read wait
     until its timestamp is resolved. A `session` or `as_of` timestamp more
     than twice the clock bound (R-TXN-7) ahead of the serving node's
@@ -717,8 +718,8 @@ keeps the guarantee of R-CONS-1.
     may have moved since the client learned where it is (R-PART-8); the client
     then goes on with that group. In a batch, this concerns single writes.
   - A node also tells clients which nodes hold each group, as the leaders
-    announce it (E-0258). A client sends what any replica may serve (reads
-    that need not be strong, change feeds) to a live one of those, in its
+    announce it (E-0258). A client sends what any replica may serve (scans,
+    reads that need not be strong, change feeds) to a live one of those, in its
     own zone if it can. One that knows less sends it to any live node,
     which serves it or passes it on.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
@@ -1436,7 +1437,8 @@ The system tolerates, with no data loss:
   term in a crash, lead it again with other entries, and leave a learner
   with the first ones.
 - **R-HA-2** **Leaseholder reads.** Each group has a leaseholder, normally the
-  same node as the Raft leader. It serves `strong` reads (R-CONS-1)
+  same node as the Raft leader. It serves `strong` reads (R-CONS-1), but for
+  scans that another replica takes on (R-HA-7),
   locally, without a consensus round. The lease relies on a bounded
   clock drift; if the bound is broken, it falls back to the ReadIndex
   protocol, which stays correct.
@@ -1468,6 +1470,27 @@ The system tolerates, with no data loss:
     still holds after the read. The lease is withdrawn before a leadership
     transfer sends anything. This relies on a write being acknowledged only
     after the leader applied it.
+- **R-HA-7** [PROPOSED] **Strong scans on every replica** (E-0348). Any replica
+  serves a `strong` scan, so that scans use all nodes that hold the data and
+  not only the leader's. Other strong reads stay with the leader: for one
+  record, asking it costs as much as the read.
+  - The replica asks the leader for a **read point**: a timestamp that the
+    leader takes as for a strong read of its own (R-HA-2, R-TXN-6), once it
+    could serve that read, and a log index at or after
+    that of every entry whose effects a client can have seen.
+  - It then waits until it has applied its log up to that index, and has no
+    undecided transaction at or before the timestamp, and scans its own state
+    as of the timestamp. No later leader gives out a time at or before it, so
+    the state there is final. The scan takes effect when the leader answers.
+  - The leader then logs at once what outcomes it has not logged yet, as the
+    replica waits for them.
+  - One that has not caught up within two ticks, has less history than that,
+    or gets no read point within an election timeout, or within half of the
+    scan's time if that is less, sends the scan on to the leader. While it has
+    not applied what it last missed, it does so at once.
+  - Later pages need no read point where the timestamp is resolved
+    (R-TXN-10). A `session` or `bounded` scan that a replica is not fresh
+    enough for is served the same way.
 - **R-TXN-6** [PROPOSED] **Order.** Every transaction has a **place** in one order that all
   groups keep, and takes effect there. It is known before the transaction
   runs, which is possible as every transaction arrives whole (R-TXN-1). There
@@ -1584,7 +1607,8 @@ The system tolerates, with no data loss:
     change will ever commit at or below it. It serves as the group's closed
     timestamp (R-CONS-4) and CDC watermark (R-CDC-3). Whatever is logged says
     so, and the leader of an idle group logs it every second *(tbd)*.
-    [PROPOSED] (E-0154) For 10 s after the leader serves a `session` or
+    [PROPOSED] (E-0154) For 10 s after the leader serves, or helps another
+    replica to serve (R-HA-7), a `session` or
     `bounded` read as a strong one because the group was not resolved far
     enough, it does so every 200 ms, so followers can serve such reads;
     groups nobody reads that way stay at a second. It also does so while

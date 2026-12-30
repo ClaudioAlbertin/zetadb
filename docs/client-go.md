@@ -381,7 +381,7 @@ each guarantees.
   too, but not the reads of a `Batch`.
   [Sessions and timestamps](client-rust.md#sessions-and-timestamps) says how to
   tell the age of a read from it.
-- `db.WithZone(zone)` returns a handle that sends reads that are not strong to
+- `db.WithZone(zone)` returns a handle that sends scans, and reads that are not strong, to
   the nodes in the application's own zone, while a live one there holds the
   data. See
   [reading from your own zone](client-rust.md#reading-from-your-own-zone).

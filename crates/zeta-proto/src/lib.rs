@@ -635,7 +635,8 @@ pub fn request_keyspace(op: &pb::request::Op) -> Option<&str> {
         | Op::CreateIndex(_)
         | Op::Topology(_)
         | Op::Nodes(_)
-        | Op::Shards(_) => return None,
+        | Op::Shards(_)
+        | Op::ReadPoint(_) => return None,
     })
 }
 
@@ -692,6 +693,7 @@ pub fn request_group(
             return META_GROUP;
         }
         Op::Topology(_) => return 0,
+        Op::ReadPoint(r) if r.group < groups => return r.group,
         _ => {}
     }
     request_keyspace(op)

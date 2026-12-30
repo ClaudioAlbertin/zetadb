@@ -23,10 +23,10 @@ use crate::ctx::Ctx;
 use crate::metrics::Refused;
 use crate::net::{decode_node_frame, error_response};
 use crate::order::{self, Records};
-use crate::queue::{Input, ReplyTx, WRITE_COST, ask};
-use crate::read::{FeedPermit, Fresh, Mode, fresh, read_mode, read_permit, redirect};
+use crate::queue::{Input, ReplyTx, WRITE_COST, ask, submit};
+use crate::read::{FeedPermit, Fresh, Mode, follow, fresh, read_mode, read_permit, redirect};
 use crate::trace::{self, Stage};
-use crate::{metrics, unavailable, vfs};
+use crate::{metrics, now_ms, unavailable, vfs};
 
 /// Execute one request, which came at `began`.
 ///
@@ -412,15 +412,19 @@ pub(crate) async fn run(
     // A group another node leads: forward the request there, unless it
     // asks for a redirect (R-WIRE-2). With no leader known, it runs here
     // and is answered `NotLeader`. A read that need not be strong runs
-    // here first (R-CONS-3).
+    // here first (R-CONS-3), and so does a scan if this node has a replica
+    // (R-HA-7).
     let feed = matches!(req.op, Some(Op::Changes(_)));
+    let scan = matches!(req.op, Some(Op::Scan(_)));
     if !no_forward
         && mode.is_none()
         && !feed
         && let Some(op) = req.op.as_ref().filter(|op| !matches!(op, Op::Topology(_)))
     {
         let group = wire::request_group(op, ctx.dbs.count(), |k| ctx.locate(k));
-        if let Some(addr) = ctx.leader_addr(group) {
+        if let Some(addr) = ctx.leader_addr(group)
+            && !(scan && ctx.dbs[group as usize].held())
+        {
             return Box::pin(ctx.forwarder.forward(&addr, req, deadline)).await;
         }
     }
@@ -430,7 +434,7 @@ pub(crate) async fn run(
         Some(Op::Shards(s)) => s.r#move.is_none(),
         _ => false,
     };
-    let original = (mode.is_some() || feed || lists).then(|| req.clone());
+    let original = (mode.is_some() || feed || scan || lists).then(|| req.clone());
     let origin = req.origin;
     let op = req
         .op
@@ -468,6 +472,7 @@ pub(crate) async fn run(
         db: &ctx.dbs[group as usize],
         group,
         mode,
+        scan,
         original,
         no_forward,
         deadline,
@@ -502,6 +507,7 @@ pub(crate) async fn run(
         }
         Op::Nodes(n) => Box::pin(call.nodes(n)).await,
         Op::Shards(s) => Box::pin(call.shards(s)).await,
+        Op::ReadPoint(r) => call.read_point(r).await,
         write => call.write(prepare(ctx, group, write)?, origin).await,
     };
     // A weaker read that this node had to pass on counts on both.
@@ -660,6 +666,8 @@ struct Call<'a> {
     group: u32,
     /// How stale a read may be; `None` for a strong one.
     mode: Option<Mode>,
+    /// A scan, which any replica may serve (R-HA-7).
+    scan: bool,
     /// The request as it came, if another node may have to run it: a read
     /// this replica is not fresh enough for, or a listing of nodes, which
     /// goes to the meta group's leader.
@@ -685,6 +693,25 @@ impl Call<'_> {
         .await
     }
 
+    /// As of when another replica of the group may serve a strong scan, and what
+    /// it has to have applied for that (R-HA-7).
+    async fn read_point(self, r: pb::ReadPointRequest) -> Result<pb::Response, Error> {
+        let ts = order::read_ts(self.ctx, self.group, Records::All, r.at, self.deadline).await?;
+        let status = &self.ctx.status[self.group as usize];
+        // Invariant: only a group that has them gives a read its timestamp.
+        let reads = status.order_reads.get().expect("an ordered group");
+        let index = reads.index();
+        if reads.untold() {
+            // If it cannot be asked now, the next tick does it.
+            let _ = submit(self.ctx, Input::Tell(self.group));
+        }
+        if r.stale {
+            status.stale_reads_at.store(now_ms(), Relaxed);
+        }
+        let point = pb::ReadPointResponse { index };
+        Ok(response(ts, pb::response::Result::ReadPoint(point)))
+    }
+
     /// Read what `asked` says in the request's mode with `read`, from a
     /// snapshot this replica has, or send the request to the leader. `records` says
     /// which records it is about, and `cursor` is the timestamp a scan goes on at.
@@ -708,6 +735,14 @@ impl Call<'_> {
         };
         let snapshot = match served {
             Fresh::At(snapshot) => snapshot,
+            Fresh::Strong | Fresh::Elsewhere if self.scan && !self.leads() => {
+                let stale = self.mode.is_some() && exact.is_none();
+                let (ctx, group) = (self.ctx, self.group);
+                match follow(ctx, self.db, group, exact, stale, self.deadline).await {
+                    Some(snapshot) => snapshot,
+                    None => return Box::pin(self.redirect()).await,
+                }
+            }
             Fresh::Strong => {
                 let ts =
                     order::read_ts(self.ctx, self.group, records(&asked), exact, self.deadline)
@@ -716,6 +751,9 @@ impl Call<'_> {
             }
             Fresh::Elsewhere => return Box::pin(self.redirect()).await,
         };
+        if self.scan && self.mode.is_none() && !self.leads() {
+            self.ctx.gauges.followed.fetch_add(1, Relaxed);
+        }
         let read = read(self.ctx, asked, snapshot);
         Ok(respond(trace::wait(Stage::Read, read).await?))
     }

@@ -187,6 +187,19 @@ struct Sender {
     at: u64,
 }
 
+/// A scan for which a leader gave the timestamp, and which another replica serves.
+#[derive(Clone)]
+struct Following {
+    read: Read,
+    /// How far the leader had applied its log.
+    index: u64,
+    /// Whether it had the shard.
+    there: bool,
+    /// When the replica gives up.
+    until: u64,
+}
+
+#[derive(Clone)]
 struct Read {
     ts: u64,
     shard: u32,
@@ -215,6 +228,8 @@ enum Event {
     Order(u32, Message),
     Client(Message),
     Reads(Vec<Read>),
+    /// A later page of a scan in [`Sim::following`].
+    Page(Following),
 }
 
 type Stats = BTreeMap<&'static str, usize>;
@@ -245,6 +260,7 @@ struct Sim {
     txns: BTreeMap<Id, Tx>,
     sessions: Vec<Sender>,
     waiting_reads: Vec<Read>,
+    following: Vec<Following>,
     reads: Vec<(Read, Option<Record>)>,
     /// What a shard's records are said to be at a timestamp, and by whom.
     states: Vec<(u32, u64, Vec<Record>, &'static str)>,
@@ -356,6 +372,7 @@ impl Sim {
             txns: BTreeMap::new(),
             sessions,
             waiting_reads: Vec::new(),
+            following: Vec::new(),
             reads: Vec::new(),
             states: Vec::new(),
             consumers: (0..SHARDS).map(|_| Consumer::default()).collect(),
@@ -676,6 +693,7 @@ impl Sim {
             store.unwrap().maintain().unwrap();
         }
         self.try_reads();
+        self.try_following();
         if tick {
             self.move_replicas();
             self.follow_directory();
@@ -906,6 +924,7 @@ impl Sim {
                 }
             }
             Event::Client(m) => self.client(m),
+            Event::Page(f) => self.following.push(f),
             Event::Reads(reads) => {
                 for r in reads {
                     let now = self.now + self.nodes[r.node].skew;
@@ -1284,6 +1303,7 @@ impl Sim {
         let Some(ts) = ts else { return };
         let names = (!all).then_some(&names);
         assert!(o.readable(ts, names), "it overlooked a transaction");
+        let index = o.reads().index();
         let db = l.db().clone();
         drop(l);
         let at = db.as_of(ts).unwrap();
@@ -1309,6 +1329,7 @@ impl Sim {
             let records = scan(&at, shard);
             self.states.push((shard, ts, records, "scans aside"));
             self.stat("scans aside");
+            self.follow(&r, index);
         }
         if r.name.index.is_some() {
             self.stat("aside by a unique key");
@@ -1341,8 +1362,12 @@ impl Sim {
                 self.waiting_reads.push(r);
                 continue;
             }
+            let index = o.reads().index();
             let db = l.db().clone();
             drop(l);
+            if r.all {
+                self.follow(&r, index);
+            }
             if !db.catalog().by_name.contains_key(&r.name.keyspace) {
                 self.stat("reads at the wrong group");
                 continue;
@@ -1357,6 +1382,80 @@ impl Sim {
                 Some(i) => at.get_by(&r.name.keyspace, i, &r.name.key),
             };
             self.reads.push((r, saw.unwrap()));
+        }
+    }
+
+    /// Have another replica of the group serve the scan `r` too, for which its
+    /// leader has just said that it has applied up to `index`.
+    fn follow(&mut self, r: &Read, index: u64) {
+        let nodes = 0..self.nodes.len();
+        let others = nodes.filter(|i| *i != r.node && self.holds(*i, r.group));
+        let others: Vec<usize> = others.collect();
+        if others.is_empty() {
+            return;
+        }
+        let node = others[self.rng.below(others.len())];
+        let until = self.now + self.rng.range(1, 2_000);
+        let mut l = self.replica(r.node, r.group).unwrap();
+        let there = l.db().catalog().by_name.contains_key(&r.name.keyspace);
+        let o = l.ordered().unwrap();
+        let told = o.reads().untold();
+        if told {
+            o.tell();
+        }
+        drop(l);
+        if told {
+            self.stat("outcomes told for a scan");
+        }
+        self.following.push(Following {
+            read: Read { node, ..r.clone() },
+            index,
+            there,
+            until,
+        });
+    }
+
+    fn try_following(&mut self) {
+        for f in std::mem::take(&mut self.following) {
+            let r = &f.read;
+            if self.now > f.until {
+                self.stat("behind for too long");
+                continue;
+            }
+            let there = self.nodes[r.node].store.is_some() && self.holds(r.node, r.group);
+            let ready = there.then(|| self.replica(r.node, r.group)).flatten();
+            let ready = ready.filter(|x| x.caught_up(r.ts, f.index));
+            let Some(db) = ready.map(|x| x.db().clone()) else {
+                self.following.push(f);
+                continue;
+            };
+            let at = match db.as_of(r.ts) {
+                Ok(at) => at,
+                // A snapshot came, which has less history.
+                Err(Error::SnapshotExpired) => {
+                    self.stat("less history at a follower");
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let saw = match &r.name.index {
+                None => at.get(&r.name.keyspace, &r.name.key),
+                Some(i) => at.get_by(&r.name.keyspace, i, &r.name.key),
+            };
+            if saw == Err(Error::KeyspaceNotFound(r.name.keyspace.clone())) {
+                self.stat("scans of what left a follower");
+                continue;
+            }
+            assert!(f.there, "the leader knew that the shard was gone");
+            let all = scan(&at, r.shard);
+            self.states
+                .push((r.shard, r.ts, all, "scans at a follower"));
+            self.reads.push((r.clone(), saw.unwrap()));
+            // The next page, some time later.
+            if self.rng.chance(1, 3) {
+                let ms = self.rng.range(1, 50);
+                self.after(ms, Event::Page(f));
+            }
         }
     }
 
@@ -1539,6 +1638,7 @@ impl Sim {
             && shards_there
             && idle
             && self.waiting_reads.is_empty()
+            && self.following.is_empty()
             && (0..self.nodes.len()).all(|i| {
                 let groups = self.replica(i, META).unwrap().db().placement();
                 let groups: Vec<u32> = groups.groups.keys().map(|g| g - 1).collect();
@@ -2180,6 +2280,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("scans", 50),
             ("aside", 100),
             ("scans aside", 20),
+            ("scans at a follower", 100),
+            ("outcomes told for a scan", 20),
             ("aside by a unique key", 20),
             ("early answers", 200),
             ("a read at a replica", 100),
@@ -2224,6 +2326,7 @@ fn ordered_groups_that_move() {
             ("happened in several groups", 40),
             ("crashes", 25),
             ("strong reads", 100),
+            ("scans at a follower", 50),
             ("installs", 10),
             ("replicas taken up", 40),
             ("replicas deleted", 40),

@@ -291,7 +291,7 @@ through. The writes of a batch count one by one.
 | `apply` | for its entry, and those before it, to be applied, if it changes no record: creating a keyspace or a session. |
 | `read` | for the read itself, from memory and disk. At most 64 wait for the disk at once, and the others for their turn (on a Linux file system without `RWF_NOWAIT`, such as a container's own, as many as there are network threads). |
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
-| `order` | for the transactions before it, on the records it reads, to be decided. A scan, or a read through a unique index, may have to ask about all of its group. |
+| `order` | for the transactions before it, on the records it reads, to be decided, and for a scan on a node that does not lead, until that node has caught up. A scan, or a read through a unique index, may have to ask about all of its group. |
 | `resolve` | for what it asked to wait for: a read's timestamp to be reached here, or a change feed to have something. It does not count as time the request took. If reads wait long, see `zeta_group_resolved_lag_seconds`. |
 | `install` | for a keyspace that was just created, or is moving, to reach its group. A `zeta shards move` waits here too. |
 | `network` | for the trip to another node and back, without what that node spent. |
@@ -348,7 +348,8 @@ allows.
 | `zeta_storage_cache_hits_total`, `zeta_storage_cache_misses_total` | Blocks and large values that reads found in the cache, and those they had to read from files. One that the disk has to deliver counts as missed twice. Many misses with slow reads call for more memory for the cache. |
 | `zeta_network_received_bytes_total{link}`, `zeta_network_sent_bytes_total{link}` | Bytes exchanged with `clients` and with other `nodes`. |
 | `zeta_peer_messages_dropped_total{reason}` | Messages between nodes dropped, for replication and to say who leads, which are sent again if still needed. `unreachable` is routine while a node is down. `send_queue` and `receive_queue` mean that the network, or this node, does not keep up; `clock_ahead` that another node's clock is wrong. |
-| `zeta_forwarded_requests_total` | Requests sent on to the leader of their group, each one a trip between nodes more. The clients of this repository find the leader themselves, so few of theirs are. |
+| `zeta_follower_scans_total` | Pages of strong scans that this node served without leading their group. For most of them it asked the leader as of when, a request of the operation `read_point` there. |
+| `zeta_forwarded_requests_total` | Requests sent to the leader of their group, each one a trip between nodes more. The clients of this repository find the leader themselves, so few of theirs are, but for the question above. |
 | `process_cpu_seconds_total`, `zeta_cpus` | Processor time used, and the cores there are. A rate near their number means the processor is the limit. |
 
 **What does it hold, and what does upkeep cost?**

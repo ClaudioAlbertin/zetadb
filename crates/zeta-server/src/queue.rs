@@ -248,6 +248,12 @@ pub(crate) enum Input {
         Option<u64>,
         oneshot::Sender<Result<u64, Error>>,
     ),
+    /// Answered once this node's replica of a group has all that a strong read
+    /// at this timestamp may see, for which it has to have applied the log up
+    /// to this index ([`zeta_replica::replica::Replica::caught_up`]).
+    CatchUp(u32, u64, u64, oneshot::Sender<()>),
+    /// Log what other replicas wait for ([`zeta_replica::order::Group::tell`]).
+    Tell(u32),
     /// Hand off leadership (R-HA-4), then stop; acknowledged when done.
     Shutdown(smpsc::Sender<()>),
     /// Stop at once, as in a crash.
@@ -372,6 +378,7 @@ impl Input {
         match self {
             Input::Raft(r, _) | Input::Peer(r, _) => Some(*r),
             Input::Order(r, _) | Input::Part(r, ..) | Input::OrderRead(r, ..) => Some(*r),
+            Input::CatchUp(r, ..) | Input::Tell(r) => Some(*r),
             Input::CreateKeyspace(r, ..)
             | Input::CreateIndex(r, ..)
             | Input::RegisterSession(r, ..)
@@ -391,6 +398,8 @@ impl Input {
             | Input::Nodes(..)
             | Input::SendShard(..)
             | Input::OrderRead(..)
+            | Input::CatchUp(..)
+            | Input::Tell(_)
             | Input::Read(..) => Some(SMALL_REQUEST),
             Input::Raft(..)
             | Input::Order(..)

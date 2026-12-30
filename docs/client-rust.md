@@ -775,8 +775,8 @@ two keyspaces are often in different ones. An operator can bring them together
 ## Read modes
 
 By default every read is strong: it sees every write acknowledged
-before it began, whoever wrote it, and is served by the leader of the
-record's group. That is the safe choice, and the right one unless you
+before it began, whoever wrote it. The leader of the record's group
+serves it, or, for a scan, any node that holds the data. That is the safe choice, and the right one unless you
 have a reason to change it.
 
 Other modes let any replica answer. That spreads the load over all
@@ -810,15 +810,19 @@ flowchart LR
     App["Your application"]
     Leader["Group leader"]
     Replica["A replica<br/>(in your zone, with with_zone)"]
-    App -- "Strong" --> Leader
-    App -- "Session, Bounded, AsOf" --> Replica
+    App -- "Strong get" --> Leader
+    App -- "Session, Bounded, AsOf, and all scans" --> Replica
     Replica -- "fresh enough: answers" --> App
     Replica -- "not fresh enough: passes it on" --> Leader
 ```
 
 A read never fails because a replica is behind. If the replica it
 reaches is not fresh enough, the read goes to the leader instead (or,
-for `AsOf`, waits briefly), all within the call's deadline.
+for `AsOf`, waits briefly), all within the call's deadline. For a scan it
+first asks the leader what it is missing and catches up, which costs one
+trip between nodes. A `get` therefore finds one record sooner than a scan
+that is limited to it. Many short scans at once are not slower for it, but
+one alone is: use `Session` for it where that suffices.
 
 ### Sessions and timestamps
 
@@ -853,7 +857,8 @@ history is kept for about 30 seconds, unless the operator sets another time
 
 ### Reading from your own zone
 
-Non-strong reads are spread over the live nodes that hold the data. To send
+Scans, and reads that are not strong, are spread over the live nodes that hold
+the data. To send
 them to those in the zone your application runs in instead, which is cheaper and
 faster in most clouds, name the zone:
 
@@ -864,7 +869,8 @@ let db = db.with_zone(&std::env::var("ZETA_ZONE").unwrap_or_default());
 The client follows the cluster: while it sends such reads, it lists the nodes
 again every 10 seconds, so a node that joins, leaves or fails is noticed
 within about that time. With an empty zone, or while no live node in it holds
-the data, reads go to any live node that does. Strong reads always go to the leader.
+the data, reads go to any live node that does. Strong reads of single records
+always go to the leader.
 
 ### The one anomaly across groups
 

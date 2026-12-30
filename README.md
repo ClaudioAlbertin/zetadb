@@ -189,7 +189,7 @@ on three nodes, and MariaDB, Redis, TiKV, FoundationDB and ScyllaDB.
   with its own leader. The Raft log is also the write-ahead log, so a
   write is logged once, and many writes share each sync.
 - **Reads.** A leader answers strong reads from a lease, without a network round
-  trip.
+  trip. Strong scans run on every node that holds the data.
 - **Transactions.** Commit timestamps come from hybrid logical clocks, so
   transactions across groups need neither special clocks nor a timestamp
   service.

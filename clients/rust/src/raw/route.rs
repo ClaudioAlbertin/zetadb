@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use prost::Message;
 use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
@@ -186,10 +185,15 @@ impl Client {
             self.shared.seeds[i % self.shared.seeds.len()].clone()
         });
         let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
-        let opened = tokio::time::timeout_at(limit.into(), Conn::open(&addr))
-            .await
-            .unwrap_or_else(|_| Err(unavailable(format!("connecting to {addr} timed out"))));
-        let c = match opened {
+        let opened = tokio::time::timeout_at(limit.into(), Conn::open(&addr)).await;
+        // Nothing is wrong with a node that the caller gave too little time.
+        if opened.as_ref().map_or(limit < deadline, Result::is_err) {
+            let mut nodes = self.shared.nodes.lock().expect("client lock");
+            // No reads that others serve go there until they are listed again.
+            nodes.list.retain(|n| n.addr != addr);
+        }
+        let timed_out = |_| Err(unavailable(format!("connecting to {addr} timed out")));
+        let c = match opened.unwrap_or_else(timed_out) {
             Ok(c) => c,
             Err(e) => {
                 self.forget_leader(&addr);
@@ -208,7 +212,7 @@ impl Client {
         Ok(c)
     }
 
-    /// Drop a connection that failed, and forget it led anything.
+    /// Drop a connection that failed, and forget its node led anything.
     fn forget(&self, c: &Conn) {
         self.drop_conn(c);
         self.forget_leader(&c.addr);
@@ -264,17 +268,8 @@ impl Client {
             | Op::Increment(_)
             | Op::SetTtl(_)
             | Op::Txn(_) => self.call_in_session(op, group, deadline).await,
-            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) | Op::Scan(_) => {
-                use pb::read_mode::Mode;
-                let mode = match self.read_mode {
-                    ReadMode::Strong => None,
-                    ReadMode::Session => Some(Mode::Session(self.session_ts())),
-                    ReadMode::Bounded(d) => {
-                        Some(Mode::BoundedMs(d.as_millis().min(u32::MAX as u128) as u32))
-                    }
-                    ReadMode::AsOf(t) => Some(Mode::AsOf(t)),
-                };
-                let read = mode.map(|m| pb::ReadMode { mode: Some(m) });
+            Op::Get(_) | Op::GetBy(_) | Op::GetMany(_) => {
+                let read = self.mode();
                 let spread = read.is_some();
                 self.send_read(op, group, read, spread, deadline).await
             }
@@ -282,6 +277,51 @@ impl Client {
             Op::Changes(_) => self.send_read(op, group, None, true, deadline).await,
             // The idempotent admin requests (SPEC §3.1).
             _ => self.send(op, group, None, deadline, &mut false).await,
+        }
+    }
+
+    /// How fresh this handle's reads are, as a request says it.
+    fn mode(&self) -> Option<pb::ReadMode> {
+        use pb::read_mode::Mode;
+        let mode = match self.read_mode {
+            ReadMode::Strong => return None,
+            ReadMode::Session => Mode::Session(self.session_ts()),
+            ReadMode::Bounded(d) => Mode::BoundedMs(d.as_millis().min(u32::MAX as u128) as u32),
+            ReadMode::AsOf(t) => Mode::AsOf(t),
+        };
+        Some(pb::ReadMode { mode: Some(mode) })
+    }
+
+    /// A page of a scan, which any replica serves, whatever its mode (R-HA-7).
+    /// Its cursor begins with the node that served it, or is empty after the
+    /// last page: that node holds the snapshot's history while the scan runs
+    /// (E-0152), so all its pages go there.
+    pub(super) async fn send_scan(
+        &self,
+        mut scan: pb::ScanRequest,
+    ) -> Result<(pb::ScanResponse, u64), Error> {
+        let bad = || Error::InvalidArgument("bad scan cursor".into());
+        let mut node = None;
+        if !scan.cursor.is_empty() {
+            let (slot, rest) = scan.cursor.split_first_chunk().ok_or_else(bad)?;
+            node = Some(u64::from_le_bytes(*slot));
+            scan.cursor = scan.cursor.slice_ref(rest);
+        }
+        let deadline = self.deadline();
+        let op = pb::request::Op::Scan(scan);
+        let group = self.group(&op, deadline).await?;
+        let (slot, to) = self.pick_node(group, node);
+        let sent = self
+            .send_to(op, group, None, self.mode(), Some(to), deadline, &mut false)
+            .await?;
+        match sent {
+            (pb::response::Result::Scan(mut s), ts) => {
+                if !s.cursor.is_empty() {
+                    s.cursor = [&slot.to_le_bytes(), &*s.cursor].concat().into();
+                }
+                Ok((s, ts))
+            }
+            _ => Err(unavailable("unexpected response type")),
         }
     }
 
@@ -315,22 +355,18 @@ impl Client {
         spread: bool,
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
-        let to = spread.then(|| self.pick_node(&op, group));
+        let to = spread.then(|| self.pick_node(group, None).1);
         self.send_to(op, group, None, read, to, deadline, &mut false)
             .await
     }
 
-    /// A node for a read that any replica of `group` may serve: a live one
-    /// holding it in the client's zone, else any live one holding it, in turn.
-    /// If none is known to hold it, any live node, which passes the read on; a
-    /// seed until they have been listed. Lists them again now and then, while
-    /// there are such reads.
-    ///
-    /// All pages of one scan go to one node, picked from what the scan asks
-    /// for: the node that served the first page holds the snapshot's history
-    /// while the scan runs (E-0152). Another node coming or going does not
-    /// change which.
-    fn pick_node(&self, op: &pb::request::Op, group: u32) -> String {
+    /// A node for a read that any replica of `group` may serve, by slot and
+    /// address: a live one holding it in the client's zone, else any live one
+    /// holding it, in turn. If none is known to hold it, any live node, which
+    /// passes the read on; a seed, whose slot is not known and given as 0, until
+    /// they have been listed. Lists them again now and then, while there are
+    /// such reads. It is the node with slot `again` while that is live.
+    fn pick_node(&self, group: u32, again: Option<u64>) -> (u64, String) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
         let now = Instant::now();
         if nodes.due <= now {
@@ -338,38 +374,25 @@ impl Client {
             let c = self.with_timeout(LIST_NODES_EVERY);
             tokio::spawn(async move { c.list_nodes().await });
         }
+        if let Some(n) = nodes.list.iter().find(|n| Some(n.slot) == again) {
+            return (n.slot, n.addr.clone());
+        }
         let holders = nodes.holders.get(group as usize).map(|h| &h.slots);
         // The best nodes there are: holding the group and near, only holding
         // it, only near, any.
-        let mut kinds: [Vec<&String>; 4] = Default::default();
+        let mut kinds: [Vec<(u64, &String)>; 4] = Default::default();
         for n in &nodes.list {
             let holds = holders.is_some_and(|h| h.contains(&n.slot));
             let near = self.zone.as_deref().is_none_or(|z| n.zone == z);
-            kinds[usize::from(!holds) * 2 + usize::from(!near)].push(&n.addr);
+            kinds[usize::from(!holds) * 2 + usize::from(!near)].push((n.slot, &n.addr));
         }
         let best = kinds.into_iter().find(|k| !k.is_empty());
-        let from = best.unwrap_or_else(|| self.shared.seeds.iter().collect());
-        let picked = match op {
-            pb::request::Op::Scan(s) => {
-                let mut fields = s.clone();
-                fields.cursor = Default::default();
-                fields.limit = 0;
-                let fields = fields.encode_to_vec();
-                // The node that hashes highest with the scan (FNV-1a).
-                from.into_iter().max_by_key(|addr| {
-                    let bytes = fields.iter().chain(addr.as_bytes());
-                    bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
-                    })
-                })
-            }
-            _ => {
-                let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
-                Some(from[i % from.len()])
-            }
-        };
-        // Invariant: there is at least one seed.
-        picked.expect("a node").clone()
+        let seeds = || self.shared.seeds.iter().map(|addr| (0, addr));
+        // At least one seed, if nothing else.
+        let from = best.unwrap_or_else(|| seeds().collect());
+        let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+        let (slot, addr) = from[i % from.len()];
+        (slot, addr.clone())
     }
 
     /// Learn which nodes are live, and what they hold. After an error, what
