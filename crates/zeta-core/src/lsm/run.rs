@@ -38,6 +38,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
@@ -276,7 +277,7 @@ impl RunWriter {
         let size = self.off + meta.len() as u64;
         Ok(Run {
             num: self.num,
-            file: self.file,
+            open: OpenFile::new(self.num, self.file, cache),
             first: self
                 .index
                 .first()
@@ -286,7 +287,6 @@ impl RunWriter {
             heads: index_heads(&self.index),
             index: self.index,
             bloom,
-            cache,
             size,
             entries: self.hashes.len() as u64,
             last: self.last,
@@ -303,10 +303,32 @@ impl RunWriter {
     }
 }
 
+/// A file of the engine, a run or a blob file, held open so that readers of an
+/// older version can still read it after it is removed. What the cache holds of
+/// it goes with the last of them, as nothing can ask for it any more, and it
+/// would keep out what is read or take memory for nothing (E-0342).
+pub(super) struct OpenFile {
+    num: u64,
+    pub(super) file: VfsFile,
+    cache: Arc<BlockCache>,
+}
+
+impl OpenFile {
+    pub(super) fn new(num: u64, file: VfsFile, cache: Arc<BlockCache>) -> OpenFile {
+        OpenFile { num, file, cache }
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        self.cache.forget(self.num);
+    }
+}
+
 /// An open run.
 pub struct Run {
     pub num: u64,
-    file: VfsFile,
+    open: OpenFile,
     /// (first key, offset, length) of each block.
     index: Vec<(Vec<u8>, u64, u32)>,
     /// The index's search keys, side by side: the length of the prefix
@@ -315,7 +337,6 @@ pub struct Run {
     skip: usize,
     heads: Vec<u128>,
     bloom: Bloom,
-    cache: Arc<BlockCache>,
     /// File size in bytes.
     pub size: u64,
     pub entries: u64,
@@ -364,12 +385,12 @@ impl Run {
         }) {
             return checked(at(n.block.clone(), n.start));
         }
-        let room = match self.cache.value(num, off, len as usize) {
+        let room = match self.open.cache.value(num, off, len as usize) {
             Ok(v) => return Ok(at(v, off)),
             Err(room) => room,
         };
         let b = self.blob_ref(num)?;
-        let file = b.file.as_ref().expect("checked by blob_ref");
+        let file = &b.file.as_ref().expect("checked by blob_ref").file;
         if let BlobRead::Scan { reverse } = read {
             // The values this file holds for the scan's next keys lie
             // beside this one. Near the end of the file, the span stops
@@ -394,8 +415,8 @@ impl Run {
         let mut v = Vec::new();
         read_blob(file, ptr, &mut v)?;
         let block = Arc::new(Block::of_values(v));
-        if room || self.cache.second_miss(num, off) {
-            self.cache.insert_value(num, off, block.clone());
+        if room || self.open.cache.second_miss(num, off) {
+            self.open.cache.insert_value(num, off, block.clone());
         }
         Ok(at(block, off))
     }
@@ -468,13 +489,12 @@ impl Run {
         }
         let mut run = Run {
             num,
-            file,
+            open: OpenFile::new(num, file, cache),
             first: index.first().map(|(k, _, _)| k.clone()).unwrap_or_default(),
             skip: index_skip(&index),
             heads: index_heads(&index),
             index,
             bloom,
-            cache,
             size,
             entries,
             last: Vec::new(),
@@ -510,13 +530,13 @@ impl Run {
     /// Block `i`, from the cache or read and verified.
     fn block(&self, i: usize) -> Result<Arc<Block>> {
         let (_, off, len) = &self.index[i];
-        if let Some(b) = self.cache.get(self.num, *off, true) {
+        if let Some(b) = self.open.cache.get(self.num, *off, true) {
             return Ok(b);
         }
         let mut buf = vec![0u8; *len as usize];
-        self.file.read(*off, &mut buf).map_err(se)?;
+        self.open.file.read(*off, &mut buf).map_err(se)?;
         let b = Arc::new(Block::parse(buf, self.num)?);
-        self.cache.insert(self.num, *off, b.clone());
+        self.open.cache.insert(self.num, *off, b.clone());
         Ok(b)
     }
 
@@ -528,12 +548,12 @@ impl Run {
         let (_, last_off, last_len) = self.index[first + n - 1];
         let end = last_off + u64::from(last_len);
         let mut buf = vec![0u8; (end - start) as usize];
-        self.file.read(start, &mut buf).map_err(se)?;
+        self.open.file.read(start, &mut buf).map_err(se)?;
         if n == 1 {
             // A point read's block: parsed where it was read, uncopied.
             let b = Arc::new(Block::parse(buf, self.num)?);
             if fill_cache {
-                self.cache.insert(self.num, start, b.clone());
+                self.open.cache.insert(self.num, start, b.clone());
             }
             return Ok(vec![b]);
         }
@@ -545,7 +565,7 @@ impl Run {
                 .ok_or_else(|| corrupt("blocks out of order", self.num))?;
             let b = Arc::new(Block::parse(block.to_vec(), self.num)?);
             if fill_cache {
-                self.cache.insert(self.num, *off, b.clone());
+                self.open.cache.insert(self.num, *off, b.clone());
             }
             out.push(b);
         }
@@ -1007,19 +1027,80 @@ pub struct BlockCache {
     seen_max: usize,
 }
 
-type KeyMap<V> = Map<(u64, u64), V>;
+/// About what a cached entry takes beside its block: its places in the map
+/// and in the queue.
+const CACHE_ENTRY_BYTES: usize = 64;
 
 #[derive(Default)]
 struct CacheShard {
-    map: KeyMap<Arc<Block>>,
+    /// By file, then by offset, so that a file goes at once
+    /// ([`BlockCache::forget`]).
+    files: Map<u64, CachedFile>,
+    /// Entries of all files.
+    entries: usize,
+    /// Run blocks, oldest first. May name some of files that are gone.
     order: VecDeque<(u64, u64)>,
     bytes: usize,
-    /// Blob values cached, apart from `order`, and their bytes, which
-    /// `bytes` includes.
+    /// Blob values, as `order`, and their bytes, which `bytes` includes.
     values: VecDeque<(u64, u64)>,
     value_bytes: usize,
     hits: u64,
     misses: u64,
+}
+
+/// What a shard holds of one file: a run's blocks or a blob file's values.
+#[derive(Default)]
+struct CachedFile {
+    blocks: Map<u64, Arc<Block>>,
+    bytes: usize,
+    values: bool,
+}
+
+impl CacheShard {
+    fn find(&self, file: u64, off: u64) -> Option<&Arc<Block>> {
+        self.files.get(&file)?.blocks.get(&off)
+    }
+
+    /// Add what is not there yet; false if it is.
+    fn add(&mut self, file: u64, off: u64, block: Arc<Block>, value: bool) -> bool {
+        let size = block.bytes() + CACHE_ENTRY_BYTES;
+        let f = self.files.entry(file).or_default();
+        f.values = value;
+        match f.blocks.entry(off) {
+            Entry::Occupied(_) => return false,
+            Entry::Vacant(e) => e.insert(block),
+        };
+        f.bytes += size;
+        self.entries += 1;
+        self.bytes += size;
+        if value {
+            self.value_bytes += size;
+            self.values.push_back((file, off));
+        } else {
+            self.order.push_back((file, off));
+        }
+        true
+    }
+
+    /// Remove an entry named by a queue, if its file is still there.
+    fn remove(&mut self, file: u64, off: u64) {
+        let Some(f) = self.files.get_mut(&file) else {
+            return;
+        };
+        let Some(b) = f.blocks.remove(&off) else {
+            return;
+        };
+        let size = b.bytes() + CACHE_ENTRY_BYTES;
+        f.bytes -= size;
+        self.entries -= 1;
+        self.bytes -= size;
+        if f.values {
+            self.value_bytes -= size;
+        }
+        if f.blocks.is_empty() {
+            self.files.remove(&file);
+        }
+    }
 }
 
 /// The share of a shard that blob values keep when it is full. They may
@@ -1074,7 +1155,7 @@ impl BlockCache {
     /// hit or a miss with `count`.
     fn get(&self, run: u64, off: u64, count: bool) -> Option<Arc<Block>> {
         let mut s = self.shard(run, off);
-        let found = s.map.get(&(run, off)).cloned();
+        let found = s.find(run, off).cloned();
         if count {
             // Under the lock already held: no atomics on the read path.
             match found {
@@ -1098,25 +1179,21 @@ impl BlockCache {
     }
 
     fn insert(&self, run: u64, off: u64, block: Arc<Block>) {
-        let size = block.bytes();
-        if size > self.shard_bytes {
+        if block.bytes() + CACHE_ENTRY_BYTES > self.shard_bytes {
             // Too small to hold it.
             return;
         }
         let mut s = self.shard(run, off);
-        if s.map.insert((run, off), block).is_some() {
-            return;
+        if s.add(run, off, block, false) {
+            self.evict(&mut s);
         }
-        s.order.push_back((run, off));
-        s.bytes += size;
-        self.evict(&mut s);
     }
 
     /// The blob value at `off` of file `num`, `len` bytes long, or whether
     /// caching it would evict nothing.
     fn value(&self, num: u64, off: u64, len: usize) -> std::result::Result<Arc<Block>, bool> {
         let mut s = self.shard(num, off);
-        if let Some(v) = s.map.get(&(num, off)).cloned() {
+        if let Some(v) = s.find(num, off).cloned() {
             s.hits += 1;
             return Ok(v);
         }
@@ -1126,19 +1203,44 @@ impl BlockCache {
 
     /// Cache a blob value.
     fn insert_value(&self, num: u64, off: u64, block: Arc<Block>) {
-        let size = block.bytes();
-        if size > self.shard_bytes / VALUE_SHARE {
+        if block.bytes() + CACHE_ENTRY_BYTES > self.shard_bytes / VALUE_SHARE {
             return;
         }
         let mut s = self.shard(num, off);
-        if s.map.contains_key(&(num, off)) {
-            return;
+        if s.add(num, off, block, true) {
+            self.evict(&mut s);
         }
-        s.map.insert((num, off), block);
-        s.values.push_back((num, off));
-        s.value_bytes += size;
-        s.bytes += size;
-        self.evict(&mut s);
+    }
+
+    /// Drop everything of a file that nothing reads any more. Each shard is
+    /// locked only to take the file out, whatever it holds of it.
+    fn forget(&self, file: u64) {
+        for shard in &self.shards {
+            // As in `shard`.
+            let mut s = shard.lock().expect("cache lock poisoned");
+            let Some(f) = s.files.remove(&file) else {
+                continue;
+            };
+            s.entries -= f.blocks.len();
+            s.bytes -= f.bytes;
+            if f.values {
+                s.value_bytes -= f.bytes;
+            }
+            // A queue still names the entries. While the shard is not full,
+            // nothing takes them out, so do it once they are the most of it.
+            if s.order.len() + s.values.len() > 2 * s.entries + 64 {
+                let CacheShard {
+                    files,
+                    order,
+                    values,
+                    ..
+                } = &mut *s;
+                order.retain(|(n, _)| files.contains_key(n));
+                values.retain(|(n, _)| files.contains_key(n));
+            }
+            drop(s);
+            drop(f);
+        }
     }
 
     /// Make a shard fit its size again: the oldest values go while they
@@ -1149,12 +1251,8 @@ impl BlockCache {
             let queue = if value { &mut s.values } else { &mut s.order };
             // Invariant: a shard over its size holds more blocks than fit
             // beside the values' share, or more values than that share.
-            let old = queue.pop_front().expect("something to evict");
-            let b = s.map.remove(&old).expect("the queues and the map agree");
-            s.bytes -= b.bytes();
-            if value {
-                s.value_bytes -= b.bytes();
-            }
+            let (file, off) = queue.pop_front().expect("something to evict");
+            s.remove(file, off);
         }
     }
 }
@@ -1273,7 +1371,7 @@ impl<'a> RunCursor<'a> {
             return Ok(block);
         }
         let run = self.run;
-        if let Some(block) = run.cache.get(run.num, run.index[b].1, self.fill_cache) {
+        if let Some(block) = run.open.cache.get(run.num, run.index[b].1, self.fill_cache) {
             return Ok(block);
         }
         // How many blocks the cursor would visit from `b` on, within the
@@ -1598,13 +1696,12 @@ pub fn read_blob(file: &VfsFile, ptr: &[u8], out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// A blob file a run points into: how many of its bytes the run's values
-/// take, and the file, held open so that readers of an older version can
-/// still read it after it is removed.
+/// take, and the file.
 #[derive(Clone)]
 pub struct BlobRef {
     pub num: u64,
     pub bytes: u64,
-    pub file: Option<VfsFile>,
+    pub(super) file: Option<Arc<OpenFile>>,
 }
 
 /// Blob files a scan's cursor keeps the last value read from: after random
@@ -2082,6 +2179,53 @@ mod tests {
         }
     }
 
+    /// What the cache holds of a file that is gone goes with it, and so do, in
+    /// time, the names in its queues, also while the cache is never full.
+    // spec: R-LAT-3; E-0342
+    #[test]
+    fn the_cache_forgets_a_file() {
+        let c = BlockCache::new(1 << 20);
+        for file in 0..200 {
+            for off in 0..10 {
+                c.insert(2 * file, off << 12, cached(1000));
+                c.insert_value(2 * file + 1, off << 12, cached(500));
+            }
+            if file >= 2 {
+                c.forget(2 * (file - 2));
+                c.forget(2 * (file - 2) + 1);
+            }
+            let s = c.shard(0, 0);
+            assert!(s.entries <= 40, "{} entries", s.entries);
+            assert!(s.order.len() + s.values.len() <= 2 * 40 + 64 + 20);
+        }
+        assert!(c.get(2 * 197, 0, true).is_none() && c.get(2 * 199, 0, true).is_some());
+        for file in 2 * 198..2 * 200 {
+            c.forget(file);
+        }
+        let s = c.shard(0, 0);
+        assert_eq!((s.entries, s.bytes, s.value_bytes), (0, 0, 0));
+        drop(s);
+        // Names of what is gone do no harm, even should a file come back.
+        let c = BlockCache::new(64 << 10);
+        for round in 0..5 {
+            for off in 0..30 {
+                c.insert(1, off << 12, cached(4000));
+                c.insert_value(2, off << 12, cached(1000));
+            }
+            c.forget(1 + round % 2);
+        }
+        let s = c.shard(0, 0);
+        assert!(s.bytes <= c.shard_bytes && s.value_bytes <= s.bytes);
+        let sum = |v: bool| {
+            s.files
+                .values()
+                .filter(move |f| f.values == v)
+                .map(|f| f.bytes)
+        };
+        assert_eq!(sum(true).sum::<usize>(), s.value_bytes);
+        assert_eq!(sum(false).chain(sum(true)).sum::<usize>(), s.bytes);
+    }
+
     // spec: R-STOR-1 (only verified blocks are cached); E-0168, E-0175
     #[test]
     fn block_cache_shards_and_limits() {
@@ -2113,7 +2257,7 @@ mod tests {
         let held = |c: &BlockCache| {
             let s = c.shard(0, 0);
             assert!(s.bytes <= c.shard_bytes);
-            assert_eq!(s.map.len(), s.order.len() + s.values.len());
+            assert_eq!(s.entries, s.order.len() + s.values.len());
             (s.order.len(), s.values.len())
         };
         for off in 0..40 {

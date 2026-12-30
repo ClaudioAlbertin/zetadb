@@ -1914,6 +1914,47 @@ fn level_zero_waits_for_a_batch_worth_its_cost() {
     assert_eq!(lsm.levels()[0].0, 0, "at 4 runs: {:?}", lsm.levels());
 }
 
+/// The cache holds nothing of the files that compaction and the collection of
+/// garbage delete, so to overwrite and read the same records does not fill it.
+// spec: R-LAT-3; E-0342
+#[test]
+fn the_cache_keeps_nothing_of_deleted_files() {
+    let lsm = Lsm::open(Arc::new(SimVfs::new()), "s", LsmOptions::default()).unwrap();
+    let key = |i: u64| format!("k{i:04}").into_bytes();
+    let mut first = 0;
+    for tag in 1..=60u64 {
+        lsm.write(|w| {
+            for i in 0..100 {
+                w.insert(
+                    &key(i),
+                    &vec![tag as u8; if i % 2 == 0 { 100 } else { 1000 }],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // It still reads what the engine then deletes, and caches it.
+        let old = lsm.read();
+        lsm.freeze(tag);
+        lsm.advance_horizon(u64::MAX, 0);
+        while lsm.background_work().unwrap() {}
+        let view = lsm.read();
+        for i in 0..100 {
+            old.get(&key(i)).unwrap().unwrap();
+            assert_eq!(view.get(&key(i)).unwrap().unwrap()[0], tag as u8);
+        }
+        drop((old, view));
+        lsm.background_work().unwrap();
+        let held = lsm.stats().cache.bytes;
+        assert!(held > 0);
+        if tag == 5 {
+            first = held;
+        }
+        // Runs wait in level 0 until there are several.
+        assert!(tag <= 5 || held < 8 * first, "{first} then {held} bytes");
+    }
+}
+
 /// The engine counts what flushes and compactions write, how its cache
 /// does and which writes had to wait.
 // spec: R-OBS-1

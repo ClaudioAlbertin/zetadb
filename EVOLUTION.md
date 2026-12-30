@@ -1709,3 +1709,22 @@ Tried and left out:
 - Block look-ups without a lock (`arc-swap`): 1 to 2 % less CPU, as 128 shards rarely collide.
 - Huge pages for jemalloc: 4 %.
 - Several threads for a scan's reads of the disk: a lone scan took half as long, but with 8 or more at once scans were up to a third slower unless two tuned limits said when to do it (#37).
+
+## E-0342 · 2026-12-29 · Discovery · The cache was full of deleted files' blocks
+
+After overwrites, scans stalled for up to 9 s: a node with 2 GiB and a cache of 1 GiB needed 3 GiB, for 200 MiB of data. A heap profile showed why:
+
+- 540 MiB were blocks of files that merges had deleted. They stayed cached until newer ones pushed them out, and now go with the last reader of their file.
+- 530 MiB were the log, held in memory too and cut only at half of `--follower-log-size`.
+
+The first fix took 2,048 scans at once after overwrites from 8.7 to 12.1 k/s, p99 from 1.2 to 0.2 s (Docker, SSD). With the log cut at 64 MiB too, the peak fell from 2,044 to 1,322 MiB, but that is held back (E-0343). At 32 at once nothing changed.
+
+Left out, as they saved 5 % at most: fewer arenas for jemalloc (`narenas:8`), returning memory sooner (`dirty_decay_ms`), no padding of large allocations (`disable_cache_oblivious`). An arena for each CPU took more.
+
+## E-0343 · 2026-12-30 · Discovery · A shorter log waits until moving shards are safe with it
+
+Cutting a group's log at the size of the write buffer when nobody is behind, instead of at half of `--follower-log-size`, saves up to 450 MiB (#256). It is held back, as the simulator found that shorter logs, so more snapshots, make an older fault likelier (#264).
+
+- **The fault:** a snapshot of the group that gave a shard says only that it is gone, so a node that goes on from one deletes its copy. If two of three nodes do before the other group has taken the shard, the third has the only one. In 10,000 seeds: once with the present log, twice with the shorter one.
+- **Tried:** keeping the log until the other group has the shard. It must end at some size, so one seed in 10,200 still failed, and it made memtables freeze over and over.
+- **To do first:** snapshots that carry the shard until it is taken.

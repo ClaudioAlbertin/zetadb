@@ -14,7 +14,8 @@ use crate::vfs::Vfs;
 use super::memtable::Memtable;
 use super::merge::{Merge, Retain};
 use super::run::{
-    BlobWriter, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob, split_blob,
+    BlobWriter, OpenFile, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob,
+    split_blob,
 };
 use super::{BlobFile, Lsm, Version, attach_blobs, blob_live, new_bytes, run, run_name, se};
 
@@ -127,7 +128,7 @@ impl Splitter<'_> {
                 .insert(
                     num,
                     BlobFile {
-                        file: file.clone(),
+                        file: Arc::new(OpenFile::new(num, file.clone(), self.lsm.cache.clone())),
                         total: 0,
                         pending: true,
                     },
@@ -163,7 +164,7 @@ impl Splitter<'_> {
                     .clone()
             };
             let mut v = std::mem::take(&mut self.buf);
-            read_blob(&file, p, &mut v)?;
+            read_blob(&file.file, p, &mut v)?;
             let np = self.blob_out(&v)?;
             self.buf = v;
             return self.add_raw(key, ts, Raw::Blob(&[start, &np].concat()));
