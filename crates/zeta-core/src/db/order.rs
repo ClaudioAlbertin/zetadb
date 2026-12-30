@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::limits::MAX_SCAN_BYTES;
 use crate::lsm::{Late, ReadView};
-use crate::record::StoredRecord;
+use crate::record::Head;
 use crate::session::{self, Admission, Aside, Remembered};
 use crate::tuple::Tuple;
 use crate::types::{Origin, Target, Txn, TxnOutcome};
@@ -35,7 +35,7 @@ pub(super) struct Due {
     at: u64,
     /// How large it is as stored.
     pub len: usize,
-    pub record: StoredRecord,
+    pub record: Head,
 }
 
 impl Due {
@@ -230,7 +230,7 @@ impl Db {
 
     /// The state at `ts`, which may be above the commit timestamp. The caller
     /// knows that all the transactions on what it reads have run up to there.
-    pub fn as_of(&self, ts: u64) -> Result<At<'_>> {
+    pub fn as_of(&self, ts: u64) -> Result<At> {
         let (cat, view) = self.state();
         if self.holds_nothing(&view)? {
             return Err(Error::NotLeader { leader: None });
@@ -238,7 +238,8 @@ impl Db {
         if ts < self.floor_in(&view)? {
             return Err(Error::SnapshotExpired);
         }
-        Ok(self.at_view(cat, view.at(ts), ts))
+        let view = view.at(ts);
+        Ok(At { cat, view, ts })
     }
 
     /// Whether the session that `o` was sent in is known.
@@ -414,8 +415,8 @@ pub(super) fn reply_to(o: Origin, outcome: &TxnOutcome) -> Option<Vec<u8>> {
 }
 
 pub(super) fn stored(view: &ReadView, ks: &Arc<KeyspaceDef>, pk_enc: &[u8]) -> Result<Option<Due>> {
-    let found = view.get_ts_with(&layout::record_key(ks.id, pk_enc), |b| {
-        b.map(|(at, b)| StoredRecord::decode(b).map(|record| (at, b.len(), record)))
+    let found = view.get_start_with(&layout::record_key(ks.id, pk_enc), |b| {
+        b.map(|(at, b, len)| Head::decode(b).map(|record| (at, len, record)))
     })?;
     Ok(found.transpose()?.map(|(at, len, record)| Due {
         ks: ks.clone(),

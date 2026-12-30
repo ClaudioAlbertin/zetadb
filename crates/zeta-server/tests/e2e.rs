@@ -4321,6 +4321,74 @@ async fn follower_reads_go_to_the_clients_zone() {
     assert_eq!(total, 1, "the scan's pages went to one node");
 }
 
+/// Have the kernel drop what it keeps of a node's files, so that reads need the disk.
+/// Only Linux can say what it keeps: elsewhere all reads are taken to need it.
+fn forget_files(data: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    for f in std::fs::read_dir(data).unwrap() {
+        let path = f.unwrap().path();
+        // One may be gone by now.
+        if let Ok(f) = std::fs::File::open(&path)
+            && path.is_file()
+        {
+            f.sync_all().unwrap();
+            rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
+}
+
+/// Reads of records that memory does not hold find them like any others: one, by
+/// a key, in a scan, and many, which several threads read and which take more than
+/// one response.
+// spec: R-LAT-1, R-API-8
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_find_what_is_only_on_disk() {
+    let mut cfg = single_node_config();
+    (cfg.db.memtable_bytes, cfg.db.cache_bytes) = (256 << 10, 0);
+    let data = cfg.data.clone();
+    let server = Server::start(cfg).await.unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("k", &[IndexDef::new("by", true)])
+        .await
+        .unwrap();
+    // 8 MiB, every other one large enough for a blob file.
+    let value = |i: u64| vec![i as u8; if i.is_multiple_of(2) { 40_000 } else { 100 }];
+    for i in 0..400u64 {
+        let put = WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![i],
+            value: value(i),
+            keys: Some(vec![IndexKey::new("by", tuple![1000 + i])]),
+            cond: None,
+            ttl_ms: None,
+        };
+        c.write(&put).await.unwrap();
+    }
+    forget_files(&data);
+    for i in (0..400u64).step_by(37) {
+        let r = c.get("k", &tuple![i]).await.unwrap().unwrap();
+        assert_eq!(r.value, value(i), "{i}");
+        let r = c.get_by("k", "by", &tuple![1000 + i]).await.unwrap();
+        assert_eq!(r.unwrap().value, value(i), "{i} by its key");
+    }
+    forget_files(&data);
+    // Backwards, and some that are not there.
+    let pks: Vec<Tuple> = (0..410u64).rev().map(|i| tuple![i]).collect();
+    let got = c.get_many("k", &pks).await.unwrap();
+    assert_eq!(got.len(), pks.len());
+    for (r, i) in got.iter().zip((0..410u64).rev()) {
+        let want = (i < 400).then(|| value(i));
+        assert_eq!(r.as_ref().map(|r| &r.value), want.as_ref(), "{i} of many");
+    }
+    forget_files(&data);
+    let first = ScanRequest::prefix("k", None, Tuple::default(), 20);
+    let items = c.scan(&first).await.unwrap().items;
+    let got: Vec<_> = items.into_iter().map(|i| i.record.value).collect();
+    assert_eq!(got, (0..20).map(value).collect::<Vec<_>>());
+}
+
 /// Many records at one snapshot in one request, continued at the same
 /// timestamp once values fill a response (R-API-8).
 // spec: R-API-8, R-CONS-3

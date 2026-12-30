@@ -9,7 +9,7 @@ use crate::error::Result;
 use super::Prefix;
 use super::memtable::{Entry, Memtable};
 use super::run;
-use super::run::{Raw, Run, RunCursor};
+use super::run::{Parts, Raw, Run, RunCursor};
 
 /// Reads a memtable a chunk at a time, so no lock is held between chunks.
 pub(super) struct MemCursor<'a> {
@@ -61,9 +61,9 @@ impl<'a> MemCursor<'a> {
             }
             if let Some((k, _, _)) = chunk.last() {
                 if self.reverse {
-                    self.hi = Bound::Excluded(k.clone());
+                    self.hi = Bound::Excluded(k.to_vec());
                 } else {
-                    self.lo = Bound::Excluded(k.clone());
+                    self.lo = Bound::Excluded(k.to_vec());
                 }
             }
             self.buf.extend(chunk);
@@ -76,15 +76,10 @@ impl<'a> MemCursor<'a> {
 /// is `None` for a tombstone.
 pub(super) trait Cursor {
     fn key(&self) -> Option<&[u8]>;
-    fn value(&self) -> Option<&[u8]>;
+    fn value(&self) -> Option<Parts<'_>>;
     /// Prepare `value` for the current entry (read a blob value).
     fn resolve(&mut self) -> Result<()> {
         Ok(())
-    }
-    /// The entry as stored; only runs hold blob pointers.
-    fn raw(&self) -> Option<Raw<'_>> {
-        self.key()?;
-        Some(self.value().map_or(Raw::Delete, Raw::Put))
     }
     /// The entry's commit timestamp, where a merge orders versions by it.
     fn ts(&self) -> u64 {
@@ -97,11 +92,8 @@ impl Cursor for RunCursor<'_> {
     fn key(&self) -> Option<&[u8]> {
         RunCursor::key(self)
     }
-    fn value(&self) -> Option<&[u8]> {
+    fn value(&self) -> Option<Parts<'_>> {
         RunCursor::value(self)
-    }
-    fn raw(&self) -> Option<Raw<'_>> {
-        RunCursor::raw(self)
     }
     fn ts(&self) -> u64 {
         RunCursor::ts(self).unwrap_or(0)
@@ -215,14 +207,14 @@ pub(super) enum Source<'a> {
 impl Cursor for Source<'_> {
     fn key(&self) -> Option<&[u8]> {
         match self {
-            Source::Mem(m) => m.cur.as_ref().map(|(k, _, _)| k.as_slice()),
+            Source::Mem(m) => m.cur.as_ref().map(|(k, _, _)| &k[..]),
             Source::Run(r) => r.key(),
             Source::Level(l) => l.cur.as_ref()?.key(),
         }
     }
-    fn value(&self) -> Option<&[u8]> {
+    fn value(&self) -> Option<Parts<'_>> {
         match self {
-            Source::Mem(m) => m.cur.as_ref().and_then(|(_, _, v)| v.as_deref()),
+            Source::Mem(m) => Some((m.cur.as_ref()?.2.as_deref()?, &[])),
             Source::Run(r) => r.value(),
             Source::Level(l) => l.cur.as_ref()?.value(),
         }
@@ -352,24 +344,9 @@ impl<C: Cursor> Merge<C> {
     /// Returns `None` once all sources are exhausted.
     pub(super) fn next_with<R>(
         &mut self,
-        f: impl FnOnce(&[u8], u64, Option<&[u8]>) -> R,
+        f: impl FnOnce(&[u8], u64, Option<Parts<'_>>) -> R,
     ) -> Result<Option<R>> {
         self.next_entry(true, |c| f(c.key().expect("positioned"), c.ts(), c.value()))
-    }
-
-    /// As `next_with`, with the entry's timestamp and the entry as
-    /// stored: blob pointers unread.
-    pub(super) fn next_raw<R>(
-        &mut self,
-        f: impl FnOnce(&[u8], u64, Raw<'_>) -> R,
-    ) -> Result<Option<R>> {
-        self.next_entry(false, |c| {
-            f(
-                c.key().expect("positioned"),
-                c.ts(),
-                c.raw().expect("positioned"),
-            )
-        })
     }
 
     /// The source with the next entry.
@@ -431,6 +408,23 @@ impl<C: Cursor> Merge<C> {
             }
         }
         Ok(Some(out))
+    }
+}
+
+impl Merge<RunCursor<'_>> {
+    /// As `next_with`, with the entry's timestamp and the entry as
+    /// stored: blob pointers unread.
+    pub(super) fn next_raw<R>(
+        &mut self,
+        f: impl FnOnce(&[u8], u64, Raw<'_>) -> R,
+    ) -> Result<Option<R>> {
+        self.next_entry(false, |c| {
+            f(
+                c.key().expect("positioned"),
+                c.ts().expect("positioned"),
+                c.raw().expect("positioned"),
+            )
+        })
     }
 }
 

@@ -20,7 +20,11 @@ WARMUP=${WARMUP:-3}
 # Every database node gets the same limits; the load generator gets
 # CLIENT_CPUS. Remote runs (scripts/bench/do.sh) size them to the servers.
 CPUS=${CPUS:-2}
+MEM_GIVEN=${MEM:-}
 MEM=${MEM:-2g}
+# Zeta's block cache, in MiB.
+CACHE_GIVEN=${CACHE_MB:-}
+CACHE_MB=${CACHE_MB:-1024}
 CLIENT_CPUS=${CLIENT_CPUS:-4}
 NET=zeta-bench
 IMG=debian:bookworm-slim
@@ -45,6 +49,7 @@ check_settings() { # targets...
   for t in "$@"; do
     [[ $t == zeta* ]] && continue
     [ -z "$RATE" ] || { echo "RATE is for Zeta alone, not $t" >&2; exit 2; }
+    [[ ,$SETUPS, != *,disk,* ]] || { echo "the setup disk is for Zeta alone, not $t" >&2; exit 2; }
     [ ${#BUILDS[@]} = 1 ] || { echo "several builds in ZETA_BIN are for Zeta alone, not $t" >&2; exit 2; }
   done
 }
@@ -97,17 +102,20 @@ use_build() { # directory
 # shape). Unless set, RECORDS keeps the data near 200 MiB, as 200,000
 # records of 1 KiB, so it stays within the cache at every size.
 use_setup() {
-  local s=$1
+  local s=$1 records=
+  MEM=${MEM_GIVEN:-2g} CACHE_MB=${CACHE_GIVEN:-1024}
   case $s in
+    # The data takes four times the memory.
+    disk) s=32x64x1024 records=4000000 MEM=${MEM_GIVEN:-1g} CACHE_MB=${CACHE_GIVEN:-256} ;;
     typical) s=32x1x1024 ;;
     busy) s=32x64x1024 ;;
     small) s=32x64x128 ;;
     large) s=32x64x16384 ;;
   esac
   [[ $s =~ ^([1-9][0-9]*)x([1-9][0-9]*)x([1-9][0-9]*)$ ]] ||
-    { echo "SETUPS holds typical, busy, small, large or CONNECTIONSxINFLIGHTxBYTES, not $1" >&2; exit 2; }
+    { echo "SETUPS holds typical, busy, small, large, disk or CONNECTIONSxINFLIGHTxBYTES, not $1" >&2; exit 2; }
   CONNECTIONS=${BASH_REMATCH[1]} INFLIGHT=${BASH_REMATCH[2]} VALUE_SIZE=${BASH_REMATCH[3]}
-  RECORDS=${RECORDS_GIVEN:-$((200000 * 1024 / VALUE_SIZE))}
+  RECORDS=${RECORDS_GIVEN:-${records:-$((200000 * 1024 / VALUE_SIZE))}}
   WORKLOADS=$WORKLOADS_GIVEN
   [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w[1-5]$' "$WORKLOADS")
 }
@@ -266,7 +274,7 @@ conditions() { # targets...
   echo "  targets  $*"
   echo "  build    $names"
   echo "  machine  Docker, $host; all data in Docker volumes"
-  echo "  limits   $CPUS CPUs and $MEM for each database node, $CLIENT_CPUS CPUs for the load generator"
+  echo "  limits   $CPUS CPUs and ${MEM_GIVEN:-2g} for each database node, $CLIENT_CPUS CPUs for the load generator"
   if [ -n "$RATE" ]; then
     echo "  load     $RATE requests a second"
   else
@@ -275,6 +283,7 @@ conditions() { # targets...
   for s in ${SETUPS//,/ }; do
     use_setup "$s"
     echo "  setup    $s: $CONNECTIONS connections, $INFLIGHT requests in flight on each ($((CONNECTIONS * INFLIGHT)) at once), values of $VALUE_SIZE bytes, $RECORDS records, ${WORKLOADS:-no workload}"
+    [ "$s" != disk ] || echo "           with $MEM for each database node, of which $CACHE_MB MiB for its cache"
   done
   echo "  length   $ROUNDS rounds of $DURATION s for each workload, after $WARMUP s of warm-up"
 }

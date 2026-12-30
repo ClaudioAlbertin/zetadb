@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use super::memtable::{Key, Pending, Probe, View};
 use super::merge::{LevelCursor, MemCursor, Merge, Source};
-use super::run::RunCursor;
+use super::run::{Found, Parts, RunCursor, whole};
 use super::{Frozen, Version, memtable, run};
 
 /// A snapshot for reading.
@@ -37,22 +37,57 @@ impl ReadView {
         self.get_with(key, |v| v.map(<[u8]>::to_vec))
     }
 
-    /// `f` of `key`'s value, read in place without copying it (`None` if
-    /// there is none).
+    /// `f` of `key`'s value, read in place (`None` if there is none). Only one of
+    /// which a part lies in a blob file is copied, to be in one piece.
     pub fn get_with<R>(&self, key: &[u8], mut f: impl FnMut(Option<&[u8]>) -> R) -> Result<R> {
         self.get_ts_with(key, |v| f(v.map(|(_, v)| v)))
     }
 
-    /// `f` of `key`'s value and the commit timestamp of that version, read
-    /// in place (`None` if there is none).
+    /// As [`ReadView::get_with`], with the commit timestamp of that version.
     pub fn get_ts_with<R>(
         &self,
         key: &[u8],
         mut g: impl FnMut(Option<(u64, &[u8])>) -> R,
     ) -> Result<R> {
-        match self.find(key, &mut |t, v| g(v.map(|v| (t, v))))? {
-            Some(r) => Ok(r),
+        self.get_found_with(key, |v| match v {
+            Some((t, v)) => v.read(|v| g(Some((t, &whole(v))))),
             None => Ok(g(None)),
+        })?
+    }
+
+    /// `f` of `key`'s value in its parts and nothing copied.
+    pub fn get_parts_with<R>(
+        &self,
+        key: &[u8],
+        mut f: impl FnMut(Option<Parts<'_>>) -> R,
+    ) -> Result<R> {
+        self.get_found_with(key, |v| match v {
+            Some((_, v)) => v.read(|v| f(Some(v))),
+            None => Ok(f(None)),
+        })?
+    }
+
+    /// `f` of the commit timestamp of `key`'s version, as much of its value as is
+    /// there without reading a blob file, a record's all but its value, and how
+    /// long all of it is.
+    pub fn get_start_with<R>(
+        &self,
+        key: &[u8],
+        mut f: impl FnMut(Option<(u64, &[u8], usize)>) -> R,
+    ) -> Result<R> {
+        self.get_found_with(key, |v| {
+            f(v.as_ref().map(|(t, v)| (*t, v.start(), v.len())))
+        })
+    }
+
+    fn get_found_with<R>(
+        &self,
+        key: &[u8],
+        mut f: impl FnMut(Option<(u64, Found<'_>)>) -> R,
+    ) -> Result<R> {
+        match self.find(key, &mut |t, v| f(v.map(|v| (t, v))))? {
+            Some(r) => Ok(r),
+            None => Ok(f(None)),
         }
     }
 
@@ -61,17 +96,18 @@ impl ReadView {
     fn find<R>(
         &self,
         key: &[u8],
-        f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
+        f: &mut impl FnMut(u64, Option<Found<'_>>) -> R,
     ) -> Result<Option<R>> {
         let v = &self.version;
+        let mut in_memory = |t, v: Option<&[u8]>| f(t, v.map(Found::Whole));
         // A key's versions are newer in each source than in the next, so
         // the first source with one at or below `ts` has the newest.
         let h = run::hash(key);
-        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, f) {
+        if let Some(r) = v.mem.get_with(key, h, self.seq, self.ts, &mut in_memory) {
             return Ok(Some(r));
         }
         for Frozen { mem: m, .. } in &v.frozen {
-            if let Some(r) = m.get_with(key, h, self.seq, self.ts, f) {
+            if let Some(r) = m.get_with(key, h, self.seq, self.ts, &mut in_memory) {
                 return Ok(Some(r));
             }
         }
@@ -95,9 +131,11 @@ impl ReadView {
     /// The newest version of `key`, a deletion included, and its commit
     /// timestamp.
     fn newest(&self, key: &[u8]) -> Result<Option<(u64, Option<Vec<u8>>)>> {
-        let found = std::cell::Cell::new(None);
-        self.find(key, &mut |t, v| found.set(Some((t, v.map(<[u8]>::to_vec)))))?;
-        Ok(found.into_inner())
+        self.find(key, &mut |t, v| {
+            let v = v.map(|v| v.read(|v| whole(v).into_owned()));
+            Ok((t, v.transpose()?))
+        })?
+        .transpose()
     }
 
     /// Visit the keys within the bounds in order until `f` returns
@@ -140,7 +178,8 @@ impl ReadView {
             if v.is_none() && ts <= floor {
                 return Ok(true);
             }
-            Ok(f(k, ts, v)? && older(k, ts, &mut f)?)
+            let v = v.map(whole);
+            Ok(f(k, ts, v.as_deref())? && older(k, ts, &mut f)?)
         })
     }
 
@@ -186,9 +225,20 @@ impl ReadView {
         mut f: impl FnMut(&[u8], u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         self.scan_newest(lo, hi, reverse, |k, ts, v| match v {
-            Some(v) => f(k, ts, v),
+            Some(v) => f(k, ts, &whole(v)),
             None => Ok(true),
         })
+    }
+
+    /// As [`ReadView::scan`], with each value in its parts and nothing copied.
+    pub fn scan_parts(
+        &self,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        mut f: impl FnMut(&[u8], Parts<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        self.scan_newest(lo, hi, reverse, |k, _, v| v.map_or(Ok(true), |v| f(k, v)))
     }
 
     /// As [`ReadView::scan_ts`], deletions included.
@@ -197,7 +247,7 @@ impl ReadView {
         lo: Bound<&[u8]>,
         hi: Bound<&[u8]>,
         reverse: bool,
-        mut f: impl FnMut(&[u8], u64, Option<&[u8]>) -> Result<bool>,
+        mut f: impl FnMut(&[u8], u64, Option<Parts<'_>>) -> Result<bool>,
     ) -> Result<()> {
         let owned = |b: Bound<&[u8]>| b.map(|x| x.to_vec());
         let (lo, hi) = (owned(lo), owned(hi));
@@ -393,6 +443,28 @@ impl WriteView {
         }
     }
 
+    /// As [`ReadView::get_start_with`], this write's own included. It counts all
+    /// of the value as read: which part of it is where may differ between
+    /// replicas, and what a transaction may read must not.
+    pub fn get_start_with<R>(
+        &self,
+        key: &[u8],
+        mut f: impl FnMut(Option<(Option<u64>, &[u8], usize)>) -> R,
+    ) -> Result<R> {
+        let mut f = |v: Option<(Option<u64>, &[u8], usize)>| {
+            let mut work = self.work.get();
+            work.read += v.map_or(0, |(_, _, len)| len);
+            self.work.set(work);
+            f(v)
+        };
+        match self.own(key) {
+            Some(w) => Ok(f(w.value.as_deref().map(|v| (w.ts, v, v.len())))),
+            None => self
+                .base
+                .get_start_with(key, |v| f(v.map(|(t, v, len)| (Some(t), v, len)))),
+        }
+    }
+
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let k = self.chunk.copy(key);
         let v = self.chunk.copy(value);
@@ -521,6 +593,14 @@ impl WriteView {
         match self.found(key) {
             Some(w) => Ok(w.value.as_deref().map(<[u8]>::to_vec)),
             None => self.base.get(key),
+        }
+    }
+
+    /// Whether `key` had a value in the state this write found.
+    pub fn had(&self, key: &[u8]) -> Result<bool> {
+        match self.found(key) {
+            Some(w) => Ok(w.value.is_some()),
+            None => self.base.get_start_with(key, |v| v.is_some()),
         }
     }
 

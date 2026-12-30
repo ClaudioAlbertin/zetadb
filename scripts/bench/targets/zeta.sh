@@ -25,7 +25,7 @@
 #          E-0187): a write is acknowledged once two of the three have it
 #          in their page cache, and fsynced in the background.
 #
-# Every node gets a 1 GiB block cache. ZETA_ARGS adds server flags, for
+# Every node gets a 1 GiB block cache, but for the setup `disk`. ZETA_ARGS adds server flags, for
 # experiments with one configuration.
 
 ZETA3="zeta-n1:7400,zeta-n2:7400,zeta-n3:7400"
@@ -37,7 +37,7 @@ start_zeta() { # nodes, extra server flags...
   for i in $(seq 1 "$n"); do
     # shellcheck disable=SC2086 # ZETA_ARGS is a list of flags
     node "zeta-n$i" -v "$(vol "zeta-n$i-data")":/data -v "$BIN":/bin/zeta:ro $IMG \
-      /bin/zeta/zeta-server --listen 0.0.0.0:7400 --data /data --id "$i" --peers "$peers" --cache-mb 1024 \
+      /bin/zeta/zeta-server --listen 0.0.0.0:7400 --data /data --id "$i" --peers "$peers" --cache-mb "$CACHE_MB" \
       ${ZETA_ARGS:-} "$@"
   done
   sleep 3

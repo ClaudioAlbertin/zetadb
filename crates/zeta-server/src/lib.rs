@@ -290,6 +290,7 @@ impl Server {
         let ctx = Arc::new(Ctx {
             requests: AtomicUsize::new(0),
             client_conns: Arc::new(Semaphore::new(cfg.max_client_conns)),
+            disk_reads: Arc::new(Semaphore::new(request::MAX_DISK_READS)),
             coordinating: Semaphore::new(order::MAX_COORDINATED),
             usage: usage::Usage::new(),
             order: Arc::new(crate::order::Clients::new(cfg.id)),

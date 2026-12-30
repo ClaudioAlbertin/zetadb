@@ -358,7 +358,7 @@ pub struct Record {
 impl Record {
     /// About how many bytes it takes in a response, not less, for pages
     /// to stay within a frame (R-WIRE-1).
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         let key = |k: &IndexKey| 16 + k.index.len() + k.key.size();
         64 + self.pk.size() + self.value.len() + self.keys.iter().map(key).sum::<usize>()
     }

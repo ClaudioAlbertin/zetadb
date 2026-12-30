@@ -17,9 +17,9 @@
 //!           `rest_len` are u32 if `wide`: if keys and values are too large for u16.
 //!           zeros: up to the next multiple of 4096 bytes in the file
 //!           (E-0176), so each block starts on a page
-//! kind   := 0 put, 1 delete (no value), 3 blob: the value is in a blob
-//!           file; value: a pointer, blob file number:u64 offset:u64
-//!           length:u32 crc32c:u32
+//! kind   := 0 put, 1 delete (no value), 3 blob: the value, or all but its
+//!           start, is in a blob file; value: that start, then a pointer, blob
+//!           file number:u64 offset:u64 length:u32 crc32c:u32
 //!           Entries are ordered by key, then by ts descending: a key's
 //!           versions are next to each other, newest first, and may span
 //!           blocks.
@@ -34,6 +34,7 @@
 //! bloom filter, is checksummed: corruption is detected, never returned
 //! (SPEC R-STOR-1). The index and the bloom filter stay in memory.
 
+use std::borrow::Cow;
 use std::cmp::Ordering as Order;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -49,16 +50,17 @@ use crate::vfs::VfsFile;
 
 const MAGIC: u64 = 0x7a65_7461_5255_4e31; // "zetaRUN1"
 /// Format 3 has the lines of the bloom filter, format 4 blocks that are used as
-/// they lie in the file. Older ones are refused.
-const FORMAT: u32 = 4;
+/// they lie in the file, format 5 the start of a value beside its pointer. Older
+/// ones are refused.
+const FORMAT: u32 = 5;
 const FOOTER: usize = 56;
 const PUT: u8 = 0;
 const DELETE: u8 = 1;
 const BLOB: u8 = 3;
 /// A blob pointer's length.
 pub const BLOB_POINTER: usize = 24;
-/// Values at least this long are written to a blob file at flush, and
-/// compaction moves only their pointers.
+/// Values at least this long, not counting what stays in the run, are written to a
+/// blob file at flush, and compaction moves only their pointers.
 pub const MIN_BLOB: usize = 512;
 /// Bytes of a block before its arrays.
 const BLOCK_HEADER: usize = 16;
@@ -168,10 +170,10 @@ impl RunWriter {
         let (kind, value) = match raw {
             Raw::Put(v) => (PUT, Some(v)),
             Raw::Delete => (DELETE, None),
-            Raw::Blob(p) => {
-                let (num, len) = blob_target(p);
+            Raw::Blob(v) => {
+                let (num, len) = blob_target(split_blob(v).1);
                 *self.refs.entry(num).or_default() += len;
-                (BLOB, Some(p))
+                (BLOB, Some(v))
             }
         };
         assert!(
@@ -576,7 +578,7 @@ impl Run {
         key: &[u8],
         h: u64,
         ts: u64,
-        f: &mut impl FnMut(u64, Option<&[u8]>) -> R,
+        f: &mut impl FnMut(u64, Option<Found<'_>>) -> R,
     ) -> Result<Option<R>> {
         if !self.bloom.may_contain(h) || self.index.is_empty() {
             return Ok(None);
@@ -606,9 +608,12 @@ impl Run {
         }
         let t = block.ts(i);
         Ok(Some(match block.raw(i) {
-            Raw::Put(v) => f(t, Some(v)),
+            Raw::Put(v) => f(t, Some(Found::Whole(v))),
             Raw::Delete => f(t, None),
-            Raw::Blob(p) => f(t, Some(self.blob_value(p, &[], BlobRead::Point)?.data())),
+            Raw::Blob(v) => {
+                let (start, ptr) = split_blob(v);
+                f(t, Some(Found::Split(start, ptr, self)))
+            }
         }))
     }
 }
@@ -839,7 +844,7 @@ impl Block {
             let (rest, kind) = block.rest_len(i);
             let len = end.checked_sub(start).and_then(|l| l.checked_sub(rest));
             match (kind, len) {
-                (PUT, Some(_)) | (DELETE, Some(0)) | (BLOB, Some(BLOB_POINTER)) => {}
+                (PUT, Some(_)) | (DELETE, Some(0)) | (BLOB, Some(BLOB_POINTER..)) => {}
                 _ => return Err(bad()),
             }
             start = end;
@@ -1310,15 +1315,16 @@ impl<'a> RunCursor<'a> {
     }
 
     /// The current entry's value; `None` for a tombstone (or past the end).
-    pub fn value(&self) -> Option<&[u8]> {
+    pub fn value(&self) -> Option<Parts<'_>> {
         let (b, i) = self.cur.as_ref()?;
         match b.raw(*i) {
-            Raw::Put(v) => Some(v),
+            Raw::Put(v) => Some((v, &[])),
             Raw::Delete => None,
-            Raw::Blob(_) => {
+            Raw::Blob(v) => {
                 assert!(self.resolve, "a compaction cursor takes blobs raw");
                 // Invariant: the merge resolves the entry it returns first.
-                Some(self.blob.as_ref().expect("resolved before value").data())
+                let rest = self.blob.as_ref().expect("resolved before value");
+                Some((split_blob(v).0, rest.data()))
             }
         }
     }
@@ -1330,8 +1336,9 @@ impl<'a> RunCursor<'a> {
         if self.resolve
             && self.blob.is_none()
             && let Some((block, i)) = &self.cur
-            && let Raw::Blob(p) = block.raw(*i)
+            && let Raw::Blob(v) = block.raw(*i)
         {
+            let p = split_blob(v).1;
             let read = BlobRead::Scan {
                 reverse: self.reverse,
             };
@@ -1456,8 +1463,56 @@ impl<'a> RunCursor<'a> {
 pub enum Raw<'a> {
     Put(&'a [u8]),
     Delete,
-    /// A pointer to the value in a blob file.
+    /// What stays of the value, and a pointer to the rest in a blob file
+    /// ([`split_blob`]).
     Blob(&'a [u8]),
+}
+
+/// A value: its start as it lies in a run, and the rest from a blob file. One in a
+/// single piece has no rest.
+pub type Parts<'a> = (&'a [u8], &'a [u8]);
+
+/// A value in one piece, copied only if it is in two.
+pub fn whole((start, rest): Parts<'_>) -> Cow<'_, [u8]> {
+    match (start, rest) {
+        (v, []) | ([], v) => Cow::Borrowed(v),
+        _ => Cow::Owned([start, rest].concat()),
+    }
+}
+
+/// A value that a point read found.
+pub enum Found<'a> {
+    Whole(&'a [u8]),
+    /// Its start, and a pointer to the rest in a blob file of the run.
+    Split(&'a [u8], &'a [u8], &'a Run),
+}
+
+impl Found<'_> {
+    /// How long all of it is.
+    pub fn len(&self) -> usize {
+        match self {
+            Found::Whole(v) => v.len(),
+            Found::Split(start, ptr, _) => start.len() + blob_target(ptr).1 as usize,
+        }
+    }
+
+    /// As much as is there without reading a blob file.
+    pub fn start(&self) -> &[u8] {
+        match self {
+            Found::Whole(v) | Found::Split(v, ..) => v,
+        }
+    }
+
+    /// `f` of all of it.
+    pub fn read<R>(&self, f: impl FnOnce(Parts<'_>) -> R) -> Result<R> {
+        match self {
+            Found::Whole(v) => Ok(f((v, &[]))),
+            Found::Split(start, ptr, run) => {
+                let rest = run.blob_value(ptr, &[], BlobRead::Point)?;
+                Ok(f((start, rest.data())))
+            }
+        }
+    }
 }
 
 pub fn blob_name(prefix: &str, num: u64) -> String {
@@ -1465,8 +1520,13 @@ pub fn blob_name(prefix: &str, num: u64) -> String {
 }
 
 // Invariant for the slicing of blob pointers below: `Block::parse` accepts
-// a blob entry only with a value of exactly `BLOB_POINTER` bytes, and the
+// a blob entry only with a value of at least `BLOB_POINTER` bytes, and the
 // engine builds pointers only with `BlobWriter::add`.
+
+/// What a blob entry keeps of the value, and the pointer to the rest.
+pub fn split_blob(v: &[u8]) -> (&[u8], &[u8]) {
+    v.split_at(v.len() - BLOB_POINTER)
+}
 
 /// The blob file number a pointer refers to, and the value's length.
 pub fn blob_target(ptr: &[u8]) -> (u64, u64) {
@@ -1867,7 +1927,9 @@ mod tests {
         }
         for (k, v) in &entries {
             let got = run
-                .get_with(k, hash(k), u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec))
+                .get_with(k, hash(k), u64::MAX, &mut |_, v| {
+                    v.map(|v| v.start().to_vec())
+                })
                 .unwrap();
             assert_eq!(got, Some(Some(v.clone())), "key {k:?}");
         }
@@ -1896,7 +1958,11 @@ mod tests {
         file.write(pad, &[7]).unwrap();
         let reopened = Run::open(file.clone(), 1, BlockCache::new(1 << 20)).unwrap();
         let k = &entries[0].0;
-        let read = |r: &Run| r.get_with(k, hash(k), u64::MAX, &mut |_, v| v.map(<[u8]>::to_vec));
+        let read = |r: &Run| {
+            r.get_with(k, hash(k), u64::MAX, &mut |_, v| {
+                v.map(|v| v.start().to_vec())
+            })
+        };
         assert!(read(&reopened).is_ok());
         file.write(off + 5, &[7]).unwrap();
         let reopened = Run::open(file, 1, BlockCache::new(1 << 20)).unwrap();

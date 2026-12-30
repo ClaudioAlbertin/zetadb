@@ -55,6 +55,7 @@ pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
 use memtable::{Memtable, Sorted};
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
+pub use run::{Parts, whole};
 pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView, Writes};
 

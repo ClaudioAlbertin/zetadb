@@ -42,7 +42,43 @@ impl<B: AsRef<[u8]>> StoredRecord<B> {
     }
 }
 
+/// What a stored record says besides its value, which comes last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub version: u64,
+    /// As in [`StoredRecord`].
+    pub keys: Vec<(u16, Vec<u8>)>,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl Head {
+    /// From a stored record, with its value or without.
+    pub fn decode(b: &[u8]) -> Result<Head> {
+        let r = StoredRecord::decode_in_place(b)?;
+        Ok(Head {
+            version: r.version,
+            keys: to_owned(&r.keys),
+            expires_at_ms: r.expires_at_ms,
+        })
+    }
+
+    /// How many bytes of a stored record it takes; 0 if `b` is none.
+    pub fn len(b: &[u8]) -> usize {
+        StoredRecord::decode_in_place(b).map_or(0, |r| b.len() - r.value.len())
+    }
+}
+
 impl StoredRecord {
+    /// Its value apart from the rest.
+    pub fn split(self) -> (Head, Vec<u8>) {
+        let head = Head {
+            version: self.version,
+            keys: self.keys,
+            expires_at_ms: self.expires_at_ms,
+        };
+        (head, self.value)
+    }
+
     /// A stored record's version and expiry, which come first.
     fn decode_head(r: &mut Reader) -> Result<(u64, Option<u64>)> {
         let expires = match r.u8()? {
@@ -54,16 +90,11 @@ impl StoredRecord {
         Ok((version, expires.then(|| r.u64()).transpose()?))
     }
 
-    /// Only the record's expiry, without copying the rest.
-    pub fn decode_expiry(b: &[u8]) -> Result<Option<u64>> {
-        Ok(Self::decode_head(&mut Reader { b, pos: 0 })?.1)
-    }
-
     pub fn decode(b: &[u8]) -> Result<StoredRecord> {
         let r = StoredRecord::decode_in_place(b)?;
         Ok(StoredRecord {
             version: r.version,
-            keys: r.keys.iter().map(|(id, k)| (*id, k.to_vec())).collect(),
+            keys: to_owned(&r.keys),
             value: r.value.to_vec(),
             expires_at_ms: r.expires_at_ms,
         })
@@ -88,6 +119,10 @@ impl StoredRecord {
             expires_at_ms,
         })
     }
+}
+
+fn to_owned(keys: &[(u16, &[u8])]) -> Vec<(u16, Vec<u8>)> {
+    keys.iter().map(|(id, k)| (*id, k.to_vec())).collect()
 }
 
 #[cfg(test)]
@@ -140,7 +175,10 @@ mod tests {
                 expires_at_ms: Some(258),
             }
         );
-        assert_eq!(StoredRecord::decode_expiry(bytes), Ok(Some(258)));
+        // Its head reads the same without the value.
+        assert_eq!(Head::len(bytes), bytes.len() - 2);
+        let head = Head::decode(&bytes[..Head::len(bytes)]).unwrap();
+        assert_eq!((head, b"hi".to_vec()), r.clone().split());
         assert_eq!(r.encode(), bytes);
         assert!(StoredRecord::decode(&bytes[..14]).is_err(), "cut short");
     }

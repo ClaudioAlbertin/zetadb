@@ -1,6 +1,7 @@
 //! The production [`Vfs`]: a real directory. This is the only place the
 //! node touches the file system (SPEC R-EXEC-3).
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -46,6 +47,64 @@ fn timed<T>(took: &Sharded<Histogram>, f: impl FnOnce() -> T) -> T {
     r
 }
 
+thread_local! {
+    static READS: Cell<Reads> = const { Cell::new(Reads::Wait) };
+}
+
+/// What this thread's reads of files do when the disk is needed.
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    Wait,
+    /// They fail.
+    Refuse,
+    /// They fail, and one has.
+    Refused,
+}
+
+/// `f`, or `None` if it read a file and would have waited for the disk. `f` gets
+/// an error then and must have no effect: it is to run again where it may
+/// wait. The engine asks for a file only if its cache has not got the block, and
+/// the kernel may have it still.
+pub(crate) fn without_waiting<T>(f: impl FnOnce() -> T) -> Option<T> {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READS.set(Reads::Wait);
+        }
+    }
+    READS.set(Reads::Refuse);
+    let _restore = Restore;
+    let r = f();
+    (READS.get() == Reads::Refuse).then_some(r)
+}
+
+/// Read what the kernel has in memory, or `None` if it would take the disk.
+#[cfg(target_os = "linux")]
+fn read_at_once(f: &std::fs::File, out: &mut [u8], offset: u64) -> Option<io::Result<()>> {
+    use rustix::io::{Errno, ReadWriteFlags, preadv2};
+    let bufs = &mut [io::IoSliceMut::new(out)];
+    match preadv2(f, bufs, offset, ReadWriteFlags::NOWAIT) {
+        Ok(n) if n == out.len() => Some(Ok(())),
+        // A file system that cannot say reads as it always does.
+        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => Some(f.read_exact_at(out, offset)),
+        // It asked for more than the file has, which no disk would change.
+        Ok(_)
+            if f.metadata()
+                .is_ok_and(|m| m.len() < offset + out.len() as u64) =>
+        {
+            Some(Err(io::ErrorKind::UnexpectedEof.into()))
+        }
+        // All other errors come up again.
+        _ => None,
+    }
+}
+
+/// Other systems do not say whether they have it.
+#[cfg(not(target_os = "linux"))]
+fn read_at_once(_: &std::fs::File, _: &mut [u8], _: u64) -> Option<io::Result<()>> {
+    None
+}
+
 impl DirVfs {
     pub fn open(dir: &Path) -> io::Result<DirVfs> {
         if !dir.exists() {
@@ -79,8 +138,22 @@ impl File for DiskFile {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let refused = || Err(io::ErrorKind::WouldBlock.into());
+        let r = match READS.get() {
+            Reads::Wait => timed(&self.1.reads, || self.0.read_exact_at(out, offset)),
+            Reads::Refused => return refused(),
+            Reads::Refuse => {
+                let start = Instant::now();
+                let Some(r) = read_at_once(&self.0, out, offset) else {
+                    READS.set(Reads::Refused);
+                    return refused();
+                };
+                self.1.reads.here().observe(start.elapsed());
+                r
+            }
+        };
         self.1.read_bytes.fetch_add(out.len() as u64, Relaxed);
-        timed(&self.1.reads, || self.0.read_exact_at(out, offset))
+        r
     }
 
     /// Linux reads ahead of reads it takes for sequential, which a
@@ -163,6 +236,43 @@ mod tests {
         let mut out = [0u8; 4096];
         f.read(4096, &mut out).unwrap();
         assert_eq!(out, [7; 4096]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A read that needs the disk is not waited for, and none after it is tried;
+    /// afterwards the thread's reads wait again.
+    // spec: R-LAT-1
+    #[test]
+    fn reads_that_need_the_disk_are_refused() {
+        let dir = std::env::temp_dir().join(format!("zeta-vfs-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vfs = DirVfs::open(&dir).unwrap();
+        let f = vfs.open("run").unwrap();
+        f.write(0, &[7; 4096]).unwrap();
+        assert_eq!(without_waiting(|| 5), Some(5), "it read nothing");
+        // Linux knows what is in memory. That the disk is needed there takes a file
+        // it has forgotten: `reads_find_what_is_only_on_disk`.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let r = without_waiting(|| {
+                assert!(f.read(0, &mut [0; 16]).is_err());
+                assert!(f.read(0, &mut [0; 16]).is_err(), "it runs again anyway");
+            });
+            assert_eq!(r, None);
+            assert_eq!(vfs.disk().reads.totals().count(), 0);
+        }
+        // Past the end of the file, there is nothing to wait for.
+        #[cfg(target_os = "linux")]
+        {
+            let r = without_waiting(|| f.read(4090, &mut [0; 16]).unwrap_err().kind());
+            assert_eq!(r, Some(io::ErrorKind::UnexpectedEof));
+        }
+        let mut out = [0; 4096];
+        f.read(0, &mut out).unwrap();
+        assert_eq!(out, [7; 4096]);
+        // Just written, so the kernel has it, if it says so.
+        let r = without_waiting(|| f.read(0, &mut out).is_ok());
+        assert_eq!(r, cfg!(target_os = "linux").then_some(true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

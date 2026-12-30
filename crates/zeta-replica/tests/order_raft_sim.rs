@@ -2142,7 +2142,7 @@ fn records(db: &Db, g: u32, ts: u64) -> Option<Vec<Record>> {
     Some(scan(&at, g))
 }
 
-fn scan(at: &At<'_>, g: u32) -> Vec<Record> {
+fn scan(at: &At, g: u32) -> Vec<Record> {
     let req = ScanRequest::prefix(keyspace(g), None, Tuple::default(), 1_000);
     let page = at.scan(&req).unwrap();
     page.items.into_iter().map(|i| i.record).collect()

@@ -95,9 +95,9 @@ pub(crate) fn read_mode(req: &pb::Request) -> Result<Option<Mode>, Error> {
 }
 
 /// Where a read is served.
-pub(crate) enum Fresh<'a> {
+pub(crate) enum Fresh {
     /// Here, at this snapshot.
-    At(zeta_core::db::At<'a>),
+    At(zeta_core::db::At),
     /// Here, as a strong read.
     Strong,
     /// At the group's leader.
@@ -110,13 +110,13 @@ pub(crate) enum Fresh<'a> {
 /// sends it to the leader, which serves a `session` or `bounded` read as
 /// a strong one, always fresh enough, and makes an exact timestamp wait
 /// until resolved.
-pub(crate) fn fresh<'a>(
+pub(crate) fn fresh(
     ctx: &Ctx,
-    db: &'a Db,
+    db: &Db,
     group: u32,
     mode: Option<Mode>,
     at_cursor: Option<u64>,
-) -> Result<Fresh<'a>, Error> {
+) -> Result<Fresh, Error> {
     let Some(mode) = mode else {
         return Ok(Fresh::Strong);
     };

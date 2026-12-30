@@ -1655,3 +1655,25 @@ An outside review suggested them from the code. Each was built, tested, and take
 - With 32 at once, transfers looked 20 % slower and inserts 18 % faster in those runs. Three runs of 60 s showed neither.
 - Not measured, and where they might still pay: data larger than memory (#238), and thousands of keyspaces.
 - Not a dead end, though taken out with them: a memtable that hands out references instead of copies. No scan (W4) was measured here, and the review measured scans of the engine alone up to a hundred times faster with large values and a small limit (#37).
+
+## E-0336 · 2026-12-29 · Decision · Only a record's value goes to the blob file
+
+[PROPOSED] Refines E-0102, which moved the whole record, so every overwrite read the old value for its version, index keys and expiry (#188). Those now stay in the run beside the pointer (run format 5).
+
+- One node, Docker, SSD, 2 CPUs, 1 KiB, 2,048 at once, k/s before and after, each run twice. Overwrites: 65.4 and 65.8 to 105.6 and 107.0 with all data in the cache (200,000 records); 24.0 and 46.7 to 69.5 and 67.8 with four times the memory (4,000,000 records, 1 GiB, 256 MiB of it cache).
+- The price is larger runs, so that a read passes more blocks. In the cache, scans of 100 records lose 7 % (10.9 to 10.1) and point reads 1 to 2 %. With four times the memory point reads lose about 12 %.
+- Rejected: a copy of those fields in the run while the blob keeps the whole record. Readers would stay simpler, but they would be stored twice.
+
+## E-0337 · 2026-12-29 · Decision · Reads that need the disk leave the network threads
+
+[PROPOSED] A read that missed every cache held up all requests of its thread (#239). It now runs again on one of up to 64 threads that may wait.
+
+- One node, Docker, SSD, 2 CPUs and 1 GiB, 256 MiB of it cache, 1 KiB, 4,000,000 records, W1 for 20 s. With 900 µs added to each read of the disk, as a network volume takes: 2,048 at once 29.4 to 81.8 k/s; at 3,000 a second p99 61.3 to 5.6 ms.
+- On the SSD itself, which answers in about a tenth of that, there is little to win: 2,048 at once 91.8 to 94.6 k/s with p99 113 to 200 ms, as reads now queue for a thread; at 30,000 a second p99 4.9 and 2.3 to 2.6 and 1.9 ms, p50 0.14 to 0.23 ms.
+- For about 30 s after loading so much, the container host stalls for 2 s, load generator included. Runs at a fixed rate need `WARMUP=30`.
+
+## E-0338 · 2026-12-29 · Dead end · Quicker followers, and old records loaded early, bring nothing measurable
+
+- A follower that confirms what is on its disk before it applies anything (#241), and one that joins entries as leaders do (#249): both on branch `claude/follower-changes`, correct in the simulator. Docker, SSD, three nodes of 2 CPUs and 2 GiB, 1 KiB, 200,000 records, two runs of 20 s taking turns: W2 and W7 in one group, with 32 and with 2,048 at once, and W7, W7z and W8 across three groups with 2,048, all within the spread of the runs. The nodes shared one machine and one SSD, so its fsyncs decided; servers of their own may show more.
+- Loading a record before the write that replaces it is applied: since E-0336 there is little to load. With 900 µs added to each read of the disk by the replica thread and data four times the memory, overwrites fell only from 64.0 to 61.3 k/s.
+- The memtable that hands out references (E-0335) is back: scans of recent writes take a half to a seventh of the time.

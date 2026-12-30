@@ -288,7 +288,7 @@ through. The writes of a batch count one by one.
 | `queue` | for a replica thread to take it. |
 | `commit` | for a majority of nodes to have it on disk, for the transactions before it on the same records, for the other groups it concerns, and to be applied. |
 | `apply` | for its entry, and those before it, to be applied, if it changes no record: creating a keyspace or a session. |
-| `read` | for the read itself, from memory and disk. |
+| `read` | for the read itself, from memory and disk. At most 64 wait for the disk at once, and the others for their turn (on a Linux file system without `RWF_NOWAIT`, such as a container's own, as many as there are network threads). |
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
 | `order` | for the transactions before it, on the records it reads, to be decided. A scan, or a read through a unique index, may have to ask about all of its group. |
 | `resolve` | for the timestamp that the read asked for to be reached here. |
@@ -342,7 +342,7 @@ allows.
 | `zeta_storage_write_stalls_total` | Log entries that had to wait for a flush or a compaction. Pacing should keep it at 0, but cannot when far more writes arrive than storage absorbs: one that rises means that writes stop and go. |
 | `zeta_disk_operation_duration_seconds{dir,op}` | A histogram of the time each `read`, `write` and `sync` took, for the files of the data and of the log. Every write waits for a `sync` of the log on a majority of nodes, unless `--ack memory`: a slow one here is the disk's doing. |
 | `zeta_disk_read_bytes_total{dir}`, `zeta_disk_written_bytes_total{dir}` | What was read and written. The log's counts as `log` even where both share a directory. |
-| `zeta_storage_cache_hits_total`, `zeta_storage_cache_misses_total` | Blocks and large values that reads found in the cache, and those they had to read from files. Many misses with slow reads call for more memory for the cache. |
+| `zeta_storage_cache_hits_total`, `zeta_storage_cache_misses_total` | Blocks and large values that reads found in the cache, and those they had to read from files. One that the disk has to deliver counts as missed twice. Many misses with slow reads call for more memory for the cache. |
 | `zeta_network_received_bytes_total{link}`, `zeta_network_sent_bytes_total{link}` | Bytes exchanged with `clients` and with other `nodes`. |
 | `zeta_peer_messages_dropped_total{reason}` | Messages between nodes dropped, for replication and to say who leads, which are sent again if still needed. `unreachable` is routine while a node is down. `send_queue` and `receive_queue` mean that the network, or this node, does not keep up; `clock_ahead` that another node's clock is wrong. |
 | `zeta_forwarded_requests_total` | Requests sent on to the leader of their group, each one a trip between nodes more. The clients of this repository find the leader themselves, so few of theirs are. |

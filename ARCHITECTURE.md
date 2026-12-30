@@ -147,6 +147,7 @@ the snapshot is fresh enough (§3.4).
 | replica threads | One per core, but no more than 8, or than the groups that the node founded its cluster with if those are more. A group belongs to the thread its number modulo theirs says, also one that begins later. Each gathers what its groups have to log, ticks and steps Raft, applies committed entries, and routes results back to waiting requests (§3.3). The answers of a log entry with more than two are left to one task of the runtime (`answer_all`), as waking a request from outside takes a lock that all network tasks share. |
 | log-writer thread | Writes and fsyncs the Raft log off the replica thread, one fsync per batch of queued jobs, then wakes the replica threads that wait for one of them, and thread 0, which maintains the store (`Wakers`, E-0279). With `--ack memory`, jobs count as written once queued. |
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
+| disk-read threads | At most 64 of the runtime's threads for blocking work. A read that needs the disk waits on one (§3.4). |
 | apply threads | Half as many `zeta-apply` threads as cores, and none with a single core (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. |
 | peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per group (§3.2). |
@@ -1030,6 +1031,19 @@ The read runs on the request's own task, concurrently with everything
 else. Index scans read the index entries in order, then fetch each
 record by primary key from the same snapshot.
 
+A read that needs the disk does not hold up the thread it came to, which has
+other requests to serve (`request.rs`, `from_disk`). It runs there first, with
+file reads that fail rather than wait (`vfs::without_waiting`; on Linux
+`preadv2` with `RWF_NOWAIT`, so what the page cache has is read in place). If one
+failed, it runs again, on the same snapshot, on one of up to 64 threads that may
+wait (`MAX_DISK_READS`). For a `get_many`, up to 16 of them each take the next
+record that none has begun, and the answer ends where reading them in turn would
+have ended it. The
+engine knows nothing of this. Other systems cannot tell what is in memory, so
+there every read of a file goes to those threads. On a Linux file system without
+`RWF_NOWAIT`, such as a container's own overlay, reads wait where they are. So do the few lookups of a group's own
+state before a read, such as how far it has applied its log.
+
 #### Strong reads: lease, gate and permit
 
 A strong read must never return stale data (R-CONS-1), so the node must be
@@ -1289,7 +1303,7 @@ flowchart LR
 #### Runs and blob files
 
 - A run is blocks with a CRC each, then a block index and a bloom filter,
-  which stay in memory, then a footer. The footer names the format, 4, and
+  which stay in memory, then a footer. The footer names the format, 5, and
   runs of any other are refused. The filter has 10 bits per key, and the
   7 that a key sets are all in one cache line, so to ask it waits for memory
   once (E-0329). They follow from the key's XXH3 hash, which has to stay the
@@ -1327,9 +1341,13 @@ flowchart LR
   wait behind (E-0049).
 - Values of 512 bytes or more go to a blob file at flush, one per flush,
   written in key order and synced like runs, before the runs that point to
-  them (E-0102). A run entry of kind 3 holds a 24-byte pointer: blob file
-  number, offset, length, CRC32C of the value.
-- Compaction copies pointers only, so after random writes neighbouring
+  them (E-0102). A run entry of kind 3 holds what stays of the value, then a
+  24-byte pointer: blob file number, offset, length, CRC32C of the rest. Of a
+  record only its value goes to the blob file: its version, index keys and
+  expiry stay (`Head`). `get_start_with` reads those alone. Writes use it, unless
+  they need the old value: `Add`, `SetTtl`, `AddKeys`, `RemoveKeys` and a
+  `ValueIs` condition. Readers get a value in its two parts (`Parts`).
+- Compaction copies pointers and what lies beside them only, so after random writes neighbouring
   keys' values lie in about one file per flush.
 - Readers resolve pointers in one way, whatever the cache holds (E-0175).
   A value the block cache holds, keyed by its blob file and offset, is
@@ -2253,6 +2271,7 @@ refuses or delays work instead of running out of memory.
 | One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
 | Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
+| Reads that wait for the disk (`MAX_DISK_READS`) | 64 per node, up to 16 of them for one `get_many` | the others wait their turn, until their deadline |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
@@ -2293,6 +2312,7 @@ flowchart LR
 |---|---|---|
 | Encoding properties | `tuple.rs` unit tests | encoding order = structural order; round-trips |
 | LSM model | `zeta-core/tests/lsm.rs` | random commits, aborts, freezes, background work, snapshot installs, old read views, I/O failures part way through flushes, merges and installs, for good or of one operation alone, and crashes of the machine or the process, against a map: after a crash, exactly the state at the durable tag; flipped bits are reported as corruption, never returned as data; real threads never see a torn snapshot |
+| Large values | `zeta-core/tests/blobs.rs` | only what needs a large value reads its blob file |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
 | Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
@@ -2454,7 +2474,7 @@ request cannot affect is skipped.
 - Linux binaries for benchmarks: `scripts/build-linux.sh` (builds in
   Docker).
 - Benchmarks: `scripts/bench/run.sh [targets...]` runs `SETUPS` (the four of
-  R-PERF-5 by default, or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
+  R-PERF-5 by default; `disk`, with data larger than memory; or `CONNECTIONSxINFLIGHTxBYTES`) for `ROUNDS` rounds
   (default 2) of 20 s for each workload, in which the targets take turns. A target that fails is
   reported at the end, and the others still run. `RATE` offers Zeta a fixed
   rate instead, and `VARIANTS=1` adds Postgres's other ways of placing an order. Each database's setup is
