@@ -5175,10 +5175,207 @@ async fn a_scan_behind_a_load_balancer_reads_one_snapshot() {
     }
 }
 
+/// Any node that holds a group serves strong scans of it, and none misses a
+/// write that was answered before the scan began.
+// spec: R-HA-7, R-CONS-1, R-CONS-2, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn strong_scans_run_on_every_node() {
+    let (peers, data) = three_peers();
+    let cfg = |id| Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..node_config(id, &peers, &data)
+    };
+    let nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 10).await;
+    let served = async |id: u64| {
+        let (_, m) = admin_get(nodes[&id].admin_addr.unwrap(), "/metrics").await;
+        metric(&m, "zeta_follower_scans_total")
+    };
+    // Others write meanwhile, so that something is always open.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others: Vec<_> = (0..4u64)
+        .map(|i| {
+            let (c, done) = (c.clone(), done.clone());
+            tokio::spawn(async move {
+                while !done.load(Ordering::Relaxed) {
+                    c.put("k", tuple![100 + i], [1; 8]).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for i in 1..=60u64 {
+        c.put("k", tuple![0u64], i.to_be_bytes()).await.unwrap();
+        let written = c.session_ts();
+        for n in nodes.values() {
+            let (ts, found, _) = scan_page(n.addr, None, Default::default()).await.unwrap();
+            assert!(ts >= written);
+            assert_eq!(found, vec![i, 1, 2]);
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    for o in others {
+        o.await.unwrap();
+    }
+    // One may have been behind for a moment, and passed a scan on.
+    for id in nodes.keys() {
+        let n = served(*id).await;
+        assert!(
+            if *id == leader { n == 0 } else { n > 30 },
+            "node {id}: {n}"
+        );
+    }
+    // The client goes to each in turn, once it knows them, and stays with one
+    // for all pages.
+    let all = ScanRequest::prefix("k", None, Tuple::default(), 2);
+    let mut before = Vec::new();
+    for _ in 0..500 {
+        c.scan(&all).await.unwrap();
+        before = vec![served(1).await, served(2).await, served(3).await];
+        if before.iter().filter(|n| **n > 60).count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for _ in 0..3 {
+        let mut req = all.clone();
+        loop {
+            req.cursor = c.scan(&req).await.unwrap().cursor;
+            if req.cursor.is_none() {
+                break;
+            }
+        }
+    }
+    let pages = 14_u64.div_ceil(2);
+    for (id, before) in (1..).zip(before) {
+        let n = served(id).await - before;
+        // An empty one may be the last.
+        let one = id == leader && n == 0 || (pages..=pages + 1).contains(&n);
+        assert!(one, "node {id}: {n} pages");
+    }
+}
+
+/// Every node serves scans by an index as soon as creating it was answered.
+// spec: R-HA-7, R-PART-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_index_serves_scans_on_every_node() {
+    let (peers, data) = three_peers();
+    let nodes = start_nodes(
+        (1..=3)
+            .map(|id| (id, node_config(id, &peers, &data)))
+            .collect(),
+    )
+    .await;
+    wait_for_settled_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    for i in 0..20 {
+        let index = IndexDef {
+            name: format!("i{i}"),
+            unique: false,
+        };
+        c.create_index("k", &index).await.unwrap();
+        let scan = ScanRequest::prefix("k", Some(&index.name), Tuple::default(), 10);
+        for _ in 0..nodes.len() {
+            c.scan(&scan).await.unwrap();
+        }
+    }
+}
+
+/// A node that cannot reach the leader, though it hears from it, sends a strong
+/// scan there while the scan still has time.
+// spec: R-HA-7, R-WIRE-2
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_passes_by_a_node_that_cannot_reach_the_leader() {
+    use zeta_proto::pb;
+    let (peers, data) = three_peers();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let nodes = start_nodes(
+        (1..=3)
+            .map(|id| {
+                let mut peers = peers.clone();
+                if id == 1 {
+                    // The leader will be node 2 (`wait_for_settled_leader`).
+                    let to = peers[&2].clone();
+                    peers.insert(2, swallower(to, cut.clone()));
+                }
+                (id, node_config(id, &peers, &data))
+            })
+            .collect(),
+    )
+    .await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    assert_eq!(leader, 2);
+    let c = Client::connect(nodes[&leader].addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    write_range(&c, 0, 3).await;
+    let one = nodes[&1].addr;
+    caught_up(one, c.session_ts()).await;
+    let (_, found, _) = scan_page(one, None, Default::default()).await.unwrap();
+    assert_eq!(found, [0, 1, 2]);
+    cut.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        let mut s = tokio::net::TcpStream::connect(one).await.unwrap();
+        let all = Some(zeta_proto::bound_to_pb(&std::ops::Bound::Unbounded));
+        let req = pb::Request {
+            timeout_ms: 5_000,
+            op: Some(pb::request::Op::Scan(pb::ScanRequest {
+                keyspace: "k".into(),
+                start: all.clone(),
+                end: all,
+                limit: 3,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let r = raw_request(&mut s, &req, true).await;
+        let Some(pb::response::Result::Error(e)) = r.result else {
+            panic!("{r:?}");
+        };
+        let e = zeta_proto::error_from_pb(e);
+        assert!(matches!(e, Error::NotLeader { .. }), "{e}");
+        assert!(start.elapsed() < Duration::from_millis(2_500));
+    }
+}
+
+/// An address that passes connections on to `to`, and while `cut` takes what
+/// comes and passes nothing on.
+fn swallower(to: String, cut: Arc<std::sync::atomic::AtomicBool>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let at = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        while let Ok((near, _)) = l.accept().await {
+            let Ok(far) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            let ((mut a, mut b), (mut c, mut d)) = (near.into_split(), far.into_split());
+            let gone = cut.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = a.read(&mut buf).await {
+                    if !gone.load(Ordering::Relaxed) && d.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move { tokio::io::copy(&mut c, &mut b).await });
+        }
+    });
+    at
+}
+
 /// What a scan loses behind a load balancer is the hold on its snapshot:
 /// past the history window, a node that has not served it before refuses to
-/// go on, rather than return another state. A strong scan goes on
-/// through any node while the leader stays, as it serves all of the pages.
+/// go on, rather than return another state. A strong scan that the leader
+/// holds goes on through any node, which passes it on.
 // spec: R-CONS-2, R-CONS-3, R-STOR-4, R-WIRE-2
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_that_changes_nodes_has_only_the_history_window() {

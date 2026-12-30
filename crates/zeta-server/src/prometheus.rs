@@ -350,6 +350,11 @@ fn network(ctx: &Ctx, page: &mut Page) {
         page.sample(&[("link", &link)], n);
     }
     page.counter(
+        "zeta_follower_scans_total",
+        "Pages of strong scans that this node served without leading their group.",
+        g.followed.load(relaxed),
+    );
+    page.counter(
         "zeta_forwarded_requests_total",
         "Requests that this node sent on to the leader of their group.",
         g.forwarded.load(relaxed),

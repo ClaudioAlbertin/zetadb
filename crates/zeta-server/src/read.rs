@@ -97,7 +97,8 @@ pub(crate) fn read_mode(req: &pb::Request) -> Result<Option<Mode>, Error> {
 pub(crate) enum Fresh {
     /// Here, at this snapshot.
     At(zeta_core::db::At),
-    /// Here, as a strong read.
+    /// As a strong read: by the leader, or for a scan by any replica
+    /// ([`follow`]).
     Strong,
     /// At the group's leader.
     Elsewhere,
@@ -117,7 +118,10 @@ pub(crate) fn fresh(
     at_cursor: Option<u64>,
 ) -> Result<Fresh, Error> {
     let Some(mode) = mode else {
-        return Ok(Fresh::Strong);
+        // The next page of a scan, where nothing can change any more: nobody
+        // has to be asked.
+        let resolved = at_cursor.and_then(|t| db.at(t).ok());
+        return Ok(resolved.map_or(Fresh::Strong, Fresh::At));
     };
     let leader = ctx.leads(group);
     let exact = at_cursor.or(match mode {
@@ -175,6 +179,60 @@ pub(crate) fn fresh(
         Err(e) => Err(e),
     }
 }
+
+/// The state a strong scan reads at a replica that does not lead (R-HA-7): the
+/// leader says as of when, and this replica has to catch up with it. `at` is
+/// the timestamp that the scan's earlier pages were served at, and `stale` that
+/// it need not be strong. `None` if the leader has to serve the scan, or say
+/// what is wrong with it.
+pub(crate) async fn follow(
+    ctx: &Ctx,
+    db: &Db,
+    group: u32,
+    at: Option<u64>,
+    stale: bool,
+    deadline: Instant,
+) -> Option<zeta_core::db::At> {
+    let addr = ctx.leader_addr(group).filter(|_| db.held())?;
+    // One that is far behind would only make every scan wait in vain.
+    let status = &ctx.status[group as usize];
+    if status.applied.load(Ordering::Relaxed) < status.missed.load(Ordering::Relaxed) {
+        return None;
+    }
+    let ask = pb::Request {
+        op: Some(pb::request::Op::ReadPoint(pb::ReadPointRequest {
+            group,
+            at,
+            stale,
+        })),
+        ..Default::default()
+    };
+    // The leader may be out of reach from here only. After an election timeout
+    // the others would have replaced one that is gone, and the scan needs time
+    // to go to it.
+    let start = Instant::now();
+    let election = ctx.cfg.tick * ctx.cfg.tuning.election_ticks as u32;
+    let limit = start + election.min(deadline.saturating_duration_since(start) / 2);
+    let asked = ctx.forwarder.forward(&addr, ask, limit).await.ok()?;
+    let Some(pb::response::Result::ReadPoint(point)) = asked.result else {
+        return None;
+    };
+    let start = Instant::now();
+    let until = deadline.min(start + ctx.cfg.tick * CATCH_UP_TICKS);
+    let (tx, rx) = oneshot::channel();
+    submit(ctx, Input::CatchUp(group, asked.ts, point.index, tx)).ok()?;
+    let caught_up = tokio::time::timeout_at(until.into(), rx).await;
+    trace::spent(Stage::Order, start, start.elapsed());
+    if caught_up.is_err() {
+        status.missed.fetch_max(point.index, Ordering::Relaxed);
+    }
+    caught_up.ok()?.ok()?;
+    db.as_of(asked.ts).ok()
+}
+
+/// How long a replica tries to catch up before the leader serves the scan:
+/// far longer than one that keeps up needs, and little next to a deadline.
+const CATCH_UP_TICKS: u32 = 2;
 
 /// Send a read this replica cannot serve to the group's leader: forward
 /// it, or, if asked not to, answer `NotLeader` naming the leader.

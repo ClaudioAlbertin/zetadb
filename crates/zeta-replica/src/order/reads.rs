@@ -1,7 +1,7 @@
 //! Strong reads of an ordered group away from its thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use zeta_core::hlc;
 
@@ -22,6 +22,11 @@ pub struct Reads {
     /// The log lets a leader give out times up to this one, so a later
     /// leader begins above it.
     reserved: AtomicU64,
+    /// The log index of the last entry that may have changed something.
+    index: AtomicU64,
+    /// Whether outcomes were left for the next tick to log since somebody last
+    /// asked.
+    untold: AtomicBool,
     /// How many transactions have a time and have not finished, by the
     /// records they name. Several records share a counter.
     busy: Box<[AtomicU32]>,
@@ -37,6 +42,8 @@ impl Default for Reads {
             term: AtomicU64::new(0),
             clock: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
+            index: AtomicU64::new(0),
+            untold: AtomicBool::new(false),
             busy: (0..COUNTERS).map(|_| AtomicU32::new(0)).collect(),
             anywhere: AtomicU32::new(0),
             open: AtomicU32::new(0),
@@ -87,6 +94,28 @@ impl Reads {
     /// Above every timestamp given out, logged, heard of or read at.
     pub fn clock(&self) -> u64 {
         self.clock.load(SeqCst)
+    }
+
+    /// What another replica has to apply to have all that a read may see: ask
+    /// once the read has its timestamp.
+    pub fn index(&self) -> u64 {
+        self.index.load(SeqCst)
+    }
+
+    /// Whether other replicas may have to wait for outcomes that this one has
+    /// not logged yet: call [`super::Group::tell`] then. True once for each time
+    /// that some are left.
+    pub fn untold(&self) -> bool {
+        self.untold.load(SeqCst) && self.untold.swap(false, SeqCst)
+    }
+
+    pub(super) fn leave_untold(&self) {
+        self.untold.store(true, SeqCst);
+    }
+
+    /// Call before the entry at `index` changes anything.
+    pub(crate) fn reach(&self, index: u64) {
+        self.index.fetch_max(index, SeqCst);
     }
 
     pub(super) fn raise(&self, ts: u64) {

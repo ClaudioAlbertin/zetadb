@@ -1739,3 +1739,13 @@ The owner approved [proposals/scan-filters.md](proposals/scan-filters.md): scans
 - **Learned while building it:** values wait in batches to be loaded together (E-0341), so what is passed over meanwhile has to count after them. Else a page would end at the first of them, and the next pass over the same thousand records again.
 
 W9 measures it. Its tasks have a table of their own, loaded only when it begins, so that the workloads before it keep their data and their numbers.
+
+## E-0348 · 2026-12-30 · Decision · Strong scans run on every replica
+
+An experiment without leaders did twice as many scans, as all three nodes ran them. The owner approved taking that over (R-HA-7, #267).
+
+- **Result** (three nodes, 2 CPUs each, 2,048 requests at once): scans +89 %, filtered scans +118 %, W5 +22 %. With 32 at once a scan of one record does 37 % less, and scans beside transfers across groups 21 % less.
+- **Only scans.** For a single record, asking the leader costs as much as reading it.
+- **An index with the timestamp.** In an idle group a follower learns only once a second that nothing comes before a timestamp.
+- **The cursor names the node,** which holds the snapshot. A hash of the scan sent all scans of one shape to one node.
+- **Given up:** a strong scan whose pages a load balancer spreads has only the history window, unless the leader served its first page.

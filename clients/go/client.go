@@ -77,9 +77,9 @@ type shared struct {
 	// mu guards the rest. It is never held while waiting.
 	mu       sync.Mutex
 	nextSeed uint32
-	// live holds the cluster's live nodes, as last listed, to which reads
-	// that need not be strong go; none until they have been. listDue is when
-	// to list them again.
+	// live holds the cluster's live nodes, as last listed, to which scans and
+	// reads that need not be strong go; none until they have been. listDue is
+	// when to list them again.
 	live []Node
 	// holders are the nodes that hold each group; empty if unknown.
 	holders []*pb.Holders

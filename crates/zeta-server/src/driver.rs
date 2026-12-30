@@ -116,6 +116,8 @@ struct Driver {
     orders: BTreeMap<u32, Vec<Message>>,
     /// Strong reads of them that wait.
     order_reads: Vec<OrderRead>,
+    /// Reads that wait until a replica has caught up ([`Input::CatchUp`]).
+    behind: Vec<(u32, u64, u64, oneshot::Sender<()>)>,
     /// Those that may be given a timestamp now.
     permitted: Vec<AskedRead>,
     /// When it last proposed to begin to order a group.
@@ -501,6 +503,7 @@ impl Driver {
             next_token: 1,
             orders: BTreeMap::new(),
             order_reads: Vec::new(),
+            behind: Vec::new(),
             permitted: Vec::new(),
             begun: Map::default(),
             order_clients: ctx.order.clone(),
@@ -1091,6 +1094,13 @@ impl Driver {
                     self.order_read((group, names, at, reply));
                 }
             }
+            // Looked at by the ready that follows every input.
+            Input::CatchUp(group, ts, index, reply) => self.behind.push((group, ts, index, reply)),
+            Input::Tell(group) => {
+                if let Some(o) = self.replica(group).ordered() {
+                    o.tell();
+                }
+            }
             Input::Kill => unreachable!("handled by the loop"),
             // Handled by the ready that follows every input.
             Input::Persisted => self.wakers.woken(self.thread),
@@ -1396,6 +1406,7 @@ impl Driver {
             cfg,
             wakers,
             order_reads,
+            behind,
             order_clients,
             unsent,
             permitted,
@@ -1529,6 +1540,19 @@ impl Driver {
                     };
                     let (tx, _) = oneshot::channel();
                     let _ = std::mem::replace(reply, tx).send(done);
+                    false
+                });
+            }
+            if !behind.is_empty() {
+                behind.retain_mut(|(r, ts, index, reply)| {
+                    if *r != group || reply.is_closed() {
+                        return *r != group;
+                    }
+                    if !x.caught_up(*ts, *index) {
+                        return true;
+                    }
+                    let (tx, _) = oneshot::channel();
+                    let _ = std::mem::replace(reply, tx).send(());
                     false
                 });
             }

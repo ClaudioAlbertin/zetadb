@@ -23,8 +23,8 @@
   `Overloaded` before running them. Of transactions across groups it
   coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
-  replica that is fresh enough serves the last three, and clients can
-  prefer replicas in their own zone. Scans hold their snapshot across
+  replica that is fresh enough serves the last three, and scans in all of
+  them (R-HA-7), and clients can prefer replicas in their own zone. Scans hold their snapshot across
   pages, and can filter on further keys (R-API-12). Bulk reads, writes
   and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
@@ -166,8 +166,8 @@ by the kind of request.
 flowchart TD
   REQ["client request"] --> MAP["map the keyspace to its group<br/>(cached, topology request on a miss)"]
   MAP --> KIND{"kind of request?"}
-  KIND -->|"write, transaction, strong read,<br/>schema change"| LDR["send to the group's leader<br/>(the client's leader hint)"]
-  KIND -->|"session, bounded or as_of read,<br/>change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone if<br/>one there does"]
+  KIND -->|"write, transaction, strong read<br/>but for a scan, schema change"| LDR["send to the group's leader<br/>(the client's leader hint)"]
+  KIND -->|"scan, session, bounded or as_of<br/>read, change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone if<br/>one there does"]
   LDR --> SRV{"does this node<br/>lead the group?"}
   SRV -->|"yes"| RUN["serve it"]
   SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
@@ -186,9 +186,10 @@ timestamp (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Which
 nodes hold a group it learns from the topology answer, on connecting and
 with its list of live nodes (E-0258). Reads
-from the client's zone are E-0155. A scan sent to any node sends all its
-pages, the first included, to one node, picked by a hash of the scan
-request, because that node holds the scan's snapshot (E-0152).
+from the client's zone are E-0155. A node it cannot connect to gets no such
+read until the next list. Once it has a list, a scan sends all its pages to
+the node that got the first, because that node holds the scan's snapshot (E-0152): the client puts
+its slot before the server's cursor.
 
 On the server side, three rules say where a request goes (`leads.rs`,
 `find` in `request.rs`, R-WIRE-2, E-0256):
@@ -271,7 +272,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
-| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); reads that need not be strong from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
+| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); scans, and reads that need not be strong, from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), list and move shards and report what they are used for (R-PART-8, R-OBS-7), change the number of groups (R-PART-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W9 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, or for tests of Zeta alone at a fixed rate (R-PERF-5, E-0306). It counts its TCP connections during a run (on Linux). `zeta-bench report` turns results into tables: the median and range of the rounds. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
@@ -285,7 +286,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `usage.rs` | what the keyspaces are used for, and which moves of shards would help |
 | `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the group's leader |
-| `read.rs` | read modes, and the permission a strong read needs |
+| `read.rs` | read modes, the permission a strong read needs, and strong scans on followers |
 | `order.rs` | transactions, writes and strong reads: sends each group its part, gathers the answers, and hands out turns |
 | `queue.rs` | the replica threads' input queues, and the clock, timers and queue that admission and write pacing (`zeta-replica/src/intake.rs`) run with |
 | `driver.rs` | a replica thread: proposing, ticking, routing results, members |
@@ -1101,6 +1102,34 @@ flowchart TD
   timestamp (`Db::as_of`).
   Only the meta group reads its latest state.
 
+#### Strong scans on followers (R-HA-7)
+
+A replica that does not lead serves strong scans too (`follow` in
+`read.rs`):
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant F as Follower
+  participant L as Leader
+  C->>F: strong scan
+  F->>L: read_point
+  Note over L: takes a timestamp, as for<br/>a strong read of the whole group
+  L->>F: timestamp, and the index it has applied
+  Note over F: waits until its replica has applied<br/>that much and decided all before the<br/>timestamp (Replica::caught_up)
+  F->>C: its own state as of the timestamp
+```
+
+The index is the log entry whose transactions the leader last let run
+(`Reads::index`), raised before they stop counting as open, and any other
+command's, such as one by which a shard leaves. The leader logs outcomes
+at each tick only, so a read point makes it log those it still has
+(`Group::tell`): the follower would wait for them. A follower that takes more
+than two ticks, whose history begins later, or that gets no answer in an
+election timeout sends the scan to the leader, and goes on doing so until it
+has applied what it missed (`GroupStatus::missed`). A later page asks nobody if the replica has resolved the cursor's
+timestamp. `zeta_follower_scans_total` counts both kinds of pages.
+
 #### Reads in other modes (R-CONS-3, E-0139)
 
 A read in session, bounded or as of mode runs on whichever node gets it,
@@ -1112,18 +1141,18 @@ flowchart TD
   BAD -->|"yes"| INV["refused as invalid (E-0145)"]
   BAD -->|"no"| OK{"can this replica serve it?<br/>resolved far enough,<br/>history long enough"}
   OK -->|"yes"| READ["read at the mode's timestamp"]
-  OK -->|"no"| LDR["redirect or forward to the leader"]
+  OK -->|"no"| LDR["redirect or forward to the leader<br/>(a scan: as a strong one, above)"]
   LDR --> L1["session, bounded:<br/>served as a strong read"]
   LDR --> L2["as_of: waits until resolved"]
 ```
 
-- A follower never waits.
+- A follower never waits, but for a scan.
 - The request's `read` field carries the mode. Every response carries the
   timestamp it was served at (`ts`): a read's is the one it read at, a
   transaction's its place.
 - The client keeps the highest timestamp it has seen, over all groups, as
-  its session timestamp. It sends non-strong reads to the nodes holding
-  the group in turn
+  its session timestamp. It sends scans and non-strong reads to the nodes
+  holding the group in turn
   and follows redirects as for any request.
 - `MAX_CLOCK_JUMP_MS` is 500 (`hlc.rs`).
 
@@ -1159,8 +1188,7 @@ the last storage key visited. The first page is a strong read of the whole
 keyspace. Each later page reads at the cursor's timestamp, so writes
 between pages never show. The engine holds the scan's snapshot while its
 pages keep coming (`Lsm::pin`: 60 s past each page, an hour at most, both settings, at
-most 4096 per node). A client that spreads reads over nodes sends all
-of a scan's pages to one node (§1.2). An old cursor fails with
+most 4096 per node). A client sends all of a scan's pages to one node (§1.2). An old cursor fails with
 `SnapshotExpired`.
 
 ### 3.5 Storage engine
@@ -1816,7 +1844,8 @@ the server and by simulated time in the simulator.
   group's resolved timestamp then trails the clock by a second or so on
   every replica.
 - **On demand** (E-0154). For 10 s after the leader's server last served a
-  session or bounded read as a strong one for lack of freshness
+  session or bounded read as a strong one for lack of freshness, or gave a
+  follower a read point for one,
   (`GroupStatus::stale_reads_at`), the driver sets `Replica::want_fresh`,
   and the leader closes the order every 200 ms instead.
 
@@ -2266,6 +2295,7 @@ a varint takes 8 or 9 bytes.
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |
 | `set_ttl` | 29 | a write like `put`; `ttl_ms` unset means never (R-API-10) |
+| `read_point` | 31 | between nodes: as of when a follower may serve a scan, and what it has to have applied for that (R-HA-7) |
 | `shards` | 30 | lists each keyspace's group, up to 1,000 at a time, or moves one and answers once it is there (R-PART-8), or says what they are used for and which moves would help (R-OBS-7); goes to the meta group, but for `use = NODE`, with which its leader asks each node what it counted |
 
 Other details:
@@ -2358,7 +2388,7 @@ flowchart LR
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |
-| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, shards moved between the groups, also on other nodes, groups that begin and are emptied, sessions that send again, strong reads, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
+| Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, shards moved between the groups, also on other nodes, groups that begin and are emptied, sessions that send again, strong reads, strong scans at followers, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
 | Shards in the engine | `zeta-core/tests/shards.rs` | a shard passes from one group of a node to another, whose replicas are not equally far, with crashes between the steps; the replies to retries wherever they are, in memory, set aside or stored |
 | Replicas that leave and return | `zeta-replica/tests/moves.rs` | a node deletes a replica, crashes halfway, and takes up another one of the same group |
@@ -2370,7 +2400,7 @@ flowchart LR
 | Core integration | `zeta-core/tests/{groups,commit_ts,read_at,snapshot,changes,expiry}.rs` | groups in one engine; commit timestamps; reads as of a timestamp; snapshots; change feeds: a randomized consumer exact at every watermark, through cursor restarts, chosen round ends, history expiry and marker purges; when records expire, in what order, and how many at a time |
 | Rust client | unit tests in `clients/rust/src/` | against scripted servers: retries, batches, subscriptions and how calls end; the state it keeps for each keyspace (its session and window) and group (its leader), and that one group's trouble leaves the others alone |
 | Go client | `clients/go/*_test.go`, by `scripts/test-go.sh` | against scripted servers: the same as the Rust client; against real ones, under the race detector: every operation, and exact counts through the loss of a node, in batches too, and through lost answers; `parity_test.go`: nothing that the Rust client or the protocol has is missing, but for `changes`, a single page of a feed |
-| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three groups holds balances that add up at every watermark; a paged scan holds its snapshot; bounded reads keep an idle group fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire; shards that move while nodes crash and while they are subscribed to, more and fewer groups on a running cluster, and the report on what shards are used for |
+| End-to-end | `zeta-server/tests/e2e.rs` | real sockets: operations, concurrency, deadlines; a 3-node cluster survives a leader crash, a restart and a graceful stop with no acknowledged write lost; reads in every mode across replicas, from a follower cut off from the others, at a leader whose history has moved past its resolved timestamp; a subscription over three groups holds balances that add up at every watermark; a paged scan holds its snapshot; strong scans on every node; bounded reads keep an idle group fresher; reads go to the client's zone; bulk reads, writes, loads and range deletes; a batch whose answer is lost, and batches in flight as the leader crashes, apply each write once, and range deletes then miss nothing; a scan whose pages a load balancer spreads over the nodes reads one snapshot, and past the history window is refused; records that expire; shards that move while nodes crash and while they are subscribed to, more and fewer groups on a running cluster, and the report on what shards are used for |
 | Benchmarks | `zeta-bench`, `scripts/bench/run.sh` (one file per database in `scripts/bench/targets/`), `scripts/bench-engines.sh` | W1–W9 vs Postgres, MariaDB (InnoDB; Galera on request), Redis, TiKV, FoundationDB and ScyllaDB in identical containers |
 
 **Replication simulation** (`sim.rs`). Three replicas of one group.
