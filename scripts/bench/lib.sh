@@ -211,6 +211,24 @@ run_variant() {
   [ -z "$w" ] || client "$target" "$label" "$w" --no-load "$@"
 }
 
+# Sets USAGE to the zeta-bench flags that name every database container and
+# where the load generator finds what the kernel counts for it: CPU time,
+# memory and disk traffic. Not on remote servers, whose counters the load
+# generator cannot see, nor where Docker counts in another way (cgroup v1).
+usage_args() {
+  local name id dir
+  USAGE=()
+  [ -z "${BENCH_REMOTE:-}" ] || return 0
+  case $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') in
+    "cgroupfs 2") dir=/cgroup/docker/ID ;;
+    "systemd 2") dir=/cgroup/system.slice/docker-ID.scope ;;
+    *) echo "CPU, memory and disk use are not recorded: Docker does not use cgroup v2" >&2; return 0 ;;
+  esac
+  while read -r name id; do
+    [ -z "$id" ] || USAGE+=(--usage "$name=${dir/ID/$id}")
+  done < <(docker ps --no-trunc --filter "label=$TAG" --format '{{.Names}} {{.ID}}' | sort)
+}
+
 # The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags. A
 # target may add `docker run` options for it in CLIENT_ENV.
 client() {
@@ -218,15 +236,16 @@ client() {
   local mode=()
   shift 3
   [ -z "$RATE" ] || mode=(--rate "$RATE")
+  usage_args
   # Named, so that cleanup also stops a load generator an interrupted run
   # left behind, which would otherwise write into the next run's servers.
   # --init, as zeta-bench would ignore an interrupt as process 1.
   docker run --rm --init --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} $IMG \
+    -v "$(vol zeta-client-data)":/client -v /sys/fs/cgroup:/cgroup:ro -e LD_LIBRARY_PATH=/bin/zeta ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
-    --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
+    --workload "$w" ${mode[@]+"${mode[@]}"} ${USAGE[@]+"${USAGE[@]}"} --out "/out/$(basename "$OUT")" "$@"
   all_up "$label"
 }
 

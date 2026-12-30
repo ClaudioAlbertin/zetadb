@@ -888,6 +888,11 @@ version.
   - **In Docker**, the servers and the load generator, with the same limits on
     CPU and memory for each database. A native run is never compared with one
     in Docker.
+  - **What it cost** is recorded with each result: the CPU time, the memory
+    held and the bytes written to and read from the disk, of every database
+    node over the measured time, and the CPU time of the load generator. All
+    are the kernel's counts for the container, so they mean the same for every
+    database. Runs on several machines do not record them yet.
   - **On an SSD.** A RAM disk may serve to try something out while optimizing,
     but only a run on an SSD decides.
   - **What the latencies leave out.** While a server stalls, a closed loop

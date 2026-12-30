@@ -55,6 +55,10 @@ OPTIONS:
     --out FILE          append one JSON object per result to FILE
     --label TEXT        a name for this setup in the results
     --build TEXT        the build measured, noted in each result
+    --usage NAME=DIR    also record the CPU time, memory and disk traffic of the
+                        database container NAME, whose cgroup (v2) is at DIR,
+                        and the CPU time of the load generator's own container.
+                        Once for each container
     --keyspaces N       zeta: spread the records over N keyspaces (default 1)
     --placement P       zeta: W7 and W7z over several ledgers instead of one,
                         each placed on purpose, to measure what crossing
@@ -128,6 +132,8 @@ pub struct Config {
     pub label: String,
     /// `--build`, if given.
     pub build: Option<String>,
+    /// The database containers to watch: their names and cgroup directories.
+    pub usage: Vec<(String, String)>,
     pub keyspaces: u64,
     /// `--placement`, if given.
     pub placement: Option<Placement>,
@@ -184,6 +190,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         out: None,
         label: String::new(),
         build: None,
+        usage: Vec::new(),
         keyspaces: 1,
         placement: None,
         groups: 1,
@@ -226,6 +233,10 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             "--out" => c.out = Some(v()?.to_string()),
             "--label" => c.label = v()?.to_string(),
             "--build" => c.build = Some(v()?.to_string()),
+            "--usage" => {
+                let (name, dir) = v()?.split_once('=').ok_or("--usage takes NAME=DIR")?;
+                c.usage.push((name.to_string(), dir.to_string()));
+            }
             "--keyspaces" => c.keyspaces = number(a, v()?)?,
             "--placement" => {
                 c.placement = Some(match v()? {
@@ -354,6 +365,7 @@ mod tests {
         assert!(parse(&args("--target zeta --connections 0")).is_err());
         assert!(parse(&args("--target zeta --inflight 0")).is_err());
         assert!(parse(&args("--target zeta --workload w6")).is_err());
+        assert!(parse(&args("--target zeta --usage zeta-n1")).is_err());
         let placed = "--target zeta --workload w7 --records 2400 --placement split";
         assert!(parse(&args(placed)).is_ok());
         assert!(parse(&args("--target zeta --records 2400 --placement split")).is_err());

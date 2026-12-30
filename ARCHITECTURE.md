@@ -2529,6 +2529,11 @@ request cannot affect is skipped.
   quick tier, checks which loads and binaries run with a stand-in for
   Docker, and with one for SSH that a remote run places every container and
   file on the right server.
+  Local runs also record what each workload cost (`crates/zeta-bench/src/usage.rs`):
+  the load generator mounts the host's cgroup files and reads every
+  database container's CPU time, memory and disk traffic over the
+  measured window. The report has a second table with them. Remote runs do
+  not record them (#258), nor does Docker without cgroup v2 or rootless.
 - Remote benchmarks: `scripts/bench/do.sh session [targets]` creates
   DigitalOcean droplets for the database nodes (three if a target needs
   them, else one) and one for the load generator, runs
