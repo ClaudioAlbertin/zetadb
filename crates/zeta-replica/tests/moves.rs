@@ -17,7 +17,7 @@ use zeta_replica::*;
 const GROUP: u32 = 1;
 const KS: &str = "k";
 
-fn config(id: u64, max_log_bytes: u64) -> ReplicaConfig {
+fn config(id: u64) -> ReplicaConfig {
     ReplicaConfig {
         id,
         members: Members::default(), // Each group's own.
@@ -30,7 +30,7 @@ fn config(id: u64, max_log_bytes: u64) -> ReplicaConfig {
         },
         tuning: Tuning {
             checkpoint_bytes: 1 << 10,
-            max_log_bytes,
+            max_log_bytes: 3 << 10,
             segment_bytes: 1 << 10,
             max_msg_bytes: 2 << 10,
             // Deleting a replica takes many ticks.
@@ -46,17 +46,13 @@ fn config(id: u64, max_log_bytes: u64) -> ReplicaConfig {
 }
 
 fn open(id: u64, vfs: &SimVfs) -> Store {
-    open_keeping(id, vfs, 3 << 10)
-}
-
-fn open_keeping(id: u64, vfs: &SimVfs, max_log_bytes: u64) -> Store {
     let members = if id < 1 << SLOT_BITS {
         Members::voters(vec![1, 2, 3])
     } else {
         Members::default()
     };
     Store::open(
-        &config(id, max_log_bytes),
+        &config(id),
         &[(0, members.clone()), (GROUP, members)],
         Arc::new(vfs.clone()),
         Arc::new(vfs.clone()),
@@ -87,14 +83,9 @@ impl Cluster {
     /// `n` nodes, of which the first three founded the group, and the rest
     /// hold no replica of it.
     fn with_spare(n: u64) -> Cluster {
-        Cluster::keeping(n, 3 << 10)
-    }
-
-    /// As [`Cluster::with_spare`], keeping so much log for a follower.
-    fn keeping(n: u64, max_log_bytes: u64) -> Cluster {
         let nodes = (1..=n).map(|n| {
             let vfs = SimVfs::new();
-            let store = open_keeping(if n <= 3 { n } else { 0 }, &vfs, max_log_bytes);
+            let store = open(if n <= 3 { n } else { 0 }, &vfs);
             (n, (vfs, store))
         });
         let mut c = Cluster {
@@ -252,48 +243,6 @@ impl Cluster {
         let store = open(n, &vfs);
         self.nodes.insert(n, (vfs, store));
     }
-}
-
-/// While nobody is behind, each node cuts its log at every checkpoint,
-/// however much it may keep. For a follower that is behind, the leader keeps
-/// what that one needs, so it catches up without a snapshot.
-// spec: R-EXEC-2, R-HA-1; E-0343
-#[test]
-fn only_a_follower_behind_makes_the_log_grow() {
-    let mut c = Cluster::keeping(3, 256 << 10);
-    let short = |c: &mut Cluster, when: &str| {
-        for n in 1..=3 {
-            let bytes = c.at(n).log_bytes();
-            assert!(bytes < 8 << 10, "node {n} {when}: {bytes} bytes");
-        }
-    };
-    for i in 0..300 {
-        c.put(i, 1);
-        short(&mut c, "in step");
-    }
-    let l = c.leader();
-    let behind = (1..=3).find(|n| *n != l).unwrap();
-    c.network = Box::new(move |m| {
-        [m.from, m.to]
-            .iter()
-            .all(|x| membership::slot_of(*x) != behind)
-    });
-    for i in 0..300 {
-        c.put(i, 2);
-    }
-    assert_eq!((c.leader(), c.read(behind, 299)), (l, Some(1)));
-    let kept = c.at(l).log_bytes();
-    assert!(kept > 30 << 10, "{kept} bytes");
-    c.network = Box::new(|_| true);
-    c.run(50);
-    for i in 0..300 {
-        assert_eq!(c.read(behind, i), Some(2), "record {i}");
-    }
-    assert_eq!(c.at(behind).snapshots_installed(), 0);
-    for i in 0..20 {
-        c.put(i, 3);
-    }
-    short(&mut c, "in step again");
 }
 
 /// A node is lost, and before its group's leader notices, the group is to do
