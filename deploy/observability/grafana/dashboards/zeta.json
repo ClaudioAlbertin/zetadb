@@ -1292,7 +1292,7 @@
    "id": 14,
    "type": "timeseries",
    "title": "Time by Stage",
-   "description": "What a client's request spends its time on, on average. The largest part is where to look first. Steps that run side by side count each.",
+   "description": "What a client's request spends its time on, on average. The largest part is where to look first. Steps that run side by side count each. Without `resolve`, which a request asks for.",
    "gridPos": {
     "x": 0,
     "y": 15,
@@ -1305,7 +1305,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (stage) (rate(zeta_request_stage_duration_seconds_sum{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) / on () group_left () clamp_min(sum(rate(zeta_request_duration_seconds_count{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_forwarded_requests_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\",reason=~\"connections|requests\"}[$__rate_interval])), 0) > 0",
+     "expr": "sum by (stage) (rate(zeta_request_stage_duration_seconds_sum{job=\"$job\",instance=~\"$node\",stage!=\"resolve\"}[$__rate_interval])) / on () group_left () clamp_min(sum(rate(zeta_request_duration_seconds_count{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_forwarded_requests_total{job=\"$job\",instance=~\"$node\"}[$__rate_interval])) - sum(rate(zeta_refused_total{job=\"$job\",instance=~\"$node\",reason=~\"connections|requests\"}[$__rate_interval])), 0) > 0",
      "legendFormat": "{{stage}}",
      "refId": "A",
      "datasource": {

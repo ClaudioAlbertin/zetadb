@@ -9,7 +9,6 @@ use zeta_core::{Db, Error, layout};
 use zeta_proto::pb;
 
 use crate::ctx::Ctx;
-use crate::metrics::Refused;
 use crate::queue::{Input, submit};
 use crate::trace::{self, Stage};
 use crate::{now_ms, unavailable};
@@ -42,17 +41,17 @@ pub(crate) async fn strong_read<T>(
 
 /// A place among the feed pages being read, given back when dropped. A
 /// node reads only so many at once (R-CDC-6), as a page may be large and
-/// is never urgent. Others are refused as overloaded, to retry shortly.
+/// is never urgent.
 pub(crate) struct FeedPermit<'a>(&'a AtomicU64);
 
 impl FeedPermit<'_> {
-    pub(crate) fn take(ctx: &Ctx) -> Result<FeedPermit<'_>, Error> {
+    pub(crate) fn take(ctx: &Ctx) -> Option<FeedPermit<'_>> {
         let reads = &ctx.feed_reads;
         if reads.fetch_add(1, Ordering::AcqRel) >= ctx.cfg.max_feed_reads as u64 {
             reads.fetch_sub(1, Ordering::AcqRel);
-            return Err(ctx.gauges.refuse(Refused::FeedReads, Some(5)));
+            return None;
         }
-        Ok(FeedPermit(reads))
+        Some(FeedPermit(reads))
     }
 }
 

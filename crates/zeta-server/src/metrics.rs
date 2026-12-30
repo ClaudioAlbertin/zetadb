@@ -259,7 +259,8 @@ impl Metrics {
         page.family(
             "zeta_request_duration_seconds",
             MetricType::Histogram,
-            "Time from reading a request off its connection to its reply, by operation. \
+            "Time from reading a request off its connection to its reply, by operation, \
+             without what it asked to wait for: a timestamp, or news of a change feed. \
              One that another node forwarded counts at both.",
         );
         let mut errors = [[0u64; CODES.len()]; OPS.len()];
@@ -469,6 +470,10 @@ pub struct GroupStatus {
     /// read as a strong one because the group was not resolved far
     /// enough, in milliseconds of wall time; 0 if never (E-0154).
     pub stale_reads_at: AtomicU64,
+    /// Woken after the group wrote anything, for change feeds that wait for
+    /// something new. `write_mark` is the database's when it last was.
+    pub written: tokio::sync::Notify,
+    pub write_mark: AtomicU64,
     /// For strong reads of the group, once it is ordered, that do not go through its thread.
     pub order_reads: std::sync::OnceLock<std::sync::Arc<zeta_replica::order::Reads>>,
     pub term: AtomicU64,

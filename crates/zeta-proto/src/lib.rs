@@ -7,14 +7,18 @@ use std::ops::Bound;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 use zeta_core::{
-    BatchOp, Component, Condition, Error, IndexDef, IndexKey, Origin, Record, ScanItem, Target,
-    Tuple, Txn, TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
+    BatchOp, Component, Condition, Error, IndexDef, IndexKey, Origin, Record, Target, Tuple, Txn,
+    TxnCondition, TxnOutcome, TxnPart, WriteOp, WriteOutcome,
 };
+
+mod scan;
+pub use scan::{ScanItems, scan_item_from_pb};
 
 mod generated {
     pub mod zeta {
         pub mod v1 {
             include!(concat!(env!("OUT_DIR"), "/zeta.v1.rs"));
+            pub use crate::scan::ScanResponse;
         }
         pub mod internal {
             pub mod v1 {
@@ -149,26 +153,25 @@ pub fn tuple_to_pb(t: &Tuple) -> pb::Tuple {
 
 /// As [`tuple_to_pb`], without copying what the tuple holds.
 pub fn tuple_into_pb(t: Tuple) -> pb::Tuple {
-    use pb::component::Kind;
     pb::Tuple {
-        components: t
-            .0
-            .into_iter()
-            .map(|c| pb::Component {
-                kind: Some(match c {
-                    Component::Null => Kind::Null(pb::Empty {}),
-                    Component::Bytes(b) => Kind::Bytes(Bytes::from(b)),
-                    Component::String(s) => Kind::String(s),
-                    Component::I64(v) => Kind::I64(v),
-                    Component::U64(v) => Kind::U64(v),
-                    Component::F64(v) => Kind::F64(v),
-                    Component::Bool(v) => Kind::Bool(v),
-                    Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(&u)),
-                    Component::Timestamp(v) => Kind::Timestamp(v),
-                }),
-            })
-            .collect(),
+        components: t.0.into_iter().map(component_into_pb).collect(),
     }
+}
+
+fn component_into_pb(c: Component) -> pb::Component {
+    use pb::component::Kind;
+    let kind = match c {
+        Component::Null => Kind::Null(pb::Empty {}),
+        Component::Bytes(b) => Kind::Bytes(Bytes::from(b)),
+        Component::String(s) => Kind::String(s),
+        Component::I64(v) => Kind::I64(v),
+        Component::U64(v) => Kind::U64(v),
+        Component::F64(v) => Kind::F64(v),
+        Component::Bool(v) => Kind::Bool(v),
+        Component::Uuid(u) => Kind::Uuid(Bytes::copy_from_slice(&u)),
+        Component::Timestamp(v) => Kind::Timestamp(v),
+    };
+    pb::Component { kind: Some(kind) }
 }
 
 pub fn tuple_from_pb(t: Option<pb::Tuple>) -> Result<Tuple, Error> {
@@ -297,9 +300,11 @@ pub fn changes_request_to_pb(r: &zeta_core::ChangesRequest) -> pb::ChangesReques
         }),
         limit: r.limit,
         upto: r.upto,
+        wait_ms: 0,
     }
 }
 
+/// Without how long the page may wait, which is for the server.
 pub fn changes_request_from_pb(r: pb::ChangesRequest) -> Result<zeta_core::ChangesRequest, Error> {
     use pb::changes_request::From as F;
     use zeta_core::ChangesFrom;
@@ -385,13 +390,6 @@ pub fn record_from_pb(r: pb::Record) -> Result<Record, Error> {
         version: r.version,
         keys: keys_from_pb(r.keys)?,
         expires_at_ms: r.expires_at_ms,
-    })
-}
-
-pub fn scan_item_from_pb(i: pb::ScanItem) -> Result<ScanItem, Error> {
-    Ok(ScanItem {
-        key: tuple_from_pb(i.key)?,
-        record: record_from_pb(i.record.ok_or_else(|| bad("scan item without record"))?)?,
     })
 }
 

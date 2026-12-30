@@ -1,6 +1,6 @@
 //! Reads: from the latest state, and at a timestamp (R-STOR-4).
 
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, IndexMeta, KeyspaceDef};
@@ -8,10 +8,10 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::layout::{PREFIX_LEN, PRIMARY_INDEX, SEP};
 use crate::limits::{EMPTY_ENTRY_BYTES, MAX_KEY_BYTES, MAX_PASSED, MAX_SCAN_BYTES};
-use crate::lsm::{Parts, ReadView, whole};
+use crate::lsm::{Found, Kept, Parts, ReadView, load, whole};
 use crate::record::StoredRecord;
 use crate::tuple::Tuple;
-use crate::types::{IndexKey, Record, ScanItem, ScanPage, ScanRequest};
+use crate::types::{IndexKey, Record, RecordRef, ScanItem, ScanPage, ScanRequest};
 
 use super::expiry::{expired, first_of};
 use super::ops::encode_key;
@@ -294,11 +294,37 @@ impl At {
         }
     }
 
-    /// A page of a scan; a cursor must come from a page at the same timestamp. It
+    /// A page of a scan ([`At::scan_each`]).
+    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
+        let mut items = Vec::new();
+        let cursor = self.scan_each(req, |key, record| {
+            let item = ScanItem {
+                key: Tuple::decode(key)?,
+                record: record.to_record()?,
+            };
+            let size = item.key.size() + item.record.size();
+            items.push(item);
+            Ok(size)
+        })?;
+        Ok(ScanPage {
+            items,
+            ts: self.ts,
+            cursor,
+        })
+    }
+
+    /// Hand the records of a scan's page to `f` where they are stored, each with
+    /// the encoded key that matched. `f` says how many bytes the record takes in
+    /// the page, which ends at [`MAX_SCAN_BYTES`]. Returns the page's cursor. A
+    /// cursor asked for must come from a page at the same timestamp. A page
     /// also ends after passing over [`MAX_PASSED`] expired records, so
     /// it may be short, or empty, and still have a cursor (R-API-9).
-    pub fn scan(&self, req: &ScanRequest) -> Result<ScanPage> {
-        let (cat, view, ts) = (&self.cat, &self.view, self.ts);
+    pub fn scan_each(
+        &self,
+        req: &ScanRequest,
+        mut f: impl FnMut(&[u8], &RecordRef<'_>) -> Result<usize>,
+    ) -> Result<Option<Vec<u8>>> {
+        let (cat, ts) = (&self.cat, self.ts);
         let cursor = match req.cursor.as_deref() {
             None => None,
             Some(c) => match split_cursor(c)? {
@@ -331,61 +357,200 @@ impl At {
                 lo = Bound::Excluded(c.to_vec());
             }
         }
-        let mut items = Vec::new();
-        let mut bytes = 0usize;
-        // Expired records passed over, not yet deleted (R-API-9).
-        let mut passed = 0u32;
+        let mut page = Page::new(req.limit);
+        let mut visit = |page: &mut Page, key: &[u8], r: &RecordRef<'_>| {
+            let expired = expired(r.expires_at_ms, ts);
+            let size = if expired { r.value.len() } else { f(key, r)? };
+            Ok(page.add(size, expired))
+        };
         // Where the scan stopped, if it did before its end.
-        let mut last_key: Option<Vec<u8>> = None;
-        let limit = req.limit as usize;
-        view.scan_parts(as_ref(&lo), as_ref(&hi), req.reverse, |k, v| {
-            let rest = &k[PREFIX_LEN..];
-            let item = match idx {
-                None => {
-                    let pk_enc = &rest[..rest.len() - 1];
-                    let pk = Tuple::decode(pk_enc)?;
-                    ScanItem {
-                        key: pk.clone(),
-                        record: to_record(ks, pk, v)?,
-                    }
-                }
-                Some(i) => {
-                    let (ikey, used) = Tuple::decode_prefix(rest)?;
-                    if rest.get(used) != Some(&SEP) {
-                        return Err(Error::Corruption("malformed index entry".into()));
-                    }
-                    let pk_enc = if i.unique {
-                        &whole(v)[..]
-                    } else {
-                        &rest[used + 1..]
-                    };
-                    let record = read_record(view, ks, pk_enc)?.ok_or_else(|| {
-                        Error::Corruption(format!("index {} points to a missing record", i.name))
-                    })?;
-                    ScanItem { key: ikey, record }
-                }
-            };
-            bytes += item.key.size() + item.record.size();
-            if expired(item.record.expires_at_ms, ts) {
-                passed += 1;
-            } else {
-                items.push(item);
-            }
-            // Never at the first record if it has expired: when a range is
-            // deleted, the next page begins at the same one again.
-            let nowhere_yet = items.is_empty() && passed == 1;
-            let large = bytes >= MAX_SCAN_BYTES && !nowhere_yet;
-            let full = items.len() >= limit || large || passed >= MAX_PASSED;
-            if full {
-                last_key = Some(k.to_vec());
-            }
+        let mut last = None;
+        let (lo, hi) = (as_ref(&lo), as_ref(&hi));
+        if let Some(idx) = idx {
+            return self.scan_index(ks, idx, (lo, hi), req.reverse, &mut page, &mut visit);
+        }
+        self.view.scan_parts(lo, hi, req.reverse, |k, v| {
+            let pk = &k[PREFIX_LEN..k.len() - 1];
+            let full = visit(&mut page, pk, &record_at(ks, pk, v)?)?;
+            last = full.then(|| self.cursor_at(k));
             Ok(!full)
         })?;
-        Ok(ScanPage {
-            items,
-            ts,
-            cursor: last_key.map(|k| [&ts.to_be_bytes()[..], &k].concat()),
-        })
+        Ok(last)
+    }
+
+    /// `visit` the records that the entries of an index within the bounds point to,
+    /// until the page is full. Returns its cursor.
+    fn scan_index(
+        &self,
+        ks: &KeyspaceDef,
+        idx: &IndexMeta,
+        (lo, hi): (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        page: &mut Page,
+        visit: &mut Visit<'_>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut last = None;
+        let mut batch = Batch::default();
+        self.view.scan_parts(lo, hi, reverse, |k, v| {
+            let rest = &k[PREFIX_LEN..];
+            let key_len = Tuple::prefix_len(rest)?;
+            if rest.get(key_len) != Some(&SEP) {
+                return Err(Error::Corruption("malformed index entry".into()));
+            }
+            let pk = if idx.unique {
+                &whole(v)[..]
+            } else {
+                &rest[key_len + 1..]
+            };
+            let at = layout::record_key(ks.id, pk);
+            let full = self.view.get_found_with(&at, |found| match found {
+                // At hand: it need not wait for others, unless some are before it.
+                Some((_, Found::Whole(b))) if batch.entries.is_empty() => {
+                    visit(page, &rest[..key_len], &record_at(ks, pk, (b, &[]))?)
+                }
+                Some((_, found)) => {
+                    batch.add(k, key_len, pk, &found)?;
+                    Ok(false)
+                }
+                None => Err(Error::Corruption(format!(
+                    "index {} points to a missing record",
+                    idx.name
+                ))),
+            })??;
+            if full {
+                last = Some(self.cursor_at(k));
+            } else if batch.is_full(page) {
+                last = self.read_batch(ks, &mut batch, page, visit)?;
+            }
+            Ok(last.is_none())
+        })?;
+        match last {
+            None => self.read_batch(ks, &mut batch, page, visit),
+            last => Ok(last),
+        }
+    }
+
+    /// `visit` the records of `batch` and empty it. Returns the page's cursor if it
+    /// is full.
+    fn read_batch(
+        &self,
+        ks: &KeyspaceDef,
+        batch: &mut Batch,
+        page: &mut Page,
+        visit: &mut Visit<'_>,
+    ) -> Result<Option<Vec<u8>>> {
+        load(batch.entries.iter().map(|e| &e.record));
+        for e in &batch.entries {
+            let (k, pk) = (&batch.buf[e.entry.clone()], &batch.buf[e.pk.clone()]);
+            let key = &k[PREFIX_LEN..][..e.key_len];
+            if visit(page, key, &record_at(ks, pk, e.record.parts(&batch.buf))?)? {
+                return Ok(Some(self.cursor_at(k)));
+            }
+        }
+        batch.clear();
+        Ok(None)
+    }
+
+    /// The cursor of a page that ends at this storage key.
+    fn cursor_at(&self, k: &[u8]) -> Vec<u8> {
+        [&self.ts.to_be_bytes()[..], k].concat()
+    }
+}
+
+/// Takes a record of a scan, with the key that matched, and says whether it ends the
+/// page.
+type Visit<'a> = dyn FnMut(&mut Page, &[u8], &RecordRef<'_>) -> Result<bool> + 'a;
+
+/// How many records of a scan by an index are looked up before they are read.
+const BATCH: usize = 64;
+
+/// Records of a scan by an index that were looked up, but not read yet, as their
+/// values lie elsewhere.
+#[derive(Default)]
+struct Batch {
+    entries: Vec<BatchEntry>,
+    /// What the entries point into.
+    buf: Vec<u8>,
+    /// How long the records are together.
+    bytes: usize,
+}
+
+struct BatchEntry {
+    /// The index entry's storage key.
+    entry: Range<usize>,
+    /// How long the index key in it is.
+    key_len: usize,
+    pk: Range<usize>,
+    record: Kept,
+}
+
+impl Batch {
+    fn add(&mut self, k: &[u8], key_len: usize, pk: &[u8], found: &Found<'_>) -> Result<()> {
+        let record = found.keep(&mut self.buf)?;
+        let mut copy = |b: &[u8]| {
+            let from = self.buf.len();
+            self.buf.extend_from_slice(b);
+            from..self.buf.len()
+        };
+        let (entry, pk) = (copy(k), copy(pk));
+        self.entries.push(BatchEntry {
+            entry,
+            key_len,
+            pk,
+            record,
+        });
+        self.bytes += found.len();
+        Ok(())
+    }
+
+    /// Whether to read them now: enough are here, or the page may end with them.
+    fn is_full(&self, page: &Page) -> bool {
+        self.entries.len() >= BATCH
+            || page.returned + self.entries.len() >= page.limit
+            || page.bytes + self.bytes >= MAX_SCAN_BYTES
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.buf.clear();
+        self.bytes = 0;
+    }
+}
+
+/// How full a page of a scan is.
+struct Page {
+    limit: usize,
+    returned: usize,
+    bytes: usize,
+    /// Expired records passed over, not yet deleted (R-API-9).
+    passed: u32,
+}
+
+impl Page {
+    fn new(limit: u32) -> Page {
+        Page {
+            limit: limit as usize,
+            returned: 0,
+            bytes: 0,
+            passed: 0,
+        }
+    }
+
+    /// Count a record that takes `bytes`, or that has expired and is passed over, and
+    /// a little more for each, so that small ones cannot be too many.
+    /// Returns whether the page ends with it.
+    fn add(&mut self, bytes: usize, expired: bool) -> bool {
+        self.bytes += EMPTY_ENTRY_BYTES + bytes;
+        if expired {
+            self.passed += 1;
+        } else {
+            self.returned += 1;
+        }
+        // Never at the first record if it has expired: when a range is
+        // deleted, the next page begins at the same one again.
+        let nowhere_yet = self.returned == 0 && self.passed == 1;
+        let large = self.bytes >= MAX_SCAN_BYTES && !nowhere_yet;
+        self.returned >= self.limit || large || self.passed >= MAX_PASSED
     }
 }
 
@@ -405,13 +570,16 @@ pub(crate) fn read_record(
     pk_enc: &[u8],
 ) -> Result<Option<Record>> {
     view.get_parts_with(&layout::record_key(ks.id, pk_enc), |b| {
-        b.map(|b| to_record(ks, Tuple::decode(pk_enc)?, b))
-            .transpose()
+        b.map(|b| record_at(ks, pk_enc, b)?.to_record()).transpose()
     })?
 }
 
-/// The record whose stored form is this, which is copied only into it.
-fn to_record(ks: &KeyspaceDef, pk: Tuple, (start, rest): Parts<'_>) -> Result<Record> {
+/// The record whose stored form is this, where it lies.
+fn record_at<'a>(
+    ks: &'a KeyspaceDef,
+    pk: &'a [u8],
+    (start, rest): Parts<'a>,
+) -> Result<RecordRef<'a>> {
     let s = StoredRecord::decode_in_place(start)?;
     // Only the value may lie apart, and then all of it.
     let value = match rest {
@@ -421,23 +589,32 @@ fn to_record(ks: &KeyspaceDef, pk: Tuple, (start, rest): Parts<'_>) -> Result<Re
     };
     let mut keys = Vec::with_capacity(s.keys.len());
     for (id, k) in s.keys {
-        keys.push((&ks.index_by_id(id)?.name, k));
+        keys.push((ks.index_by_id(id)?.name.as_str(), k));
     }
-    keys.sort();
-    let keys = keys
-        .into_iter()
-        .map(|(index, k)| {
-            Ok(IndexKey {
-                index: index.clone(),
-                key: Tuple::decode(k)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Record {
+    keys.sort_unstable();
+    Ok(RecordRef {
         pk,
-        value: value.to_vec(),
+        value,
         version: s.version,
         keys,
         expires_at_ms: s.expires_at_ms,
     })
+}
+
+impl RecordRef<'_> {
+    pub fn to_record(&self) -> Result<Record> {
+        let key = |(index, k): &(&str, &[u8])| {
+            Ok(IndexKey {
+                index: (*index).into(),
+                key: Tuple::decode(k)?,
+            })
+        };
+        Ok(Record {
+            pk: Tuple::decode(self.pk)?,
+            value: self.value.to_vec(),
+            version: self.version,
+            keys: self.keys.iter().map(key).collect::<Result<_>>()?,
+            expires_at_ms: self.expires_at_ms,
+        })
+    }
 }

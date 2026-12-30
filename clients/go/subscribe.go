@@ -18,9 +18,12 @@ import (
 const (
 	// feedPage is how many feed entries a page visits at most.
 	feedPage = 256
-	// maxFeedPoll is the longest pause between polls of a feed with
-	// nothing new.
+	// maxFeedPoll is the longest pause from asking for a page of a round that
+	// brought no change to asking again.
 	maxFeedPoll = 200 * time.Millisecond
+	// feedWait is how long a node may wait for a change before it answers. A
+	// quiet feed's watermark moves on about this often.
+	feedWait = time.Second
 	// subscriptionCursor is the format of a subscription's cursor.
 	subscriptionCursor = 2
 )
@@ -124,10 +127,14 @@ type Subscription struct {
 	emitted uint64
 	// turn is the next keyspace to read a page of.
 	turn int
-	// news says whether the current round has brought anything so far.
+	// news says whether the current round has brought a change so far.
 	news bool
-	// idle is the pause after a round that brought nothing.
+	// idle is the pause after a round that brought none.
 	idle time.Duration
+	// rested says whether the current round began after such a pause.
+	rested bool
+	// asked is when the page being read was asked for.
+	asked time.Time
 	// nextPoll is when to poll again. A point in time, not a pause: a caller
 	// whose loops end early would start a pause over each time.
 	nextPoll time.Time
@@ -262,12 +269,22 @@ func (s *Subscription) next(ctx context.Context) (Event, error) {
 		}
 		s.news = s.news || found
 		var pause time.Duration
-		if s.news {
+		switch {
+		case s.news:
 			s.idle = 0
-		} else if s.roundIsOver() {
-			// Not between the feeds: a busy one may be next.
+			s.rested = false
+		case !s.roundIsOver():
+			// A busy feed may be next.
+		case s.rested && s.target != nil && *s.target < s.resolved():
+			// A round of several feeds ends where the one before it found that
+			// it could. Before the pause, that was long ago: another looks at
+			// what came during the pause.
+			s.rested = false
+		default:
 			s.idle = min(max(2*s.idle, 5*time.Millisecond), maxFeedPoll)
-			pause = s.idle
+			s.rested = true
+			// Less what the node waited before it answered.
+			pause = s.idle - time.Since(s.asked)
 		}
 		s.nextPoll = time.Now().Add(pause)
 	}
@@ -277,7 +294,8 @@ func (s *Subscription) roundIsOver() bool {
 	return !slices.ContainsFunc(s.feeds, func(f *feed) bool { return !f.done })
 }
 
-// step reads one page; it reports whether that brought anything to deliver.
+// step reads one page; it reports whether that brought changes, or there may
+// be more.
 func (s *Subscription) step(ctx context.Context) (bool, error) {
 	if s.roundIsOver() {
 		s.startRound()
@@ -288,8 +306,16 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 	}
 	f := s.feeds[i]
 	if s.reading == nil {
+		req := s.pageRequest(f, s.target)
+		// Once there is nothing new, the node that is asked waits for
+		// something. Not with several feeds: another may have it first.
+		if len(s.feeds) == 1 && s.idle > 0 {
+			has := time.Until(s.client.deadline(s.life))
+			req.WaitMs = uint32(max(min(feedWait, has/2), 0).Milliseconds())
+		}
+		s.asked = time.Now()
 		// It must not hold on to s, which would then stay reachable.
-		client, life, req, reading := s.client, s.life, s.pageRequest(f, s.target), make(chan pageRead, 1)
+		client, life, reading := s.client, s.life, make(chan pageRead, 1)
 		go func() {
 			page, err := client.page(life, req)
 			reading <- pageRead{page, err}
@@ -313,9 +339,10 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 		return false, read.err
 	}
 	page := read.page
-	// Idle only when a round ends where the last one did: a page that moved
-	// through entries, even ones the bounds left out, is progress.
-	found := page.Watermark == nil || f.watermark == nil || *f.watermark != *page.Watermark
+	// Without a watermark there are more entries, even if the bounds left out
+	// those of this page. A later watermark alone is nothing new: any write to
+	// the same group moves it.
+	found := page.Watermark == nil || len(page.GetChanges()) > 0
 	var events []Event
 	for _, c := range page.GetChanges() {
 		pk, err := tupleFromPB(c.GetPk())
@@ -329,7 +356,6 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 		events = append(events, &Change{Keyspace: f.keyspace, PK: pk, TS: Timestamp(c.GetTs()), Record: record,
 			Cursor: s.cursorWith(f, pageCursor(c.GetCursor())),
 		})
-		found = true
 	}
 	s.events = events
 	f.from = pageCursor(page.GetCursor())
@@ -345,9 +371,18 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 		}) {
 		s.emitted = *w
 		s.events = append(s.events, &Watermark{TS: Timestamp(*w), Cursor: s.cursorWith(nil, From{})})
-		found = true
 	}
 	return found, nil
+}
+
+// resolved returns how far the groups of all keyspaces have resolved, as last
+// reported.
+func (s *Subscription) resolved() uint64 {
+	resolved := s.feeds[0].resolved
+	for _, f := range s.feeds {
+		resolved = min(resolved, f.resolved)
+	}
+	return resolved
 }
 
 // startRound starts a round in every keyspace. Alone, a keyspace's round
@@ -357,11 +392,10 @@ func (s *Subscription) step(ctx context.Context) (bool, error) {
 // have resolved.
 func (s *Subscription) startRound() {
 	s.news = false
-	resolved := s.feeds[0].resolved
+	resolved := s.resolved()
 	var ahead *uint64
 	for _, f := range s.feeds {
 		f.done = false
-		resolved = min(resolved, f.resolved)
 		if f.watermark != nil && (ahead == nil || *f.watermark > *ahead) {
 			ahead = f.watermark
 		}

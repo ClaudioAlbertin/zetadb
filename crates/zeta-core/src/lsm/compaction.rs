@@ -14,8 +14,7 @@ use crate::vfs::Vfs;
 use super::memtable::Memtable;
 use super::merge::{Merge, Retain};
 use super::run::{
-    BlobWriter, MIN_BLOB, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob,
-    split_blob,
+    BlobWriter, Raw, Run, RunCursor, RunWriter, blob_name, blob_target, read_blob, split_blob,
 };
 use super::{BlobFile, Lsm, Version, attach_blobs, blob_live, new_bytes, run, run_name, se};
 
@@ -96,11 +95,12 @@ impl Splitter<'_> {
             Some(v) => {
                 // Of a record only its value goes there, so that who needs
                 // the rest reads no blob file.
+                let large = self.lsm.opts.min_blob_bytes;
                 let start = match parse_record_key(key) {
-                    Some(_) if self.blobs && v.len() >= MIN_BLOB => Head::len(v),
+                    Some(_) if self.blobs && v.len() >= large => Head::len(v),
                     _ => 0,
                 };
-                if !self.blobs || v.len() - start < MIN_BLOB {
+                if !self.blobs || v.len() - start < large {
                     return self.add_raw(key, ts, Raw::Put(v));
                 }
                 let p = self.blob_out(&v[start..])?;

@@ -3147,6 +3147,159 @@ async fn quiet_keyspaces_do_not_hold_up_a_busy_one() {
     server.kill();
 }
 
+/// One page of keyspace `a`'s feed, which may wait, and how long that took.
+async fn feed_page(
+    addr: std::net::SocketAddr,
+    from: zeta_proto::pb::changes_request::From,
+    wait_ms: u32,
+    upto: Option<u64>,
+) -> (zeta_proto::pb::ChangesResponse, Duration) {
+    use zeta_proto::pb;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = pb::Request {
+        timeout_ms: 30_000,
+        op: Some(pb::request::Op::Changes(pb::ChangesRequest {
+            keyspace: "a".into(),
+            from: Some(from),
+            limit: 10,
+            upto,
+            wait_ms,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let began = std::time::Instant::now();
+    loop {
+        match raw_request(&mut s, &req, false).await.result {
+            Some(pb::response::Result::Changes(p)) => return (p, began.elapsed()),
+            // It reads only so many pages at once.
+            Some(pb::response::Result::Error(e)) if e.code == pb::ErrorCode::Overloaded as i32 => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            r => panic!("{r:?}"),
+        }
+    }
+}
+
+/// Less than the 10 s that requests here may wait, and far more than one takes that
+/// does not.
+const NOT_WAITED: Duration = Duration::from_secs(5);
+
+/// A request for a feed's next page waits until there is a change, but not for
+/// other writes to the same group, and no longer than it asked to. That is not
+/// counted as time the node took. A node with no place for it answers at once.
+// spec: R-CDC-6, R-OBS-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_waits_for_a_change() {
+    use zeta_proto::pb;
+    use zeta_proto::pb::changes_request::From;
+    let server = Server::start(Config {
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    for ks in ["a", "b"] {
+        c.create_keyspace(ks, &[]).await.unwrap();
+    }
+    let admin = server.admin_addr.unwrap();
+    let start = From::Beginning(pb::Empty {});
+    let (first, took) = feed_page(server.addr, start.clone(), 0, None).await;
+    assert!(first.changes.is_empty() && took < NOT_WAITED);
+
+    // Writes to another keyspace of the group.
+    let other = tokio::spawn({
+        let c = c.clone();
+        async move {
+            loop {
+                c.put("b", tuple![1u64], [1]).await.unwrap();
+            }
+        }
+    });
+    let at = From::Cursor(first.cursor.clone());
+    let (none, took) = feed_page(server.addr, at, 1500, None).await;
+    other.abort();
+    assert!(none.changes.is_empty(), "{none:?}");
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+    assert!(none.watermark > first.watermark, "the watermark moved on");
+
+    let at = From::Cursor(none.cursor.clone());
+    let waiting = tokio::spawn(feed_page(server.addr, at, 10_000, None));
+    while !admin_get(admin, "/metrics")
+        .await
+        .1
+        .contains("\nzeta_feed_waits 1\n")
+    {
+        assert!(!waiting.is_finished(), "it does not wait");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.put("a", tuple![7u64], [1]).await.unwrap();
+    let (page, took) = waiting.await.unwrap();
+    assert_eq!(page.changes.len(), 1);
+    assert!(page.watermark >= Some(page.changes[0].ts));
+    assert!(took < NOT_WAITED, "{took:?}");
+    let (_, m) = admin_get(admin, "/metrics").await;
+    assert!(m.contains("\nzeta_feed_waits 0\n"));
+    let sum = "zeta_request_duration_seconds_sum{op=\"changes\"} ";
+    let sum = m.lines().find_map(|l| l.strip_prefix(sum)).unwrap();
+    assert!(sum.parse::<f64>().unwrap() < 1.4, "{sum} s without waiting");
+
+    // Where the round is to end, there is nothing to wait for.
+    let at = From::Cursor(page.cursor.clone());
+    let (_, took) = feed_page(server.addr, at, 10_000, page.watermark).await;
+    assert!(took < NOT_WAITED, "{took:?}");
+    server.kill();
+
+    let server = Server::start(Config {
+        max_inflight_per_conn: 1,
+        ..single_node_config()
+    })
+    .await
+    .unwrap();
+    let c = Client::connect(server.addr).await.unwrap();
+    c.create_keyspace("a", &[]).await.unwrap();
+    let (_, took) = feed_page(server.addr, start, 10_000, None).await;
+    assert!(took < NOT_WAITED, "{took:?}");
+    server.kill();
+}
+
+/// Requests for a feed wait at any replica, more of them than it reads pages at
+/// once, and all get the change.
+// spec: R-CDC-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_waits_at_every_replica() {
+    use zeta_proto::pb;
+    use zeta_proto::pb::changes_request::From;
+    let (peers, data) = three_peers();
+    let cfgs = (1..=3).map(|id| (id, node_config(id, &peers, &data)));
+    let nodes = start_nodes(cfgs.collect()).await;
+    wait_for_settled_leader(&nodes).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    c.create_keyspace("a", &[]).await.unwrap();
+    let mut waiting = tokio::task::JoinSet::new();
+    for n in nodes.values() {
+        let start = From::Beginning(pb::Empty {});
+        let (page, _) = feed_page(n.addr, start, 0, None).await;
+        assert!(page.changes.is_empty());
+        for _ in 0..20 {
+            let at = From::Cursor(page.cursor.clone());
+            waiting.spawn(feed_page(n.addr, at, 10_000, None));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(waiting.try_join_next().is_none(), "one does not wait");
+    c.put("a", tuple![7u64], [1]).await.unwrap();
+    for (page, took) in waiting.join_all().await {
+        assert_eq!(page.changes.len(), 1, "{page:?}");
+        assert!(took < NOT_WAITED, "{took:?}");
+    }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
 async fn subscription(moves: bool) {
     use zeta_client::{Change, Event, SubscribeFrom};
     let data = temp_path();
@@ -4921,8 +5074,9 @@ async fn scan_page(
     let r = raw_request(&mut s, &req, false).await;
     match r.result {
         Some(R::Scan(p)) => {
-            let value = |i: pb::ScanItem| i.record.unwrap().value[..].try_into().unwrap();
-            let values = p.items.into_iter().map(|i| u64::from_be_bytes(value(i)));
+            let value = |i| wire::scan_item_from_pb(i).unwrap().record.value;
+            let number = |v: Vec<u8>| u64::from_be_bytes(v.try_into().unwrap());
+            let values = p.items.into_iter().map(|i| number(value(i)));
             Ok((r.ts, values.collect(), p.cursor))
         }
         Some(R::Error(e)) => Err(wire::error_from_pb(e)),

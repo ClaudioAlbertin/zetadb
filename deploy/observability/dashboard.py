@@ -312,6 +312,9 @@ SERVED = (
     f" - sum({rate('zeta_refused_total', REFUSED_WHOLE)}), 0)"
 )
 
+# Without the time that requests asked to wait.
+NOT_ASKED = 'stage!="resolve"'
+
 # Only "Nodes Down" takes a missing answer for a 0. If others did, all would look
 # well with every node down.
 number("Throughput", SERVED, RATE, color=BLUE)
@@ -382,10 +385,10 @@ chart(
 chart(
     "Time by Stage",
     "What a client's request spends its time on, on average. The largest part is where to look "
-    "first. Steps that run side by side count each.",
+    "first. Steps that run side by side count each. Without `resolve`, which a request asks for.",
     [
         (
-            f"sum by (stage) ({rate(STAGE + '_sum')})"
+            f"sum by (stage) ({rate(STAGE + '_sum', NOT_ASKED)})"
             f" / on () group_left () {SERVED} > 0",
             "{{stage}}",
         )

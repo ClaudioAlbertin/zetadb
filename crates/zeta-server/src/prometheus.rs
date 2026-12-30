@@ -291,6 +291,18 @@ fn limits(ctx: &Ctx, page: &mut Page) {
         "How many there may be (--max-feed-reads).",
         ctx.cfg.max_feed_reads,
     );
+    let max_waits = ctx.cfg.max_feed_waits();
+    page.gauge(
+        "zeta_feed_waits",
+        "Requests waiting for a change feed to have something new.",
+        max_waits - ctx.feed_waits.available_permits(),
+    );
+    page.gauge(
+        "zeta_feed_max_waits",
+        "How many there may be: half of --max-requests-per-connection or of --max-requests, \
+         whichever is less. A client that finds no place asks again every 200 ms.",
+        max_waits,
+    );
     page.counter(
         "zeta_connection_waits_total",
         "Times a connection had its most requests in hand or answers to be sent \

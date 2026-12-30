@@ -59,9 +59,9 @@ const DELETE: u8 = 1;
 const BLOB: u8 = 3;
 /// A blob pointer's length.
 pub const BLOB_POINTER: usize = 24;
-/// Values at least this long, not counting what stays in the run, are written to a
-/// blob file at flush, and compaction moves only their pointers.
-pub const MIN_BLOB: usize = 512;
+/// About how long the shortest values cached are, to size what remembers those
+/// missed.
+const SHORT_VALUE: usize = 512;
 /// Bytes of a block before its arrays.
 const BLOCK_HEADER: usize = 16;
 /// Target block size. Small blocks keep point reads cheap.
@@ -88,11 +88,13 @@ fn blocks_in_order(index: &[(Vec<u8>, u64, u32)], index_off: u64) -> bool {
 const WRITE_CHUNK: usize = 1 << 20;
 /// A run being written is synced every this many bytes.
 const SYNC_EVERY: u64 = 8 << 20;
-/// Most blocks a cursor reads ahead in one read (256 KiB of 4 KiB blocks).
+/// Most blocks a cursor reads ahead in one read, and most bytes, as a large value
+/// has a block of its own.
 /// It starts at one block and doubles while the cursor keeps going, as
 /// RocksDB's iterators do: short scans read little, long ones read in
 /// large sequential chunks (E-0054).
 const MAX_READAHEAD: usize = 64;
+const MAX_READAHEAD_BYTES: u64 = 256 << 10;
 const BLOOM_BITS_PER_KEY: usize = 10;
 /// Bits set for each key, in one line.
 const BLOOM_K: u32 = 7;
@@ -1034,11 +1036,11 @@ impl BlockCache {
             shard_bytes: bytes / (bytes / SHARD_MIN).clamp(1, CACHE_SHARDS),
             // Eight bits per value the share holds keep false positives
             // near 12% when it clears.
-            seen: (0..(bytes / VALUE_SHARE / MIN_BLOB * 8 / 64).max(64))
+            seen: (0..(bytes / VALUE_SHARE / SHORT_VALUE * 8 / 64).max(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             seen_set: std::sync::atomic::AtomicUsize::new(0),
-            seen_max: (bytes / VALUE_SHARE / MIN_BLOB).max(64),
+            seen_max: (bytes / VALUE_SHARE / SHORT_VALUE).max(64),
         })
     }
 
@@ -1277,13 +1279,16 @@ impl<'a> RunCursor<'a> {
         // How many blocks the cursor would visit from `b` on, within the
         // bounds and the readahead.
         let mut n = 1;
+        let mut bytes = u64::from(run.index[b].2);
         while n < self.readahead {
-            let more = if self.reverse {
-                b >= n && after_lo(&run.index[b + 1 - n].0, &self.lo)
+            let next = if self.reverse {
+                (b >= n && after_lo(&run.index[b + 1 - n].0, &self.lo)).then(|| b - n)
             } else {
-                b + n < run.index.len() && before_hi(&run.index[b + n].0, &self.hi)
+                let i = b + n;
+                (i < run.index.len() && before_hi(&run.index[i].0, &self.hi)).then_some(i)
             };
-            if !more {
+            bytes += next.map_or(0, |i| u64::from(run.index[i].2));
+            if next.is_none() || bytes > MAX_READAHEAD_BYTES {
                 break;
             }
             n += 1;
@@ -1513,6 +1518,47 @@ impl Found<'_> {
             }
         }
     }
+}
+
+/// A value found, kept to be read later: its start in a buffer of the caller's, and
+/// what lies in a blob file.
+pub struct Kept {
+    start: std::ops::Range<usize>,
+    rest: Option<BlobValue>,
+}
+
+impl Found<'_> {
+    pub fn keep(&self, buf: &mut Vec<u8>) -> Result<Kept> {
+        let from = buf.len();
+        buf.extend_from_slice(self.start());
+        let rest = match self {
+            Found::Whole(_) => None,
+            Found::Split(_, ptr, run) => Some(run.blob_value(ptr, &[], BlobRead::Point)?),
+        };
+        let start = from..buf.len();
+        Ok(Kept { start, rest })
+    }
+}
+
+impl Kept {
+    pub fn parts<'a>(&'a self, buf: &'a [u8]) -> Parts<'a> {
+        (
+            &buf[self.start.clone()],
+            self.rest.as_ref().map_or(&[], BlobValue::data),
+        )
+    }
+}
+
+/// Have the processor load all of `values`. They lie anywhere in memory, so it would
+/// wait for each in turn if they were used one after another; here it loads many
+/// at once, as none depends on another.
+pub fn load<'a>(values: impl Iterator<Item = &'a Kept>) {
+    const CACHE_LINE: usize = 64;
+    let rest = values.filter_map(|v| v.rest.as_ref());
+    let sum = rest
+        .flat_map(|v| v.data().iter().step_by(CACHE_LINE))
+        .fold(0u8, |sum, b| sum ^ b);
+    std::hint::black_box(sum);
 }
 
 pub fn blob_name(prefix: &str, num: u64) -> String {
@@ -2004,6 +2050,36 @@ mod tests {
             !blocks_in_order(&ix(&[(4096, 100)]), 8192),
             "first not at 0"
         );
+    }
+
+    /// A cursor reads ahead at most so many bytes, however large the values are, in
+    /// either direction.
+    // spec: R-LAT-3, R-K8S-4
+    #[test]
+    fn reading_ahead_is_bounded_in_bytes() {
+        use crate::vfs::Vfs;
+        let file = crate::vfs::SimVfs::new().open("run").unwrap();
+        let mut w = RunWriter::new(file, 1).unwrap();
+        for i in 0..40u8 {
+            w.add(&[i], 1, Some(&vec![i; 60_000])).unwrap();
+        }
+        let run = w.finish(BlockCache::new(0)).unwrap();
+        for reverse in [false, true] {
+            let all = Bound::Unbounded;
+            let mut c = RunCursor::new(&run, all.clone(), all, reverse, None);
+            let (mut n, mut most) = (0, 0);
+            c.advance().unwrap();
+            while c.key().is_some() {
+                n += 1;
+                most = most.max(c.ahead.iter().map(|(_, b)| b.data.len()).sum());
+                c.advance().unwrap();
+            }
+            assert_eq!(n, 40);
+            assert!(
+                most > 60_000 && most as u64 <= MAX_READAHEAD_BYTES,
+                "{most}"
+            );
+        }
     }
 
     // spec: R-STOR-1 (only verified blocks are cached); E-0168, E-0175

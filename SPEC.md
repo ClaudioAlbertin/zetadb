@@ -638,8 +638,7 @@ keeps the guarantee of R-CONS-1.
   - **Framing.** Each direction of a connection is one endless protobuf
     message, `Stream { repeated Frame frame = 1; }`: every frame is the
     byte 0x0A (field 1, length-delimited), its length as a varint, then
-    one `Frame`, whose `oneof` holds a request or a response. Nothing is
-    encoded by hand. A request carries its own `id`, which its response
+    one `Frame`, whose `oneof` holds a request or a response. A request carries its own `id`, which its response
     echoes; frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
@@ -659,9 +658,10 @@ keeps the guarantee of R-CONS-1.
     decode the messages, and clients in any language get generated code.
   - **Large blobs.** Values are carried as protobuf `bytes` fields. The server
     reads them in place from the receive buffer and never copies them.
-  - **Server-side decoding.** On the hot path the server MAY use a decoder that
-    is hand-written or generated for zero allocation, provided it accepts
-    exactly the protobuf wire format (R-EXEC-2).
+  - **Hand-written code.** On the hot path the server MAY use a decoder or an
+    encoder that is hand-written or generated for zero allocation, provided it
+    accepts exactly the protobuf wire format, or writes the very bytes that a
+    generated encoder would (R-EXEC-2). It encodes the records of a scan so.
   - **Evolution.** The protocol evolves by protobuf's own rules: field numbers
     are never reused, and unknown fields are ignored.
   - **Between nodes.** Nodes read and write the same stream, with frames
@@ -788,6 +788,14 @@ version.
     resolved, and sends one it cannot to the leader as R-WIRE-2 does. A
     node reads a bounded number of pages at once and refuses others as
     `OVERLOADED`. A page is bounded in entries and in bytes (§2.3).
+  - [PROPOSED] (E-0339) A request may let the node **wait for a change**, up
+    to a time it gives, which the node limits. The answer then holds the first changes to come, or
+    none and the latest watermark. Only this request waits: the node remembers
+    nothing once it has answered (R-CDC-7). A bounded number wait at once, and
+    others are answered at once. A subscription to one keyspace asks this way
+    once nothing is new, so that a change arrives within some 10 ms
+    *(tbd)*. One to several polls, at most 200 ms apart *(tbd)*, since its
+    watermarks need all of them at one timestamp.
 - **R-CDC-7** [DECIDED] **Clients keep their cursors** (E-0122). The server
   stays stateless: it keeps no subscriptions and no consumer positions, and a
   consumer resumes by presenting the last cursor it processed. Durable named
@@ -1044,7 +1052,7 @@ leveled, as in RocksDB (E-0057); pacing it deterministically per batch of
 writes, as in (a), is still to do (ROADMAP).
 
 [PROPOSED] **Large values are kept apart from the tree** (E-0102): values
-of 512 bytes or more are written once to a blob file when their memtable
+of 512 bytes or more, a setting, are written once to a blob file when their memtable
 is flushed, and the tree holds a checksummed pointer, so compaction moves
 keys and pointers rather than large values. Only the value goes there: a record's
 version, index keys and expiry stay in the tree, so a write that replaces or
@@ -1055,8 +1063,10 @@ together, in a few kilobytes at a time, rather than one read per value.
 Garbage in blob files is collected
 by compaction: a compaction copies the live values out of files at least
 half garbage, within a bounded budget, and a file nothing points to is
-removed once a durable manifest no longer names it. The threshold is a
-constant, not a setting (R-K8S-4).
+removed once a durable manifest no longer names it. The threshold is a setting
+(R-K8S-4, E-0340), as what it trades depends on the workload: a larger one keeps
+values beside their neighbours, which scans read faster, and has compaction
+rewrite them. A change applies to what is flushed from then on.
 
 ---
 
@@ -1616,9 +1626,9 @@ The system tolerates, with no data loss:
   - [PROPOSED] (E-0227) So is what a node takes on and how long it keeps
     things, where the default is a choice and not a necessity: client
     connections, requests at once per node and per connection, memory for
-    waiting writes, change feed pages at once, the write buffer, the log
-    kept for a follower, the history, and how long a scan may be idle and
-    last. Each node goes by its own, so they can be changed with a rolling
+    waiting writes, change feed pages at once, the write buffer, from what
+    size values are kept apart (E-0340), the log kept for a follower, the
+    history, and how long a scan may be idle and last. Each node goes by its own, so they can be changed with a rolling
     restart. A node refuses to start with values that contradict each
     other. What must be equal on every node, or is part of the replicated
     state, is not a setting yet: the election timeout, the clock
@@ -1690,7 +1700,7 @@ The system tolerates, with no data loss:
   **stage**, each named for what the request waits for: pacing, the queue,
   commit, apply, the read, confirming the lease, the transactions before a
   strong read, a timestamp to be
-  resolved, a keyspace to be installed, and the network to another node. The
+  resolved or a feed to have a change, a keyspace to be installed, and the network to another node. The
   parts of a request that run side by side count one by one.
 - **R-OBS-5** [PROPOSED] (E-0242) A **slow request** is explained by the
   logs alone, at level DEBUG, on every node it ran on. The line says which operation it was,
@@ -1698,7 +1708,8 @@ The system tolerates, with no data loss:
   ran it, how that node spent its time; a group that gave no answer in
   time is named. The lines of one request share a trace
   id (16 bytes, as in W3C Trace Context), which the client may choose. Reads
-  that only waited for the timestamp they asked for are not slow. A malformed
+  that only waited for the timestamp or the change they asked for are not
+  slow, and that time is not part of the request's duration (R-OBS-1). A malformed
   id is ignored: a request never fails for it.
 - **R-OBS-6** [PROPOSED] (E-0244) With the address of an OpenTelemetry
   collector, nodes **export traces** over OTLP. A request that is part of an

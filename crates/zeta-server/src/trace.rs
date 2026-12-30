@@ -50,8 +50,8 @@ pub(crate) enum Stage {
     /// Until the transactions that come before a strong read, and concern
     /// what it reads, are decided (R-TXN-6).
     Order,
-    /// Until the timestamp asked for is resolved (R-CONS-5): the reader
-    /// asked for that.
+    /// Until the timestamp asked for is resolved (R-CONS-5), or a change
+    /// feed has something (R-CDC-6): the reader asked for that.
     Resolve,
     /// Until a new keyspace is known to its group (R-PART-6).
     Install,
@@ -352,9 +352,9 @@ impl Finished {
         }
     }
 
-    /// How long it took, but for waiting until the timestamp it asked for was
-    /// resolved, here or where it was sent on to.
-    fn busy(&self) -> Duration {
+    /// How long it took, but for what it asked to wait for, here or where it was
+    /// sent on to.
+    pub(crate) fn busy(&self) -> Duration {
         let there = self.there.as_ref();
         let asked = there.map_or(Duration::ZERO, |t| t.spent.of(Stage::Resolve));
         let here = self.path.of(Stage::Resolve);
@@ -622,8 +622,8 @@ pub(crate) fn target(ctx: &Ctx, raw: &Bytes) -> (Option<String>, Option<u32>) {
     (keyspace.take(), group)
 }
 
-/// Log, at DEBUG, a request that was slow, though not one that only waited for the
-/// timestamp it asked for. `raw` is the frame it came in, `code` the error it
+/// Log, at DEBUG, a request that was slow, though not one that only waited for what
+/// it asked to: a timestamp, or news of a change feed. `raw` is the frame it came in, `code` the error it
 /// was answered with. At most one a second is logged, with how many were not:
 /// when all are slow, one explains the rest.
 pub(crate) fn log_if_slow(

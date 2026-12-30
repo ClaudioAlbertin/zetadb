@@ -54,8 +54,9 @@ use compaction::Unclaim;
 pub use compaction::{Compaction, RunSink, Splitter};
 use manifest::Manifest;
 use memtable::{Memtable, Sorted};
+pub use run::{BLOB_POINTER, Parts, whole};
 use run::{BlobRef, BlockCache, Run, RunWriter, blob_name};
-pub use run::{Parts, whole};
+pub(crate) use run::{Found, Kept, load};
 pub use stats::{CacheStats, EngineStats, Work};
 pub use view::{ReadView, Savepoint, WriteView, Writes};
 
@@ -71,6 +72,10 @@ pub struct LsmOptions {
     pub size_ratio: u64,
     /// Bytes of verified blocks to keep in memory.
     pub cache_bytes: usize,
+    /// Values at least this long, not counting what stays in the run, are written
+    /// to a blob file at flush, and compaction moves only their pointers
+    /// (E-0102). Those stored before a change stay where they are.
+    pub min_blob_bytes: usize,
     /// How long versions are kept for reads at a timestamp that nothing
     /// pins (R-STOR-4): one-off reads at a timestamp, and the first pages
     /// of scans.
@@ -88,6 +93,7 @@ impl Default for LsmOptions {
             max_frozen: 4,
             size_ratio: 10,
             cache_bytes: 256 << 20,
+            min_blob_bytes: 512,
             history_ms: 30_000,
             scan_idle_ms: 60_000,
             scan_max_ms: 3_600_000,

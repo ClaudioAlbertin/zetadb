@@ -1677,3 +1677,35 @@ An outside review suggested them from the code. Each was built, tested, and take
 - A follower that confirms what is on its disk before it applies anything (#241), and one that joins entries as leaders do (#249): both on branch `claude/follower-changes`, correct in the simulator. Docker, SSD, three nodes of 2 CPUs and 2 GiB, 1 KiB, 200,000 records, two runs of 20 s taking turns: W2 and W7 in one group, with 32 and with 2,048 at once, and W7, W7z and W8 across three groups with 2,048, all within the spread of the runs. The nodes shared one machine and one SSD, so its fsyncs decided; servers of their own may show more.
 - Loading a record before the write that replaces it is applied: since E-0336 there is little to load. With 900 µs added to each read of the disk by the replica thread and data four times the memory, overwrites fell only from 64.0 to 61.3 k/s.
 - The memtable that hands out references (E-0335) is back: scans of recent writes take a half to a seventh of the time.
+
+## E-0339 · 2026-12-29 · Decision · A change feed's request waits at the node, in place of push
+
+[PROPOSED] Clients polled quiet feeds every 200 ms, and without any pause while other keyspaces of the group were busy, since each write moved the watermark. Push was the plan (E-0140), but it needs a new kind of frame and state for each subscriber, which R-CDC-7 rules out, and is no quicker than a request that the node holds until there is a change.
+
+- Only a change in the keyspace ends the wait: any write to the group moves the watermark.
+- The node that sees the change also sends it. A separate "wait" request would add a round trip, and the next node asked might not have the change yet.
+- Subscriptions to several keyspaces still poll. Their watermarks need all feeds at one timestamp, so holding one delays the others, and nobody has measured a need (#16).
+
+## E-0340 · 2026-12-29 · Decision · From what size values are kept apart is a setting, and stays 512 bytes
+
+[PROPOSED] Refines E-0102: `--large-value-size`, as what it trades depends on the workload. Docker, SSD, one node of 2 CPUs and 2 GiB, 200 MiB of data (at 256 bytes 800,000 records), 2,048 at once, two runs of 20 s; k/s apart and in the blocks:
+
+| Value | Scans | Mixed | Overwrites |
+|---|---|---|---|
+| 256 B | 14.8, 20.0 | 101, 115 | 119, 87 |
+| 512 B | 14.7, 19.7 | 103, 103 | 111, 64 |
+| 1 KiB | 12.9, 15.3 | 92, 85 | 92, 35 |
+| 2 KiB | 10.5, 10.6 | 77, 50 | 72, 13 |
+
+- What decides is what merges rewrite, which grows with the value and the data: with a write buffer of 2 MiB for 400 MiB, an overwrite of 512 bytes wrote 3.1 KB apart and 7.7 KB in the blocks, one of 1 KiB 3.8 and 14.7 KB.
+- A RAM disk hides this: there 1 KiB in the blocks lost only a fifth of the overwrites.
+
+## E-0341 · 2026-12-29 · Discovery · A scan loads its records' values together
+
+Values that point reads cached lie anywhere in memory, and an index scan waited for each in turn: 11.7 k/s against 17 k/s if scans had cached them. Now it looks up to 64 records up first and loads their values at once. Docker, SSD, one node, 1 KiB, 2,048 at once, after point reads: 9.0 k/s, 11.7 with records encoded from where they are stored, 13.4 with this too.
+
+Tried and left out:
+
+- Block look-ups without a lock (`arc-swap`): 1 to 2 % less CPU, as 128 shards rarely collide.
+- Huge pages for jemalloc: 4 %.
+- Several threads for a scan's reads of the disk: a lone scan took half as long, but with 8 or more at once scans were up to a third slower unless two tuned limits said when to do it (#37).

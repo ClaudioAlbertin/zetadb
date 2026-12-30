@@ -160,7 +160,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"DeleteRangeRequest":    "keyspace start end",
 		"GetByRequest":          "keyspace index key",
 		"ScanRequest":           "keyspace index start end reverse limit cursor",
-		"ChangesRequest":        "keyspace start end beginning now timestamp cursor limit upto",
+		"ChangesRequest":        "keyspace start end beginning now timestamp cursor limit upto wait_ms",
 		"ChangeEvent":           "pk ts record cursor",
 		"ChangesResponse":       "changes watermark cursor resolved",
 		"ReadMode":              "session bounded_ms as_of",

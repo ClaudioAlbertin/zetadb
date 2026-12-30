@@ -1029,7 +1029,13 @@ read modes is how the node knows its snapshot is fresh enough.
 
 The read runs on the request's own task, concurrently with everything
 else. Index scans read the index entries in order, then fetch each
-record by primary key from the same snapshot.
+record by primary key from the same snapshot. Records whose value lies in a blob
+file wait until up to 64 of them, or as many as the page may hold, are looked up
+(`Batch` in `db/read.rs`). Then the processor loads their values, which lie
+anywhere in memory, many at once rather than one after another (E-0341).
+A scan encodes each record into the answer from where the engine holds it
+(`At::scan_each`, `ScanItems` in `zeta-proto`), rather than building a `Record` and a
+message from it first.
 
 A read that needs the disk does not hold up the thread it came to, which has
 other requests to serve (`request.rs`, `from_disk`). It runs there first, with
@@ -1168,7 +1174,7 @@ flowchart TD
   AP["apply"] --> AM["active memtable<br/>B-tree, versions tagged<br/>with a commit sequence number"]
   AM -->|"freeze: memtable full or checkpoint"| FM["frozen memtables<br/>at most max_frozen"]
   FM -->|"flush: keys, small values,<br/>pointers to big values"| L0["level 0<br/>runs overlap, newest first"]
-  FM -->|"flush: values of 512 B or more"| BLOB[("blob file<br/>one per flush")]
+  FM -->|"flush: values of 512 B or more, by default"| BLOB[("blob file<br/>one per flush")]
   L0 -->|"at 4-12 runs: merge all of them<br/>with the level-1 runs they overlap"| L1["level 1<br/>disjoint runs, 4 memtables in size"]
   L1 -->|"over target: push one run down"| L2["level 2<br/>size_ratio times larger"]
   L2 --> LN["... level n"]
@@ -1339,7 +1345,7 @@ flowchart LR
 - Runs are written in 1 MiB chunks and synced every 8 MiB, so a flush or
   merge never leaves a burst of dirty pages for the Raft log's fsyncs to
   wait behind (E-0049).
-- Values of 512 bytes or more go to a blob file at flush, one per flush,
+- Values of 512 bytes or more (`--large-value-size`) go to a blob file at flush, one per flush,
   written in key order and synced like runs, before the runs that point to
   them (E-0102). A run entry of kind 3 holds what stays of the value, then a
   24-byte pointer: blob file number, offset, length, CRC32C of the rest. Of a
@@ -1378,7 +1384,7 @@ flowchart LR
   to is removed after the manifest that drops it is durable. Runs hold
   their blob files open, so readers of older versions can still read them.
 - Cursors read ahead on a cache miss: one block, then twice as many at
-  each further miss, up to 64 blocks (256 KiB) in one read. Merges read
+  each further miss, up to 64 blocks or 256 KiB in one read. Merges read
   the same way but leave the block cache alone.
 
 #### Compaction (E-0057)
@@ -2063,13 +2069,27 @@ redirects or forwards it to the leader, which waits as for an `as_of`
 read. A node reads at most four pages at once and answers others
 `OVERLOADED`.
 
+**Waiting for a change** (E-0339). A request with `wait_ms` whose page would
+be empty is held. The replica thread wakes the group's `GroupStatus::written`
+after each pass that wrote anything, and the request reads again from where it
+was. Most writes to a group may be for other keyspaces, so after each that
+brought nothing it first pauses, 5 ms and then 10 ms. It waits at most
+10 s, and at most half of what is left of its deadline. While it waits it
+has no place among the pages being read, but one among the waiting requests:
+half as many as one connection, or the node, may have in hand
+(`Config::max_feed_waits`), so that a client's feeds never fill its connection. With none free it is answered
+at once. The time counts as the stage `resolve`, which is left out of the
+request's duration.
+
 #### Subscriptions over several keyspaces (client `subscribe`)
 
 The client's `subscribe` reads several keyspaces a page at a time (256
-entries per page), each page from the next node in turn that holds the group. It polls with a
-pause doubling up to 200 ms after each round in which no keyspace had anything. One page at most is read at a
-time, in a task of its own: a caller that gives up on an event before the page
-is here leaves it to the next call (E-0249).
+entries per page), each page from the next node in turn that holds the group.
+After a round that brought no change it asks again after a pause, doubling up to
+200 ms from one request to the next. With a single keyspace, that request lets
+the node wait up to a second, and a node that did is asked again at once. One
+page at most is read at a time, in a task of its own: a caller that gives up on
+an event before the page is here leaves it to the next call (E-0249).
 
 A watermark is only meaningful if every keyspace stands at it. Each
 keyspace is exact at its own watermark only, and a feed holds each
@@ -2088,9 +2108,12 @@ flowchart TD
 
 - The subscription's cursor holds each keyspace's position, not the key
   bounds, so it resumes only with the same bounds.
+- T is what the round before found, so the first round after a pause does not
+  see what came during it. If that round finds that the groups have moved on,
+  another follows at once.
 - A page that moves through entries counts as progress even if the bounds
-  leave them all out. Only a round ending where the last did makes the
-  client pause.
+  leave them all out. A later watermark alone does not: any write to the group
+  moves it.
 
 #### Delete markers and their purge (R-CDC-5, E-0141, E-0153)
 
@@ -2269,13 +2292,13 @@ refuses or delays work instead of running out of memory.
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied. A write that was sent on to another node before may have been, so its outcome is unknown |
 | Names, index keys per record | What the format holds (`limits.rs`): two bytes for each length and count, and 256 MiB for a record's index keys together, each with its index's name and the primary key | `LimitExceeded` |
 | One transaction's work in a group | 512 MiB written besides the values it carries, 2 GiB read (`WriteView::work`) | aborted at the condition or operation reached, `LimitExceeded` |
-| Scan page | The limit asked for, 4 MiB of records (`Record::size`: values and keys, and at least 64 bytes each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
+| Scan page | The limit asked for, 4 MiB of records (as encoded, and 64 bytes more for each), or 1000 expired records passed over. It does not end for its size at a first record that has expired: a deletion of a range, which goes on at the last key passed, would get no further | page ends; cursor returned |
 | Held scan snapshots | 4096 per node; each 60 s past its last page (`--scan-idle-timeout`), an hour at most (`--scan-max-age`) | a scan not held has the 30 s history window (`--history`) |
 | Reads that wait for the disk (`MAX_DISK_READS`) | 64 per node, up to 16 of them for one `get_many` | the others wait their turn, until their deadline |
 | Change feed pages read at once | 4 per node (`--max-feed-reads`); a page visits as many entries as asked (the client asks for 256) and ends at 4 MiB, with 64 bytes and the key for each entry visited | `Overloaded`, retried by the subscription after at most 200 ms |
 | Deleting expired records (R-API-9) | 1000 records or 4 MiB of them, keys included, each time the resolved timestamp moves up; besides, those that a transaction depends on | the rest wait for the next time |
 | Delete marker purge | per group, about once a second, and while some are left each time the resolved timestamp moves up: 2000 feed entries visited, 16 MiB of keys | the rest wait for the next time |
-| Client feed poll | pause doubling from 5 ms to 200 ms after each round of all its keyspaces that brought nothing | — |
+| Client feed poll | pause doubling from 5 ms to 200 ms from one request to the next, after a round of all its keyspaces that brought no change; with one keyspace the node waits up to 1 s | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
 | What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |

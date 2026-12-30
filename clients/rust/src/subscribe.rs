@@ -109,13 +109,15 @@ impl Subscribe {
             next: 0,
             quiet: true,
             idle: Duration::ZERO,
+            rested: false,
+            asked: Instant::now(),
             next_poll: Instant::now(),
         };
         // Fix `now` before any event, so that every cursor handed out
         // names a point in time, not "now" again.
         for i in 0..sub.feeds.len() {
             if sub.feeds[i].from == ChangesFrom::Now {
-                let page = sub.page(i, None).await?;
+                let page = sub.page(i, None, Duration::ZERO).await?;
                 sub.feeds[i].from = ChangesFrom::Cursor(page.cursor);
                 sub.feeds[i].watermark = page.watermark;
                 sub.feeds[i].resolved = page.resolved;
@@ -198,8 +200,13 @@ pub struct Watermark {
 /// Feed entries a page visits at most.
 const FEED_PAGE: u32 = 256;
 
-/// The longest pause after a round in which no feed had anything new.
+/// The longest pause from asking for a page of a round that brought no change
+/// to asking again.
 const MAX_FEED_POLL: Duration = Duration::from_millis(200);
+
+/// How long a node may wait for a change before it answers. A quiet feed's
+/// watermark moves on about this often.
+const FEED_WAIT: Duration = Duration::from_secs(1);
 
 /// The format of a subscription's cursor.
 const SUBSCRIPTION_CURSOR: u8 = 2;
@@ -228,10 +235,14 @@ pub struct Subscription {
     emitted: u64,
     /// The next keyspace to read a page of.
     next: usize,
-    /// Whether the current round has brought nothing so far.
+    /// Whether the current round has brought no change so far.
     quiet: bool,
-    /// The pause after a round that brought nothing.
+    /// The pause after a round that brought none.
     idle: Duration,
+    /// Whether the current round began after such a pause.
+    rested: bool,
+    /// When the page being read was asked for.
+    asked: Instant,
     /// When to poll again. A point in time, not a pause: a caller that keeps
     /// giving up on `next` early would start a pause over each time.
     next_poll: Instant,
@@ -268,11 +279,23 @@ impl Subscription {
                     let over = self.feeds.iter().all(|f| f.done);
                     if !self.quiet {
                         self.idle = Duration::ZERO;
-                    } else if over {
+                        self.rested = false;
+                        Duration::ZERO
+                    } else if !over {
+                        // A busy feed may be next.
+                        Duration::ZERO
+                    } else if self.rested && self.target.is_some_and(|t| t < self.resolved()) {
+                        // A round of several feeds ends where the one before it
+                        // found that it could. Before the pause, that was long
+                        // ago: another looks at what came during the pause.
+                        self.rested = false;
+                        Duration::ZERO
+                    } else {
                         self.idle = (self.idle * 2).clamp(Duration::from_millis(5), MAX_FEED_POLL);
+                        self.rested = true;
+                        // Less what the node waited before it answered.
+                        self.idle.saturating_sub(self.asked.elapsed())
                     }
-                    // Not between the feeds: a busy one may be next.
-                    if over { self.idle } else { Duration::ZERO }
                 }
                 // These go away by themselves.
                 Err(
@@ -287,7 +310,7 @@ impl Subscription {
         }
     }
 
-    /// Read one page; whether it brought anything to deliver.
+    /// Read one page; whether it brought changes, or there may be more.
     async fn step(&mut self) -> Result<bool, Error> {
         if self.feeds.iter().all(|f| f.done) {
             self.start_round();
@@ -298,7 +321,15 @@ impl Subscription {
             .find(|&k| !self.feeds[k].done)
             .expect("a round has a keyspace left to read");
         if self.reading.is_empty() {
-            self.reading.spawn(self.page(i, self.target));
+            // Once there is nothing new, the node that is asked waits for
+            // something. Not with several feeds: another may have it first.
+            let wait = if n == 1 && !self.idle.is_zero() {
+                FEED_WAIT
+            } else {
+                Duration::ZERO
+            };
+            self.asked = Instant::now();
+            self.reading.spawn(self.page(i, self.target, wait));
         }
         // Nothing changes before the page is here: a call that is dropped
         // meanwhile leaves the next one to find the same keyspace.
@@ -310,12 +341,10 @@ impl Subscription {
         };
         self.next = (i + 1) % n;
         let page = page?;
-        // Idle only when a round ends where the last one did: a page that
-        // moved through entries, even ones the bounds left out, is
-        // progress.
-        let mut found = page
-            .watermark
-            .is_none_or(|w| self.feeds[i].watermark != Some(w));
+        // Without a watermark there are more entries, even if the bounds left
+        // out those of this page. A later watermark alone is nothing new: any
+        // write to the same group moves it.
+        let found = page.watermark.is_none() || !page.changes.is_empty();
         for c in page.changes {
             let cursor = self.cursor_with(i, &ChangesFrom::Cursor(c.cursor));
             self.events.push_back(Event::Change(Change {
@@ -325,7 +354,6 @@ impl Subscription {
                 record: c.record.map(Record::from),
                 cursor,
             }));
-            found = true;
         }
         let f = &mut self.feeds[i];
         f.from = ChangesFrom::Cursor(page.cursor);
@@ -344,9 +372,13 @@ impl Subscription {
             let ts = w.into();
             self.events
                 .push_back(Event::Watermark(Watermark { ts, cursor }));
-            found = true;
         }
         Ok(found)
+    }
+
+    /// How far the groups of all keyspaces have resolved, as last reported.
+    fn resolved(&self) -> u64 {
+        self.feeds.iter().map(|f| f.resolved).min().unwrap_or(0)
     }
 
     /// Start a round in every keyspace. Alone, a keyspace's round ends
@@ -362,7 +394,7 @@ impl Subscription {
         self.target = if self.feeds.len() == 1 {
             None
         } else {
-            let resolved = self.feeds.iter().map(|f| f.resolved).min().unwrap_or(0);
+            let resolved = self.resolved();
             let ahead = self.feeds.iter().filter_map(|f| f.watermark).max();
             match ahead {
                 // Before any round, each keyspace ends its first where it
@@ -373,12 +405,14 @@ impl Subscription {
         };
     }
 
-    /// One page of keyspace `i`, retried while the servers are busy, for
-    /// as long as the client lets a request take.
+    /// One page of keyspace `i`, for which the node may wait up to `wait`;
+    /// retried while the servers are busy, for as long as the client lets a
+    /// request take.
     fn page(
         &self,
         i: usize,
         upto: Option<u64>,
+        wait: Duration,
     ) -> impl Future<Output = Result<ChangesPage, Error>> + Send + use<> {
         let client = self.client.raw.clone();
         let req = ChangesRequest {
@@ -392,8 +426,8 @@ impl Subscription {
         async move {
             let deadline = Instant::now() + client.timeout;
             loop {
-                let r = client.changes(&req).await;
-                let wait = match &r {
+                let r = client.changes(&req, wait).await;
+                let pause = match &r {
                     // The history moved on as the round continued: again.
                     Err(Core::SnapshotExpired) => RETRY_PAUSE,
                     Err(Core::Overloaded { retry_after_ms }) => retry_after_ms
@@ -401,10 +435,10 @@ impl Subscription {
                         .min(MAX_RETRY_WAIT),
                     _ => return Ok(r?),
                 };
-                if Instant::now() + wait >= deadline {
+                if Instant::now() + pause >= deadline {
                     return Ok(r?);
                 }
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(pause).await;
             }
         }
     }
@@ -617,6 +651,71 @@ mod tests {
         assert_eq!(got, [5, 6]);
         let n = polls.load(Ordering::Relaxed);
         assert!(n < 30, "{n} polls: it still pauses between them");
+    }
+
+    /// Once a keyspace has nothing new, the node waits for something, and is
+    /// asked again as soon as it answers.
+    // spec: R-CDC-6
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quiet_feed_lets_the_node_wait() {
+        let asked = polls(&["k"], Duration::from_millis(300)).await;
+        assert_eq!(asked[0], 0, "the first watermark comes at once");
+        assert!(asked[1..].iter().all(|ms| *ms == 1000), "{asked:?}");
+        // Two at once and then one every 300 ms, for 1.5 s.
+        assert!((3..=8).contains(&asked.len()), "{asked:?}");
+    }
+
+    /// Several keyspaces with nothing new are asked for again after a pause,
+    /// also if other writes to their groups keep moving their watermarks. So is
+    /// one, if the node does not wait.
+    // spec: R-CDC-6
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_moving_watermark_is_nothing_new() {
+        let asked = polls(&["a", "b"], Duration::ZERO).await;
+        assert!(asked.iter().all(|ms| *ms == 0), "{asked:?}");
+        assert!((6..100).contains(&asked.len()), "{} polls", asked.len());
+        let asked = polls(&["k"], Duration::ZERO).await;
+        assert!((4..25).contains(&asked.len()), "{} polls", asked.len());
+    }
+
+    /// How long each request let the node wait, over 1.5 s of subscribing to
+    /// `keyspaces` that never change, though their watermarks do. The node
+    /// answers one that it may wait for after `held`.
+    async fn polls(keyspaces: &[&str], held: Duration) -> Vec<u32> {
+        use std::sync::{Arc, Mutex};
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let addr = crate::raw::tests::fake_server(move |op| {
+            // The client also lists the nodes.
+            let pb::request::Op::Changes(page) = op else {
+                let e = Core::Unavailable("not a feed".into());
+                return pb::response::Result::Error(wire::error_to_pb(&e));
+            };
+            let mut seen = seen.lock().unwrap();
+            seen.push(page.wait_ms);
+            if page.wait_ms > 0 {
+                std::thread::sleep(held);
+            }
+            let now = seen.len() as u64;
+            pb::response::Result::Changes(pb::ChangesResponse {
+                watermark: Some(page.upto.unwrap_or(now)),
+                resolved: now,
+                ..Default::default()
+            })
+        })
+        .await;
+        let c = Client::connect([addr]).await.unwrap();
+        let sub = c.subscribe(keyspaces.iter().copied(), SubscribeFrom::Beginning);
+        let mut sub = sub.await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                let e = sub.next().await.unwrap();
+                assert!(matches!(e, Event::Watermark(_)));
+            }
+        })
+        .await;
+        let asked = asked.lock().unwrap();
+        asked.clone()
     }
 
     /// A caller that gives up on `next` sooner than the server answers still

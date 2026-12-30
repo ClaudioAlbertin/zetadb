@@ -80,7 +80,8 @@ impl ReadView {
         })
     }
 
-    fn get_found_with<R>(
+    /// `f` of the commit timestamp of `key`'s version and of its value where it is.
+    pub(crate) fn get_found_with<R>(
         &self,
         key: &[u8],
         mut f: impl FnMut(Option<(u64, Found<'_>)>) -> R,

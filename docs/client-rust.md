@@ -1019,9 +1019,18 @@ this state", which is why events carry state and not diffs.
 ### What it costs
 
 The server keeps no state per subscriber. The client reads the feed a
-page at a time from any replica and polls. After each round of all its
-keyspaces in which nothing changed it waits, for up to 200 ms, so a change
-arrives within about that time.
+page at a time from any replica.
+
+- **One keyspace.** While nothing changes, the client has one request open,
+  which the node answers as soon as there is a change, or after a second with
+  a new watermark. A change arrives at once, or up to about 10 ms later if
+  other keyspaces are busy. If too many requests wait at a node, the client
+  asks every 200 ms instead.
+- **Several keyspaces.** The client asks for each in turn. After a round in
+  which nothing changed it pauses, for up to 200 ms, so a change arrives within
+  about that time. It can take about a second if another of the keyspaces is in
+  a group without writes, which says only once a second how far it is. If you
+  need no watermarks across them, a subscription for each is quicker.
 
 ## Bulk operations
 

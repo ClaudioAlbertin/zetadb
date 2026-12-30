@@ -913,9 +913,18 @@ impl Client {
         }
     }
 
-    /// One page of a keyspace's change feed (R-CDC-1), from any replica.
-    pub async fn changes(&self, req: &ChangesRequest) -> Result<ChangesPage, Error> {
-        let op = pb::request::Op::Changes(wire::changes_request_to_pb(req));
+    /// One page of a keyspace's change feed (R-CDC-1), from any replica. If
+    /// there is no change yet, the node waits up to `wait` for one, but for
+    /// no more than half the time the call has.
+    pub async fn changes(
+        &self,
+        req: &ChangesRequest,
+        wait: Duration,
+    ) -> Result<ChangesPage, Error> {
+        let mut req = wire::changes_request_to_pb(req);
+        let wait = wait.min(self.timeout / 2);
+        req.wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+        let op = pb::request::Op::Changes(req);
         match self.call(op).await? {
             pb::response::Result::Changes(p) => wire::changes_page_from_pb(p),
             _ => Err(unavailable("unexpected response type")),
@@ -1683,7 +1692,7 @@ pub(crate) mod tests {
         };
         for _ in 0..5 {
             let _ = c.scan(&scan).await;
-            let _ = c.changes(&feed).await;
+            let _ = c.changes(&feed, Duration::ZERO).await;
         }
         let all = [0, 1, 2].map(|i| gets[i].load(Ordering::Relaxed));
         assert_eq!(all, [0, 40, 0], "scans and feeds");
@@ -1729,13 +1738,14 @@ pub(crate) mod tests {
                 // Every other one is empty.
                 for _ in 0..scan.limit.min(2) {
                     let pk = Some(wire::tuple_to_pb(&crate::key![i64::from(at)]));
-                    items.push(pb::ScanItem {
+                    let item = pb::ScanItem {
                         key: pk.clone(),
                         record: Some(pb::Record {
                             pk,
                             ..Default::default()
                         }),
-                    });
+                    };
+                    items.push(prost::Message::encode_to_vec(&item).into());
                     at += 1;
                 }
                 cursor = if at == 10 { vec![] } else { vec![at] };

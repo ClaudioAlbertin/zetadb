@@ -129,6 +129,7 @@ clusters; nodes may differ while you change them with a rolling restart:
 | `--max-waiting-size SIZE` | 256MiB | Memory for writes waiting for their turn, or room for two of the largest requests if that is more; further writes fail with `Overloaded`. |
 | `--max-feed-reads N` | 4 | Pages of change feeds read at once. Clients try again shortly. More serves more consumers, at the expense of other requests. |
 | `--write-buffer-size SIZE` | 64MiB | Writes collected in memory before they are written out as sorted files. A larger one writes less to the disk in all, takes a few times its size in memory, and makes a restart take longer. |
+| `--large-value-size SIZE` | 512B | At least 25B. Values at least this long are kept in files of their own, apart from the sorted files with the keys. That writes much less to the disk where records are overwritten, and costs reads and scans a second look-up. More than any value you store keeps everything together. It applies to what is written from then on; values already stored stay where they are. |
 | `--follower-log-size SIZE` | 1GiB | Log a node keeps for followers that are behind, all its groups together. A follower further behind gets a copy of the whole group instead. The log is held in memory too, and may grow past this: what was written since the last checkpoint comes on top, and while such copies are sent, each of those groups may keep up to twice this for itself. With less than the write buffer, that is written out earlier. |
 | `--history DURATION` | 30s | How long overwritten and deleted versions are kept, for reads `AsOf` a timestamp and for scans; at least `10s`. Longer takes more disk where records are overwritten often. |
 | `--scan-idle-timeout DURATION` | 1m | How long a scan's snapshot is kept after its last page. |
@@ -273,7 +274,7 @@ a node that cannot keep up.
 
 | Metric | Says |
 |---|---|
-| `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation. A request forwarded from another node counts on both. |
+| `zeta_request_duration_seconds{op}` | A histogram of the time from reading a request to its answer, by operation, without what it asked to wait for: a timestamp to be resolved, or a change in a feed. A request forwarded from another node counts on both. |
 | `zeta_request_errors_total{op,code}` | Errors by operation and code, 0 included for operations in use. `not_leader` is routine: a client asked another node than the leader, and goes there next. |
 
 **Where does the time of a request go?**
@@ -291,14 +292,15 @@ through. The writes of a batch count one by one.
 | `read` | for the read itself, from memory and disk. At most 64 wait for the disk at once, and the others for their turn (on a Linux file system without `RWF_NOWAIT`, such as a container's own, as many as there are network threads). |
 | `lease` | for a majority to confirm that this node still leads. Strong reads need that only while the leader has no lease, as right after an election. |
 | `order` | for the transactions before it, on the records it reads, to be decided. A scan, or a read through a unique index, may have to ask about all of its group. |
-| `resolve` | for the timestamp that the read asked for to be reached here. |
+| `resolve` | for what it asked to wait for: a read's timestamp to be reached here, or a change feed to have something. It does not count as time the request took. If reads wait long, see `zeta_group_resolved_lag_seconds`. |
 | `install` | for a keyspace that was just created, or is moving, to reach its group. A `zeta shards move` waits here too. |
 | `network` | for the trip to another node and back, without what that node spent. |
 
-To see which stage takes the time, compare the rates of their sums:
+To see which stage takes the time, compare the rates of their sums,
+without the time that requests asked to wait:
 
 ```
-sum by (stage) (rate(zeta_request_stage_duration_seconds_sum[5m]))
+sum by (stage) (rate(zeta_request_stage_duration_seconds_sum{stage!="resolve"}[5m]))
 ```
 
 If it is `commit`, compare how long each node takes to sync its log
@@ -319,6 +321,7 @@ allows.
 | `zeta_requests`, `zeta_max_requests` | Requests in hand, and `--max-requests`. |
 | `zeta_waiting_bytes`, `zeta_waiting_max_bytes` | Bytes of requests that wait for a replica thread or until storage keeps up, and `--max-waiting-size`. |
 | `zeta_feed_reads`, `zeta_feed_max_reads` | Pages of change feeds being read, and `--max-feed-reads`. |
+| `zeta_feed_waits`, `zeta_feed_max_waits` | Requests waiting for a change feed to have something new, one for each subscription to a single quiet keyspace; and how many may, half of `--max-requests-per-connection` or of `--max-requests`, whichever is less. With more, clients poll every 200 ms instead. |
 | `zeta_connection_waits_total` | Times a connection was not read further because it had `--max-requests-per-connection` requests in hand or answers to be sent. Nothing is refused, but such a client waits: it needs more connections, a higher limit, or to read its answers faster. |
 
 | Reason | Means |

@@ -45,6 +45,9 @@ pub(crate) struct Ctx {
     pub(crate) order: Arc<crate::order::Clients>,
     /// Change feed pages being read (R-CDC-6).
     pub(crate) feed_reads: AtomicU64,
+    /// Places for requests that wait for a change feed to have something
+    /// ([`Config::max_feed_waits`]).
+    pub(crate) feed_waits: Semaphore,
     pub(crate) input: Router,
     pub(crate) admission: Arc<Admission>,
     /// Paces writes to what storage absorbs (R-LAT-4), from `epoch`.
