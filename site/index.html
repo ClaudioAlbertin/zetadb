@@ -172,6 +172,12 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .seg button[aria-pressed=true]{color:var(--paper);background:rgba(76,111,255,.22)}
 .set select{appearance:none;-webkit-appearance:none;font:500 13px/1.5 var(--sans);color:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 30px 6px 12px;cursor:pointer;background:var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%239AA0AE' stroke-width='1.5'%3E%3Cpath d='m1 1 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 11px center}
 .set select:hover{border-color:var(--mute)}
+#pci{display:flex;align-items:center;gap:8px;width:100%;font-size:13px;color:var(--dim)}#pci .ib{margin-left:0}
+.ib{position:relative;flex:none;display:inline-grid;place-items:center;width:15px;height:15px;margin-left:7px;padding:0;vertical-align:1px;font:600 10px/1 var(--sans);color:var(--dim);background:none;border:1px solid currentColor;border-radius:50%;cursor:help}
+.ib::after{content:'';position:absolute;inset:-12px}
+.ib:hover,.ib[aria-describedby]{color:var(--acc2)}
+.tip{position:absolute;z-index:9;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;background:#1a1e28;border:1px solid #333a4b;border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.5);font-size:13.5px;line-height:1.5;color:#c3c7d1}
+.tip[hidden]{display:none}.tip b{font-weight:600;color:var(--paper)}.tip p{margin-top:6px}
 @media(max-width:640px){.set{gap:10px}.set>div,.set>label{width:100%}.set b{flex:none;width:80px;line-height:1.3}.seg,.set select{flex:1;min-width:0}}
 .perf .top{display:flex;justify-content:space-between;align-items:center;column-gap:16px;flex-wrap:wrap;margin:-24px -24px 16px;padding:0 24px;border-bottom:1px solid var(--line)}
 .perf .tabs{flex-wrap:nowrap;gap:4px;overflow-x:auto;scrollbar-width:none;margin-left:-10px}
@@ -179,9 +185,8 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .perf .tabs button{flex:none;white-space:nowrap;border:0;border-bottom:2px solid transparent;border-radius:0;margin-bottom:-1px;padding:16px 10px 14px;font-size:14px}
 .perf .tabs button:hover{color:var(--paper)}
 .perf .tabs button[aria-pressed=true]{background:none;color:var(--paper);border-bottom-color:var(--acc)}
-.perf{position:relative}
-.perf #pclg{position:absolute;top:0;right:24px;height:51px;align-items:center}
-@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:0 0 18px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:860px){.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:560px){.perf #pclg{order:-1;width:100%;padding-top:16px}}
 @media(max-width:420px){.perf .tabs{gap:0;margin-left:-6px}.perf .tabs button{padding:15px 6px 13px}}
 .lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12.5px var(--sans);color:var(--mute)}
 .lg i{display:inline-block;width:14px;height:8px;margin-right:7px;vertical-align:middle;border-radius:2px}
@@ -548,9 +553,8 @@ for ev, err := range sub.Events(ctx) {
   <h2>Up to 30 times the throughput of Postgres, at a fraction of the latency.</h2>
   <p class="sub">p99 latency is lower on every workload, by up to 38 times. Both run on three nodes of 2 CPUs and 2 GiB, and confirm a write only once two of them have it on disk.</p>
   <div class="perf" id="pc">
-    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">All databases</button></div></div>
-    <div class="lg" id="pclg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i><span id="pcg">Postgres 17</span></span></div>
-    <div class="set"><div><b>Nodes</b><div class="seg" id="pcn" role="group" aria-label="Nodes"><button type="button" data-v="0" aria-pressed="true">Three, quorum</button><button type="button" data-v="1" aria-pressed="false">One</button></div></div><div><b>Concurrent requests</b><div class="seg" id="pcl" role="group" aria-label="Concurrent requests"><button type="button" data-v="0" aria-pressed="true">2,048</button><button type="button" data-v="1" aria-pressed="false">32</button></div></div><label id="pcw" hidden><b>Workload</b><select></select></label></div>
+    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">All databases</button></div><div class="lg" id="pclg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i><span id="pcg">Postgres 17</span></span></div></div>
+    <div class="set"><div><b>Nodes</b><div class="seg" id="pcn" role="group" aria-label="Nodes"><button type="button" data-v="0" aria-pressed="true">Three, quorum</button><button type="button" data-v="1" aria-pressed="false">One</button></div></div><div><b>Concurrent requests</b><div class="seg" id="pcl" role="group" aria-label="Concurrent requests"><button type="button" data-v="0" aria-pressed="true">2,048</button><button type="button" data-v="1" aria-pressed="false">32</button></div></div><label id="pcw" hidden><b>Workload</b><select></select></label><span id="pci" hidden></span></div>
     <div id="pcr"></div>
   </div>
   <p class="note"><span id="pcf"></span> Requests go over 32 connections, with 1&nbsp;KiB values, in runs of 20 seconds, on 29 and 30 December 2026. With 2,048 at once, latency includes waiting in line. Transactions are written the way each database's applications usually write them, and Postgres writes checkpoints about as often as Zeta. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
@@ -705,29 +709,40 @@ for ev, err := range sub.Events(ctx) {
 
   /* performance chart */
   /* per workload: its name, what it does, and every database on three nodes and on one, each with 2,048 requests at once and with 32: thousands a second and p99 in ms, or 0 if too many failed. Zeta first, Postgres second */
-  var D=[['Orders','transactions that share popular items',[['Zeta',[28.95,119.9],[10.32,7.963]],['Postgres',[1.177,3114],[1.212,309]],['TiKV',0,[0.217,2169]],['ScyllaDB',0,[0.057,10035]]],
+  var D=[['Orders','buy 1–5 items in one transaction, some of them very popular',[['Zeta',[28.95,119.9],[10.32,7.963]],['Postgres',[1.177,3114],[1.212,309]],['TiKV',0,[0.217,2169]],['ScyllaDB',0,[0.057,10035]]],
       [['Zeta',[33.24,104.4],[16.11,4.879]],['Postgres',[2.534,1516],[2.527,148.3]],['MariaDB',[6.288,418.8],[6.144,18.27]],['Redis',[59.82,58.81],[2.492,20.24]],['TiKV',0,[0.4,981.5]],['FoundationDB',[0.701,24691],[0.727,1071]],['ScyllaDB',0,[0.26,3092]]]],
-    ['Hot transfers','a few accounts take most of them',[['Zeta',[70.95,64.29],[13.69,5.455]],['Postgres',[2.34,1746],[2.44,191.1]],['TiKV',0,[0.575,668.2]],['ScyllaDB',0,[0.111,7786]]],
+    ['Hot transfers','move money in one transaction, with a few very busy accounts',[['Zeta',[70.95,64.29],[13.69,5.455]],['Postgres',[2.34,1746],[2.44,191.1]],['TiKV',0,[0.575,668.2]],['ScyllaDB',0,[0.111,7786]]],
       [['Zeta',[83.32,68.61],[22.93,4.467]],['Postgres',[5.436,763.4],[4.752,102.2]],['MariaDB',[15.87,246],[18.12,3.985]],['Redis',[114.2,32.13],[3.513,16.72]],['TiKV',[0.634,51315],[1.134,329.7]],['FoundationDB',[1.318,22151],[1.603,280.3]],['ScyllaDB',0,[0.418,1673]]]],
-    ['Transfers','between any two accounts',[['Zeta',[69.59,71.04],[13.02,5.991]],['Postgres',[8.041,373],[8.142,8.379]],['TiKV',[4.533,794.1],[1.902,23.18]],['ScyllaDB',[3.451,1580],[1.346,107.5]]],
+    ['Transfers','move money in one transaction, between random accounts',[['Zeta',[69.59,71.04],[13.02,5.991]],['Postgres',[8.041,373],[8.142,8.379]],['TiKV',[4.533,794.1],[1.902,23.18]],['ScyllaDB',[3.451,1580],[1.346,107.5]]],
       [['Zeta',[79.22,72.58],[23.59,2.767]],['Postgres',[16.33,172],[16.49,4.06]],['MariaDB',[8.921,309.2],[12.23,6.339]],['Redis',[113.8,29.95],[13.16,9.199]],['TiKV',[4.082,887.8],[2.659,18.37]],['FoundationDB',[20.12,326.1],[6.162,23.54]],['ScyllaDB',[5.697,753.7],[2.043,106.2]]]],
-    ['Update','one record',[['Zeta',[82.2,60.61],[13.75,5.275]],['Postgres',[3.747,764.7],[3.676,34.25]],['TiKV',[7.338,607.2],[2.138,21.04]],['ScyllaDB',[3.691,8913],[2.204,59.97]]],
+    ['Update','replace the value of one record',[['Zeta',[82.2,60.61],[13.75,5.275]],['Postgres',[3.747,764.7],[3.676,34.25]],['TiKV',[7.338,607.2],[2.138,21.04]],['ScyllaDB',[3.691,8913],[2.204,59.97]]],
       [['Zeta',[113.2,51.36],[27.11,2.957]],['Postgres',[9.358,271.7],[7.984,10.62]],['MariaDB',[10.66,432.1],[11.01,7.995]],['Redis',[52.73,71.1],[12.47,9.703]],['TiKV',[8.006,499.2],[4.073,14.89]],['FoundationDB',[10.18,646.1],[4.271,56.73]],['ScyllaDB',[13.1,376.8],[4.581,46.17]]]],
-    ['Insert','with two indexes',[['Zeta',[85.82,48.09],[14.39,5.271]],['Postgres',[9.102,297],[9.165,8.041]],['TiKV',[7.9,460],[2.009,25.39]],['ScyllaDB',[7.452,1394],[1.332,92.29]]],
+    ['Insert','add a record with two indexes, one of them unique',[['Zeta',[85.82,48.09],[14.39,5.271]],['Postgres',[9.102,297],[9.165,8.041]],['TiKV',[7.9,460],[2.009,25.39]],['ScyllaDB',[7.452,1394],[1.332,92.29]]],
       [['Zeta',[110.9,52.7],[27.32,2.569]],['Postgres',[11.8,422.3],[16.7,4.439]],['MariaDB',[15.24,311.8],[16.09,5.071]],['Redis',[59.42,46.78],[13.96,8.767]],['TiKV',[7.827,486.1],[3.558,16.16]],['FoundationDB',[16.87,471.8],[4.832,36.19]],['ScyllaDB',[11.27,462.8],[3.166,66.3]]]],
-    ['Mixed','mostly reads',[['Zeta',[73.81,83.45],[31.95,4.081]],['Postgres',[17.54,221.4],[17.18,15.77]],['TiKV',[14.95,809],[6.333,26.56]],['ScyllaDB',[15.95,1174],[7.031,49.57]]],
+    ['Mixed','70% reads, 20% updates, 5% inserts, 5% scans',[['Zeta',[73.81,83.45],[31.95,4.081]],['Postgres',[17.54,221.4],[17.18,15.77]],['TiKV',[14.95,809],[6.333,26.56]],['ScyllaDB',[15.95,1174],[7.031,49.57]]],
       [['Zeta',[82.02,69.31],[40.98,3.387]],['Postgres',[37.3,95.49],[33.7,6.453]],['MariaDB',[39.6,154.5],[38.85,4.959]],['Redis',[28.3,170.2],[11.62,9.863]],['TiKV',[13.32,392.2],[9.997,18.99]],['FoundationDB',[14.58,885.8],[8.028,21.12]],['ScyllaDB',[18.15,727.6],[13.63,29.02]]]],
-    ['Read','one record by key',[['Zeta',[275.8,33.92],[140.3,0.665]],['Postgres',[182.3,75.52],[91.75,0.961]],['TiKV',[47.52,107.8],[41.08,1.91]],['ScyllaDB',[240.2,18.02],[81.38,0.977]]],
+    ['Read','fetch one record by its key',[['Zeta',[275.8,33.92],[140.3,0.665]],['Postgres',[182.3,75.52],[91.75,0.961]],['TiKV',[47.52,107.8],[41.08,1.91]],['ScyllaDB',[240.2,18.02],[81.38,0.977]]],
       [['Zeta',[296.3,34.88],[143,0.646]],['Postgres',[182.6,75.36],[94.63,0.861]],['MariaDB',[77.76,67.01],[78.44,0.859]],['Redis',[545.2,8.107],[187.9,0.418]],['TiKV',[43.56,115.3],[36.07,2.141]],['FoundationDB',[59.33,89.34],[30.47,4.711]],['ScyllaDB',[241.9,16.37],[139.8,0.575]]]],
-    ['Range scan','100 records by index',[['Zeta',[11.41,214.4],[11.45,5.155]],['Postgres',[11.74,358.8],[11.32,66.69]],['TiKV',[3.134,1408],[3.402,52.67]],['ScyllaDB',[1.668,1923],[2.631,20.34]]],
+    ['Range scan','fetch 100 records through an index',[['Zeta',[11.41,214.4],[11.45,5.155]],['Postgres',[11.74,358.8],[11.32,66.69]],['TiKV',[3.134,1408],[3.402,52.67]],['ScyllaDB',[1.668,1923],[2.631,20.34]]],
       [['Zeta',[11.49,222],[10.51,5.663]],['Postgres',[11.02,391.9],[10.62,68.19]],['MariaDB',[7.547,301.3],[7.538,68.29]],['Redis',[2.102,1013],[2.376,21.07]],['TiKV',[2.68,1144],[2.644,55.84]],['FoundationDB',0,[0.981,130.9]],['ScyllaDB',[1.916,1593],[3.059,15.13]]]],
-    ['Filtered scan','10 of 100 records, by a second index',[['Zeta',[30.61,151.4],[27.3,2.193]],['Postgres',[29.2,203.4],[25.09,68.42]],['TiKV',[10.75,413.7],[11.65,5.115]],['ScyllaDB',[2.231,1384],[2.832,19.84]]],
+    ['Filtered scan','go through 100 records, return the 10 that match',[['Zeta',[30.61,151.4],[27.3,2.193]],['Postgres',[29.2,203.4],[25.09,68.42]],['TiKV',[10.75,413.7],[11.65,5.115]],['ScyllaDB',[2.231,1384],[2.832,19.84]]],
       [['Zeta',[29.78,145.2],[27.24,2.261]],['Postgres',[28.79,205.8],[25.38,68.29]],['MariaDB',[4.83,489.7],[4.845,82.17]],['Redis',[7.409,309],[8.261,6.395]],['TiKV',[10.55,438.5],[9.721,22.21]],['FoundationDB',[6.032,757.2],[5.291,31.5]],['ScyllaDB',[2.329,1411],[3.714,12.39]]]]];
+  /* what the (i) beside a workload says, a paragraph for each | */
+  var INFO={"Orders": "A customer buys 1 to 5 of 10,000 items. The order looks up the prices, checks the stock and the customer’s credit, reduces both and is saved: all of it, or nothing.|A few items are very popular. The top one is in about a quarter of all orders, so many of them need the same record at the same moment.|With Zeta, that is one read and one transaction, sent whole. With Postgres, it is 8 to 12 round trips that hold row locks, as most applications write it.",
+    "Hot transfers": "The same transaction as Transfers, but some of the 200,000 accounts are far busier than others, like that of a popular shop.|The busiest one is part of about one transfer in seven, so many transactions need the same record at the same moment.",
+    "Transfers": "One transaction takes an amount from one account, adds it to another and records the transfer. It changes nothing if the first account would be overdrawn.|Both accounts are picked at random from 200,000, so transfers rarely meet. Zeta needs one round trip, Postgres four.",
+    "Update": "Replaces the 1 KiB value of one record, picked at random from 200,000. Its keys stay as they are.",
+    "Insert": "Adds a new 1 KiB record with a primary key and two indexed ones. One is shared by many records. The other must be unique, which the database checks.",
+    "Mixed": "Each request is drawn at random: 70% are reads, 20% updates, 5% inserts and 5% range scans, each the same as in its own row.",
+    "Read": "Fetches one 1 KiB record by its primary key, picked at random from 200,000. The answer is always the latest confirmed value.",
+    "Range scan": "Fetches all 100 records of one customer through an index, values included. That is about 100 KiB for each request.",
+    "Filtered scan": "Every customer has 100 tasks, 10 in each of ten states. This fetches one customer’s tasks in one state.|The index covers only the customer, so the database goes through all 100 tasks and returns 10."};
+  function ib(n){return '<button type="button" class="ib" data-w="'+n+'" aria-label="What '+n+' measures">i</button>'}
   var nodes=0,load=0,wl=0,m='ops',pb=$$('#pc [data-p]');
   function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v).toLocaleString('en'))+' ms':v.toFixed(1)+' k/s'}
   function bars(){var lat=m==='p99',h='';
     D.forEach(function(w){var z=w[2+nodes][0][1+load][+lat],p=w[2+nodes][1][1+load][+lat],mx=Math.max(z,p),r=lat?p/z:z/p,lo=r<1;if(lo)r=1/r;
-      h+='<div class="pr"><div class="w">'+w[0]+'<small>'+w[1]+'</small></div><div class="bars">'
+      h+='<div class="pr"><div class="w">'+w[0]+ib(w[0])+'<small>'+w[1]+'</small></div><div class="bars">'
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
         +'<div class="x'+(lo||r<1.05?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(r<1.05?'level':lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
@@ -768,7 +783,7 @@ for ev, err := range sub.Events(ctx) {
   var ACROSS=[['14.5','34.4'],['5.8','9.0']];
   var FAIR=['Each database on three nodes, where a write counts once two of them have it on disk. All three share one machine and its SSD. Zeta keeps the data of a transaction in one group: spread over three, it does %O&nbsp;k orders and %T&nbsp;k transfers a second.','Each database on one node.'];
   function draw(){press(pb,'p',m);press($$('#pcn button'),'v',''+nodes);press($$('#pcl button'),'v',''+load);
-    var all=m==='both';$('#pcw').hidden=!all;$('#pcg').textContent=all?'the others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes].replace('%O',ACROSS[load][0]).replace('%T',ACROSS[load][1]);
+    var all=m==='both';$('#pcw').hidden=$('#pci').hidden=!all;$('#pci').innerHTML=ib(D[wl][0])+'<span>'+D[wl][1]+'</span>';$('#pcg').textContent=all?'the others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes].replace('%O',ACROSS[load][0]).replace('%T',ACROSS[load][1]);
     all?scatter():bars()}
   function redraw(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');draw()}
   pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;redraw()}});
@@ -776,6 +791,25 @@ for ev, err := range sub.Events(ctx) {
   $$('#pcl button').forEach(function(b){b.onclick=function(){load=+b.dataset.v;redraw()}});
   $('#pcw select').innerHTML=D.map(function(w,i){return '<option value="'+i+'">'+w[0]+'</option>'}).join('');
   $('#pcw select').onchange=function(){wl=+this.value;redraw()};draw();
+  /* the (i): shown while hovered or focused, by a tap until the next one */
+  (function(){var tip=document.createElement('div'),cur=null,was=null,t=0;tip.className='tip';tip.id='wtip';tip.setAttribute('role','tooltip');tip.hidden=true;document.body.appendChild(tip);
+    function hide(){clearTimeout(t);if(cur)cur.removeAttribute('aria-describedby');cur=null;tip.hidden=true}
+    function later(){clearTimeout(t);t=setTimeout(hide,140)}
+    function show(b){clearTimeout(t);if(cur===b)return;hide();cur=b;b.setAttribute('aria-describedby','wtip');
+      tip.innerHTML='<b>'+b.dataset.w+'</b>'+INFO[b.dataset.w].split('|').map(function(p){return '<p>'+p+'</p>'}).join('');tip.hidden=false;
+      var r=b.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight,vw=document.documentElement.clientWidth,up=r.bottom+10+h>innerHeight&&r.top-10-h>60;
+      tip.style.left=Math.max(16,Math.min(r.left-20,vw-w-16))+scrollX+'px';tip.style.top=(up?r.top-10-h:r.bottom+10)+scrollY+'px'}
+    function ibOf(e){return e.target.closest&&e.target.closest('.ib')}
+    var pc=$('#pc');
+    pc.addEventListener('pointerover',function(e){var b=ibOf(e);if(b&&e.pointerType==='mouse')show(b)});
+    pc.addEventListener('pointerout',function(e){if(ibOf(e)&&e.pointerType==='mouse')later()});
+    tip.addEventListener('pointerenter',function(){clearTimeout(t)});tip.addEventListener('pointerleave',function(e){if(e.pointerType==='mouse')later()});
+    document.addEventListener('pointerdown',function(e){var b=ibOf(e);was=b&&b===cur&&e.pointerType!=='mouse'?b:null;if(!b&&!tip.contains(e.target))hide()});
+    pc.addEventListener('click',function(e){var b=ibOf(e);if(b){if(was===b)hide();else show(b);was=null}else hide()});
+    pc.addEventListener('focusin',function(e){var b=ibOf(e);if(b&&b.matches(':focus-visible'))show(b)});
+    pc.addEventListener('focusout',function(e){if(ibOf(e))later()});
+    pc.addEventListener('change',hide);addEventListener('resize',hide);
+    addEventListener('keydown',function(e){if(e.key==='Escape')hide()})})();
   addEventListener('resize',function(){if($('#pcr .sc')){$('#pcr').classList.remove('go');scatter()}});
   if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
     new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}
