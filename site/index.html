@@ -191,7 +191,7 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12.5px var(--sans);color:var(--mute)}
 .lg i{display:inline-block;width:14px;height:8px;margin-right:7px;vertical-align:middle;border-radius:2px}
 .pr{display:grid;grid-template-columns:200px minmax(0,1fr) 92px;gap:16px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
-.pr:first-of-type{border-top:0}
+.pr:first-of-type{border-top:0}.pr:last-child{padding-bottom:0}
 @media(max-width:640px){.pr{grid-template-columns:1fr 84px}.pr .bars{grid-column:1/-1;grid-row:2}}
 .pr .w{font-size:14.5px;line-height:1.35}
 .pr .w small{display:block;color:var(--dim);font-size:12.5px}
@@ -557,7 +557,7 @@ for ev, err := range sub.Events(ctx) {
     <div class="set"><div><b>Nodes</b><div class="seg" id="pcn" role="group" aria-label="Nodes"><button type="button" data-v="0" aria-pressed="true">Three, quorum</button><button type="button" data-v="1" aria-pressed="false">One</button></div></div><div><b>Concurrent requests</b><div class="seg" id="pcl" role="group" aria-label="Concurrent requests"><button type="button" data-v="0" aria-pressed="true">2,048</button><button type="button" data-v="1" aria-pressed="false">32</button></div></div><label id="pcw" hidden><b>Workload</b><select></select></label><span id="pci" hidden></span></div>
     <div id="pcr"></div>
   </div>
-  <p class="note"><span id="pcf"></span> Requests go over 32 connections, with 1&nbsp;KiB values, in runs of 20 seconds, on 29 and 30 December 2026. With 2,048 at once, latency includes waiting in line. Transactions are written the way each database's applications usually write them, and Postgres writes checkpoints about as often as Zeta. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
+  <p class="note"><span id="pcf"></span> Requests go over 32 connections, with 1&nbsp;KiB values, in runs of 20 seconds, on 29 and 30 December 2026. Transactions are written the way each database's applications usually write them, and Postgres writes checkpoints about as often as Zeta. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
 
   <div class="row3" style="margin-top:28px">
     <div class="pf"><div class="x">38×</div><h3>Steady under contention</h3><p>p99 of 8 ms against 309 ms, for checkouts by many customers who want the same items, on three nodes with 32 at once.</p></div>
@@ -748,7 +748,7 @@ for ev, err := range sub.Events(ctx) {
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
         +'<div class="x'+(lo||r<1.05?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(r<1.05?'level':lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
-    $('#pcr').innerHTML=h+'<p class="note">Bars start at zero. Each workload has its own scale, so compare bars within a row.</p>'}
+    $('#pcr').innerHTML=h}
   /* the table of every system, under one load or the other */
   $$('#tll button').forEach(function(b,i,all){b.onclick=function(){all.forEach(function(o,n){o.setAttribute('aria-pressed',n===i)});$$('tbody[data-l]').forEach(function(t){t.hidden=+t.dataset.l!==i})}});
   /* every system: throughput against p99, on linear axes from zero */
@@ -785,7 +785,7 @@ for ev, err := range sub.Events(ctx) {
   var ACROSS=[['14.5','34.4'],['5.8','9.0']];
   var FAIR=['Each database on three nodes, where a write counts once two of them have it on disk. All three share one machine and its SSD. Zeta keeps the data of a transaction in one group: spread over three, it does %O&nbsp;k checkouts and %T&nbsp;k transfers a second.','Each database on one node.'];
   function draw(){press(pb,'p',m);press($$('#pcn button'),'v',''+nodes);press($$('#pcl button'),'v',''+load);
-    var all=m==='both';$('#pcw').hidden=$('#pci').hidden=!all;$('#pci').innerHTML=ib(D[wl][0],D[wl][1])+pill(D[wl][0]);$('#pcg').textContent=all?'the others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes].replace('%O',ACROSS[load][0]).replace('%T',ACROSS[load][1]);
+    var all=m==='both';$('#pcw').hidden=$('#pci').hidden=!all;$('#pci').innerHTML=ib(D[wl][0],D[wl][1])+pill(D[wl][0]);$('#pcg').textContent=all?'Others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes].replace('%O',ACROSS[load][0]).replace('%T',ACROSS[load][1]);
     all?scatter():bars()}
   function redraw(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');draw()}
   pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;redraw()}});
