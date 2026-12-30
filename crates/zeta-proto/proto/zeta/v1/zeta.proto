@@ -334,6 +334,8 @@ message Request {
     DeleteRangeRequest delete_range = 28;
     SetTtlRequest set_ttl = 29;
     ShardsRequest shards = 30;
+    // Between nodes only.
+    ReadPointRequest read_point = 31;
   }
 }
 
@@ -620,6 +622,23 @@ message ScanItem {
   Record record = 2;
 }
 
+// Ask a group's leader as of when to serve a strong scan (R-HA-7). The
+// response's `ts` says so: it is `at` if that is set, which an earlier page
+// was served at.
+message ReadPointRequest {
+  uint32 group = 1;
+  optional fixed64 at = 2;
+  // The scan need not be strong, and the replica would have served it alone
+  // had the group been resolved closer to the clock (E-0154).
+  bool stale = 3;
+}
+
+// A replica of the group that has applied its log up to `index`, and has
+// nothing undecided up to that timestamp, has all that the scan may see.
+message ReadPointResponse {
+  uint64 index = 1;
+}
+
 message ScanResponse {
   repeated ScanItem items = 1;
   // Empty: no more results. A page may be short, or have no items, and
@@ -735,6 +754,7 @@ message Response {
     BatchResponse batch = 13;
     DeleteRangeResponse delete_range = 14;
     ShardsResponse shards = 17;
+    ReadPointResponse read_point = 18; // Between nodes only.
   }
 }
 

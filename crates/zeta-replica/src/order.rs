@@ -738,6 +738,8 @@ pub struct Queue<S> {
     known: BTreeMap<Id, Memory>,
     /// Finished ones whose outcome the log does not have.
     untold: BTreeSet<Id>,
+    /// Whether that got more since [`Ordered::store`] last looked.
+    more_untold: bool,
     /// The highest place in the log.
     top: u64,
     closed: u64,
@@ -762,6 +764,7 @@ impl<S: State> Queue<S> {
             stuck: BTreeSet::new(),
             known: BTreeMap::new(),
             untold: BTreeSet::new(),
+            more_untold: false,
             top: 0,
             closed: 0,
             reserved: 0,
@@ -1261,6 +1264,7 @@ impl<S: State> Queue<S> {
         let m = self.known.get_mut(&w.id).expect("it is known");
         if !m.logged {
             self.untold.insert(w.id);
+            self.more_untold = true;
             m.reply = reply;
         }
         m.known = Known::Finished {
@@ -2374,6 +2378,14 @@ impl<S: State> Group<S> {
         }
     }
 
+    /// Log the outcomes now that would wait for the next tick: another replica
+    /// needs them for a read.
+    pub fn tell(&mut self) {
+        if self.leader.is_some() {
+            self.log_outcomes();
+        }
+    }
+
     fn log_outcomes(&mut self) {
         let (l, q, limits) = self.lead_parts();
         let new = q.untold.iter().filter(|id| !l.telling.contains(id));
@@ -2500,6 +2512,13 @@ impl<S: State> Group<S> {
             l.entries.push(Entry::Reserved(l.reserving));
         }
         l.reserving
+    }
+
+    /// Whether [`Queue::state`] has every change up to `ts`, of a replica that
+    /// has applied all that the leader had when it gave a read that timestamp.
+    pub fn has_all(&self, ts: u64) -> bool {
+        let first = self.queue.waiting.keys().next();
+        first.is_none_or(|p| *p >= after(ts)) && self.queue.state.sound()
     }
 
     /// Whether [`Queue::state`] has every change to these records up to

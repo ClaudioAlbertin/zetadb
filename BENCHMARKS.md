@@ -52,7 +52,7 @@ A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32
 | FoundationDB 7.4 | 30.5 (4.7) | 4.8 (36) | 4.3 (57) | 1.0 (131) | 8.0 (21) | 6.2 (24) | 1.6 (280) | 0.7 (1,071) | 5.3 (32) |
 | ScyllaDB | 139.8 (0.6) | 3.2 (66) | 4.6 (46) | 3.1 (15) | 13.6 (29) | 2.0 (106) | 0.4 (1,673) | 0.3 (3,092) | 3.7 (12) |
 | **32 at once, 3 nodes** | | | | | | | | | |
-| **Zeta** | 140.3 (0.7) | 14.4 (5.3) | 13.8 (5.3) | 11.4 (5.2) | 32.0 (4.1) | 13.0 (6.0) | 13.7 (5.5) | 10.3 (8.0) | 27.3 (2.2) |
+| **Zeta** | 140.3 (0.7) | 14.4 (5.3) | 13.8 (5.3) | 12.9 (5.6) | 32.0 (4.1) | 13.0 (6.0) | 13.7 (5.5) | 10.3 (8.0) | 23.0 (3.4) |
 | **Zeta, across groups** |  |  |  |  |  | 9.0 (19) | 8.9 (14) | 5.8 (18) |  |
 | Postgres 17, quorum | 91.8 (1.0) | 9.2 (8.0) | 3.7 (34) | 11.3 (67) | 17.2 (16) | 8.1 (8.4) | 2.4 (191) | 1.2 (309) | 25.1 (68) |
 | TiKV 8.5 | 41.1 (1.9) | 2.0 (25) | 2.1 (21) | 3.4 (53) | 6.3 (27) | 1.9 (23) | 0.6 (668) | 0.2 (2,169) | 11.6 (5.1) |
@@ -66,7 +66,7 @@ A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32
 | FoundationDB 7.4 | 59.3 (89) | 16.9 (472) | 10.2 (646) | failed | 14.6 (886) | 20.1 (326) | 1.3 (22,151) | 0.7 (24,691) | 6.0 (757) |
 | ScyllaDB | 241.9 (16) | 11.3 (463) | 13.1 (377) | 1.9 (1,593) | 18.1 (728) | 5.7 (754) | failed | failed | 2.3 (1,411) |
 | **2,048 at once, 3 nodes** | | | | | | | | | |
-| **Zeta** | 275.8 (34) | 85.8 (48) | 82.2 (61) | 11.4 (214) | 73.8 (83) | 69.6 (71) | 71.0 (64) | 28.9 (120) | 30.6 (151) |
+| **Zeta** | 275.8 (34) | 85.8 (48) | 82.2 (61) | 21.4 (232) | 73.8 (83) | 69.6 (71) | 71.0 (64) | 28.9 (120) | 61.2 (85) |
 | **Zeta, across groups** |  |  |  |  |  | 34.4 (102) | 29.0 (131) | 14.5 (242) |  |
 | Postgres 17, quorum | 182.3 (76) | 9.1 (297) | 3.7 (765) | 11.7 (359) | 17.5 (221) | 8.0 (373) | 2.3 (1,746) | 1.2 (3,114) | 29.2 (203) |
 | TiKV 8.5 | 47.5 (108) | 7.9 (460) | 7.3 (607) | 3.1 (1,408) | 14.9 (809) | 4.5 (794) | failed | failed | 10.8 (414) |
@@ -75,12 +75,13 @@ A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32
 - **Failed:** more than one request in a thousand did, so the result does not count. FoundationDB's scans at 2,048 at once all timed out, after which it answered nothing, so W5 and W7 to W9 were measured again from a fresh start. TiKV's store stopped while the tasks of W9 loaded, so W9 was repeated. The others failed on contended records, in W7z and W8, where requests ran out of time or retries.
 - **Across groups:** the keyspaces of a transaction lie in three groups, each led by a different node.
 - **At 2,048 at once, latency includes waiting in line,** above all for Postgres and MariaDB, which run one request at a time on each connection. So at most 32 of their writes share a sync of the disk, where 2,048 of Zeta's can.
-- **Where others are ahead of Zeta:** Redis in reads, and at 2,048 at once in transfers and orders too, each of which is a script on its one main thread. Postgres scans as fast, though with a higher p99.
+- **Where others are ahead of Zeta:** Redis in reads, and at 2,048 at once in transfers and orders too, each of which is a script on its one main thread. On one node, Postgres scans as fast, though with a higher p99. On three, it does slightly more filtered scans at 32 at once.
 - **W7 and W8 are not transactions in ScyllaDB,** which has none across records. It takes their steps one by one, and others can see one half done.
 - **W9 is less work for TiKV and FoundationDB,** which do not filter: their client reads only the 10 records that match, picked by index entries that hold the status. The others go through 100.
 - **MariaDB hung** in its first run at 2,048 at once, waiting for writes to the disk that never ended, until the virtual machine was restarted. The numbers are of a second run, which was whole.
+- **Zeta's W4 and W9 on three nodes were measured again** the same evening, once strong scans ran on every replica (E-0348): medians of three rounds, otherwise measured the same way. The build before the change, taking turns with it, did 10.2 and 22.6 k at 32 at once and 11.3 and 28.5 k at 2,048. W5 holds a few scans and gained too, but keeps its older number here.
 - **Noise.** With one round, differences below about 15 % say nothing. Redis's inserts varied between 4 and 14 k at 32 at once.
-- **Raw rows:** `bench-results/20261229-200231.jsonl`, `20261229-233440.jsonl`, `20261230-004702.jsonl`, `20261230-011902.jsonl`, `20261230-012302.jsonl`, `20261230-014114.jsonl`, `20261230-014541.jsonl`, `20261230-014711.jsonl`, `20261230-014942.jsonl`. In the second, the rows of MariaDB at 2,048 at once are from before it hung.
+- **Raw rows:** `bench-results/20261229-200231.jsonl`, `20261229-233440.jsonl`, `20261230-004702.jsonl`, `20261230-011902.jsonl`, `20261230-012302.jsonl`, `20261230-014114.jsonl`, `20261230-014541.jsonl`, `20261230-014711.jsonl`, `20261230-014942.jsonl`, and for W4 and W9 on three nodes `20261230-190353.jsonl`, `20261230-191311.jsonl` and `20261230-195541.jsonl`. In the second, the rows of MariaDB at 2,048 at once are from before it hung.
 
 ## Storage engines (2026-12-21)
 

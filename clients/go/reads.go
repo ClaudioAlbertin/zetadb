@@ -309,7 +309,7 @@ func newScan(keyspace string, what Span, opts []ScanOption) (*pb.ScanRequest, *i
 
 // scan reads one page, which can be short, or even empty, and not the last.
 func (c *Client) scan(ctx context.Context, req *pb.ScanRequest) (*ScanPage, error) {
-	resp, err := c.sendRead(ctx, req.Keyspace, &pb.Request{Op: &pb.Request_Scan{Scan: req}})
+	resp, err := c.sendScan(ctx, req)
 	if err != nil {
 		return nil, err
 	}

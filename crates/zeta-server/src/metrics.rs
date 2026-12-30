@@ -20,7 +20,7 @@ use crate::trace::{STAGES, Spent};
 
 /// Operation names, the `op` label. The last is a request without a
 /// decodable operation.
-pub const OPS: [&str; 21] = [
+pub const OPS: [&str; 22] = [
     "create_keyspace",
     "create_index",
     "put",
@@ -41,6 +41,7 @@ pub const OPS: [&str; 21] = [
     "delete_range",
     "set_ttl",
     "shards",
+    "read_point",
     "invalid",
 ];
 
@@ -67,6 +68,7 @@ pub fn op_index(op: Option<&Op>) -> usize {
         Some(Op::DeleteRange(_)) => 17,
         Some(Op::SetTtl(_)) => 18,
         Some(Op::Shards(_)) => 19,
+        Some(Op::ReadPoint(_)) => 20,
         None => INVALID,
     }
 }
@@ -424,6 +426,8 @@ pub struct Gauges {
     pub scans: Sharded<Scans>,
     /// Requests sent on to the leader of their group.
     pub forwarded: AtomicU64,
+    /// Strong scans that this node served without leading their group.
+    pub followed: AtomicU64,
     /// Times a connection was not read further until one of its requests
     /// was answered.
     pub conn_waits: AtomicU64,
@@ -443,6 +447,7 @@ impl Gauges {
             traffic: Sharded::default(),
             scans: Sharded::default(),
             forwarded: AtomicU64::new(0),
+            followed: AtomicU64::new(0),
             conn_waits: AtomicU64::new(0),
             cross_retries: AtomicU64::new(0),
         }
@@ -487,6 +492,8 @@ pub struct GroupStatus {
     /// read as a strong one because the group was not resolved far
     /// enough, in milliseconds of wall time; 0 if never (E-0154).
     pub stale_reads_at: AtomicU64,
+    /// The log index that a scan here last waited for in vain (R-HA-7).
+    pub missed: AtomicU64,
     /// Woken after the group wrote anything, for change feeds that wait for
     /// something new. `write_mark` is the database's when it last was.
     pub written: tokio::sync::Notify,

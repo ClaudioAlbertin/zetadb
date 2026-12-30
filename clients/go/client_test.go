@@ -945,6 +945,9 @@ func TestWhichDeadlineCounts(t *testing.T) {
 func TestScansCrossShortPages(t *testing.T) {
 	// Of ten records, one answer holds none, and the others at most two.
 	addr, _ := fakeServer(t, func(req *pb.Request) *pb.Response {
+		if req.GetNodes() != nil {
+			return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{}}}
+		}
 		scan := req.GetScan()
 		at := 0
 		if c := scan.GetCursor(); len(c) > 0 {
@@ -1238,6 +1241,90 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(near, [3]int{30, 0, 0}) // Holding it before near.
 	change(func() { list[0].Live = false })
 	reached(near, [3]int{0, 15, 15}) // No holder: any near one.
+}
+
+// Strong scans go to every node in turn, all pages of one to the same, and none
+// to a node that cannot be reached.
+// spec: R-HA-7, R-CONS-2, R-WIRE-2
+func TestScansGoToEveryNode(t *testing.T) {
+	var mu sync.Mutex
+	var list []*pb.Node
+	var nodes []int
+	var cursors [][]byte
+	for i := range 3 {
+		addr, _ := fakeServer(t, func(r *pb.Request) *pb.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			if r.GetNodes() != nil {
+				var all []*pb.Node
+				for _, n := range list {
+					all = append(all, proto.CloneOf(n))
+				}
+				return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{Nodes: all}}}
+			}
+			at := r.GetScan().GetCursor()
+			nodes, cursors = append(nodes, i), append(cursors, at)
+			next := byte(1)
+			if len(at) > 0 {
+				next = at[0] + 1
+			}
+			page := &pb.ScanResponse{}
+			if next < 4 {
+				page.Cursor = []byte{next}
+			}
+			return &pb.Response{Result: &pb.Response_Scan{Scan: page}}
+		})
+		mu.Lock()
+		list = append(list, &pb.Node{Slot: uint64(i + 1), Addr: addr, Live: true})
+		mu.Unlock()
+	}
+	c, err := Connect(t.Context(), list[0].Addr)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	all := KeyRange(Unbounded(), Unbounded())
+	_, err = c.ScanPage(t.Context(), "k", all, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		c.shared.mu.Lock()
+		defer c.shared.mu.Unlock()
+		return len(c.shared.live) == 3
+	}, 5*time.Second, 10*time.Millisecond)
+	// The first page of one goes elsewhere if its node cannot be reached.
+	scans := func(lost int) (got [3]int) {
+		t.Helper()
+		for range 12 {
+			mu.Lock()
+			nodes, cursors = nil, nil
+			mu.Unlock()
+			for _, err := range c.Scan(t.Context(), "k", all) {
+				require.NoError(t, err)
+			}
+			mu.Lock()
+			require.Equal(t, [][]byte{nil, {1}, {2}, {3}}, cursors)
+			for _, n := range nodes[lost:] {
+				require.Equal(t, nodes[lost], n, "pages of one scan went to %v", nodes)
+			}
+			got[nodes[lost]]++
+			mu.Unlock()
+		}
+		return got
+	}
+	require.Equal(t, [3]int{4, 4, 4}, scans(0))
+	// One that is gone gets no more than one of them, which goes on elsewhere.
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	gone.Close()
+	c.shared.mu.Lock()
+	c.shared.live = slices.Clone(c.shared.live)
+	c.shared.live[2].Addr = gone.Addr().String()
+	c.shared.mu.Unlock()
+	got := scans(1)
+	require.True(t, got[2] == 0 && got[0] >= 5 && got[1] >= 5, "%v", got)
+	c.shared.mu.Lock()
+	require.Len(t, c.shared.live, 2)
+	c.shared.mu.Unlock()
+	_, err = c.ScanPage(t.Context(), "k", all, ScanCursor{1})
+	require.ErrorIs(t, err, ErrInvalidArgument)
 }
 
 // Times outside of what a timestamp holds become the nearest one.

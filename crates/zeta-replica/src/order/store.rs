@@ -382,6 +382,7 @@ impl Ordered {
 
     /// The same for an entry that this replica proposed.
     pub fn apply_ours(&mut self, now_ms: u64, entries: &[Entry], at: u64) -> io::Result<()> {
+        self.group.reads().reach(at);
         self.group.committed(now_ms, entries);
         self.store(Some(at))
     }
@@ -392,6 +393,9 @@ impl Ordered {
     /// engine's state becomes durable or goes elsewhere
     /// ([`Ordered::store_rows`]).
     pub fn store(&mut self, at: Option<u64>) -> io::Result<()> {
+        if std::mem::take(&mut self.group.queue.more_untold) {
+            self.group.reads().leave_untold();
+        }
         let state = &mut self.group.queue.state;
         let sent = super::take_all(&mut state.sent);
         if self.db.touch_sessions(&sent) > MAX_UNSTORED {
@@ -452,6 +456,7 @@ impl Ordered {
             }
         };
         if !self.group.leads() && applied >= from {
+            self.group.reads().reach(applied);
             self.group.lead();
         }
     }

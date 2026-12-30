@@ -1,10 +1,9 @@
 package zeta
 
 import (
-	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
-	"hash/fnv"
 	"slices"
 	"time"
 
@@ -244,6 +243,8 @@ func (s *shared) open(addr string, d *dial) {
 	switch {
 	case err != nil:
 		s.forgetLeaderLocked(addr)
+		// No reads that others serve go there until the nodes are listed again.
+		s.live = slices.DeleteFunc(slices.Clone(s.live), func(n Node) bool { return n.Addr == addr })
 		d.err = err
 	case s.isClosed():
 		cn.close()
@@ -289,6 +290,7 @@ func (s *shared) dropConn(cn *conn) {
 	cn.retire()
 }
 
+// forgetLeaderLocked forgets that the node at addr leads anything.
 func (s *shared) forgetLeaderLocked(addr string) {
 	for i, l := range s.leaders {
 		if l == addr {
@@ -377,21 +379,48 @@ func (c *Client) sendRead(ctx context.Context, keyspace string, req *pb.Request)
 	}
 	to := ""
 	if spread {
-		to = c.pickNode(group, req.GetScan())
+		_, to = c.pickNode(group, nil)
 	}
 	return c.sendTo(ctx, req, group, to, deadline, new(bool))
 }
 
-// pickNode returns a node for a read any replica of group group may serve: a
-// live one holding it in the client's zone, else any live one holding it, in
-// turn. If none is known to hold it, any live node, which passes the read on; a
-// seed until they have been listed. It lists them again now and then, while
-// there are such reads.
-//
-// All pages of one scan go to one node, picked from what the scan asks for:
-// the node that served the first page holds the snapshot's history while the
-// scan runs (E-0152). Another node coming or going does not change which.
-func (c *Client) pickNode(group uint32, scan *pb.ScanRequest) string {
+// sendScan reads a page of a scan, which any replica serves, whatever its mode
+// (R-HA-7). Its cursor begins with the node that served it, or is empty after
+// the last page: that node holds the snapshot's history while the scan runs
+// (E-0152), so all its pages go there.
+func (c *Client) sendScan(ctx context.Context, scan *pb.ScanRequest) (*pb.Response, error) {
+	deadline := c.deadline(ctx)
+	group, err := c.groupOf(ctx, deadline, scan.Keyspace)
+	if err != nil {
+		return nil, err
+	}
+	var node *uint64
+	cursor := scan.Cursor
+	if len(cursor) > 0 {
+		if len(cursor) < 8 {
+			return nil, invalid("bad scan cursor")
+		}
+		node, cursor = new(binary.LittleEndian.Uint64(cursor)), cursor[8:]
+	}
+	slot, to := c.pickNode(group, node)
+	req := &pb.Request{Read: c.readMode(), Op: &pb.Request_Scan{Scan: &pb.ScanRequest{
+		Keyspace: scan.Keyspace, Index: scan.Index, Start: scan.Start, End: scan.End,
+		Reverse: scan.Reverse, Limit: scan.Limit, Cursor: cursor, Filters: scan.Filters,
+	}}}
+	resp, err := c.sendTo(ctx, req, group, to, deadline, new(bool))
+	if s := resp.GetScan(); err == nil && len(s.GetCursor()) > 0 {
+		s.Cursor = append(binary.LittleEndian.AppendUint64(nil, slot), s.Cursor...)
+	}
+	return resp, err
+}
+
+// pickNode returns a node for a read any replica of group group may serve, by
+// slot and address: a live one holding it in the client's zone, else any live
+// one holding it, in turn. If none is known to hold it, any live node, which
+// passes the read on; a seed, whose slot is not known and given as 0, until
+// they have been listed. It lists them again now and then, while there are such
+// reads. It is the node with slot again, if given, while that is live.
+func (c *Client) pickNode(group uint32, again *uint64) (uint64, string) {
 	s := c.shared
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -399,13 +428,20 @@ func (c *Client) pickNode(group uint32, scan *pb.ScanRequest) string {
 		s.listDue = now.Add(listNodesEvery)
 		go c.listNodes()
 	}
+	if again != nil {
+		for _, n := range s.live {
+			if n.Slot == *again {
+				return n.Slot, n.Addr
+			}
+		}
+	}
 	var holders []uint64
 	if int(group) < len(s.holders) {
 		holders = s.holders[group].GetSlots()
 	}
 	// The best nodes there are: holding the group and near, only holding it,
 	// only near, any.
-	var kinds [4][]string
+	var kinds [4][]Node
 	for _, n := range s.live {
 		kind := 0
 		if !slices.Contains(holders, n.Slot) {
@@ -414,36 +450,16 @@ func (c *Client) pickNode(group uint32, scan *pb.ScanRequest) string {
 		if c.zone != "" && n.Zone != c.zone {
 			kind++
 		}
-		kinds[kind] = append(kinds[kind], n.Addr)
+		kinds[kind] = append(kinds[kind], n)
 	}
-	nodes := s.seeds
-	for _, k := range kinds {
-		if len(k) > 0 {
-			nodes = k
-			break
+	for _, nodes := range kinds {
+		if len(nodes) > 0 {
+			s.nextSeed++
+			n := nodes[s.nextSeed%uint32(len(nodes))]
+			return n.Slot, n.Addr
 		}
 	}
-	if scan == nil {
-		s.nextSeed++
-		return nodes[s.nextSeed%uint32(len(nodes))]
-	}
-	same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
-		Start: scan.Start, End: scan.End, Reverse: scan.Reverse,
-		Filters: scan.Filters,
-	}
-	// An error only means that the request itself will fail.
-	fields, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)
-	// The node that hashes highest with the scan.
-	return slices.MaxFunc(nodes, func(a, b string) int {
-		return cmp.Compare(scanHash(fields, a), scanHash(fields, b))
-	})
-}
-
-func scanHash(fields []byte, addr string) uint64 {
-	h := fnv.New64a()
-	h.Write(fields)
-	h.Write([]byte(addr))
-	return h.Sum64()
+	return 0, s.nextSeedLocked()
 }
 
 // listNodes learns which nodes are live, and what they hold. After an error,

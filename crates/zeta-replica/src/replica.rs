@@ -2383,6 +2383,14 @@ impl Replica {
         self.order.is_some()
     }
 
+    /// Whether this replica, which need not lead, can serve a strong read
+    /// that the leader gave timestamp `ts` when it had applied up to `index`
+    /// ([`order::Reads::index`]).
+    pub fn caught_up(&self, ts: u64, index: u64) -> bool {
+        let has_all = |o: &order::Ordered| o.group.has_all(ts);
+        !self.order_paused() && self.applied >= index && self.order.as_ref().is_some_and(has_all)
+    }
+
     /// What the node's clock last gave out or saw (R-TXN-7).
     pub fn clock(&self) -> u64 {
         self.hlc.peek()
@@ -3069,6 +3077,11 @@ impl Replica {
         let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
         let cmd = ipb::Command::decode(data)
             .map_err(|e| bad(format!("undecodable command at {index}: {e}")))?;
+        // Another replica that serves a read needs what any command does, be it
+        // that a shard left (R-HA-7).
+        if let Some(o) = &self.order {
+            o.group.reads().reach(index);
+        }
         let at = Some(index);
         self.db.stamp_next(cmd.ts);
         self.db.set_cdc_retention(cmd.cdc_retention_ms);

@@ -181,7 +181,7 @@ struct Shared {
     /// (R-CONS-6).
     session_ts: AtomicU64,
     next_seed: AtomicUsize,
-    /// The live nodes and what they hold, for reads that need not be strong.
+    /// The live nodes and what they hold, for reads that any replica serves.
     nodes: Mutex<LiveNodes>,
     /// The cluster's groups, learned on connecting.
     groups: AtomicU32,
@@ -882,7 +882,7 @@ impl Client {
     /// A page of a scan. It can hold fewer records than `req.limit`, or
     /// even none (R-API-9): only one without a cursor is the last.
     pub async fn scan(&self, req: &ScanRequest) -> Result<ScanPage, Error> {
-        let op = pb::request::Op::Scan(pb::ScanRequest {
+        let scan = pb::ScanRequest {
             keyspace: req.keyspace.clone(),
             index: req.index.clone().unwrap_or_default(),
             start: Some(wire::bound_to_pb(&req.start)),
@@ -895,23 +895,14 @@ impl Client {
                 .map(bytes::Bytes::from)
                 .unwrap_or_default(),
             filters: wire::filters_to_pb(&req.filters),
-        });
-        match self.call_ts(op).await? {
-            (pb::response::Result::Scan(s), ts) => Ok(ScanPage {
-                ts,
-                items: s
-                    .items
-                    .into_iter()
-                    .map(wire::scan_item_from_pb)
-                    .collect::<Result<_, _>>()?,
-                cursor: if s.cursor.is_empty() {
-                    None
-                } else {
-                    Some(s.cursor.to_vec())
-                },
-            }),
-            _ => Err(unavailable("unexpected response type")),
-        }
+        };
+        let (s, ts) = self.send_scan(scan).await?;
+        let items = s.items.into_iter().map(wire::scan_item_from_pb);
+        Ok(ScanPage {
+            ts,
+            items: items.collect::<Result<_, _>>()?,
+            cursor: (!s.cursor.is_empty()).then(|| s.cursor.to_vec()),
+        })
     }
 
     /// One page of a keyspace's change feed (R-CDC-1), from any replica. If
@@ -1705,6 +1696,95 @@ pub(crate) mod tests {
         assert_eq!(reached(&near).await, [0, 15, 15], "no holder: any near one");
     }
 
+    /// Strong scans go to every node in turn, all pages of one to the same, and
+    /// none to a node that cannot be reached.
+    // spec: R-HA-7, R-CONS-2, R-WIRE-2
+    #[tokio::test]
+    async fn scans_go_to_every_node() {
+        let list = Arc::new(Mutex::new(Vec::<pb::Node>::new()));
+        // Which node got a page after which cursor.
+        let pages = Arc::new(Mutex::new(Vec::<(usize, Vec<u8>)>::new()));
+        let mut addrs = Vec::new();
+        for i in 0..3 {
+            let (nodes, seen) = (list.clone(), pages.clone());
+            let addr = fake_node(
+                move |op| {
+                    Some(match op {
+                        pb::request::Op::Nodes(_) => {
+                            pb::response::Result::Nodes(pb::NodesResponse {
+                                nodes: nodes.lock().unwrap().clone(),
+                                replication_factor: 3,
+                                groups: 1,
+                            })
+                        }
+                        pb::request::Op::Scan(s) => {
+                            seen.lock().unwrap().push((i, s.cursor.to_vec()));
+                            let next = s.cursor.first().map_or(1, |n| n + 1);
+                            let cursor = if next < 4 { vec![next] } else { vec![] };
+                            pb::response::Result::Scan(pb::ScanResponse {
+                                items: vec![],
+                                cursor: cursor.into(),
+                            })
+                        }
+                        op => panic!("{op:?}"),
+                    })
+                },
+                |_| true,
+            )
+            .await;
+            addrs.push(addr);
+            list.lock().unwrap().push(pb::Node {
+                slot: i as u64 + 1,
+                addr: addr.to_string(),
+                live: true,
+                ..Default::default()
+            });
+        }
+        let c = Client::connect(addrs[0]).await.unwrap();
+        let all = ScanRequest::prefix("k", None, tuple![], 10);
+        c.scan(&all).await.unwrap();
+        while c.shared.nodes.lock().unwrap().list.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The first page of one goes elsewhere if its node cannot be reached.
+        let scan = async |lost: usize| {
+            pages.lock().unwrap().clear();
+            let mut req = all.clone();
+            loop {
+                req.cursor = c.scan(&req).await.unwrap().cursor;
+                if req.cursor.is_none() {
+                    break;
+                }
+            }
+            let pages = std::mem::take(&mut *pages.lock().unwrap());
+            let cursors: Vec<_> = pages.iter().map(|(_, c)| c.clone()).collect();
+            assert_eq!(cursors, [vec![], vec![1], vec![2], vec![3]]);
+            let node = pages[lost].0;
+            assert!(pages[lost..].iter().all(|(n, _)| *n == node), "{pages:?}");
+            node
+        };
+        let mut got = [0; 3];
+        for _ in 0..12 {
+            got[scan(0).await] += 1;
+        }
+        assert_eq!(got, [4, 4, 4]);
+        // One that is gone gets no more than one of them, which goes on elsewhere.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        c.shared.nodes.lock().unwrap().list[2].addr = at;
+        let mut got = [0; 3];
+        for _ in 0..12 {
+            got[scan(1).await] += 1;
+        }
+        assert!(got[2] == 0 && got[0] >= 5 && got[1] >= 5, "{got:?}");
+        assert_eq!(c.shared.nodes.lock().unwrap().list.len(), 2);
+        let mut bad = all.clone();
+        bad.cursor = Some(vec![1]);
+        let refused = c.scan(&bad).await.unwrap_err();
+        assert!(matches!(refused, Error::InvalidArgument(_)), "{refused}");
+    }
+
     /// A connection that brings no answers is given up on, though every call
     /// on it ends before its own deadline because its caller drops it.
     #[tokio::test]
@@ -1729,8 +1809,12 @@ pub(crate) mod tests {
     async fn scans_cross_short_pages() {
         // Of ten records, one answer holds none, and the others at most two.
         let addr = fake_server(|op| {
-            let pb::request::Op::Scan(scan) = op else {
-                panic!("not a scan")
+            let scan = match op {
+                pb::request::Op::Scan(scan) => scan,
+                pb::request::Op::Nodes(_) => {
+                    return pb::response::Result::Nodes(pb::NodesResponse::default());
+                }
+                op => panic!("not a scan: {op:?}"),
             };
             let mut at = scan.cursor.first().copied().unwrap_or(0);
             let mut items = Vec::new();
