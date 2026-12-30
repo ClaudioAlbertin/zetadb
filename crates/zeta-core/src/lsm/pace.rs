@@ -26,6 +26,8 @@ use std::sync::{Mutex, TryLockError};
 /// How far behind storage is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Debt {
+    /// How full the memtable being written is, in percent.
+    pub active_percent: usize,
     /// Frozen memtables waiting for a flush, and the most allowed before a
     /// writer flushes one itself.
     pub frozen: usize,

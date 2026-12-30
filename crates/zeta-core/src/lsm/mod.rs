@@ -963,6 +963,7 @@ impl Lsm {
     pub fn debt(&self) -> pace::Debt {
         let v = self.version();
         pace::Debt {
+            active_percent: v.mem.bytes().saturating_mul(100) / self.opts.memtable_bytes.max(1),
             frozen: v.frozen.len(),
             max_frozen: self.opts.max_frozen,
             l0_runs: v.l0.len(),
