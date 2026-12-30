@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zetadb | Predictably fast. Hard to break.</title>
-<meta name="description" content="Zeta is a distributed key-value database with high throughput and low, steady latency. Every write is on disk in several data centers before it is confirmed, and every node adds capacity.">
+<meta name="description" content="Zeta is a distributed key-value database built for high throughput and low, steady latency. It can lose whole zones and keep every confirmed write, failover is near-instant, and no single query or client can take it down.">
 <meta name="theme-color" content="#0D0F14">
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEyIDggNzYgMTMwIiByb2xlPSJpbWciIGFyaWEtbGFiZWw9InpldGFkYiI+CjxyZWN0IHg9IjE0IiB5PSIxMCIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iMTQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjE4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSIyMiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI2Mi45MSIgeT0iMjYiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNTguNTciIHk9IjMwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjU0LjIyIiB5PSIzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSI0OS44NyIgeT0iMzgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNDUuNTIiIHk9IjQyIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjQxLjE3IiB5PSI0NiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIzNi44MyIgeT0iNTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMzIuNDgiIHk9IjU0IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjI4LjEzIiB5PSI1OCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIyMy43OCIgeT0iNjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTkuNDMiIHk9IjY2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE1LjA5IiB5PSI3MCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iNzQiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9Ijc4IiB3aWR0aD0iNzIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyI+PC9yZWN0PjxyZWN0IHg9IjE0IiB5PSI4MiIgd2lkdGg9IjcyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiPjwvcmVjdD48cmVjdCB4PSIxNCIgeT0iODYiIHdpZHRoPSI3MiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIj48L3JlY3Q+PHJlY3QgeD0iNjEuODMiIHk9IjkwIiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjU3LjQ4IiB5PSI5NCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI1My4xMyIgeT0iOTgiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iNDguNzgiIHk9IjEwMiIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSI0NC40MyIgeT0iMTA2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjQwLjA5IiB5PSIxMTAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMzUuNzQiIHk9IjExNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD48cmVjdCB4PSIzMS4zOSIgeT0iMTE4IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjI3LjA0IiB5PSIxMjIiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMjIuNyIgeT0iMTI2IiB3aWR0aD0iMjIiIGhlaWdodD0iMiIgZmlsbD0iI0YzRjFFQyIgb3BhY2l0eT0iMC41NSI+PC9yZWN0PjxyZWN0IHg9IjE4LjM1IiB5PSIxMzAiIHdpZHRoPSIyMiIgaGVpZ2h0PSIyIiBmaWxsPSIjRjNGMUVDIiBvcGFjaXR5PSIwLjU1Ij48L3JlY3Q+PHJlY3QgeD0iMTQiIHk9IjEzNCIgd2lkdGg9IjIyIiBoZWlnaHQ9IjIiIGZpbGw9IiNGM0YxRUMiIG9wYWNpdHk9IjAuNTUiPjwvcmVjdD4KPC9zdmc+">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600&family=Inter:wght@400..600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#0D0F14;--bg2:#12151c;--line:#222733;--paper:#F3F1EC;--mute:#9AA0AE;--dim:#6b7183;--acc:#4C6FFF;--acc2:#9fb1ff;--ok:#6fd3a0;--bad:#ff7a7a;--str:#e0c38c;
 --stripe:repeating-linear-gradient(to bottom,rgba(243,241,236,.07) 0 2px,transparent 2px 4px);
---sans:'Inter',system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
+--sans:'Inter',system-ui,sans-serif;--head:'IBM Plex Sans',var(--sans);--mono:'JetBrains Mono',ui-monospace,Menlo,monospace}
 *{box-sizing:border-box;margin:0}
 html{scroll-behavior:smooth;background:var(--bg)}
 body{text-wrap:pretty}h1,h2,h3{text-wrap:balance}
@@ -35,11 +35,17 @@ nav .links a{text-decoration:none}nav .links a:hover{color:var(--paper)}
 .hero{position:relative;padding:76px 0 64px;overflow:hidden}
 .hero::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(to bottom,rgba(243,241,236,.1) 0 2px,transparent 2px 4px);-webkit-mask-image:radial-gradient(ellipse 80% 100% at 88% 0%,#000 10%,transparent 75%);mask-image:radial-gradient(ellipse 80% 100% at 88% 0%,#000 10%,transparent 75%)}
 .hero .wrap{position:relative}
+.stacks{position:absolute;right:-92px;top:-34px;width:600px;height:540px;pointer-events:none}
+.stacks canvas{width:100%;height:100%;display:block;-webkit-mask-image:linear-gradient(transparent,#000 14%,#000 84%,transparent);mask-image:linear-gradient(transparent,#000 14%,#000 84%,transparent)}
+.hero .wrap>:not(.stacks){position:relative}
+@media(min-width:861px){.hero .lede{max-width:28em}}
+@media(max-width:1130px){.stacks{right:-34px;width:470px}}
+@media(max-width:860px){.hero .wrap{display:flex;flex-direction:column;align-items:stretch}.stacks{position:relative;right:auto;top:auto;width:auto;height:300px;margin:28px -12px 0;order:1}.hero .mini{order:2;margin-top:20px}}
 .hero .logo{width:min(280px,65%);margin:0 0 40px -4px}
 .hero .logo svg{width:100%;height:auto;display:block}
-h1{font:600 clamp(36px,5.4vw,62px)/1.04 var(--sans);letter-spacing:-.04em;max-width:13em}
-h1 em{font-style:normal;color:var(--acc)}
-.lede{font-size:clamp(17px,1.6vw,19px);color:var(--mute);max-width:34em;margin-top:22px}
+h1{font:500 clamp(38px,5.6vw,66px)/1.05 var(--head);letter-spacing:-.032em;max-width:13em}
+h1 em{font-style:normal;color:var(--acc);display:block}
+.lede{font-size:clamp(17px,1.6vw,18.5px);line-height:1.62;letter-spacing:-.006em;color:#a9afbd;max-width:34em;margin-top:24px;text-wrap:pretty}
 .cta{display:flex;gap:12px;flex-wrap:wrap;margin-top:32px}
 .btn{font:500 15px var(--sans);text-decoration:none;padding:11px 20px;border-radius:8px;border:1px solid var(--line);display:inline-flex;align-items:center;gap:9px}
 .btn.p{background:var(--paper);color:var(--bg);border-color:var(--paper)}
@@ -50,7 +56,7 @@ h1 em{font-style:normal;color:var(--acc)}
 section{padding:84px 0;border-top:1px solid var(--line)}
 section .wrap{position:relative}
 .eyebrow{font:500 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--acc);margin-bottom:14px}
-h2{font:600 clamp(26px,3.3vw,38px)/1.12 var(--sans);letter-spacing:-.03em;max-width:21em}
+h2{font:600 clamp(26px,3.3vw,38px)/1.12 var(--head);letter-spacing:-.03em;max-width:21em}
 .sub{color:var(--mute);max-width:38em;margin-top:14px;font-size:17px}
 h3{font:600 18px/1.3 var(--sans);letter-spacing:-.015em;margin-bottom:6px}
 .grid{display:grid;gap:16px;margin-top:40px}
@@ -62,7 +68,7 @@ h3{font:600 18px/1.3 var(--sans);letter-spacing:-.015em;margin-bottom:6px}
 .from{padding:0;overflow:hidden}
 .from .fh{padding:20px 24px 18px;border-bottom:1px solid var(--line);background:linear-gradient(rgba(76,111,255,.1),rgba(76,111,255,.03))}
 .from .fh span{display:block;font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin-bottom:4px}
-.from .fh b{display:block;font:600 24px/1.2 var(--sans);letter-spacing:-.02em;color:var(--paper)}
+.from .fh b{display:block;font:600 24px/1.2 var(--head);letter-spacing:-.02em;color:var(--paper)}
 .from .fb{padding:20px 24px 22px}
 .from .fb h3{color:var(--mute);font-weight:500}
 .k{font:500 11px var(--mono);color:var(--acc);letter-spacing:.08em;text-transform:uppercase;display:block;margin-bottom:12px}
@@ -156,11 +162,72 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .also div{padding:14px 0;border-top:1px solid var(--line);font-size:14.5px;color:var(--mute)}
 .also b{display:block;color:var(--paper);font-weight:500;margin-bottom:2px}
 
+/* inside: the cluster in three dimensions, drawn by cluster-view.js */
+.c3{max-width:1280px;margin:36px auto 0;padding:0 28px}
+.c3 .box{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg)}
+.c3 .tabs{flex-wrap:nowrap;gap:4px;overflow-x:auto;scrollbar-width:none;padding:0 14px;background:var(--bg2);border-bottom:1px solid var(--line)}
+.c3 .tabs::-webkit-scrollbar,.c3 .steps::-webkit-scrollbar{display:none}
+.c3 .tabs button{flex:none;white-space:nowrap;border:0;border-bottom:2px solid transparent;border-radius:0;margin-bottom:-1px;padding:16px 10px 14px;font-size:14px}
+.c3 .tabs button[aria-pressed=true]{background:none;border-bottom-color:var(--acc)}
+.c3 button:focus-visible{outline-offset:-2px}
+.c3 .stage{position:relative;height:clamp(440px,56vw,690px);overflow:hidden;cursor:grab;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.c3 .stage.drag{cursor:grabbing}
+.c3 canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.c3 .over{position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none}
+.c3 .over>*{position:absolute;left:0;top:0;white-space:nowrap}
+.c3 .saying{position:absolute;left:14px;top:14px;width:330px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:rgba(13,15,20,.9);cursor:auto;user-select:text;-webkit-user-select:text}
+.c3 .saying small{font:500 12px var(--mono);color:var(--acc)}
+.c3 .saying b{display:block;font:600 17px/1.35 var(--sans);margin:2px 0 6px}
+.c3 .saying p{font-size:14.5px;line-height:1.55;color:var(--mute)}
+.c3 .closer,.c3 .leave{margin-top:10px;font:500 13.5px var(--sans);color:var(--paper);background:none;border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer}
+.c3 .closer::before{content:"+";color:var(--acc);margin-right:8px;font-family:var(--mono)}
+.c3 .leave::before{content:"−";color:var(--acc);margin-right:8px;font-family:var(--mono)}
+.c3 .closer:hover,.c3 .leave:hover{border-color:var(--mute)}
+.tag3{font:500 12.5px/1 var(--sans);color:var(--paper);border-radius:99px;padding:5px 10px;background:rgba(13,15,20,.92);border:1px solid var(--c,var(--line))}
+.tag3.info{background:#2a3040;border:0;border-radius:6px;padding:6px 9px}
+.tag3.info::after{content:"";position:absolute;left:50%;top:100%;height:var(--stem,0);border-left:1px solid var(--mute)}
+.tag3.bad{color:#e9a3a3;border-color:transparent;font-size:12px}
+.tag3.good{color:var(--bg);background:var(--ok)}
+.power{pointer-events:auto;font:500 12.5px/1 var(--sans);color:var(--mute);background:rgba(18,21,28,.92);border:1px solid var(--line);border-radius:7px;padding:7px 10px;cursor:pointer}
+.power:hover{color:var(--paper);border-color:var(--mute)}
+.power.off{color:var(--paper);border-color:var(--bad)}
+.c3 .tip{pointer-events:none;width:300px;padding:12px 14px;font-size:13px}
+.c3 .tip p{margin-top:3px}.c3 .tip small{display:block;margin-top:6px;font-size:12px;color:var(--dim2,#7d8495)}
+.c3 .stage.aim{cursor:pointer}
+.c3 .zoom{position:absolute;right:14px;top:14px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:rgba(18,21,28,.92)}
+.c3 .zoom button{width:32px;height:32px;font:500 16px/1 var(--sans);color:var(--mute);background:none;border:0;cursor:pointer}
+.c3 .zoom button+button{border-top:1px solid var(--line)}
+.c3 .zoom button:hover{color:var(--paper)}
+.c3 .sorry{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:28px;color:var(--mute);font-size:15px}
+.c3 .steps{list-style:none;counter-reset:s;padding:0 8px;display:flex;overflow-x:auto;scrollbar-width:none;border-top:1px solid var(--line);background:var(--bg2)}
+.c3 .steps li{counter-increment:s;flex:1 0 auto;max-width:260px}
+.c3 .steps p{display:none}
+.c3 .steps button{width:100%;text-align:left;white-space:nowrap;font:500 13px var(--sans);color:var(--mute);background:none;border:0;border-top:2px solid transparent;margin-top:-1px;padding:12px 9px 13px;cursor:pointer}
+.c3 .steps button::before{content:counter(s);margin-right:6px;font:500 12px var(--mono);color:var(--dim)}
+.c3 .steps [data-deep] button::before{content:counter(s) " +"}
+.c3 .steps button:hover{color:var(--paper)}
+.c3 .steps .on button{color:var(--paper);border-top-color:var(--acc)}.c3 .steps .on button::before{color:var(--acc)}
+.c3 .legend{display:flex;flex-wrap:wrap;gap:8px 22px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg2);font-size:13.5px;color:var(--mute)}
+.c3 .legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:8px;vertical-align:-1px}
+.c3 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:10px 14px;border-top:1px solid var(--line);background:var(--bg2)}
+.c3 .bar .go{display:flex;gap:6px}
+.c3 .go button{min-width:34px;height:32px;display:grid;place-items:center;font:500 13.5px var(--sans);background:none;border:1px solid var(--line);border-radius:8px;color:var(--paper);padding:0 12px;cursor:pointer}
+.c3 .go button:hover{border-color:var(--mute)}.c3 .go button:disabled{color:var(--dim);border-color:var(--line);cursor:default}
+.c3 .play svg{width:12px;height:12px;fill:currentColor}.c3 .play .pa,.c3 .play.on .pl{display:none}.c3 .play.on .pa{display:block}
+.c3 .depth{margin-left:auto}
+.c3 .count{font:500 12.5px var(--mono);color:var(--mute);margin-left:auto;font-variant-numeric:tabular-nums}
+.c3 [hidden]{display:none!important}
+.c3.flat .go,.c3.flat .pace,.c3.flat .zoom,.c3.flat .over,.c3.flat .saying,.c3.flat [data-v=live],.c3.gone .tabs,.c3.gone .bar,.c3.gone .layers{display:none}
+.c3.flat .stage{height:150px;cursor:auto}
+.c3.flat .steps{display:block;padding:6px 18px 14px}.c3.flat .steps li{max-width:none;padding:8px 0}.c3.flat .steps button{padding:0;border:0;color:var(--paper)}.c3.flat .steps p{display:block;max-width:44em;font-size:14.5px;color:var(--mute)}
+.layers dt{font-weight:500}.layers dd{font-size:14.5px;color:var(--mute)}.layers dl div+div{margin-top:12px}
+@media(max-width:700px){.c3{padding:0 12px}.c3 .box{display:flex;flex-direction:column}.c3 .stage{height:auto;padding-top:min(430px,112vw);cursor:auto}.c3 canvas,.c3 .over{height:min(430px,112vw);bottom:auto}.c3 .saying{position:relative;left:0;top:0;width:auto;border-width:1px 0 0;border-radius:0;min-height:196px}.c3 .count{margin-left:0}.c3 .pace{display:none}.c3 .depth{margin:0;flex:1 0 100%}.c3 .depth button{padding:6px 4px}.c3 .go{flex:1}.c3 .go button{flex:1;height:38px}.tag3{font-size:11.5px}.power{font-size:11.5px;padding:6px 8px}.c3.flat .stage{padding:0}}
+
 /* performance */
 .perf{margin-top:36px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px}
 .sc{display:block;width:100%;height:auto}
 .sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}.sc .far{fill:none;stroke:#7d8396;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
-.sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}.sc .tt{fill:#b4b9c5}.sc .hint{fill:#7d8396}
+.sc text{font:12px var(--sans);fill:#7d8396}.sc .tt{fill:#b4b9c5}.sc .hint{fill:#7d8396}
 .sc .pt text{fill:#b4b9c5;paint-order:stroke;stroke:var(--bg2);stroke-width:4px;stroke-linejoin:round}.sc .pt .nt{fill:#7d8396;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
 .set{display:flex;flex-wrap:wrap;gap:12px 28px;margin-bottom:22px}
 .set>div,.set>label{display:flex;align-items:center;gap:10px}
@@ -212,14 +279,21 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .pf p{font-size:14.5px;color:var(--mute)}
 .note{font-size:13.5px;color:var(--dim);margin-top:16px;max-width:52em}
 .note a{color:var(--mute)}
-.lat{position:relative;height:210px}
+.lat{position:relative;height:330px;touch-action:pan-y}
 .lat canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.lat .at{position:absolute;top:0;left:0;pointer-events:none;background:#1a1f2b;border:1px solid #323a4b;border-radius:8px;padding:8px 11px;font-size:12.5px;line-height:1.55;color:var(--mute);white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.lat .at b{color:var(--paper);font:500 12.5px var(--mono);display:inline-block;min-width:4.6em}
+.lath{display:flex;flex-wrap:wrap;gap:4px 18px;justify-content:space-between;align-items:baseline}
+.lath span{font-size:13px;color:var(--mute);margin-left:16px}
+.lath i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px}
+.lat .at i{display:inline-block;width:12px;height:2px;border-radius:1px;vertical-align:middle;margin-right:7px}
 .list{list-style:none;padding:0;margin-top:4px}
 .list li{color:var(--mute);padding:9px 0 9px 22px;position:relative}
 .list li::before{content:"";position:absolute;left:0;top:21px;width:10px;height:2px;background:var(--acc)}
 .list li b{color:var(--paper);font-weight:500}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:center;margin-top:40px}
-@media(max-width:860px){.split{grid-template-columns:1fr}}
+.split.big{grid-template-columns:1.25fr 1fr}
+@media(max-width:860px){.split,.split.big{grid-template-columns:1fr}}
 details{margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow:hidden}
 details summary{cursor:pointer;padding:16px 22px;font:600 15.5px var(--sans);background:var(--bg2);align-items:center;list-style:none;display:flex;justify-content:space-between;gap:12px}
 details summary::-webkit-details-marker{display:none}
@@ -356,12 +430,13 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg></a>
-  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a></div>
+  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#inside">Inside</a><a href="#engineering">Engineering</a></div>
   <a class="gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
   <span class="pill">early development</span>
 </div></nav>
 
 <header class="hero" id="top"><div class="wrap">
+  <div class="stacks" aria-hidden="true"><canvas></canvas></div>
   <div class="logo"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 19.7 428 127.5" role="img" aria-label="zetadb" style="--zdb-paper: #F3F1EC; --zdb-acc: #4C6FFF">
 <style>
 @keyframes zdb-c4{0%{opacity:.55;fill:var(--zdb-paper)}12.5%{opacity:1;fill:var(--zdb-acc)}17%{opacity:1;fill:var(--zdb-paper)}100%{opacity:1;fill:var(--zdb-paper)}}.zdb-c4{animation:zdb-c4 2s step-end 1 both}
@@ -385,7 +460,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
 <g transform="translate(-13.7 11.9) scale(0.98)"><rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c4" x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c5" x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c6" x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c7" x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c8" x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c9" x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c10" x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c11" x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c12" x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c13" x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c14" x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c15" x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect class="zdb-c16" x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c17" x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c18" x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect class="zdb-c19" x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect></g><text x="90.45" y="98" font-size="106" style="font-family: 'Space Grotesk', sans-serif; letter-spacing: -0.045em"><tspan font-weight="600" fill="#F3F1EC">zeta</tspan><tspan font-weight="600" fill="#9AA0AE">db</tspan></text>
 </svg></div>
   <h1>Predictably fast. <em>Hard to break.</em></h1>
-  <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. Every write is on disk in several data centers before it's confirmed, and nothing one client does can stall the rest.</p>
+  <p class="lede">Zeta is a distributed key-value database built for high throughput and low, steady latency. It can lose whole zones and keep every confirmed write, failover is near-instant, and no single query or client can take it down.</p>
   <div class="cta"><a class="btn p" href="#model">See how it works</a><a class="btn" href="#performance">See the numbers</a><a class="btn gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>View on GitHub</a></div>
   <div class="mini">
     <div><b>Fast, and stays fast</b><span>High throughput, a flat tail. No query, client or maintenance job can drag the rest down.</span></div>
@@ -571,7 +646,7 @@ for ev, err := range sub.Events(ctx) {
     <div><b>No query planner</b>Nothing to compute per request, no plan to flip.</div>
     <div><b>One write to disk</b>The replication log is the write-ahead log, and writes share each disk sync.</div>
     <div><b>Reads without a round trip</b>The leader answers strong reads from its lease.</div>
-    <div><b>Every node at work</b>Each node leads its share of the data and takes its writes. Relaxed reads spread over every copy.</div>
+    <div><b>Every node at work</b>Each node leads its share of the data and takes its writes. Scans and relaxed reads spread over every copy.</div>
   </div>
 
   <details><summary>Every database we compare against</summary><div class="in">
@@ -591,11 +666,10 @@ for ev, err := range sub.Events(ctx) {
   <div class="eyebrow">Stability</div>
   <h2>Steady under pressure.</h2>
   <p class="sub">In many databases, one heavy query or one slow client can stall everyone. Zeta is built so they can't.</p>
-  <div class="split">
+  <div class="split big">
     <div class="lab" id="tl">
-      <h3>Latency over time</h3>
-      <div class="lat" role="img" aria-label="Illustration: a typical database's latency jumps during an unindexed query, a stalled client and maintenance, while Zeta's stays flat."><canvas></canvas></div>
-      <div class="lg"><span><i style="background:#9AA0AE"></i>a typical database</span><span><i style="background:#4C6FFF"></i>Zeta</span></div>
+      <div class="lath"><h3>Latency over time</h3><div><span style="margin-left:0"><i style="background:#8b91a1"></i>a typical database</span><span><i style="background:#6a87ff"></i>Zeta</span></div></div>
+      <div class="lat" role="img" aria-label="Illustration: a typical database's latency climbs to a second during an unindexed query, a stalled client and maintenance, while Zeta's stays at a few milliseconds."><canvas></canvas><div class="at" hidden></div></div>
       <div class="cap" style="font-size:12.5px;color:var(--dim);margin:0">An illustration, not measured data.</div>
     </div>
     <ul class="list">
@@ -620,10 +694,36 @@ for ev, err := range sub.Events(ctx) {
     <ul class="list">
       <li><b>No data loss.</b> Confirmed writes survive any number of sites going offline, and losing one of them for good. That's an RPO of zero.</li>
       <li><b>Failover in a second or two.</b> The other sites elect a new leader by themselves, so your RTO doesn't depend on waking anyone.</li>
-      <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
+      <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only reads that you allow to be older can be behind.</li>
       <li><b>Damaged data repairs itself.</b> Checksums catch corruption before it reaches you, and a good copy replaces the bad one.</li>
     </ul>
   </div>
+</div></section>
+
+<section id="inside"><div class="wrap">
+  <div class="eyebrow">Inside</div>
+  <h2>See what happens to your data.</h2>
+  <p class="sub">Follow one request at a time. Start with the big picture, and look closer wherever you like: into a site, its threads and files, and down to single bytes. Point at anything to see what it is, and click it to zoom in.</p>
+</div>
+<div class="c3" id="c3"><div class="box">
+  <div class="tabs" role="group" aria-label="What to follow"><button type="button" data-v="write" aria-pressed="true">A write</button><button type="button" data-v="read" aria-pressed="false">A read</button><button type="button" data-v="scan" aria-pressed="false">A scan</button><button type="button" data-v="txn" aria-pressed="false">A transaction</button><button type="button" data-v="outage" aria-pressed="false">An outage</button><button type="button" data-v="node" aria-pressed="false">Threads and network</button><button type="button" data-v="data" aria-pressed="false">How data is stored</button><button type="button" data-v="live" aria-pressed="false">Live</button></div>
+  <div class="stage">
+    <canvas role="img" aria-label="Diagram in three dimensions: your application above three sites. Each site is a stack of layers: network, threads, the memtable with the Raft log beside it, and three levels of files with the blob files beside them. The text beside it says what each step shows."></canvas>
+    <div class="over"></div>
+    <div class="saying"><div aria-live="polite"><small></small><b></b><p></p></div><button type="button" class="closer" hidden></button><button type="button" class="leave" hidden>Zoom out</button></div>
+    <div class="tip" hidden><b></b><p></p><small></small></div>
+    <div class="zoom"><button type="button" data-z="1" aria-label="Zoom in">+</button><button type="button" data-z="-1" aria-label="Zoom out">−</button><button type="button" data-z="0" aria-label="Reset the view">⌂</button></div>
+    <p class="sorry" hidden>Your browser can't draw this diagram, as it needs WebGL 2. The steps are described below.</p>
+  </div>
+  <ol class="steps"></ol>
+  <div class="legend" hidden><span><i style="background:#6A87FF"></i>users</span><span><i style="background:#E0A060"></i>orders</span><span><i style="background:#63CFA6"></i>events</span><span><i style="background:#F3F1EC"></i>not on disk yet</span><span><i style="background:#F2E27A"></i>election</span></div>
+  <div class="bar"><div class="go"><button type="button" class="back">Back</button><button type="button" class="play" aria-label="Play"><svg viewBox="0 0 12 12" aria-hidden="true"><path class="pl" d="M2 0l10 6-10 6z"/><path class="pa" d="M1 0h3.5v12H1zM7.5 0h3.5v12H7.5z"/></svg></button><button type="button" class="next">Next</button></div>
+    <div class="seg pace" role="group" aria-label="Speed"><button type="button" data-x=".5" aria-pressed="false">½×</button><button type="button" data-x="1" aria-pressed="true">1×</button><button type="button" data-x="2" aria-pressed="false">2×</button></div>
+    <div class="seg depth" role="group" aria-label="Level of detail"><button type="button" data-l="1" aria-pressed="true">Big picture</button><button type="button" data-l="2" aria-pressed="false">Inside</button><button type="button" data-l="3" aria-pressed="false">Under the hood</button></div>
+    <span class="count" hidden></span></div>
+</div>
+<details class="layers"><summary>What each layer is for</summary><div class="in"><dl></dl></div></details>
+<p class="note">How Zeta works, not how fast it is. Times are not to scale: what takes a millisecond takes about a second here, except for elections, which really take a second or two. Files, blocks and the numbers in them are examples, and much smaller than real ones.</p>
 </div></section>
 
 <section id="engineering"><div class="wrap">
@@ -864,42 +964,114 @@ for ev, err := range sub.Events(ctx) {
       setInterval(function(){var n=Date.now();if(!seen||document.hidden||n<hold||n<next||m.contains(document.activeElement)&&m.querySelector(':focus-visible'))return;
         next=n+8200;say0.removeAttribute('aria-live');k=(k+1)%tour.length;if(!k&&up.join()==='1,1,1')k=1;up=tour[k].slice();go()},300)}})();
 
-  /* latency over time, drawn live: the newest value is the dot at the right edge */
-  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),run=false,T=14.4,last=0,WIN=15,PER=5,DT=.05,lab=['unindexed query','stalled client','maintenance'],at=[1.1,1.75,.45];
-    function n1(t){return Math.sin(t*2.3)*.5+Math.sin(t*4.1+1)*.3+Math.sin(t*6.7+2)*.2}
-    function n2(t){return Math.sin(t*15.1)*.5+Math.sin(t*24.7+1)*.35+Math.sin(t*9.3+2)*.4}
-    function sm(x){x=Math.max(0,Math.min(1,x));return x*x*(3-2*x)}
-    function typ(t){var c=Math.floor(t/PER),p=t-c*PER,k=(c%3+3)%3,v=25+3*n1(t),e;
-      if(k===0&&p<2.2){e=sm(p/.35)*sm((2.2-p)/.35);v+=e*(44+7*n2(t))}            /* a scan hogs the machine for a while */
-      else if(k===1&&p<2.1){e=Math.pow(Math.min(1,p/1.85),2.2)*sm((2.1-p)/.22);v+=e*(60+3*n2(t))} /* requests pile up behind held locks */
-      else if(k===2&&p<.9)v+=52*Math.pow(Math.sin(Math.PI*p/.9),2);              /* a burst of maintenance */
-      return v}
-    function zt(t){return 9+1.1*n1(t*1.3+9)}
-    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,R=W-14,B=H-20,g,i;
+  /* the picture in the hero: three stacks of layers on a dark, glossy floor. Light falls on one, runs down it and jumps on to the other two. It explains nothing, and all but the pointer's part follows from the time */
+  (function(){var m=$('.stacks'),cv=$('canvas',m),cx=cv.getContext('2d'),T=42.75,last=0,run=false,mouse=null,EVERY=3.2,D=55,SEAM=2,
+      BG=[13,15,20],BODY=[30,36,53],EDGE=[96,110,146],BLUE=[80,112,255],PALE=[208,217,255],
+      YAW=.7,TILT=.5,co=Math.cos(YAW),si=Math.sin(YAW),sp=Math.sin(TILT),cp=Math.cos(TILT),
+      /* the mark on top: rows of the striped Z, each from, to */
+      MARK=[[-1,1],[-1,1],[-1,1],[.25,1],[-.05,.7],[-.35,.4],[-.7,.05],[-1,-.25],[-1,1],[-1,1],[-1,1]],
+      all=[[26,12,12,26,12,12,12,26,26,12],[12,26,12,12,26,26],[26,26,12,12,12,26,12]].map(function(h,i){var a=(i*120-50)*Math.PI/180,y=0;return {i:i,x:Math.cos(a)*134,z:Math.sin(a)*134,lit:0,of:h.map(function(t){var q=[y,y+t];y+=t+SEAM;return q}),top:y-SEAM}});
+    function rnd(n){n=Math.sin(n*91.7+17.3)*43758.5453;return n-Math.floor(n)}
+    function mix(a,b,f){f=Math.max(0,Math.min(1,f));return a.map(function(v,i){return v+(b[i]-v)*f})}
+    function ink(c,a){return 'rgba('+c.map(Math.round).join()+','+(a===undefined?1:a)+')'}
+    function P(x,y,z){return [x*co+z*si,(z*co-x*si)*sp-y*cp]}
+    function path(q){cx.beginPath();q.forEach(function(p){cx.lineTo(p[0],p[1])});cx.closePath()}
+    function fade(a,b,c,d){var g=cx.createLinearGradient(a[0],a[1],b[0],b[1]);g.addColorStop(0,c);g.addColorStop(1,d);return g}
+    function line(a,b,c,w){cx.strokeStyle=c;cx.lineWidth=w;cx.beginPath();cx.moveTo(a[0],a[1]);cx.lineTo(b[0],b[1]);cx.stroke()}
+    function shine(c,r,a,squash){if(a<.01)return;cx.save();cx.translate(c[0],c[1]);cx.scale(1,squash||1);var g=cx.createRadialGradient(0,0,0,0,0,r);g.addColorStop(0,ink(BLUE,a));g.addColorStop(.4,ink(BLUE,a*.38));g.addColorStop(1,ink(BLUE,0));cx.fillStyle=g;cx.beginPath();cx.arc(0,0,r,0,7);cx.fill();cx.restore()}
+    all.sort(function(p,q){return p.z*co-p.x*si-q.z*co+q.x*si}); /* what is further away first */
+    function draw(dt){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,K=Math.min(W/600,H/470);
       if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
-      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
-      function X(t){return R-(T-t)/WIN*R}function Y(v){return B-v/100*(B-14)}
-      cx.lineWidth=1;cx.strokeStyle='rgba(255,255,255,.055)';for(i=1;i<4;i++){var gy=Math.round(Y(i*25))+.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(R,gy);cx.stroke()}
-      cx.strokeStyle='#2c3240';cx.beginPath();cx.moveTo(0,B+.5);cx.lineTo(R,B+.5);cx.stroke();
-      /* sampled at fixed times and joined by curves, so the lines slide without shimmering */
-      function path(f){var i0=Math.floor((T-WIN)/DT)-1,px=X(i0*DT),py=Y(f(i0*DT)),x,y;cx.beginPath();cx.moveTo(px,py);for(var i=i0+1;i*DT<T;i++){x=X(i*DT);y=Y(f(i*DT));cx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2);px=x;py=y}cx.quadraticCurveTo(px,py,R,Y(f(T)))}
-      cx.lineJoin=cx.lineCap='round';
-      path(typ);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();g=cx.createLinearGradient(0,Y(85),0,Y(24));g.addColorStop(0,'rgba(240,124,124,.26)');g.addColorStop(1,'rgba(240,124,124,0)');cx.fillStyle=g;cx.fill();
-      path(typ);g=cx.createLinearGradient(0,Y(70),0,Y(32));g.addColorStop(0,'#f07c7c');g.addColorStop(1,'#8b91a1');cx.strokeStyle=g;cx.lineWidth=1.75;cx.stroke();
-      path(zt);cx.lineTo(R,B);cx.lineTo(0,B);cx.closePath();cx.fillStyle='rgba(76,111,255,.14)';cx.fill();
-      path(zt);cx.strokeStyle='#5d7dff';cx.lineWidth=2;cx.stroke();
-      var ph=RM?0:T%1.8/1.8,h=Math.max(0,Math.min(1,(typ(T)-34)/30)),mx=function(a,b){return Math.round(a+(b-a)*h)};
-      [[typ,mx(195,240)+','+mx(199,124)+','+mx(209,124)],[zt,'93,125,255']].forEach(function(d){var y=Y(d[0](T));
-        cx.fillStyle='rgba('+d[1]+','+.35*(1-ph)+')';cx.beginPath();cx.arc(R,y,3.5+7*ph,0,7);cx.fill();cx.fillStyle='rgb('+d[1]+')';cx.beginPath();cx.arc(R,y,3.5,0,7);cx.fill()});
-      /* the past fades out on the left */
-      cx.save();cx.globalCompositeOperation='destination-in';g=cx.createLinearGradient(0,0,W*.16,0);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'#000');cx.fillStyle=g;cx.fillRect(0,0,W,H);cx.restore();
-      /* a cause is named over its peak once that is drawn, and fades before it would be cut off */
-      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';cx.fillStyle='#e9a3a3';
-      for(var c=Math.floor((T-WIN)/PER);c<=Math.floor(T/PER);c++){var k=(c%3+3)%3,x=X(c*PER+at[k]),ls=W<400?lab[k].split(' '):[lab[k]],hw=Math.max.apply(0,ls.map(function(l){return cx.measureText(l).width}))/2;
-        cx.globalAlpha=Math.max(0,Math.min(1,(W-4-x-hw)/28,(x-hw-W*.04)/28));ls.forEach(function(l,i){cx.fillText(l,x,12+(i+(ls.length<2&&W<400?1:0))*14)})}
-      cx.globalAlpha=1;cx.font='400 12px Inter, system-ui, sans-serif';cx.fillStyle='#7d8396';cx.textAlign='right';cx.fillText('now',W-2,H-4)}
-    function step(t){if(!run)return;T+=Math.min(100,t-last)/1000;last=t;draw();requestAnimationFrame(step)}
-    draw();addEventListener('resize',draw);
+      if(!K)return;cx.setTransform(dpr*K,0,0,dpr*K,dpr*W/2,dpr*(H/2+88*K));cx.clearRect(-W/K,-H/K-88,2*W/K,2*H/K+88);cx.lineJoin='round';cx.lineCap='butt';
+      /* the light: when it comes to which stack */
+      var way=[];all.forEach(function(s){s.hits=[]});function top(s){return P(s.x,s.top+2,s.z)}
+      for(var n=Math.floor(T/EVERY);n>T/EVERY-3;n--){var t=T-n*EVERY,s=all[Math.floor(rnd(n+.5)*3)],q=top(s);way.push([[q[0],q[1]-230],q,t/.5,0]);s.hits.push([t-.46,1]);
+        all.forEach(function(o){if(o===s)return;var d=.78+rnd(n*3+o.i)*.2;way.push([q,top(o),(t-.62)/d,74]);o.hits.push([t-.62-d,.85])})}
+      function heat(s,y,slow){var h=s.lit*.5;s.hits.forEach(function(x){var u=x[0]-(s.top-y)/230;if(u>0)h=Math.max(h,x[1]*Math.exp(-u*slow))});return h}
+      /* the ground: a grid that fades outwards, and light under the stacks */
+      var g=cx.createRadialGradient(0,0,20,0,0,310);g.addColorStop(0,'rgba(130,148,205,.24)');g.addColorStop(1,'rgba(130,148,205,0)');
+      for(var k=-8;k<=8;k++){line(P(k*40,0,-330),P(k*40,0,330),g,.8);line(P(-330,0,k*40),P(330,0,k*40),g,.8)}
+      cx.globalCompositeOperation='lighter';all.forEach(function(s){shine(P(s.x,0,s.z),150,.12+heat(s,0,1.2)*.3,sp*1.05)});cx.globalCompositeOperation='source-over';
+      all.forEach(function(s){
+        /* the corners one sees: left, front, right. A side goes from its outer corner to the one in front */
+        var L=[s.x-D,s.z-D],F=[s.x-D,s.z+D],R=[s.x+D,s.z+D];
+        function side(o,y0,y1,fo,ff,edge){var q=[P(o[0],y1,o[1]),P(F[0],y1,F[1]),P(F[0],y0,F[1]),P(o[0],y0,o[1])];path(q);cx.fillStyle=fade(q[0],q[1],fo,ff);cx.fill();if(edge){cx.strokeStyle=edge;cx.lineWidth=.8;cx.stroke()}return q}
+        function on(o,f,y){return P(F[0]+(o[0]-F[0])*f,y,F[1]+(o[1]-F[1])*f)} /* a place on a side, from the front corner outwards */
+        /* its reflection in the floor */
+        s.of.forEach(function(q){if(q[1]>84)return;var a=.3*(1-q[1]/92),h=heat(s,q[0],1.8),c=mix(BODY,BLUE,h*.9);side(L,-q[1],-q[0],ink(c,a*.35),ink(c,a));side(R,-q[1],-q[0],ink(c,a*.2),ink(c,a*.65))});
+        s.of.forEach(function(q,k){var y0=q[0],y1=q[1],h=heat(s,y1,2.2),c=mix(BODY,BLUE,h*.95),e=ink(mix(EDGE,PALE,h),.38+.5*h),glow=heat(s,y0,1.2);
+          if(k)[L,R].forEach(function(o){side(o,y0-SEAM,y0,ink(mix(mix(BG,BLUE,.45),PALE,glow)),ink(mix(mix(BG,BLUE,.75),[255,255,255],glow)))}); /* the seam below */
+          side(L,y0,y1,ink(mix(BG,c,.42)),ink(mix(c,PALE,.06+h*.2)),e);side(R,y0,y1,ink(mix(BG,c,.28)),ink(mix(BG,mix(c,PALE,h*.12),.74)),e);
+          line(on(L,1,y1-.6),on(L,0,y1-.6),ink(PALE,.1+.5*h),.9);line(on(L,0,y1),on(L,0,y0),ink(PALE,.22+.6*h),1.1); /* edges that catch the light */
+          var mid=(y0+y1)/2;if(y1-y0>20)[0,1,2].forEach(function(j){line(on(L,.14,mid-5+j*5),on(L,.62,mid-5+j*5),ink(mix(BG,PALE,.12+h*.6),.85),1.2)});
+          for(var j=0;j<(y1-y0>20?4:2);j++){var id=k*7+j+s.i*53,b=Math.pow(Math.max(0,Math.sin(T*(1+rnd(id)*2.2)+rnd(id+9)*6.3)),3),p=on(R,.74+j*.055,mid);cx.fillStyle=ink(mix(mix(BG,BLUE,.5),PALE,Math.max(b,h)));cx.beginPath();cx.arc(p[0],p[1],1.25,0,7);cx.fill()}});
+        /* the top, with the mark */
+        var y=s.top,h=heat(s,y,2),a=P(s.x+D,y,s.z-D),f=P(F[0],y,F[1]),c=mix(BODY,BLUE,h*.85);path([P(L[0],y,L[1]),a,P(R[0],y,R[1]),f]);cx.fillStyle=fade(a,f,ink(mix(c,PALE,.13)),ink(mix(BG,c,.8)));cx.fill();cx.strokeStyle=ink(mix(EDGE,PALE,h),.6+.4*h);cx.lineWidth=.9;cx.stroke();
+        MARK.forEach(function(r,j){var v=(j-5)*5.4;line(P(s.x+r[0]*25,y,s.z+v),P(s.x+r[1]*25,y,s.z+v),ink(mix(mix(BODY,PALE,.3),[255,255,255],h*1.3)),1.5)});
+        cx.globalCompositeOperation='lighter';shine(top(s),84,h*.42,.62);cx.globalCompositeOperation='source-over'});
+      /* what is on its way */
+      cx.globalCompositeOperation='lighter';
+      way.forEach(function(w){if(w[2]<=0||w[2]>=1.4)return;var a=w[0],b=w[1],mx=(a[0]+b[0])/2,my=(a[1]+b[1])/2-w[3],p1=Math.min(1,w[2]),p0=Math.min(p1,Math.max(0,w[2]-.45)),n=18,o=Math.min(1,(1.4-w[2])*2.6),q=at(p0);
+        function at(p){p=p*p*(3-2*p);var r=1-p;return [r*r*a[0]+2*r*p*mx+p*p*b[0],r*r*a[1]+2*r*p*my+p*p*b[1]]}
+        for(var j=1;j<=n;j++){var z=at(p0+(p1-p0)*j/n);line(q,z,ink([128,152,255],j/n*j/n*o),.5+2.4*j/n);q=z}
+        if(w[2]<1){shine(q,16,.6);cx.fillStyle='#fff';cx.beginPath();cx.arc(q[0],q[1],2.1,0,7);cx.fill()}});
+      cx.globalCompositeOperation='source-over';
+      /* near the pointer a stack lights up */
+      all.forEach(function(s){var c=P(s.x,s.top/2,s.z),want=mouse?Math.max(0,1-Math.hypot((c[0]-mouse[0]/K)/95,(c[1]+88-mouse[1]/K)/150)):0;s.lit+=(Math.min(1,want*1.8)-s.lit)*Math.min(1,(dt||0)*5)})}
+    function step(t){if(!run)return;var dt=Math.min(60,t-last)/1000;T+=dt;last=t;draw(dt);requestAnimationFrame(step)}
+    draw();addEventListener('resize',function(){draw()});
+    if(!RM&&'IntersectionObserver' in window){new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.05}).observe(m);
+      var hero=$('.hero');hero.addEventListener('pointermove',function(e){if(e.pointerType!=='mouse')return;var b=m.getBoundingClientRect();mouse=[e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2]});hero.addEventListener('pointerleave',function(){mouse=null})}})();
+
+  /* latency over time, built like the diagram under "Inside": a plate on which two rows of columns move along, one column for each quarter of a second. Both databases are equally fast until something goes wrong, which it does every five seconds */
+  (function(){var m=$('.lat'),cv=$('canvas',m),cx=cv.getContext('2d'),tip=$('.at',m),T=14.9,last=0,run=false,px=null,DT=.25,UP=-.14,ZX=.3,ZY=.58,DEEP=84,ROW=[[9,30],[42,63]],
+      WHY=[['unindexed query',1,3],['stalled client',1,2.5],['maintenance',1,3]],TOPS=[.0025,1.15];
+    function own(i){i=Math.sin(i*127.1+3)*43758.5453;return .0066+.002*(i-Math.floor(i))}
+    function took(d,i){var t=i*DT,n=Math.floor(t/5),k=(n%3+3)%3,p=t-n*5,w=WHY[k],q=p-w[1],e=.8+(own(i*7)-.0066)*200;if(!d&&q>=0&&p<w[2]){
+        if(k===0)return e*(q<1.25?.09+.5*q/1.25:.5*(2.1-q)/.85); /* the others queue, and then the queue drains */
+        if(k===1)return .16+.62*q;                               /* nobody gets on until the client is back */
+        return e*[.16,.42,.012,.3,.5,.014,.2,.4][Math.round(q/DT)]} /* writes stop, again and again */
+      return own(i)}
+    function mix(a,b,f){return a.map(function(v,i){return v+(b[i]-v)*f})}
+    function ink(c,a){return 'rgba('+c.map(Math.round).join()+','+(a===undefined?1:a)+')'}
+    var BG=[13,15,20],GREY=[139,145,161],RED=[240,124,124],BLUE=[106,135,255],PAPER=[243,241,236];
+    function draw(){var dpr=devicePixelRatio||1,W=m.clientWidth,H=m.clientHeight,OX=46,LEN=W-OX-DEEP*ZX-3,WIN=LEN/30,HI=H-34-DEEP*ZY+LEN*UP-14,OY=H-14-DEEP*ZY,i,d;
+      if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+      cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);cx.lineJoin='round';
+      function P(x,y,z){return [OX+x+z*ZX,OY+x*UP+z*ZY-y]}
+      function face(q,fill,line,w){cx.beginPath();q.forEach(function(p){cx.lineTo(p[0],p[1])});cx.closePath();if(fill){cx.fillStyle=fill;cx.fill()}if(line){cx.strokeStyle=line;cx.lineWidth=w||1;cx.stroke()}}
+      function box(x,w,h,z,c,a,hot){var X=x+w,l=ink(mix(BG,c,.45),a);
+        face([P(x,h,z[0]),P(x,h,z[1]),P(x,0,z[1]),P(x,0,z[0])],ink(mix(BG,c,.42),a),l);face([P(x,h,z[1]),P(X,h,z[1]),P(X,0,z[1]),P(x,0,z[1])],ink(mix(BG,c,.62),a),l);
+        face([P(x,h,z[0]),P(X,h,z[0]),P(X,h,z[1]),P(x,h,z[1])],ink(hot?mix(c,PAPER,.6):c,a),l)}
+      function high(v){return Math.max(2,(Math.log(v)-Math.log(TOPS[0]))/(Math.log(TOPS[1])-Math.log(TOPS[0]))*HI)}
+      function X(t){return LEN-(T-t)/WIN*LEN}
+      function flat(t,x,z,c,al,size){cx.save();cx.transform(1,UP,ZX,ZY,OX,OY);cx.font='600 '+size+'px "JetBrains Mono", ui-monospace, Menlo, monospace';cx.textAlign=al;cx.fillStyle=c;cx.fillText(t,x,z);cx.restore()}
+      /* the plate */
+      face([P(0,0,DEEP),P(LEN,0,DEEP),P(LEN,-7,DEEP),P(0,-7,DEEP)],'#10131a','#3a4152');face([P(0,0,0),P(0,0,DEEP),P(0,-7,DEEP),P(0,-7,0)],'#0e1117','#3a4152');face([P(0,0,0),P(LEN,0,0),P(LEN,0,DEEP),P(0,0,DEEP)],'#151a24','#3a4152');
+      /* the scale, on a wall behind it */
+      cx.font='400 11.5px Inter, system-ui, sans-serif';cx.textAlign='right';[[.01,'10 ms'],[.1,'100 ms'],[1,'1 s']].forEach(function(q){var h=high(q[0]),a=P(0,h,0),b=P(LEN,h,0);cx.strokeStyle='rgba(255,255,255,.09)';cx.lineWidth=1;cx.beginPath();cx.moveTo(a[0],a[1]);cx.lineTo(b[0],b[1]);cx.stroke();cx.fillStyle='#7d8396';cx.fillText(q[1],a[0]-6,a[1]+4)});
+      /* where something is wrong: on the plate, and up the wall */
+      var bad=[];for(i=Math.floor((T-WIN)/5)-1;i<=Math.floor(T/5);i++){var w=WHY[(i%3+3)%3],a=X(i*5+w[1]),b=X(i*5+w[2]);if(a<LEN&&b>0)bad.push([Math.max(0,a),Math.min(LEN,b),w[0],i])}
+      bad.forEach(function(q){face([P(q[0],0,0),P(q[1],0,0),P(q[1],0,DEEP),P(q[0],0,DEEP)],'rgba(240,124,124,.2)');var g=cx.createLinearGradient(0,P(q[0],HI,0)[1],0,P(q[0],0,0)[1]);g.addColorStop(0,'rgba(240,124,124,.03)');g.addColorStop(1,'rgba(240,124,124,.17)');face([P(q[0],HI,0),P(q[1],HI,0),P(q[1],0,0),P(q[0],0,0)],g)});
+      /* the columns: what is further away first */
+      var i0=Math.floor((T-WIN)/DT),i1=Math.floor(T/DT),wide=DT/WIN*LEN,at=px===null?null:Math.max(i0+1,Math.min(i1-1,Math.floor((T-(LEN-(px-OX-12))/LEN*WIN)/DT)));
+      for(d=0;d<2;d++)for(i=i1;i>=i0;i--){var x=X(i*DT),w=Math.min(wide-1.6,LEN-x),v=took(d,i);if(w<.5||x<0)continue;
+        box(x,w,high(v)*Math.min(1,(T-i*DT)/DT*.6+.4),ROW[d],d?BLUE:mix(GREY,RED,Math.max(0,Math.min(1,Math.log(v/.012)/2.2))),Math.min(1,x/46),i===at)}
+      flat(Math.round(WIN)+' s ago',7,78,'#8a90a2','left',12.5);flat('now',LEN-6,78,'#8a90a2','right',12.5);
+      /* what it is, over the highest column of each */
+      cx.font='500 12px Inter, system-ui, sans-serif';cx.textAlign='center';bad.forEach(function(q){var c=(X(q[3]*5+WHY[(q[3]%3+3)%3][1])+X(q[3]*5+WHY[(q[3]%3+3)%3][2]))/2,h=cx.measureText(q[2]).width/2+9,p=P(c,HI,0),a=Math.max(0,Math.min(1,(LEN+16-c-h*.6)/24,(c-h*.4)/24));if(!a)return;var x=Math.max(h+1,Math.min(W-h-1,p[0])),y=p[1]-10;
+        cx.globalAlpha=a;cx.fillStyle='#2b2027';cx.strokeStyle='rgba(240,124,124,.45)';cx.lineWidth=1;cx.beginPath();if(cx.roundRect)cx.roundRect(x-h,y-11,h*2,22,6);else cx.rect(x-h,y-11,h*2,22);cx.fill();cx.stroke();cx.fillStyle='#f0b3b3';cx.fillText(q[2],x,y+4)});cx.globalAlpha=1;
+      /* what is under the pointer */
+      tip.hidden=at===null;if(at===null)return;tip.textContent='';
+      [['a typical database','#c3c7d1'],['Zeta','#6a87ff']].forEach(function(q,d){var l=document.createElement('div'),i=document.createElement('i'),b=document.createElement('b');i.style.background=q[1];b.textContent=Math.round(took(d,at)*1000)+' ms';l.append(i,b,q[0]);tip.appendChild(l)});
+      var w=tip.offsetWidth,x=P(X(at*DT),0,0)[0];tip.style.transform='translate('+Math.round(Math.max(0,x+40+w>W?x-14-w:x+40))+'px,'+Math.round(H*.36)+'px)'}
+    /* it stands still while someone reads a value */
+    function step(t){if(!run)return;if(px===null){T+=Math.min(100,t-last)/1000;draw()}last=t;requestAnimationFrame(step)}
+    function point(e){px=e.clientX-m.getBoundingClientRect().left;draw()}
+    function leave(){if(px!==null){px=null;draw()}}
+    m.addEventListener('pointermove',function(e){if(e.pointerType==='mouse')point(e)});m.addEventListener('pointerleave',function(e){if(e.pointerType==='mouse')leave()});
+    m.addEventListener('click',point);document.addEventListener('pointerdown',function(e){if(!m.contains(e.target))leave()});
+    draw();addEventListener('resize',draw);if(document.fonts&&document.fonts.ready)document.fonts.ready.then(draw);
     if(!RM&&'IntersectionObserver' in window)new IntersectionObserver(function(es){var on=es[es.length-1].isIntersecting;if(on&&!run){run=true;last=performance.now();requestAnimationFrame(step)}else if(!on)run=false},{threshold:.1}).observe(m)})();
 
   /* accordions slide open and shut, quickly */
@@ -916,5 +1088,15 @@ for ev, err := range sub.Events(ctx) {
     $$('.card,.pf,.lab,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
+<script>
+/* the diagram of the cluster loads when it is about to be seen */
+(function(){var e=document.getElementById('c3');
+  function fail(){e.classList.add('flat','gone');var p=e.querySelector('.sorry');p.hidden=false;p.textContent='The diagram could not be loaded. Reload the page to try again.'}
+  function load(f){if(!f.length){try{e.view=ZetaView(e)}catch(x){fail();throw x}return}var s=document.createElement('script');s.src=f[0];s.onload=function(){load(f.slice(1))};s.onerror=fail;document.body.appendChild(s)}
+  function go(){load(['cluster-sim.js','cluster-stories.js','cluster-parts.js','cluster-view.js'])}
+  if(!('IntersectionObserver' in window))return go();
+  new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){o.disconnect();go()}},{rootMargin:'900px'}).observe(e)})();
+</script>
+<noscript><style>.c3{display:none}</style></noscript>
 </body>
 </html>
