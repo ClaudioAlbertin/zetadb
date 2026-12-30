@@ -789,8 +789,10 @@ for ev, err := range sub.Events(ctx) {
     var all=m==='both';$('#pcw').hidden=$('#pci').hidden=!all;$('#pci').innerHTML=ib(D[wl][0],D[wl][1])+pill(D[wl][0]);$('#pcg').textContent=all?'Others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes];
     all?scatter():bars()}
   function redraw(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');draw()}
-  pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;redraw()}});
-  $$('#pcn button').forEach(function(b){b.onclick=function(){nodes=+b.dataset.v;redraw()}});
+  /* the plot starts on one node, where every system was measured, and the bars on three, until someone chooses */
+  var chosen=false;
+  pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;if(!chosen)nodes=m==='both'?1:0;redraw()}});
+  $$('#pcn button').forEach(function(b){b.onclick=function(){chosen=true;nodes=+b.dataset.v;redraw()}});
   $$('#pcl button').forEach(function(b){b.onclick=function(){load=+b.dataset.v;redraw()}});
   $('#pcw select').innerHTML=D.map(function(w,i){return '<option value="'+i+'">'+w[0]+'</option>'}).join('');$('#pcw select').value=wl;
   $('#pcw select').onchange=function(){wl=+this.value;redraw()};draw();
