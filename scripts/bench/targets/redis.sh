@@ -1,4 +1,4 @@
-# Redis 7. No W7: it cannot refuse an overdraft and undo the rest.
+# Redis 7. Transfers and orders (W7, W8) run as Lua scripts.
 #
 # redis   one node, appendfsync always: each write is in the append-only
 #         file, fsynced, before it is acknowledged. Redis's replication is
