@@ -229,7 +229,7 @@ value size.
 | Max groups that hold keyspaces | 1,022: the times they reserve say which group they are from (R-TXN-6) |
 | Max keys per record (all indexes together) | 65,535, a count of two bytes; together at most 256 MiB, each counted with its index's name and the primary key, so that the record still fits in a message |
 | Work of one transaction in one group | writes at most 512 MiB *(tbd)* besides the values it carries, and reads at most 2 GiB *(tbd)* |
-| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that has expired |
+| Page of a scan, a `get_many` or a change feed | the limit asked for, or about 4 MiB *(tbd)* with keys, whichever comes first; a scan's never ends for its size at a first record that it passes over |
 | Max client sessions (R-API-6), per shard | 16,384 *(tbd)* |
 | Sequence numbers in flight per session | 1,024 *(tbd)* |
 | Time to live of a record (R-API-9) | at least 1 ms; one that ends past the last timestamp never does |
@@ -272,7 +272,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 | `set_ttl(ks, pk, ttl?, cond?)` | Set an existing record's time to live, or without `ttl` take it away, leaving value, keys and version as they are (R-API-10). |
 | `get(ks, pk)` | Returns `{value, version, keys, expiry?}` or not-found. |
 | `get_by(ks, index, key)` | Exact lookup on a unique index. |
-| `scan(ks, index_or_primary, range, dir, limit, cursor?)` | Ordered iteration (R-DATA-6). Returns records plus a cursor. |
+| `scan(ks, index_or_primary, range, dir, limit, cursor?, filters?)` | Ordered iteration (R-DATA-6), without the records that a filter leaves out (R-API-12). Returns records plus a cursor. |
 | `txn(conds[], ops[])` | Atomic multi-record transaction (§3.3). |
 | `get_many(ks, pks[])` | Many records at one snapshot (R-API-8). |
 | `batch(ops[])` | Many independent operations, reads and writes, each with its own result (R-API-8). |
@@ -494,6 +494,28 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     feeds (R-CDC-1), unless the expiry is the same as before. Several in
     one entry are changes even if the last restores what the first found:
     a change feed may then deliver the same state again.
+
+- **R-API-12** [PROPOSED] **Filters on scans** (E-0344). A scan may carry
+  filters, which only cut down what its index and bounds find.
+  - **A filter names spans,** each made like a scan's own: an index, or the
+    primary key, with bounds. A record is in a span if scanning that span
+    would return it. So of several keys in one index, one within the bounds
+    is enough.
+  - A filter lets through the records in **at least one** of its spans, or if
+    it is negated those in **none**. Several filters must **all** let a record
+    through.
+  - **Values are opaque** (R-DATA-3), so what is to be filtered on must be in
+    a key. The order, and what is visited, depend on the scan's index and
+    bounds alone; the server chooses no other index (R-DATA-6).
+  - **The limit** counts the records returned, not those visited.
+  - **Bounded work.** A page ends after passing 1000 records that it does not
+    return, expired ones (R-API-9) included, or once it has read 4 MiB, them
+    included. So it may be short or empty and still have a cursor. Client
+    libraries fetch on until they have what was asked for.
+  - A filter is decided before the value is fetched, if that is kept apart
+    from the tree (E-0102), so what it leaves out costs no read of a value.
+  - An unknown index fails with `IndexNotFound`, and a filter without a span
+    with `InvalidArgument`.
 
 ### 3.2 Consistency [PROPOSED]
 
@@ -845,8 +867,8 @@ version.
   |---|---|---|---|
   | typical | 32 × 1 | 1 KiB | all |
   | busy | 32 × 64 | 1 KiB | all |
-  | small values | 32 × 64 | 128 B | W1–W5 |
-  | large values | 32 × 64 | 16 KiB | W1–W5 |
+  | small values | 32 × 64 | 128 B | W1–W5, W9 |
+  | large values | 32 × 64 | 16 KiB | W1–W5, W9 |
 
   - **Data larger than memory** is a setup of its own, for Zeta alone:
     4,000,000 records of 1 KiB on nodes of 1 GiB, 32 × 64.
@@ -866,6 +888,11 @@ version.
   - **In Docker**, the servers and the load generator, with the same limits on
     CPU and memory for each database. A native run is never compared with one
     in Docker.
+  - **What it cost** is recorded with each result: the CPU time, the memory
+    held and the bytes written to and read from the disk, of every database
+    node over the measured time, and the CPU time of the load generator. All
+    are the kernel's counts for the container, so they mean the same for every
+    database. Runs on several machines do not record them yet.
   - **On an SSD.** A RAM disk may serve to try something out while optimizing,
     but only a run on an SSD decides.
   - **What the latencies leave out.** While a server stalls, a closed loop
@@ -887,8 +914,9 @@ Standard workloads (1 KiB values unless stated otherwise):
 | W4 | Index range scan, 100 records; 10 with 16 KiB values, as 2,048 answers of 100 would take over 3 GB at once |
 | W5 | Mixed: 70% W1, 20% W3, 5% W2, 5% W4 |
 | W7 | Ledger transfer: move an amount between two accounts and record the transfer, all or nothing, never overdrawing; afterwards the balances must sum to what they started at. A database without transactions across records (ScyllaDB) does this and W8 step by step, undoing on failure, and results say so (E-0306) |
-| W7z | W7 with the accounts drawn from a Zipf distribution, so a few are hot; for Zeta alone, and on request |
+| W7z | W7 with the accounts drawn from a Zipf distribution, so a few are hot; on request |
 | W8 [PROPOSED] | Place an order: read the prices of 1–5 items, check their stock and the customer's credit, take the stock, charge the customer and record the order and its lines, all or nothing. Items are drawn from a Zipf distribution, so a few are hot. Each system places it the way an application on it is normally written; for Postgres and MariaDB that is an interactive transaction that locks the rows it changes. Afterwards the stock taken and the credit spent must match the orders (E-0161) |
+| W9 [PROPOSED] | Filtered index scan: of a tenant's 100 tasks, read the 10 in one status, with an index on the tenant and none on both. The tasks are records of their own, as many as the others and loaded only when W9 begins, so the workloads before it run on the same data as without it. A database that filters does so itself; for one that does not (TiKV, FoundationDB), the client keeps the status in the index entry and reads only the tasks that match (E-0344) |
 
 W6 was never built. W7 with its accounts and transfers in several groups
 takes its place.

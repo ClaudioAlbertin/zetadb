@@ -2,10 +2,11 @@
 //! Zeta and the databases it is compared with. `zeta-bench --help` lists
 //! the targets, modes and options.
 //!
-//! - [`workload`]: the dataset and the operations of W1–W8.
+//! - [`workload`]: the dataset and the operations of W1–W9.
 //! - [`target`]: one module per database, behind the `Target` trait.
 //! - [`driver`]: how load is offered: the closed loop and the open loop.
 //! - [`sockets`]: the TCP connections the load generator really has.
+//! - [`usage`]: the CPU time, memory and disk traffic of a run.
 //! - [`report`]: results on stdout, as JSON lines, and as tables.
 
 mod cli;
@@ -13,6 +14,7 @@ mod driver;
 mod report;
 mod sockets;
 mod target;
+mod usage;
 mod workload;
 
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use std::time::Instant;
 
 use cli::{Config, Mode};
 use target::Target;
-use workload::{OPENING_BALANCE, Workload};
+use workload::{OPENING_BALANCE, Op, Workload};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -76,7 +78,7 @@ async fn bench<T: Target>(cfg: &Config) {
     if cfg.load {
         // Ledgers placed on purpose have no use for the records.
         if cfg.placement.is_none() {
-            driver::fill(&t, cfg).await;
+            driver::fill(&t, cfg, "records", Op::Insert).await;
         }
         if ledger {
             let t0 = Instant::now();
@@ -101,13 +103,17 @@ async fn bench<T: Target>(cfg: &Config) {
         .as_millis() as u64;
     let next_id = Arc::new(AtomicU64::new(cfg.records + 1_000_000_000 + ms * 1_000_000));
     for &w in &cfg.workloads {
+        // Only now, so that the workloads before it run on no more data than ever.
+        if w == Workload::W9 && cfg.load {
+            driver::fill(&t, cfg, "tasks", Op::AddTask).await;
+        }
         let run = async {
             match cfg.mode {
                 Mode::Closed => driver::closed(&t, cfg, w, &next_id).await,
                 Mode::Rate(rate) => driver::open(&t, cfg, w, &next_id, rate).await,
             }
         };
-        let (sample, tcp) = tokio::join!(run, sockets::midway(cfg));
+        let (sample, tcp, used) = tokio::join!(run, sockets::midway(cfg), usage::during(cfg));
         if w.is_ledger() {
             check_ledger(&*t, cfg).await;
         }
@@ -124,7 +130,7 @@ async fn bench<T: Target>(cfg: &Config) {
             );
         }
         // Only now: a run that lost money or stock has no result.
-        report::record(cfg, w, &sample, tcp);
+        report::record(cfg, w, &sample, tcp, used);
     }
 }
 

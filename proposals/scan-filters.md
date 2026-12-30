@@ -1,6 +1,7 @@
 # Proposal: filters on scans
 
-Date: 2026-12-24. Status: proposal, not built (T-120). The owner asked for
+Date: 2026-12-24. Status: **built** as proposed (R-API-12, E-0344), with one change:
+a value kept in a file of its own is not read for a record that is left out. The owner asked for
 additional conditions on what a scan returns. They only cut down what the
 named index returns: no query planner, no statistics. Cheaper ways to skip
 records are welcome.
@@ -54,8 +55,8 @@ adding a key to its records.
 | the primary key | the index entry | reading the record |
 | another index | the record's keys | sending the record |
 
-The second kind still reads each record, value included, since a record is
-stored in one piece with its keys. A filter that drops most of what it visits is
+The second kind still reads each record, but not its value if that is stored
+apart (512 bytes or more). A filter that drops most of what it visits is
 therefore a sign that an index is missing: one on (customer, status) visits only
 the matches. The guides should say so, and a metric should show it: records
 visited beside records returned.

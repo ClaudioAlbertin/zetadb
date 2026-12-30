@@ -429,6 +429,7 @@ func (c *Client) pickNode(group uint32, scan *pb.ScanRequest) string {
 	}
 	same := &pb.ScanRequest{Keyspace: scan.Keyspace, Index: scan.Index,
 		Start: scan.Start, End: scan.End, Reverse: scan.Reverse,
+		Filters: scan.Filters,
 	}
 	// An error only means that the request itself will fail.
 	fields, _ := proto.MarshalOptions{Deterministic: true}.Marshal(same)

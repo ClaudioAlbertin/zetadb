@@ -13,7 +13,7 @@ else
   SETUPS=${SETUPS:-typical,busy,small,large} ROUNDS=${ROUNDS:-2}
 fi
 # What the caller set; use_setup derives the rest per setup.
-WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8}
+WORKLOADS_GIVEN=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w8,w9}
 RECORDS_GIVEN=${RECORDS:-}
 DURATION=${DURATION:-20}
 WARMUP=${WARMUP:-3}
@@ -42,8 +42,8 @@ check_settings() { # targets...
   local s t
   [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS is a number, not $ROUNDS" >&2; exit 2; }
   for s in ${SETUPS//,/ }; do use_setup "$s"; done
-  [[ $WORKLOADS_GIVEN =~ ^w([1-5]|7|7z|8)(,w([1-5]|7|7z|8))*$ ]] ||
-    { echo "WORKLOADS holds w1 to w5, w7, w7z and w8, not $WORKLOADS_GIVEN" >&2; exit 2; }
+  [[ $WORKLOADS_GIVEN =~ ^w([1-5]|7|7z|8|9)(,w([1-5]|7|7z|8|9))*$ ]] ||
+    { echo "WORKLOADS holds w1 to w5, w7, w7z, w8 and w9, not $WORKLOADS_GIVEN" >&2; exit 2; }
   # Between databases a fixed rate says little: one that suits the slowest
   # leaves the others idle (E-0306).
   for t in "$@"; do
@@ -97,10 +97,11 @@ use_build() { # directory
 
 # Measure a setup: one of the four that results are published for (SPEC
 # §4.1), or CONNECTIONSxINFLIGHTxBYTES. Sets WORKLOADS to those of the
-# caller's that it runs, perhaps none: away from 1 KiB only W1-W5, the
+# caller's that it runs, perhaps none: away from 1 KiB only W1-W5 and W9, the
 # workloads whose values have that size (W7 and W8 rows have their own
 # shape). Unless set, RECORDS keeps the data near 200 MiB, as 200,000
-# records of 1 KiB, so it stays within the cache at every size.
+# records of 1 KiB, so it stays within the cache at every size. W9, the last,
+# adds as much again for itself.
 use_setup() {
   local s=$1 records=
   MEM=${MEM_GIVEN:-2g} CACHE_MB=${CACHE_GIVEN:-1024}
@@ -117,7 +118,7 @@ use_setup() {
   CONNECTIONS=${BASH_REMATCH[1]} INFLIGHT=${BASH_REMATCH[2]} VALUE_SIZE=${BASH_REMATCH[3]}
   RECORDS=${RECORDS_GIVEN:-${records:-$((200000 * 1024 / VALUE_SIZE))}}
   WORKLOADS=$WORKLOADS_GIVEN
-  [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w[1-5]$' "$WORKLOADS")
+  [ "$VALUE_SIZE" = 1024 ] || WORKLOADS=$(only '^w([1-5]|9)$' "$WORKLOADS")
 }
 
 # The workloads of a comma-separated list that match a pattern.
@@ -210,6 +211,24 @@ run_variant() {
   [ -z "$w" ] || client "$target" "$label" "$w" --no-load "$@"
 }
 
+# Sets USAGE to the zeta-bench flags that name every database container and
+# where the load generator finds what the kernel counts for it: CPU time,
+# memory and disk traffic. Not on remote servers, whose counters the load
+# generator cannot see, nor where Docker counts in another way (cgroup v1).
+usage_args() {
+  local name id dir
+  USAGE=()
+  [ -z "${BENCH_REMOTE:-}" ] || return 0
+  case $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') in
+    "cgroupfs 2") dir=/cgroup/docker/ID ;;
+    "systemd 2") dir=/cgroup/system.slice/docker-ID.scope ;;
+    *) echo "CPU, memory and disk use are not recorded: Docker does not use cgroup v2" >&2; return 0 ;;
+  esac
+  while read -r name id; do
+    [ -z "$id" ] || USAGE+=(--usage "$name=${dir/ID/$id}")
+  done < <(docker ps --no-trunc --filter "label=$TAG" --format '{{.Names}} {{.ID}}' | sort)
+}
+
 # The load generator: TARGET LABEL WORKLOADS, then zeta-bench flags. A
 # target may add `docker run` options for it in CLIENT_ENV.
 client() {
@@ -217,15 +236,16 @@ client() {
   local mode=()
   shift 3
   [ -z "$RATE" ] || mode=(--rate "$RATE")
+  usage_args
   # Named, so that cleanup also stops a load generator an interrupted run
   # left behind, which would otherwise write into the next run's servers.
   # --init, as zeta-bench would ignore an interrupt as process 1.
   docker run --rm --init --name zeta-client --label "$TAG" --network $NET --cpus "$CLIENT_CPUS" \
     -v "$CLIENT_BIN":/bin/zeta:ro -v "$PWD/bench-results":/out \
-    -v "$(vol zeta-client-data)":/client -e LD_LIBRARY_PATH=/bin/zeta ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} $IMG \
+    -v "$(vol zeta-client-data)":/client -v /sys/fs/cgroup:/cgroup:ro -e LD_LIBRARY_PATH=/bin/zeta ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} $IMG \
     /bin/zeta/zeta-bench --target "$target" --label "$label" --build "$BUILD_NAME" --records "$RECORDS" --value-size "$VALUE_SIZE" \
     --duration "$DURATION" --warmup "$WARMUP" --connections "$CONNECTIONS" --inflight "$INFLIGHT" \
-    --workload "$w" ${mode[@]+"${mode[@]}"} --out "/out/$(basename "$OUT")" "$@"
+    --workload "$w" ${mode[@]+"${mode[@]}"} ${USAGE[@]+"${USAGE[@]}"} --out "/out/$(basename "$OUT")" "$@"
   all_up "$label"
 }
 

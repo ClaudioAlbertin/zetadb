@@ -59,6 +59,32 @@ home=$tmp run || fail "failed: $(cat "$tmp/out")"
 grep -q -- "--build ~/build zeta-server:[0-9a-f]\{12\} " "$tmp/log" || fail "names the home directory"
 if grep -q "zeta-server:e3b0c44298fc" "$tmp/log"; then fail "another server has the same name"; fi
 
+# The load generator is told where the counters of every database container
+# are, however Docker names their groups.
+cat >"$tmp/path/docker.usage" <<EOF
+#!/bin/sh
+echo "\$*" >>"$tmp/log"
+case "\$*" in
+  "info --format {{.CgroupDriver}} {{.CgroupVersion}}") cat "$tmp/cgroup" ;;
+  "ps --no-trunc "*) printf '%s\n' "zeta-n2 bbb" "zeta-n1 aaa" ;;
+esac
+EOF
+chmod +x "$tmp/path/docker.usage"
+mv "$tmp/path/docker" "$tmp/path/docker.plain"
+mv "$tmp/path/docker.usage" "$tmp/path/docker"
+for want in "cgroupfs 2|--usage zeta-n1=/cgroup/docker/aaa --usage zeta-n2=/cgroup/docker/bbb --out" \
+  "systemd 2|--usage zeta-n1=/cgroup/system.slice/docker-aaa.scope --usage zeta-n2=/cgroup/system.slice/docker-bbb.scope --out"; do
+  echo "${want%|*}" >"$tmp/cgroup"
+  : >"$tmp/log"
+  run || fail "failed: $(cat "$tmp/out")"
+  grep -q -- "-v /sys/fs/cgroup:/cgroup:ro .*${want#*|}" "$tmp/log" || fail "does not watch the nodes with ${want%|*}"
+done
+echo "cgroupfs 1" >"$tmp/cgroup"
+: >"$tmp/log"
+run || fail "failed: $(cat "$tmp/out")"
+if grep -q -- --usage "$tmp/log"; then fail "watches the nodes without cgroup v2"; fi
+mv "$tmp/path/docker.plain" "$tmp/path/docker"
+
 # loads: the load generator's runs so far, as SERVER-BUILD SETUP WORKLOADS,
 # where the server's build is the directory last given to a node.
 loads() {
@@ -77,10 +103,10 @@ $(loads)"
 # By default the four setups, two rounds of each, W7 and W8 only at 1 KiB.
 : >"$tmp/log"
 run || fail "failed: $(cat "$tmp/out")"
-one="build 32x1x1024 w1,w2,w3,w4,w5,w7,w8
-build 32x64x1024 w1,w2,w3,w4,w5,w7,w8
-build 32x64x128 w1,w2,w3,w4,w5
-build 32x64x16384 w1,w2,w3,w4,w5"
+one="build 32x1x1024 w1,w2,w3,w4,w5,w7,w8,w9
+build 32x64x1024 w1,w2,w3,w4,w5,w7,w8,w9
+build 32x64x128 w1,w2,w3,w4,w5,w9
+build 32x64x16384 w1,w2,w3,w4,w5,w9"
 expect "the default run" "$one
 $one"
 
@@ -254,6 +280,8 @@ for c in maria:one maria2:two maria3:three pd:one tikv:one tikv1:one tikv2:two t
 done
 on load "docker run --rm --init --name zeta-client "
 on load "docker volume create --label zeta-bench zeta-client-data"
+# The load generator cannot see the counters of other servers.
+if grep -q -- --usage "$tmp/log"; then fail "watches nodes on other servers"; fi
 # TiKV keeps as many replicas as it has stores.
 for n in 1 3; do
   grep -q "^tikv: $n store(s) up, max-replicas $n," "$tmp/out" || fail "TiKV lacks its $n replica(s): $(cat "$tmp/out")"

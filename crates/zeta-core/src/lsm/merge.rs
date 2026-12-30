@@ -77,6 +77,10 @@ impl<'a> MemCursor<'a> {
 pub(super) trait Cursor {
     fn key(&self) -> Option<&[u8]>;
     fn value(&self) -> Option<Parts<'_>>;
+    /// As much of the value as is there without `resolve`.
+    fn start(&self) -> Option<&[u8]> {
+        Some(self.value()?.0)
+    }
     /// Prepare `value` for the current entry (read a blob value).
     fn resolve(&mut self) -> Result<()> {
         Ok(())
@@ -94,6 +98,9 @@ impl Cursor for RunCursor<'_> {
     }
     fn value(&self) -> Option<Parts<'_>> {
         RunCursor::value(self)
+    }
+    fn start(&self) -> Option<&[u8]> {
+        RunCursor::start(self)
     }
     fn ts(&self) -> u64 {
         RunCursor::ts(self).unwrap_or(0)
@@ -217,6 +224,13 @@ impl Cursor for Source<'_> {
             Source::Mem(m) => Some((m.cur.as_ref()?.2.as_deref()?, &[])),
             Source::Run(r) => r.value(),
             Source::Level(l) => l.cur.as_ref()?.value(),
+        }
+    }
+    fn start(&self) -> Option<&[u8]> {
+        match self {
+            Source::Mem(m) => m.cur.as_ref()?.2.as_deref(),
+            Source::Run(r) => r.start(),
+            Source::Level(l) => l.cur.as_ref()?.start(),
         }
     }
     fn ts(&self) -> u64 {
@@ -346,7 +360,32 @@ impl<C: Cursor> Merge<C> {
         &mut self,
         f: impl FnOnce(&[u8], u64, Option<Parts<'_>>) -> R,
     ) -> Result<Option<R>> {
-        self.next_entry(true, |c| f(c.key().expect("positioned"), c.ts(), c.value()))
+        let all = |_: &C| Ok(true);
+        self.next_entry(all, |c, _| {
+            f(c.key().expect("positioned"), c.ts(), c.value())
+        })
+    }
+
+    /// As `next_with`, but a value that `want` refuses, by its key and as much
+    /// of it as is at hand, is not read further. `f` is told whether it was
+    /// wanted, and if not has only that much of it.
+    pub(super) fn next_wanted<R>(
+        &mut self,
+        want: impl FnOnce(&[u8], &[u8]) -> Result<bool>,
+        f: impl FnOnce(&[u8], Option<Parts<'_>>, bool) -> R,
+    ) -> Result<Option<R>> {
+        let want = |c: &C| match c.start() {
+            Some(v) => want(c.key().expect("positioned"), v),
+            None => Ok(true),
+        };
+        self.next_entry(want, |c, wanted| {
+            let v = if wanted {
+                c.value()
+            } else {
+                c.start().map(|v| (v, &[][..]))
+            };
+            f(c.key().expect("positioned"), v, wanted)
+        })
     }
 
     /// The source with the next entry.
@@ -370,7 +409,13 @@ impl<C: Cursor> Merge<C> {
         best
     }
 
-    fn next_entry<R>(&mut self, resolve: bool, f: impl FnOnce(&C) -> R) -> Result<Option<R>> {
+    /// Visit the next entry with `f`, after its value was resolved if `resolve`
+    /// says so.
+    fn next_entry<R>(
+        &mut self,
+        resolve: impl FnOnce(&C) -> Result<bool>,
+        f: impl FnOnce(&C, bool) -> R,
+    ) -> Result<Option<R>> {
         let b = loop {
             let Some(b) = self.best() else {
                 return Ok(None);
@@ -386,13 +431,14 @@ impl<C: Cursor> Merge<C> {
             }
             break b;
         };
+        let resolve = resolve(&self.sources[b])?;
         if resolve {
             self.sources[b].resolve()?;
         }
         let winner = &self.sources[b];
         let key = winner.key().expect("best is positioned");
         let ts = winner.ts();
-        let out = f(winner);
+        let out = f(winner, resolve);
         self.last.clear();
         self.last.extend_from_slice(key);
         self.last_ts = Some(ts);
@@ -418,7 +464,8 @@ impl Merge<RunCursor<'_>> {
         &mut self,
         f: impl FnOnce(&[u8], u64, Raw<'_>) -> R,
     ) -> Result<Option<R>> {
-        self.next_entry(false, |c| {
+        let none = |_: &RunCursor<'_>| Ok(false);
+        self.next_entry(none, |c, _| {
             f(
                 c.key().expect("positioned"),
                 c.ts().expect("positioned"),

@@ -2,7 +2,8 @@
 //!
 //! The dataset is `records` records with a random value of `value_size`
 //! bytes (1 KiB by default), a non-unique tenant key ([`PER_TENANT`]
-//! records per tenant) and a unique external id, `ext-{id}`. W7 adds
+//! records per tenant) and a unique external id, `ext-{id}`. W9 adds as many
+//! tasks: records of a tenant, as above, with one of [`STATUSES`] statuses. W7 adds
 //! `records` accounts, each opening with [`OPENING_BALANCE`]. W8 adds a
 //! shop: [`ITEMS`] items with a fixed [`price`], each with its own stock
 //! record, and [`CUSTOMERS`] customers with a credit; orders and their
@@ -28,6 +29,12 @@ pub fn scan_records(value_size: usize) -> u64 {
         PER_TENANT
     }
 }
+
+/// W9: a task is in one of these, 0 to 9, in equal shares.
+pub const STATUSES: u64 = 10;
+
+/// W9: a tenant's tasks in one status.
+pub const MATCHES: usize = (PER_TENANT / STATUSES) as usize;
 
 /// W7: the balance every account opens with.
 pub const OPENING_BALANCE: u64 = 1_000_000;
@@ -85,6 +92,10 @@ pub enum Workload {
     /// application on it would; afterwards the stock taken must equal the
     /// quantities ordered, and the credit spent the order totals.
     W8,
+    /// Of a tenant's 100 tasks, read the 10 in one status, with an index on the
+    /// tenant but none on both: the database, or the client where it cannot,
+    /// leaves out the others.
+    W9,
 }
 
 impl Workload {
@@ -98,9 +109,10 @@ impl Workload {
             "w7" => Workload::W7,
             "w7z" => Workload::W7z,
             "w8" => Workload::W8,
+            "w9" => Workload::W9,
             _ => {
                 return Err(format!(
-                    "unknown workload {s}: expected w1-w5, w7, w7z or w8"
+                    "unknown workload {s}: expected w1-w5, w7, w7z, w8 or w9"
                 ));
             }
         })
@@ -116,6 +128,7 @@ impl Workload {
             Workload::W7 => "w7",
             Workload::W7z => "w7z",
             Workload::W8 => "w8",
+            Workload::W9 => "w9",
         }
     }
 
@@ -139,6 +152,13 @@ pub enum Op {
     Update(u64),
     /// Read a tenant's records.
     Scan(u64),
+    /// W9: add a task, before the run. Its tenant and status follow from its id.
+    AddTask(u64),
+    /// W9: read a tenant's tasks in one status.
+    Tasks {
+        tenant: u64,
+        status: u64,
+    },
     Transfer {
         id: u64,
         debit: u64,
@@ -157,7 +177,7 @@ pub enum Op {
 impl Op {
     /// Whether the request carries a value to write.
     pub fn writes_value(&self) -> bool {
-        matches!(self, Op::Insert(_) | Op::Update(_))
+        matches!(self, Op::Insert(_) | Op::Update(_) | Op::AddTask(_))
     }
 }
 
@@ -169,6 +189,10 @@ pub fn pick(w: Workload, rng: &mut SimRng, records: u64, next_id: &AtomicU64) ->
         Workload::W2 => Op::Insert(next_id.fetch_add(1, Ordering::Relaxed)),
         Workload::W3 => Op::Update(rng.range(0, records)),
         Workload::W4 => Op::Scan(rng.range(0, records / PER_TENANT)),
+        Workload::W9 => Op::Tasks {
+            tenant: rng.range(0, records / PER_TENANT),
+            status: rng.range(0, STATUSES),
+        },
         Workload::W5 => {
             let w = match rng.below(100) {
                 0..=69 => Workload::W1,
@@ -252,7 +276,7 @@ mod tests {
 
     #[test]
     fn workloads_parse_and_print() {
-        for name in ["w1", "w2", "w3", "w4", "w5", "w7", "w7z", "w8"] {
+        for name in ["w1", "w2", "w3", "w4", "w5", "w7", "w7z", "w8", "w9"] {
             assert_eq!(Workload::parse(name).unwrap().name(), name);
         }
         assert!(Workload::parse("w6").is_err());
@@ -274,7 +298,7 @@ mod tests {
                 Op::Update(_) => counts[1] += 1,
                 Op::Insert(_) => counts[2] += 1,
                 Op::Scan(_) => counts[3] += 1,
-                Op::Transfer { .. } | Op::Order { .. } => panic!("W5 is W1-W4 only"),
+                op => panic!("W5 is W1-W4 only, not {op:?}"),
             }
         }
         let share = |c: u32| f64::from(c) / 10_000.0;

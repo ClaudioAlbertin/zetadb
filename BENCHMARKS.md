@@ -2,7 +2,7 @@
 
 What Zeta does next to other databases and storage engines. Only results that still say something are here. Why things were measured, and what followed from it, is in [EVOLUTION.md](EVOLUTION.md).
 
-**Only Zeta and Postgres have been compared with today's method** (R-PERF-5, E-0306, E-0332): two rounds of 20 s for each workload. The other databases are to come (#62). The results after the first table are older and were measured in other ways, so compare numbers only within a table.
+The first table compares all databases with today's method (R-PERF-5, E-0306). The results after it are older and were measured in other ways, so compare numbers only within a table.
 
 To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks what to run ("Benchmarks" in [CLAUDE.md](CLAUDE.md)). Raw rows go to `bench-results/`, which git ignores. Only those of the tables here are kept, added with `git add -f`, and a new table takes the place of the old one along with its rows. Older sections and rows are in the history of git, up to commit 4b0f66c.
 
@@ -14,22 +14,15 @@ To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks w
   - Zeta: Raft log fsync;
   - Postgres: `synchronous_commit=on`;
   - Redis: AOF with `appendfsync always`;
-  - SQLite (removed on 2026-12-26, E-0306): WAL with `synchronous=FULL`;
-  - TiKV: its default synced Raft log. Up to 2026-12-26 its placement driver
-    was left at three replicas by mistake (#166). The one store could hold
-    only one, so each record had one copy. Now the script sets one, and
-    `tikv3` runs three stores with three replicas, where a write is
-    acknowledged once two have synced it. The
+  - TiKV: its default synced Raft log, with one store and one replica, or three
+    of each, where a write is acknowledged once two have synced it. Its
     placement driver runs beside the stores with 1 CPU and 1 GiB of its own.
   - FoundationDB: a commit is acknowledged only after its transaction log is
-    fsynced. This is the only mode it has; there is no setting to weaken it.
-    One node, `single` redundancy (one node holds no replica), `ssd` storage
-    engine, 1 GiB of page cache. The results below are of one `fdbserver`
-    process and a client with one network thread, which held it back: each
-    uses at most one core. The script now runs a process per core and as many
-    network threads as the load generator has cores, not measured yet.
-  - MariaDB (from 2026-12-21): InnoDB's redo log flushed on every commit
-    (MyRocks ran beside it until E-0195). Galera (on request) acknowledges once
+    fsynced, which cannot be weakened. One node with a process per core, `single`
+    redundancy, `ssd` storage engine, 1 GiB of page cache.
+  - ScyllaDB: `commitlog_sync: batch`, so a write is acknowledged once its commit
+    log is synced; on three nodes with a quorum of three replicas.
+  - MariaDB: InnoDB's redo log flushed on every commit. Galera (on request) acknowledges once
     every node has a commit but only one has it on disk, a weaker promise
     ([research/mariadb.md](research/mariadb.md)).
 - **Remote runs** (from 2026-12-22, `scripts/bench/do.sh`): each
@@ -44,55 +37,50 @@ To measure, run `scripts/bench/run.sh`, or `scripts/test-perf.sh`, which picks w
   is averaged over a whole target, with starting and loading, so it
   understates bursts. None of the results below are remote.
 
-## Zeta and Postgres (2026-12-29)
+## All databases (2026-12-30)
 
-A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32 or 2,048 at once. 200,000 records of 1 KiB, medians of two rounds of 20 s after 3 s of warm-up, all on one SSD. The setups for small and large values are left out. Thousands of operations per second, with p99 in ms in brackets. No request failed.
+A closed loop over 32 connections with 1 or 64 requests in flight on each, so 32 or 2,048 at once. 200,000 records of 1 KiB, 20 s for each workload after 3 s of warm-up, all on one SSD. **One round only,** to spare the disk; Postgres's W1 to W8 are the medians of two rounds of the day before. The setups for small and large values are left out. Zeta's build cut its log at 64 MiB, which was taken back afterwards: it keeps up to 512 MiB for now, and so takes more memory than it did here (E-0343). Thousands of operations per second, with p99 in ms in brackets.
 
-| | W1 | W2 | W3 | W4 | W5 | W7 | W8 |
-|---|---|---|---|---|---|---|---|
-| **32 at once** | | | | | | | |
-| **Zeta, 1 node** | 147.6 (0.6) | 25.4 (3.7) | 27.0 (2.7) | 10.3 (5.5) | 41.2 (3.2) | 20.0 (3.3) † | 14.1 (4.8) † |
-| Postgres 17, 1 node | 94.6 (0.9) | 16.7 (4.4) | 8.0 (11) | 10.6 (68) | 33.7 (6.5) | 16.5 (4.1) | 2.5 (148) |
-| **Zeta, 3 nodes** † | 143.8 (0.7) | 12.5 (6.9) | 12.5 (5.9) | 10.6 (5.5) | 28.4 (5.6) | 11.5 (9.2) | 9.7 (7.0) |
-| **Zeta, 3 nodes, across groups** † | | | | | | 10.0 (9.5) | 6.5 (17) |
-| Postgres 17, quorum of 3 | 91.8 (1.0) | 9.2 (8.0) | 3.7 (34) | 11.3 (67) | 17.2 (16) | 8.1 (8.4) | 1.2 (309) |
-| **2,048 at once** | | | | | | | |
-| **Zeta, 1 node** | 309.5 (30) | 109.8 (51) | 101.2 (61) | 12.1 (202) | 80.8 (81) | 79.9 (71) † | 33.1 (113) † |
-| Postgres 17, 1 node | 182.6 (75) | 11.8 (422) | 9.4 (272) | 11.0 (392) | 37.3 (95) | 16.3 (172) | 2.5 (1,516) |
-| **Zeta, 3 nodes** † | 321.1 (28) | 87.6 (52) | 80.8 (94) | 11.9 (468) | 67.2 (115) | 65.1 (80) | 27.7 (149) |
-| **Zeta, 3 nodes, across groups** † | | | | | | 36.3 (106) | 15.0 (300) |
-| Postgres 17, quorum of 3 | 182.3 (76) | 9.1 (297) | 3.7 (765) | 11.7 (359) | 17.5 (221) | 8.0 (373) | 1.2 (3,114) |
+| | W1 | W2 | W3 | W4 | W5 | W7 | W7z | W8 | W9 |
+|---|---|---|---|---|---|---|---|---|---|
+| **32 at once, 1 node** | | | | | | | | | |
+| **Zeta** | 143.0 (0.6) | 27.3 (2.6) | 27.1 (3.0) | 10.5 (5.7) | 41.0 (3.4) | 23.6 (2.8) | 22.9 (4.5) | 16.1 (4.9) | 27.2 (2.3) |
+| Postgres 17 | 94.6 (0.9) | 16.7 (4.4) | 8.0 (11) | 10.6 (68) | 33.7 (6.5) | 16.5 (4.1) | 4.8 (102) | 2.5 (148) | 25.4 (68) |
+| MariaDB 11.8 | 78.4 (0.9) | 16.1 (5.1) | 11.0 (8.0) | 7.5 (68) | 38.8 (5.0) | 12.2 (6.3) | 18.1 (4.0) | 6.1 (18) | 4.8 (82) |
+| Redis 7 | 187.9 (0.4) | 14.0 (8.8) | 12.5 (9.7) | 2.4 (21) | 11.6 (9.9) | 13.2 (9.2) | 3.5 (17) | 2.5 (20) | 8.3 (6.4) |
+| TiKV 8.5 | 36.1 (2.1) | 3.6 (16) | 4.1 (15) | 2.6 (56) | 10.0 (19) | 2.7 (18) | 1.1 (330) | 0.4 (982) | 9.7 (22) |
+| FoundationDB 7.4 | 30.5 (4.7) | 4.8 (36) | 4.3 (57) | 1.0 (131) | 8.0 (21) | 6.2 (24) | 1.6 (280) | 0.7 (1,071) | 5.3 (32) |
+| ScyllaDB | 139.8 (0.6) | 3.2 (66) | 4.6 (46) | 3.1 (15) | 13.6 (29) | 2.0 (106) | 0.4 (1,673) | 0.3 (3,092) | 3.7 (12) |
+| **32 at once, 3 nodes** | | | | | | | | | |
+| **Zeta** | 140.3 (0.7) | 14.4 (5.3) | 13.8 (5.3) | 11.4 (5.2) | 32.0 (4.1) | 13.0 (6.0) | 13.7 (5.5) | 10.3 (8.0) | 27.3 (2.2) |
+| **Zeta, across groups** |  |  |  |  |  | 9.0 (19) | 8.9 (14) | 5.8 (18) |  |
+| Postgres 17, quorum | 91.8 (1.0) | 9.2 (8.0) | 3.7 (34) | 11.3 (67) | 17.2 (16) | 8.1 (8.4) | 2.4 (191) | 1.2 (309) | 25.1 (68) |
+| TiKV 8.5 | 41.1 (1.9) | 2.0 (25) | 2.1 (21) | 3.4 (53) | 6.3 (27) | 1.9 (23) | 0.6 (668) | 0.2 (2,169) | 11.6 (5.1) |
+| ScyllaDB | 81.4 (1.0) | 1.3 (92) | 2.2 (60) | 2.6 (20) | 7.0 (50) | 1.3 (108) | 0.1 (7,786) | 0.1 (10,035) | 2.8 (20) |
+| **2,048 at once, 1 node** | | | | | | | | | |
+| **Zeta** | 296.3 (35) | 110.9 (53) | 113.2 (51) | 11.5 (222) | 82.0 (69) | 79.2 (73) | 83.3 (69) | 33.2 (104) | 29.8 (145) |
+| Postgres 17 | 182.6 (75) | 11.8 (422) | 9.4 (272) | 11.0 (392) | 37.3 (95) | 16.3 (172) | 5.4 (763) | 2.5 (1,516) | 28.8 (206) |
+| MariaDB 11.8 | 77.8 (67) | 15.2 (312) | 10.7 (432) | 7.5 (301) | 39.6 (154) | 8.9 (309) | 15.9 (246) | 6.3 (419) | 4.8 (490) |
+| Redis 7 | 545.2 (8.1) | 59.4 (47) | 52.7 (71) | 2.1 (1,013) | 28.3 (170) | 113.8 (30) | 114.2 (32) | 59.8 (59) | 7.4 (309) |
+| TiKV 8.5 | 43.6 (115) | 7.8 (486) | 8.0 (499) | 2.7 (1,144) | 13.3 (392) | 4.1 (888) | 0.6 (51,315) | failed | 10.5 (439) |
+| FoundationDB 7.4 | 59.3 (89) | 16.9 (472) | 10.2 (646) | failed | 14.6 (886) | 20.1 (326) | 1.3 (22,151) | 0.7 (24,691) | 6.0 (757) |
+| ScyllaDB | 241.9 (16) | 11.3 (463) | 13.1 (377) | 1.9 (1,593) | 18.1 (728) | 5.7 (754) | failed | failed | 2.3 (1,411) |
+| **2,048 at once, 3 nodes** | | | | | | | | | |
+| **Zeta** | 275.8 (34) | 85.8 (48) | 82.2 (61) | 11.4 (214) | 73.8 (83) | 69.6 (71) | 71.0 (64) | 28.9 (120) | 30.6 (151) |
+| **Zeta, across groups** |  |  |  |  |  | 34.4 (102) | 29.0 (131) | 14.5 (242) |  |
+| Postgres 17, quorum | 182.3 (76) | 9.1 (297) | 3.7 (765) | 11.7 (359) | 17.5 (221) | 8.0 (373) | 2.3 (1,746) | 1.2 (3,114) | 29.2 (203) |
+| TiKV 8.5 | 47.5 (108) | 7.9 (460) | 7.3 (607) | 3.1 (1,408) | 14.9 (809) | 4.5 (794) | failed | failed | 10.8 (414) |
+| ScyllaDB | 240.2 (18) | 7.5 (1,394) | 3.7 (8,913) | 1.7 (1,923) | 15.9 (1,174) | 3.5 (1,580) | failed | failed | 2.2 (1,384) |
 
-- **† One build earlier:** measured on b165167, before the block cache dropped the data of deleted files (E-0342). The other rows of Zeta have that change.
+- **Failed:** more than one request in a thousand did, so the result does not count. FoundationDB's scans at 2,048 at once all timed out, after which it answered nothing, so W5 and W7 to W9 were measured again from a fresh start. TiKV's store stopped while the tasks of W9 loaded, so W9 was repeated. The others failed on contended records, in W7z and W8, where requests ran out of time or retries.
 - **Across groups:** the keyspaces of a transaction lie in three groups, each led by a different node.
-- **Where Postgres is level or ahead:** scans at 32 at once on one node are level. On three nodes it scans 7 % faster at 32 at once, and at 2,048 its p99 for scans is lower. Its p99 for transfers on three nodes is lower at 32 at once.
-- **At 2,048 at once, latency includes waiting in line,** above all for Postgres, which runs one request at a time on each connection.
-- **Raw rows:** `bench-results/20261229-200231.jsonl` (Postgres), `20261229-203038.jsonl` (†) and `20261229-220954.jsonl` (Zeta, 1 node, both builds).
-
-## All databases (2026-12-21)
-
-Main at 22e148a. 200,000 records of 1 KiB with two secondary keys, 64 clients with one request in flight each, closed loop, 20 s for each workload after 5 s of warm-up, **one run**. Operations per second, with p99 in ms in brackets. Raw rows: `bench-results/20261221-183716.jsonl`.
-
-| | W1 | W2 | W3 | W4 | W5 | W7 | W8 |
-|---|---|---|---|---|---|---|---|
-| **Zeta, 1 node** | 189.6 k (1.0) | 33.6 k (5.6) | 27.1 k (12) | 5.9 k (22) | 46.8 k (5.6) | 28.4 k (5.2) | 18.3 k (8.5) |
-| **Zeta, 3 nodes** | 189.7 k (1.1) | 19.0 k (9.9) | 13.0 k (16) | 6.1 k (21) | 36.8 k (13) | 17.3 k (13) | 11.4 k (18) |
-| Postgres 17, 1 node | 71.6 k (1.8) | 24.1 k (23) | 10.1 k (39) | 7.9 k (83) | 34.7 k (34) | 15.2 k (36) | 2.0 k (388) |
-| Postgres 17, quorum of 3 | 70.9 k (1.9) | 12.3 k (20) | 3.3 k (101) | 8.3 k (82) | 16.1 k (47) | 10.6 k (22) | 0.7 k (1,196) |
-| MariaDB 11.8 InnoDB, 1 node | 73.9 k (1.7) | 21.1 k (19) | 13.8 k (16) | 6.7 k (84) | 35.3 k (38) | 18.2 k (24) | 5.2 k (47) |
-| MariaDB 11.8 MyRocks, 1 node | 58.1 k (56) | 11.5 k (19) | 12.8 k (14) | 2.1 k (108) | 23.9 k (61) | 14.7 k (22) | 1.9 k (387) |
-| Redis 7, 1 node | 185.9 k (0.5) | 8.2 k (17) | 10.2 k (15) | 2.2 k (52) | 6.5 k (24) | | 5.9 k (18) |
-| SQLite (in process) | 110.9 k (4.1) | 1.1 k (1,664) | 1.2 k (1,737) | 6.3 k (123) | 0.9 k (30) | | 1.0 k (1,660) |
-| TiKV 8.5, 1 store | 42.8 k (9.8) | 3.8 k (30) | 4.3 k (30) | 2.5 k (72) | 11.1 k (42) | | 0.3 k (2,630) |
-| FoundationDB 7.4, 1 process, 2026-12-18 | 38.9 k (3.3) | 9.0 k (29) | 4.3 k (178) | 0.6 k (154) | 6.6 k (61) | | |
-
-- **What failed:** TiKV had 10 errors in W3 and 4 in W5, and MyRocks 6 in W8. FoundationDB was not in this run, so its row is from three days before, in the same setup.
-- **Postgres's other ways to place an order (W8).** The table has the most used one, row locks. SERIALIZABLE without locks, retried, placed 0.6 k a second on one node (p99 759 ms, 552 orders failed for good) and 0.6 k on three (664 failed). Advisory locks in place of row locks placed 1.9 k (p99 136 ms) and 0.9 k (287 ms).
-- **Transactions are where the gap is widest.** A Postgres order holds row locks across its round trips, so orders for a hot item run one at a time. Zeta sends one transaction whose bounded adds on stock and credit do not wait for each other (E-0161).
-- **Scans (W4) are the one workload where Zeta is behind,** at a quarter of Postgres's p99.
-- **It was not equally fair to all.** FoundationDB was held to one core and TiKV set up wrongly (#163, #166). Both are fixed and not measured again.
-- **Three nodes share one disk,** so their syncs get in each other's way as they would not on separate machines.
-- **Noise.** Writes differ by up to 40% between runs on this disk.
+- **At 2,048 at once, latency includes waiting in line,** above all for Postgres and MariaDB, which run one request at a time on each connection. So at most 32 of their writes share a sync of the disk, where 2,048 of Zeta's can.
+- **Where others are ahead of Zeta:** Redis in reads, and at 2,048 at once in transfers and orders too, each of which is a script on its one main thread. Postgres scans as fast, though with a higher p99.
+- **W7 and W8 are not transactions in ScyllaDB,** which has none across records. It takes their steps one by one, and others can see one half done.
+- **W9 is less work for TiKV and FoundationDB,** which do not filter: their client reads only the 10 records that match, picked by index entries that hold the status. The others go through 100.
+- **MariaDB hung** in its first run at 2,048 at once, waiting for writes to the disk that never ended, until the virtual machine was restarted. The numbers are of a second run, which was whole.
+- **Noise.** With one round, differences below about 15 % say nothing. Redis's inserts varied between 4 and 14 k at 32 at once.
+- **Raw rows:** `bench-results/20261229-200231.jsonl`, `20261229-233440.jsonl`, `20261230-004702.jsonl`, `20261230-011902.jsonl`, `20261230-012302.jsonl`, `20261230-014114.jsonl`, `20261230-014541.jsonl`, `20261230-014711.jsonl`, `20261230-014942.jsonl`. In the second, the rows of MariaDB at 2,048 at once are from before it hung.
 
 ## Storage engines (2026-12-21)
 

@@ -88,6 +88,28 @@ func (e *encoder) bound(b Bound) *pb.Bound {
 	return &pb.Bound{Kind: &pb.Bound_Unbounded{Unbounded: &pb.Empty{}}}
 }
 
+func (e *encoder) filter(f filter) *pb.Filter {
+	if len(f.any) == 0 {
+		e.fail(invalid("a filter without a span"))
+	}
+	out := &pb.Filter{Not: f.not}
+	for _, s := range f.any {
+		if s == nil {
+			e.fail(invalid("a filter on nothing"))
+			continue
+		}
+		index, start, end := s.span()
+		span := &pb.KeySpan{Start: e.bound(start), End: e.bound(end)}
+		if index != nil {
+			if span.Index = *index; span.Index == "" { // It would mean the primary key.
+				e.fail(invalid("a filter on an index without a name"))
+			}
+		}
+		out.Any = append(out.Any, span)
+	}
+	return out
+}
+
 // ttl returns a time to live in milliseconds; nil for [NoTTL].
 func (e *encoder) ttl(ttl time.Duration) *uint64 {
 	if ttl == NoTTL {

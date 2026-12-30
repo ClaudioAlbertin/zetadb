@@ -300,6 +300,25 @@ orders := zeta.KeyRange(zeta.Included(zeta.Key(42, 1000)), zeta.Excluded(zeta.Ke
 page at a time as the loop goes on, all from one snapshot. `item.Key` is the
 key that matched.
 
+A filter leaves out records that are not in a second span as well. Here are user
+7's open orders, the last first:
+
+```go
+orders := db.Scan(ctx, "orders", zeta.IndexPrefix("user", 7),
+	zeta.Where(zeta.IndexPrefix("status", "open")),
+	zeta.Reverse(),
+)
+```
+
+| | Keeps the records |
+|---|---|
+| `zeta.Where(a, b)` | in all of these spans |
+| `zeta.WhereAny(a, b)` | in at least one of them |
+| `zeta.WhereNot(a)` | not in this one |
+
+Given several times, all have to hold. See [Scans](client-rust.md#scans) for when a
+record is in a span, and when an index on both keys is the better choice.
+
 A web page that shows "the next 50" cannot keep a loop running between
 requests. For that, `ScanPage` returns one page, with a cursor to send along
 and continue from:

@@ -10,6 +10,7 @@ use hdrhistogram::Histogram;
 use serde_json::{Value, json};
 
 use crate::cli::Config;
+use crate::usage::Window;
 use crate::workload::Workload;
 
 /// What one run measured.
@@ -57,8 +58,14 @@ impl Sample {
 }
 
 /// Print a run and append it to `--out`. `tcp` holds the connections
-/// counted to each address.
-pub fn record(cfg: &Config, w: Workload, s: &Sample, tcp: Option<Vec<usize>>) {
+/// counted to each address, `used` what the containers did meanwhile.
+pub fn record(
+    cfg: &Config,
+    w: Workload,
+    s: &Sample,
+    tcp: Option<Vec<usize>>,
+    used: Option<Window>,
+) {
     let mode = if s.offered.is_some() {
         "rate"
     } else {
@@ -111,6 +118,7 @@ pub fn record(cfg: &Config, w: Workload, s: &Sample, tcp: Option<Vec<usize>>) {
         "generator_late_ms": round(s.late_ms, 3),
         "tcp_connections": tcp.as_ref().map(|t| t.iter().sum::<usize>()),
         "tcp_per_address": tcp,
+        "usage": used.map(|u| u.json()),
     });
     append(cfg, line);
 }
@@ -179,7 +187,75 @@ struct Rounds {
     date: String,
     /// The largest share of requests that failed in a round.
     failed: Option<f64>,
+    usage: Usage,
 }
+
+/// What the containers used in each round, for the second table.
+#[derive(Default)]
+struct Usage {
+    /// Cores in use, of all database nodes together.
+    cores: Vec<f64>,
+    /// Those of the node that used the most.
+    busiest: Vec<f64>,
+    generator: Vec<f64>,
+    /// CPU time of all database nodes for each operation, in microseconds.
+    cpu_us: Vec<f64>,
+    /// Of the node that held the most, in MiB.
+    memory: Vec<f64>,
+    cached: Vec<f64>,
+    /// Of all database nodes, in KiB for each operation.
+    written: Vec<f64>,
+    read: Vec<f64>,
+    /// In MiB a second.
+    written_rate: Vec<f64>,
+}
+
+impl Usage {
+    /// The columns, by name.
+    fn columns(&self) -> [(&'static str, &[f64]); 9] {
+        [
+            ("cores", &self.cores),
+            ("busiest", &self.busiest),
+            ("client", &self.generator),
+            ("CPU us/op", &self.cpu_us),
+            ("memory MiB", &self.memory),
+            ("cached MiB", &self.cached),
+            ("written KiB/op", &self.written),
+            ("read KiB/op", &self.read),
+            ("written MiB/s", &self.written_rate),
+        ]
+    }
+
+    /// Add a round's, if it was recorded: `ops` a second.
+    fn add(&mut self, v: &Value, ops: f64) {
+        let (Some(secs), Some(nodes)) = (v["secs"].as_f64(), v["nodes"].as_array()) else {
+            return;
+        };
+        let of = |k: &str| {
+            nodes
+                .iter()
+                .filter_map(|n| n[k].as_f64())
+                .collect::<Vec<_>>()
+        };
+        let sum = |k: &str| of(k).iter().sum::<f64>();
+        let most = |k: &str| of(k).into_iter().fold(0.0, f64::max);
+        self.cores.push(sum("cpu_us") / 1e6 / secs);
+        self.busiest.push(most("cpu_us") / 1e6 / secs);
+        self.generator
+            .extend(v["generator_cpu_us"].as_f64().map(|us| us / 1e6 / secs));
+        self.memory.push(most("memory_bytes") / MIB);
+        self.cached.push(most("cached_bytes") / MIB);
+        self.written_rate.push(sum("written_bytes") / MIB / secs);
+        if ops > 0.0 {
+            self.cpu_us.push(sum("cpu_us") / secs / ops);
+            self.written
+                .push(sum("written_bytes") / 1024.0 / secs / ops);
+            self.read.push(sum("read_bytes") / 1024.0 / secs / ops);
+        }
+    }
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
 
 impl Rounds {
     fn add(&mut self, v: &Value) {
@@ -202,6 +278,8 @@ impl Rounds {
             .date
             .clone()
             .max(v["date"].as_str().unwrap_or("").to_string());
+        self.usage
+            .add(&v["usage"], v["ops_per_s"].as_f64().unwrap_or(0.0));
         if let Some(errors) = v["errors"].as_f64() {
             let served =
                 v["ops_per_s"].as_f64().unwrap_or(0.0) * v["duration_s"].as_f64().unwrap_or(0.0);
@@ -277,6 +355,31 @@ pub fn summarize(files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What each setup used, as a table of its own; nothing if none recorded it.
+fn usage_table(table: &[(String, Rounds)]) -> String {
+    let mut out = String::new();
+    for (setup, r) in table.iter().filter(|(_, r)| !r.usage.cores.is_empty()) {
+        let columns = r.usage.columns();
+        if out.is_empty() {
+            out = format!("  {:<30}", "resources");
+            for (name, _) in columns {
+                out += &format!(" {name:>14}");
+            }
+            out += "\n";
+        }
+        out += &format!("  {setup:<30}");
+        for (_, of) in columns {
+            let shown = spread(of).map_or("-".into(), |(m, _, _)| match m {
+                m if m >= 100.0 => format!("{m:.0}"),
+                m => format!("{m:.2}"),
+            });
+            out += &format!(" {shown:>14}");
+        }
+        out += "\n";
+    }
+    out
+}
+
 /// The results as tables, in the order in which their rows first appear.
 fn tables(results: &[Value]) -> String {
     // Results before 2026-12-26 may come from a search for the rate that a
@@ -344,7 +447,7 @@ fn tables(results: &[Value]) -> String {
             "failed",
             "date"
         );
-        for (setup, r) in table {
+        for (setup, r) in &table {
             out += &format!(
                 "  {:<30} {:>6} {:>12} {:>9} {:>17} {:>8} {:>8} {:>17} {:>9} {:>9}  {}\n",
                 setup,
@@ -360,6 +463,13 @@ fn tables(results: &[Value]) -> String {
                 r.date,
             );
         }
+        out += &usage_table(&table);
+    }
+    if results.iter().any(|v| v["usage"].is_object()) {
+        out += "\nCores, CPU time and disk traffic are of all database nodes together, `busiest`\n\
+                and memory of the node with the most. Memory is what the programs held, buffers\n\
+                they share included; `cached` are files that the kernel kept besides, and would\n\
+                give up. `client`: the cores that the load generator used.\n";
     }
     out += "\nEach value is the median of the rounds, `failed` the worst of them.\n\
             conns: the TCP connections counted during the run, by address.\n\
@@ -372,6 +482,12 @@ fn tables(results: &[Value]) -> String {
     if results.iter().any(stepwise) {
         out += "ScyllaDB has no transactions across records: it runs w7 and w8 step by step,\n\
                 and others can see one half done.\n";
+    }
+    let picks =
+        |v: &&Value| matches!(v["target"].as_str(), Some("tikv" | "fdb")) && v["workload"] == "w9";
+    if results.iter().any(picks) {
+        out += "TiKV and FoundationDB do not filter: in w9 their client picks the tasks by index\n\
+                entries that hold the status, and reads only those that match.\n";
     }
     if builds.len() > 1 {
         for (i, b) in builds.iter().enumerate() {
@@ -415,9 +531,21 @@ mod tests {
             wait_ms: 0.0,
         };
         let cfg = crate::cli::parse(&args(&["--build", "a b"])).unwrap();
-        record(&cfg, Workload::W1, &sample, Some(vec![2, 1]));
+        let used = Window {
+            secs: 1.0,
+            nodes: vec![crate::usage::Usage {
+                node: "zeta-n1".into(),
+                cpu_us: 5,
+                memory: 6,
+                cached: 7,
+                written: 8,
+                read: 9,
+            }],
+            generator_cpu_us: 10,
+        };
+        record(&cfg, Workload::W1, &sample, Some(vec![2, 1]), Some(used));
         let cfg = crate::cli::parse(&args(&[])).unwrap();
-        record(&cfg, Workload::W1, &sample, None);
+        record(&cfg, Workload::W1, &sample, None, None);
 
         let text = std::fs::read_to_string(&out).unwrap();
         std::fs::remove_file(&out).unwrap();
@@ -432,7 +560,9 @@ mod tests {
         );
         assert_eq!(lines[0]["tcp_connections"], 3);
         assert_eq!(lines[0]["tcp_per_address"], json!([2, 1]));
+        assert_eq!(lines[0]["usage"]["nodes"][0]["written_bytes"], 8);
         assert_eq!(lines[1]["tcp_connections"], Value::Null);
+        assert_eq!(lines[1]["usage"], Value::Null);
     }
 
     fn result(label: &str, build: &str, ops: u64, errors: u64) -> Value {
@@ -488,6 +618,16 @@ mod tests {
 
     // spec: R-PERF-5
     #[test]
+    fn a_database_that_does_not_filter_is_marked() {
+        let mut v = result("a", "x", 1, 0);
+        v["workload"] = json!("w9");
+        assert!(!tables(&[v.clone()]).contains("do not filter"));
+        v["target"] = json!("tikv");
+        assert!(tables(&[v]).contains("do not filter"));
+    }
+
+    // spec: R-PERF-5
+    #[test]
     fn rows_show_their_date_and_connections() {
         let mut v = result("a", "x", 1, 0);
         v["tcp_per_address"] = json!([32, 11]);
@@ -525,6 +665,34 @@ mod tests {
         // No request served, and none failed.
         let t = tables(&[result("a", "x", 0, 0)]);
         assert_eq!(failed(&t, "a "), "!");
+    }
+
+    // spec: R-PERF-5
+    #[test]
+    fn a_second_table_shows_what_the_nodes_used() {
+        let node = |cpu: u64, mib: u64| {
+            json!({
+                "node": "n", "cpu_us": cpu, "memory_bytes": mib << 20, "cached_bytes": 0,
+                "written_bytes": 1u64 << 20, "read_bytes": 0,
+            })
+        };
+        let mut v = result("a", "x", 1000, 0);
+        // Two seconds: 3 s of CPU time on one node, 1 s on the other.
+        v["usage"] = json!({
+            "secs": 2.0, "generator_cpu_us": 1_000_000,
+            "nodes": [node(3_000_000, 100), node(1_000_000, 700)],
+        });
+        let t = tables(&[v, result("b", "x", 1000, 0)]);
+        let (_, resources) = t.split_once("resources").unwrap();
+        assert_eq!(
+            row(resources, "a "),
+            [
+                "2.00", "1.50", "0.50", "2000", "700", "0.00", "1.02", "0.00", "1.00"
+            ]
+        );
+        // b has none recorded.
+        assert!(!resources.contains("  b "), "{t}");
+        assert!(!tables(&[result("b", "x", 1, 0)]).contains("resources"));
     }
 
     #[test]

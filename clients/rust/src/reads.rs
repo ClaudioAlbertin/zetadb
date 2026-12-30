@@ -5,7 +5,7 @@ use std::future::IntoFuture;
 use std::ops::{Bound, RangeBounds};
 use std::pin::Pin;
 
-use zeta_core::{IndexKey, ScanRequest, Tuple};
+use zeta_core::{Filter, IndexKey, KeySpan, ScanRequest, Tuple};
 
 use crate::{Call, Client, Error, Record, RecordKey, Timestamp, raw, timeout};
 
@@ -72,6 +72,7 @@ impl Client {
                 reverse: false,
                 limit: 0,
                 cursor: None,
+                filters: vec![],
             },
             limit: None,
             at: At::default(),
@@ -290,6 +291,45 @@ impl Scan {
         self.over(Some(index.into()), range)
     }
 
+    /// Leave out the records that are not in `span`: those that scanning it would
+    /// not return. A record with several keys in an index is in it if one of them
+    /// is. Several filters all have to hold.
+    ///
+    /// ```no_run
+    /// # use zeta_client::*;
+    /// # async fn f(db: Client) {
+    /// // Customer 7's open orders.
+    /// let orders = db
+    ///     .scan("orders")
+    ///     .index_prefix("customer", key![7])
+    ///     .filter(index_prefix("status", key!["open"]));
+    /// # }
+    /// ```
+    ///
+    /// The scan still visits every record in its own span. If a filter leaves out
+    /// most of them, an index with both keys, here customer and status, is
+    /// faster.
+    pub fn filter(self, span: Span) -> Self {
+        self.keep(vec![span], false)
+    }
+
+    /// Leave out the records that are in none of `spans`: see [`Scan::filter`].
+    pub fn filter_any(self, spans: impl IntoIterator<Item = Span>) -> Self {
+        self.keep(spans.into_iter().collect(), false)
+    }
+
+    /// Leave out the records that are in `span`: see [`Scan::filter`].
+    pub fn filter_not(self, span: Span) -> Self {
+        self.keep(vec![span], true)
+    }
+
+    fn keep(mut self, any: Vec<Span>, not: bool) -> Self {
+        let any = any.into_iter().map(|s| s.0).collect();
+        self.req.filters.push(Filter { any, not });
+        self.at = At::default();
+        self
+    }
+
     /// From the last key to the first.
     pub fn reverse(mut self) -> Self {
         self.req.reverse = true;
@@ -355,6 +395,14 @@ impl Scan {
         if self.req.index.as_deref() == Some("") {
             return bad("a scan of an index without a name");
         }
+        for f in &self.req.filters {
+            if f.any.is_empty() {
+                return bad("a filter without a span");
+            }
+            if f.any.iter().any(|s| s.index.as_deref() == Some("")) {
+                return bad("a filter on an index without a name");
+            }
+        }
         Ok(())
     }
 
@@ -383,6 +431,42 @@ impl Scan {
             cursor: page.cursor.map(ScanCursor),
         })
     }
+}
+
+/// A part of a keyspace in the order of one kind of key, for [`Scan::filter`]: made
+/// by [`key_prefix`], [`key_range`], [`index_prefix`] or [`index_range`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span(KeySpan);
+
+impl Span {
+    fn new(index: Option<String>, range: impl RangeBounds<Tuple>) -> Span {
+        Span(KeySpan {
+            index,
+            start: range.start_bound().cloned(),
+            end: range.end_bound().cloned(),
+        })
+    }
+}
+
+/// Primary keys that begin with these components, as in [`Scan::key_prefix`].
+pub fn key_prefix(prefix: Tuple) -> Span {
+    Span::new(None, with_prefix(prefix))
+}
+
+/// Primary keys within a range, as in [`Scan::key_range`].
+pub fn key_range(range: impl RangeBounds<Tuple>) -> Span {
+    Span::new(None, range)
+}
+
+/// Keys of an index that begin with these components, as in
+/// [`Scan::index_prefix`].
+pub fn index_prefix(index: impl Into<String>, prefix: Tuple) -> Span {
+    Span::new(Some(index.into()), with_prefix(prefix))
+}
+
+/// Keys of an index within a range, as in [`Scan::index_range`].
+pub fn index_range(index: impl Into<String>, range: impl RangeBounds<Tuple>) -> Span {
+    Span::new(Some(index.into()), range)
 }
 
 /// The keys that begin with `prefix`.

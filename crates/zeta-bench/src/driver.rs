@@ -25,8 +25,9 @@ const SPIN: Duration = Duration::from_micros(100);
 /// Requests the pacer may hand out before the dispatcher takes them.
 const PACER_QUEUE: usize = 1024;
 
-/// Insert the `records` records, with as many out at once as the run has.
-pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config) {
+/// Insert the `records` records, or as many W9 tasks, with `op`, as many out at once as
+/// the run has.
+pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config, what: &'static str, op: fn(u64) -> Op) {
     let t0 = Instant::now();
     let next = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
@@ -40,9 +41,9 @@ pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config) {
                 if id >= cfg.records {
                     break;
                 }
-                t.run(client, &Op::Insert(id), rng.bytes(cfg.value_size))
+                t.run(client, &op(id), rng.bytes(cfg.value_size))
                     .await
-                    .unwrap_or_else(|e| panic!("loading record {id}: {e}"));
+                    .unwrap_or_else(|e| panic!("loading {id} of the {what}: {e}"));
             }
         }));
     }
@@ -50,7 +51,7 @@ pub async fn fill<T: Target>(t: &Arc<T>, cfg: &Config) {
         task.await.expect("a loading task panicked");
     }
     eprintln!(
-        "loaded {} records in {:.1}s",
+        "loaded {} {what} in {:.1}s",
         cfg.records,
         t0.elapsed().as_secs_f64()
     );

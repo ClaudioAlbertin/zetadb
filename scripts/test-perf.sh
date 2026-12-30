@@ -50,7 +50,7 @@ usage() {
 case "${1:-}" in
   quick)
     case "${2:-}" in
-      reads) targets=(zeta1) workloads=w1,w4,w5 ;;
+      reads) targets=(zeta1) workloads=w1,w4,w5,w9 ;;
       writes) targets=(zeta1) workloads=w2,w3,w5 ;;
       transactions) targets=(zeta1r) workloads=w7,w8 ;;
       network) targets=(zeta1) workloads=w1,w2,w7 ;;
@@ -61,7 +61,7 @@ case "${1:-}" in
     ;;
   full)
     targets=(zeta1 zeta3 zeta3x)
-    export WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w7z,w8}
+    export WORKLOADS=${WORKLOADS:-w1,w2,w3,w4,w5,w7,w7z,w8,w9}
     ;;
   comparison)
     targets=("${@:2}")

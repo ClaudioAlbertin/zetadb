@@ -1728,3 +1728,14 @@ Cutting a group's log at the size of the write buffer when nobody is behind, ins
 - **The fault:** a snapshot of the group that gave a shard says only that it is gone, so a node that goes on from one deletes its copy. If two of three nodes do before the other group has taken the shard, the third has the only one. In 10,000 seeds: once with the present log, twice with the shorter one.
 - **Tried:** keeping the log until the other group has the shard. It must end at some size, so one seed in 10,200 still failed, and it made memtables freeze over and over.
 - **To do first:** snapshots that carry the shard until it is taken.
+
+## E-0344 · 2026-12-29 · Decision · A scan's filter is a further span
+
+The owner approved [proposals/scan-filters.md](proposals/scan-filters.md): scans can leave out records by any of their keys (R-API-12).
+
+- **A span, not a language of conditions:** whoever can scan can filter, and the rule is one sentence. Values stay opaque.
+- **No choice of index:** the scan's own decides order and cost, and two counters show when an index is missing.
+- **Rejected:** a limit that counts what is visited, as in DynamoDB, which surprises callers.
+- **Learned while building it:** values wait in batches to be loaded together (E-0341), so what is passed over meanwhile has to count after them. Else a page would end at the first of them, and the next pass over the same thousand records again.
+
+W9 measures it. Its tasks have a table of their own, loaded only when it begins, so that the workloads before it keep their data and their numbers.

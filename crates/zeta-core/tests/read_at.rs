@@ -85,6 +85,11 @@ fn reads_at_a_timestamp_see_the_state_then() {
                         if let Some(d) = records_diff(|r| view.scan(r), state_at(&history, t)) {
                             panic!("{ctx}: step {step}, at {t}: {d}");
                         }
+                        // And with filters (R-API-12).
+                        let req = scan_request(&mut rng);
+                        let got = scan_paged_with(|r| view.scan(r), &req);
+                        let want = state_at(&history, t).scan_all(&req);
+                        assert!(same(&got, &want), "{ctx}: step {step}, at {t}: {req:?}");
                     }
                     Err(Error::SnapshotExpired) => {
                         assert!(t < floor, "{ctx}: refused above the floor");
@@ -173,6 +178,7 @@ fn a_paged_scan_reads_one_snapshot() {
                 reverse: rng.chance(1, 2),
                 limit: 2,
                 cursor: None,
+                filters: vec![],
             };
             let want = model.scan_all(&req);
             let mut got = Vec::new();
@@ -204,6 +210,7 @@ fn a_paged_scan_reads_one_snapshot() {
             reverse: false,
             limit: 1,
             cursor: None,
+            filters: vec![],
         };
         let Some(cursor) = db.scan(&req).unwrap().cursor else {
             continue;
@@ -274,6 +281,7 @@ fn a_held_snapshot_outlives_the_history_window() {
                 reverse: false,
                 limit: 1_000,
                 cursor: None,
+                filters: vec![],
             };
             let got = view.scan(&req).unwrap();
             let want = state.scan_all(&req).unwrap();

@@ -127,7 +127,8 @@ impl Shop {
 /// Keys for the ordered key-value stores, which have no tables or indexes
 /// (TiKV, FoundationDB): `r{id}` → version (8 bytes) ‖ value;
 /// `t{tenant}{id}` → empty, the tenant index; `eext-{id}` → id, the
-/// unique index. Integers are big-endian, so ranges sort numerically, and
+/// unique index. A W9 task is `k{id}` → value, and `u{tenant}{id}` → its status, so
+/// that a client reads only the tasks that match. Integers are big-endian, so ranges sort numerically, and
 /// both stores hold the same bytes.
 pub mod kv {
     pub fn rec(id: u64) -> Vec<u8> {
@@ -145,8 +146,17 @@ pub mod kv {
 
     /// The record id in a tenant index key.
     pub fn tenant_id(k: &[u8]) -> u64 {
-        // Invariant: tenant index keys are b't' ‖ tenant (8) ‖ id (8).
+        // Invariant: tenant index keys are a letter ‖ tenant (8) ‖ id (8).
         u64::from_be_bytes(k[9..17].try_into().expect("a tenant index key"))
+    }
+
+    pub fn task(id: u64) -> Vec<u8> {
+        key(b'k', &[id])
+    }
+
+    /// Laid out as [`tenant`], so [`tenant_id`] reads it too.
+    pub fn task_of(tenant: u64, id: u64) -> Vec<u8> {
+        key(b'u', &[tenant, id])
     }
 
     pub fn ext(id: u64) -> Vec<u8> {

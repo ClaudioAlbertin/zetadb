@@ -54,6 +54,7 @@ impl Pair {
             reverse,
             limit: u32::MAX,
             cursor: None,
+            filters: vec![],
         };
         let want = self.model.scan_all(&req).unwrap();
         let mut got = Vec::new();

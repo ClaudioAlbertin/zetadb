@@ -276,6 +276,8 @@ Still to do:
     the timestamps of a batch's reads.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
+  - ~~Filters on scans (R-API-12)~~: done (E-0344). Left, if they are needed:
+    skipping within an index, and filters on range deletes and change feeds.
 - **Change data capture** (E-0131): a state feed, the current state then
   incremental changes, read from a changes index that each keyspace
   keeps unless created without one (E-0132).

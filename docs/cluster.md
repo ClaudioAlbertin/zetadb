@@ -364,6 +364,7 @@ allows.
 | `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds` | Memory the server holds, its open files and connections, and how many it may have. The first two on Linux only. |
 | `zeta_group_log_bytes{group}` | Entries of the group that this node's log keeps, for replicas that are behind and for a restart. |
 | `zeta_storage_held_snapshots` | Snapshots that running scans hold, whose history the node keeps until each scan finishes or is idle for a minute (`--scan-idle-timeout`). |
+| `zeta_scan_records_visited_total`, `zeta_scan_records_returned_total` | Records that scans read, and those of them that they returned. The rest were left out by a filter, or had expired. If scans visit many times what they return, an index is missing for what they filter on. |
 | `zeta_change_feed_deletion_bytes`, `zeta_change_feed_deletion_max_bytes`, `zeta_change_feed_oldest_deletion_seconds` | What the deletions kept for change feeds take, what they may take (with `--cdc-retention-size`), and how old the oldest is. |
 | `zeta_group_expiry_lag_seconds{group}` | How long the group's earliest expired record has waited to be deleted, 0 if none does. Requests never see such a record; until it is deleted it takes up space, and change feeds have not reported it gone. Normally about a second at most. It grows when very many records expire at once, and while the group has no leader. |
 | `zeta_group_expired_records_total{group}` | Expired records this node deleted. Every replica deletes the same ones. |

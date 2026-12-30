@@ -544,6 +544,14 @@ impl Model {
         if let Some(i) = &req.index {
             ks.index(i)?;
         }
+        for f in &req.filters {
+            if f.any.is_empty() {
+                return Err(Error::InvalidArgument("filter".into()));
+            }
+            for i in f.any.iter().filter_map(|s| s.index.as_deref()) {
+                ks.index(i)?;
+            }
+        }
         if req.limit == 0 {
             return Err(Error::InvalidArgument("limit".into()));
         }
@@ -566,6 +574,11 @@ impl Model {
         };
         entries.sort();
         entries.retain(|(k, _)| in_bounds(k, &req.start, &req.end));
+        entries.retain(|(_, pk)| {
+            let r = ks.record(pk);
+            let passes = |f: &Filter| f.any.iter().any(|s| s.holds(pk, &r.keys)) != f.not;
+            req.filters.iter().all(passes)
+        });
         if req.reverse {
             entries.reverse();
         }

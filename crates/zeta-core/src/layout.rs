@@ -322,26 +322,30 @@ pub fn storage_bounds(
     start: &Bound<Tuple>,
     end: &Bound<Tuple>,
 ) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-    let p = prefix(ks, index);
-    let with = |t: &Tuple, ff: bool| {
-        let mut k = p.clone();
-        t.encode_into(&mut k);
-        if ff {
-            k.push(0xFF);
-        }
+    let (from, to) = key_bounds(start, end);
+    let with = |k: Vec<u8>| [prefix(ks, index), k].concat();
+    (Bound::Included(with(from)), Bound::Excluded(with(to)))
+}
+
+/// The same bounds for the encoded keys alone: the first, included, and the end,
+/// excluded.
+pub fn key_bounds(start: &Bound<Tuple>, end: &Bound<Tuple>) -> (Vec<u8>, Vec<u8>) {
+    // After every key that begins with `k`: no component begins with it.
+    let after = |mut k: Vec<u8>| {
+        k.push(0xFF);
         k
     };
-    let lo = match start {
-        Bound::Unbounded => Bound::Included(p.clone()),
-        Bound::Included(t) => Bound::Included(with(t, false)),
-        Bound::Excluded(t) => Bound::Included(with(t, true)),
+    let from = match start {
+        Bound::Unbounded => Vec::new(),
+        Bound::Included(t) => t.encode(),
+        Bound::Excluded(t) => after(t.encode()),
     };
-    let hi = match end {
-        Bound::Unbounded => Bound::Excluded(with(&Tuple::default(), true)),
-        Bound::Included(t) => Bound::Excluded(with(t, true)),
-        Bound::Excluded(t) => Bound::Excluded(with(t, false)),
+    let to = match end {
+        Bound::Unbounded => after(Vec::new()),
+        Bound::Included(t) => after(t.encode()),
+        Bound::Excluded(t) => t.encode(),
     };
-    (lo, hi)
+    (from, to)
 }
 
 #[cfg(test)]

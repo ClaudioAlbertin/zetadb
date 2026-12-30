@@ -382,6 +382,21 @@ pub struct Traffic {
     pub sent: [AtomicU64; LINKS.len()],
 }
 
+/// Records that scans read, and those of them that they returned.
+#[derive(Debug, Default)]
+pub struct Scans {
+    pub visited: AtomicU64,
+    pub returned: AtomicU64,
+}
+
+impl Sharded<Scans> {
+    pub fn count(&self, visited: usize, returned: usize) {
+        let here = self.here();
+        here.visited.fetch_add(visited as u64, Ordering::Relaxed);
+        here.returned.fetch_add(returned as u64, Ordering::Relaxed);
+    }
+}
+
 impl Sharded<Traffic> {
     pub fn received(&self, link: Link, bytes: usize) {
         self.here().received[link as usize].fetch_add(bytes as u64, Ordering::Relaxed);
@@ -406,6 +421,7 @@ pub struct Gauges {
     refusing: [Limiter; REFUSED.len()],
     dropped: [AtomicU64; DROPPED.len()],
     pub traffic: Sharded<Traffic>,
+    pub scans: Sharded<Scans>,
     /// Requests sent on to the leader of their group.
     pub forwarded: AtomicU64,
     /// Times a connection was not read further until one of its requests
@@ -425,6 +441,7 @@ impl Gauges {
             refusing: std::array::from_fn(|_| Limiter::every(10)),
             dropped: Default::default(),
             traffic: Sharded::default(),
+            scans: Sharded::default(),
             forwarded: AtomicU64::new(0),
             conn_waits: AtomicU64::new(0),
             cross_retries: AtomicU64::new(0),

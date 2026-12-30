@@ -162,24 +162,36 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .sc .gl{stroke:#1f2430}.sc .ax{stroke:#3a4152}.sc .ld{stroke:#4a5163}.sc .far{fill:none;stroke:#7d8396;stroke-width:1.25;stroke-linecap:round;stroke-linejoin:round}
 .sc text{font:12px Inter,system-ui,sans-serif;fill:#7d8396}.sc .tt{fill:#b4b9c5}.sc .hint{fill:#7d8396}
 .sc .pt text{fill:#b4b9c5;paint-order:stroke;stroke:var(--bg2);stroke-width:4px;stroke-linejoin:round}.sc .pt .nt{fill:#7d8396;font-size:11px}.sc .pt.z text{fill:#F3F1EC;font-weight:600}
-.wk{display:flex;gap:4px;margin:0 0 24px -10px;overflow-x:auto;scrollbar-width:none}
-.wk::-webkit-scrollbar{display:none}
-.wk button{flex:none;white-space:nowrap;font:500 13px var(--sans);background:none;color:var(--mute);border:0;border-radius:6px;padding:5px 10px;cursor:pointer}
-.wk button:hover{color:var(--paper)}
-.wk button[aria-pressed=true]{color:var(--paper);background:rgba(255,255,255,.07)}
+.set{display:flex;flex-wrap:wrap;gap:12px 28px;margin-bottom:22px}
+.set>div,.set>label{display:flex;align-items:center;gap:10px}
+.set>[hidden]{display:none}
+.set b{font:500 12.5px var(--sans);color:var(--dim)}
+.seg{display:inline-flex;gap:2px;padding:2px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.seg button{flex:1;white-space:nowrap;font:500 13px/1.5 var(--sans);background:none;color:var(--mute);border:0;border-radius:6px;padding:4px 11px;cursor:pointer}
+.seg button:hover{color:var(--paper)}
+.seg button[aria-pressed=true]{color:var(--paper);background:rgba(76,111,255,.22)}
+.set select{appearance:none;-webkit-appearance:none;font:500 13px/1.5 var(--sans);color:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 30px 6px 12px;cursor:pointer;background:var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%239AA0AE' stroke-width='1.5'%3E%3Cpath d='m1 1 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 11px center}
+.set select:hover{border-color:var(--mute)}
+#pci{font-size:13px;color:var(--dim)}
+.ib{padding:0;font:inherit;text-align:left;color:inherit;background:none;border:0;cursor:help}
+.txn{display:inline-block;margin-left:8px;padding:1px 7px;font-size:10.5px;font-weight:500;line-height:1.5;color:var(--acc2);background:rgba(79,110,247,.13);border-radius:99px;vertical-align:1px;white-space:nowrap}.tbl .txn{display:block;margin:4px -8px 0 -8px;text-align:center;font-family:var(--sans);letter-spacing:0;text-transform:none}.tbl thead td{padding:0;border:0}
+.pr .w,#pci{position:relative}.ib::after{content:'';position:absolute;inset:-4px 0}
+.tip{position:absolute;z-index:9;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;background:#1a1e28;border:1px solid #333a4b;border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.5);font-size:13.5px;line-height:1.5;color:#c3c7d1}
+.tip[hidden]{display:none}.tip b{font-weight:600;color:var(--paper)}.tip p{margin-top:6px}
+@media(max-width:640px){.set{gap:10px}.set>div,.set>label{width:100%}.set b{flex:none;width:80px;line-height:1.3}.seg,.set select{flex:1;min-width:0}}
 .perf .top{display:flex;justify-content:space-between;align-items:center;column-gap:16px;flex-wrap:wrap;margin:-24px -24px 16px;padding:0 24px;border-bottom:1px solid var(--line)}
 .perf .tabs{flex-wrap:nowrap;gap:4px;overflow-x:auto;scrollbar-width:none;margin-left:-10px}
 .perf .tabs::-webkit-scrollbar{display:none}
 .perf .tabs button{flex:none;white-space:nowrap;border:0;border-bottom:2px solid transparent;border-radius:0;margin-bottom:-1px;padding:16px 10px 14px;font-size:14px}
 .perf .tabs button:hover{color:var(--paper)}
 .perf .tabs button[aria-pressed=true]{background:none;color:var(--paper);border-bottom-color:var(--acc)}
-.perf{position:relative}
-.perf #pclg{position:absolute;top:0;right:24px;height:51px;align-items:center}
-@media(max-width:860px){.perf #pclg{position:static;height:auto;margin:0 0 18px}.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:860px){.perf .tabs button{padding:15px 8px 13px;font-size:13.5px}}
+@media(max-width:560px){.perf #pclg{order:-1;width:100%;padding-top:16px}}
+@media(max-width:420px){.perf .tabs{gap:0;margin-left:-6px}.perf .tabs button{padding:15px 6px 13px}}
 .lg{display:flex;flex-wrap:wrap;gap:16px;font:500 12.5px var(--sans);color:var(--mute)}
 .lg i{display:inline-block;width:14px;height:8px;margin-right:7px;vertical-align:middle;border-radius:2px}
 .pr{display:grid;grid-template-columns:200px minmax(0,1fr) 92px;gap:16px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
-.pr:first-of-type{border-top:0}
+.pr:first-of-type{border-top:0}.pr:last-child{padding-bottom:0}
 @media(max-width:640px){.pr{grid-template-columns:1fr 84px}.pr .bars{grid-column:1/-1;grid-row:2}}
 .pr .w{font-size:14.5px;line-height:1.35}
 .pr .w small{display:block;color:var(--dim);font-size:12.5px}
@@ -230,6 +242,8 @@ details .in{padding:20px 22px 22px}
 .tbl tbody th small{display:block;font:400 11.5px var(--sans);color:var(--dim);margin-top:2px}
 .key{display:flex;gap:18px;flex-wrap:wrap;font:400 12.5px var(--sans);color:var(--dim);margin-top:14px}
 .key i{font-style:normal}
+.sc .ram text,.sc .ram .nt{fill:var(--dim)}
+.tbl tr.ram th,.tbl tr.ram td,.tbl tr.ram small{color:#596072}.tbl tr.ram td.best{color:#5468b8}.ramp{display:inline-block;margin-left:7px;padding:1px 7px;font:500 10.5px/1.5 var(--sans);color:var(--mute);border:1px dashed #4a5163;border-radius:99px;white-space:nowrap}
 
 .also.a4 div{font-size:14px}
 /* reliability */
@@ -316,7 +330,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   #pcr .t i{transform-origin:0 50%}
   #pcr.wait .t i{transform:scaleX(0)}
   #pcr.go .t i{animation:grow .7s cubic-bezier(.2,.7,.2,1) backwards}
-  #pcr.go .pr:nth-child(2) i{animation-delay:.05s}#pcr.go .pr:nth-child(3) i{animation-delay:.1s}#pcr.go .pr:nth-child(4) i{animation-delay:.15s}#pcr.go .pr:nth-child(5) i{animation-delay:.2s}#pcr.go .pr:nth-child(6) i{animation-delay:.25s}
+  #pcr.go .pr:nth-child(2) i{animation-delay:.04s}#pcr.go .pr:nth-child(3) i{animation-delay:.08s}#pcr.go .pr:nth-child(4) i{animation-delay:.12s}#pcr.go .pr:nth-child(5) i{animation-delay:.16s}#pcr.go .pr:nth-child(n+6) i{animation-delay:.2s}
   #pcr.go .pt{animation:show .45s ease-out backwards;transform-box:fill-box;transform-origin:50% 50%}
   .si,.si svg,.ks,.ks li,.does>div{transition:opacity .4s,background-color .4s,border-color .4s,color .4s}
   .si .le{transition:fill .4s}.si .fr{transition:stroke .4s}
@@ -538,19 +552,19 @@ for ev, err := range sub.Events(ctx) {
 
 <section id="performance"><div class="wrap">
   <div class="eyebrow">Performance</div>
-  <h2>Up to 13 times the throughput of Postgres, at a fraction of the latency.</h2>
-  <p class="sub">p99 latency is lower on every workload, by up to 31 times. Same hardware, 2 CPUs and 2 GiB each, and both confirm a write only once it's on disk.</p>
+  <h2>Up to 30 times the throughput of Postgres, at a fraction of the latency.</h2>
+  <p class="sub">p99 latency is lower on every workload, by up to 38 times. Both run on three nodes of 2 CPUs and 2 GiB, and confirm a write only once two of them have it on disk.</p>
   <div class="perf" id="pc">
-    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">Plot</button></div></div>
-    <div class="lg" id="pclg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>Postgres 17</span></div>
+    <div class="top"><div class="tabs" role="group" aria-label="Measure"><button type="button" data-p="ops" aria-pressed="true">Throughput</button><button type="button" data-p="p99" aria-pressed="false">p99 latency</button><button type="button" data-p="both" aria-pressed="false">All databases</button></div><div class="lg" id="pclg"><span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i><span id="pcg">Postgres 17</span></span></div></div>
+    <div class="set"><div><b>Nodes</b><div class="seg" id="pcn" role="group" aria-label="Nodes"><button type="button" data-v="0" aria-pressed="true">Three, quorum</button><button type="button" data-v="1" aria-pressed="false">One</button></div></div><div><b>Concurrent requests</b><div class="seg" id="pcl" role="group" aria-label="Concurrent requests"><button type="button" data-v="0" aria-pressed="true">2,048</button><button type="button" data-v="1" aria-pressed="false">32</button></div></div><label id="pcw" hidden><b>Workload</b><select></select></label><span id="pci" hidden></span></div>
     <div id="pcr"></div>
   </div>
-  <p class="note">The bars are of one node each, with 32 connections and 1&nbsp;KiB values: medians of two runs, 29 December 2026. With 2,048 requests at once, latency includes waiting in line. Transactions are written the way each database's applications usually write them. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
+  <p class="note"><span id="pcf"></span> Requests go over 32 connections, with 1&nbsp;KiB values, in runs of 20 seconds, on 29 and 30 December 2026. Transactions are written the way each database's applications usually write them, and Postgres writes checkpoints about as often as Zeta. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
 
   <div class="row3" style="margin-top:28px">
-    <div class="pf"><div class="x">31×</div><h3>Steady under contention</h3><p>p99 of 4.8 ms against 148 ms, for transactions on records that many clients update at once, with 32 requests at once.</p></div>
-    <div class="pf"><div class="x">12×</div><h3>With three copies</h3><p>Throughput of the same transactions on three nodes under heavy load, even when each one spans data led by different nodes.</p></div>
-    <div class="pf"><div class="x">21×</div><h3>Updates, three copies</h3><p>80.8&nbsp;k updates per second against 3.7&nbsp;k under heavy load, each confirmed by a majority of the three nodes.</p></div>
+    <div class="pf"><div class="x">38×</div><h3>Steady under contention</h3><p>p99 of 8 ms against 309 ms, for checkouts by many customers who want the same items, on three nodes with 32 at once.</p></div>
+    <div class="pf"><div class="x">21×</div><h3>Copies that keep up</h3><p>82.2&nbsp;k updates per second against 3.7&nbsp;k under heavy load, each on the disks of two nodes out of three.</p></div>
+    <div class="pf"><div class="x">13×</div><h3>Fast on a single node, too</h3><p>33.2&nbsp;k checkouts per second against 2.5&nbsp;k under heavy load, with no copies to make on either side.</p></div>
   </div>
 
   <div class="also a4">
@@ -561,12 +575,15 @@ for ev, err := range sub.Events(ctx) {
   </div>
 
   <details><summary>Every database we compare against</summary><div class="in">
-    <p class="note" style="margin-top:0">An earlier run of every database, on 21 December 2026, with 64 clients and the Zeta of that day. It was measured differently from the results above, so compare only within this table. Operations per second, p99 latency below each. Every system confirms a write only once it's on disk.</p>
+    <p class="note" style="margin-top:0">Operations per second, with p99 latency below each. Every system confirms a write only once it's on disk.</p>
+    <div class="set" style="margin:18px 0 0"><div><b>Concurrent requests</b><div class="seg" id="tll" role="group" aria-label="Concurrent requests"><button type="button" data-v="0" aria-pressed="true">2,048</button><button type="button" data-v="1" aria-pressed="false">32</button></div></div></div>
     <div class="scroll" style="margin-top:18px"><table class="tbl">
-      <thead><tr><th></th><th>Read</th><th>Insert</th><th>Update</th><th>Range scan</th><th>Mixed</th><th>Small txn</th><th>Hot-record txn</th></tr></thead>
-      <tbody><tr class="grp"><th scope="rowgroup" colspan="8">One node</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best">189.6 k<small>p99 1.0 ms</small></td><td class="best">33.6 k<small>p99 5.6 ms</small></td><td class="best">27.1 k<small>p99 12 ms</small></td><td>5.9 k<small>p99 22 ms</small></td><td class="best">46.8 k<small>p99 5.6 ms</small></td><td class="best">28.4 k<small>p99 5.2 ms</small></td><td class="best">18.3 k<small>p99 8.5 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>71.6 k<small>p99 1.8 ms</small></td><td>24.1 k<small>p99 23 ms</small></td><td>10.1 k<small>p99 39 ms</small></td><td class="best">7.9 k<small>p99 83 ms</small></td><td>34.7 k<small>p99 34 ms</small></td><td>15.2 k<small>p99 36 ms</small></td><td>2.0 k<small>p99 388 ms</small></td></tr><tr><th scope="row">Postgres 17<small>advisory locks</small></th><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>1.9 k<small>p99 136 ms</small></td></tr><tr><th scope="row">Postgres 17<small>serializable, retried</small></th><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>0.6 k<small>p99 759 ms</small></td></tr><tr><th scope="row">MariaDB 11.8</th><td>73.9 k<small>p99 1.7 ms</small></td><td>21.1 k<small>p99 19 ms</small></td><td>13.8 k<small>p99 16 ms</small></td><td>6.7 k<small>p99 84 ms</small></td><td>35.3 k<small>p99 38 ms</small></td><td>18.2 k<small>p99 24 ms</small></td><td>5.2 k<small>p99 47 ms</small></td></tr><tr><th scope="row">Redis 7<small>all data in RAM</small></th><td>185.9 k<small>p99 0.5 ms</small></td><td>8.2 k<small>p99 17 ms</small></td><td>10.2 k<small>p99 15 ms</small></td><td>2.2 k<small>p99 52 ms</small></td><td>6.5 k<small>p99 24 ms</small></td><td>–<small></small></td><td>5.9 k<small>p99 18 ms</small></td></tr><tr><th scope="row">SQLite</th><td>110.9 k<small>p99 4.1 ms</small></td><td>1.1 k<small>p99 1,664 ms</small></td><td>1.2 k<small>p99 1,737 ms</small></td><td>6.3 k<small>p99 123 ms</small></td><td>0.9 k<small>p99 30 ms</small></td><td>–<small></small></td><td>1.0 k<small>p99 1,660 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>42.8 k<small>p99 9.8 ms</small></td><td>3.8 k<small>p99 30 ms</small></td><td>4.3 k<small>p99 30 ms</small></td><td>2.5 k<small>p99 72 ms</small></td><td>11.1 k<small>p99 42 ms</small></td><td>–<small></small></td><td>0.3 k<small>p99 2,630 ms</small></td></tr><tr class="grp"><th scope="rowgroup" colspan="8">Three nodes, majority commit</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best3">189.7 k<small>p99 1.1 ms</small></td><td class="best3">19.0 k<small>p99 9.9 ms</small></td><td class="best3">13.0 k<small>p99 16 ms</small></td><td>6.1 k<small>p99 21 ms</small></td><td class="best3">36.8 k<small>p99 13 ms</small></td><td class="best3">17.3 k<small>p99 13 ms</small></td><td class="best3">11.4 k<small>p99 18 ms</small></td></tr><tr><th scope="row">Postgres 17, quorum</th><td>70.9 k<small>p99 1.9 ms</small></td><td>12.3 k<small>p99 20 ms</small></td><td>3.3 k<small>p99 101 ms</small></td><td class="best3">8.3 k<small>p99 82 ms</small></td><td>16.1 k<small>p99 47 ms</small></td><td>10.6 k<small>p99 22 ms</small></td><td>0.7 k<small>p99 1,196 ms</small></td></tr><tr><th scope="row">Postgres 17, quorum<small>advisory locks</small></th><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>0.9 k<small>p99 287 ms</small></td></tr><tr><th scope="row">Postgres 17, quorum<small>serializable, retried</small></th><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>–<small></small></td><td>0.6 k<small>p99 762 ms</small></td></tr></tbody></table></div>
-    <div class="key"><span><i style="color:var(--acc)">■</i> best in its group</span></div>
-    <p class="note">Postgres places hot-record orders with row locks; the two rows under each of its own try advisory locks instead, or serializable transactions retried on conflict. Redis syncs its append-only file on every write and runs transactions as Lua scripts. FoundationDB's results are from an earlier run, in <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>.</p>
+      <thead><tr><td colspan="7"></td><th colspan="3" scope="colgroup"><span class="txn">transactions</span></th></tr><tr><th></th><th>Update</th><th>Insert</th><th>Mixed</th><th>Read</th><th>Range scan</th><th>Filtered scan</th><th>Transfers</th><th>Hot transfers</th><th>Checkout</th></tr></thead>
+      <tbody data-l="0"><tr class="grp"><th scope="rowgroup" colspan="10">Three nodes, majority commit</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best3">82.2 k<small>p99 61 ms</small></td><td class="best3">85.8 k<small>p99 48 ms</small></td><td class="best3">73.8 k<small>p99 83 ms</small></td><td class="best3">275.8 k<small>p99 34 ms</small></td><td>11.4 k<small>p99 214 ms</small></td><td class="best3">30.6 k<small>p99 151 ms</small></td><td class="best3">69.6 k<small>p99 71 ms</small></td><td class="best3">71.0 k<small>p99 64 ms</small></td><td class="best3">28.9 k<small>p99 120 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>3.7 k<small>p99 765 ms</small></td><td>9.1 k<small>p99 297 ms</small></td><td>17.5 k<small>p99 221 ms</small></td><td>182.3 k<small>p99 76 ms</small></td><td class="best3">11.7 k<small>p99 359 ms</small></td><td>29.2 k<small>p99 203 ms</small></td><td>8.0 k<small>p99 373 ms</small></td><td>2.3 k<small>p99 1,746 ms</small></td><td>1.2 k<small>p99 3,114 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>7.3 k<small>p99 607 ms</small></td><td>7.9 k<small>p99 460 ms</small></td><td>14.9 k<small>p99 809 ms</small></td><td>47.5 k<small>p99 108 ms</small></td><td>3.1 k<small>p99 1,408 ms</small></td><td>10.8 k<small>p99 414 ms</small></td><td>4.5 k<small>p99 794 ms</small></td><td>failed</td><td>failed</td></tr><tr><th scope="row">ScyllaDB</th><td>3.7 k<small>p99 8,913 ms</small></td><td>7.5 k<small>p99 1,394 ms</small></td><td>15.9 k<small>p99 1,174 ms</small></td><td>240.2 k<small>p99 18 ms</small></td><td>1.7 k<small>p99 1,923 ms</small></td><td>2.2 k<small>p99 1,384 ms</small></td><td>3.5 k<small>p99 1,580 ms</small></td><td>failed</td><td>failed</td></tr><tr class="grp"><th scope="rowgroup" colspan="10">One node</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best">113.2 k<small>p99 51 ms</small></td><td class="best">110.9 k<small>p99 53 ms</small></td><td class="best">82.0 k<small>p99 69 ms</small></td><td class="best">296.3 k<small>p99 35 ms</small></td><td class="best">11.5 k<small>p99 222 ms</small></td><td class="best">29.8 k<small>p99 145 ms</small></td><td class="best">79.2 k<small>p99 73 ms</small></td><td class="best">83.3 k<small>p99 69 ms</small></td><td class="best">33.2 k<small>p99 104 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>9.4 k<small>p99 272 ms</small></td><td>11.8 k<small>p99 422 ms</small></td><td>37.3 k<small>p99 95 ms</small></td><td>182.6 k<small>p99 75 ms</small></td><td>11.0 k<small>p99 392 ms</small></td><td>28.8 k<small>p99 206 ms</small></td><td>16.3 k<small>p99 172 ms</small></td><td>5.4 k<small>p99 763 ms</small></td><td>2.5 k<small>p99 1,516 ms</small></td></tr><tr><th scope="row">MariaDB 11.8</th><td>10.7 k<small>p99 432 ms</small></td><td>15.2 k<small>p99 312 ms</small></td><td>39.6 k<small>p99 154 ms</small></td><td>77.8 k<small>p99 67 ms</small></td><td>7.5 k<small>p99 301 ms</small></td><td>4.8 k<small>p99 490 ms</small></td><td>8.9 k<small>p99 309 ms</small></td><td>15.9 k<small>p99 246 ms</small></td><td>6.3 k<small>p99 419 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>8.0 k<small>p99 499 ms</small></td><td>7.8 k<small>p99 486 ms</small></td><td>13.3 k<small>p99 392 ms</small></td><td>43.6 k<small>p99 115 ms</small></td><td>2.7 k<small>p99 1,144 ms</small></td><td>10.5 k<small>p99 439 ms</small></td><td>4.1 k<small>p99 888 ms</small></td><td>0.6 k<small>p99 51,315 ms</small></td><td>failed</td></tr><tr><th scope="row">FoundationDB 7.4</th><td>10.2 k<small>p99 646 ms</small></td><td>16.9 k<small>p99 472 ms</small></td><td>14.6 k<small>p99 886 ms</small></td><td>59.3 k<small>p99 89 ms</small></td><td>failed</td><td>6.0 k<small>p99 757 ms</small></td><td>20.1 k<small>p99 326 ms</small></td><td>1.3 k<small>p99 22,151 ms</small></td><td>0.7 k<small>p99 24,691 ms</small></td></tr><tr><th scope="row">ScyllaDB</th><td>13.1 k<small>p99 377 ms</small></td><td>11.3 k<small>p99 463 ms</small></td><td>18.1 k<small>p99 728 ms</small></td><td>241.9 k<small>p99 16 ms</small></td><td>1.9 k<small>p99 1,593 ms</small></td><td>2.3 k<small>p99 1,411 ms</small></td><td>5.7 k<small>p99 754 ms</small></td><td>failed</td><td>failed</td></tr><tr class="ram"><th scope="row">Redis 7<span class="ramp">in-memory</span></th><td>52.7 k<small>p99 71 ms</small></td><td>59.4 k<small>p99 47 ms</small></td><td>28.3 k<small>p99 170 ms</small></td><td class="best">545.2 k<small>p99 8.1 ms</small></td><td>2.1 k<small>p99 1,013 ms</small></td><td>7.4 k<small>p99 309 ms</small></td><td class="best">113.8 k<small>p99 30 ms</small></td><td class="best">114.2 k<small>p99 32 ms</small></td><td class="best">59.8 k<small>p99 59 ms</small></td></tr></tbody>
+<tbody data-l="1" hidden><tr class="grp"><th scope="rowgroup" colspan="10">Three nodes, majority commit</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best3">13.8 k<small>p99 5.3 ms</small></td><td class="best3">14.4 k<small>p99 5.3 ms</small></td><td class="best3">32.0 k<small>p99 4.1 ms</small></td><td class="best3">140.3 k<small>p99 0.7 ms</small></td><td class="best3">11.4 k<small>p99 5.2 ms</small></td><td class="best3">27.3 k<small>p99 2.2 ms</small></td><td class="best3">13.0 k<small>p99 6.0 ms</small></td><td class="best3">13.7 k<small>p99 5.5 ms</small></td><td class="best3">10.3 k<small>p99 8.0 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>3.7 k<small>p99 34 ms</small></td><td>9.2 k<small>p99 8.0 ms</small></td><td>17.2 k<small>p99 16 ms</small></td><td>91.8 k<small>p99 1.0 ms</small></td><td>11.3 k<small>p99 67 ms</small></td><td>25.1 k<small>p99 68 ms</small></td><td>8.1 k<small>p99 8.4 ms</small></td><td>2.4 k<small>p99 191 ms</small></td><td>1.2 k<small>p99 309 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>2.1 k<small>p99 21 ms</small></td><td>2.0 k<small>p99 25 ms</small></td><td>6.3 k<small>p99 27 ms</small></td><td>41.1 k<small>p99 1.9 ms</small></td><td>3.4 k<small>p99 53 ms</small></td><td>11.6 k<small>p99 5.1 ms</small></td><td>1.9 k<small>p99 23 ms</small></td><td>0.6 k<small>p99 668 ms</small></td><td>0.2 k<small>p99 2,169 ms</small></td></tr><tr><th scope="row">ScyllaDB</th><td>2.2 k<small>p99 60 ms</small></td><td>1.3 k<small>p99 92 ms</small></td><td>7.0 k<small>p99 50 ms</small></td><td>81.4 k<small>p99 1.0 ms</small></td><td>2.6 k<small>p99 20 ms</small></td><td>2.8 k<small>p99 20 ms</small></td><td>1.3 k<small>p99 108 ms</small></td><td>0.1 k<small>p99 7,786 ms</small></td><td>0.1 k<small>p99 10,035 ms</small></td></tr><tr class="grp"><th scope="rowgroup" colspan="10">One node</th></tr><tr class="zr"><th scope="row">Zeta</th><td class="best">27.1 k<small>p99 3.0 ms</small></td><td class="best">27.3 k<small>p99 2.6 ms</small></td><td class="best">41.0 k<small>p99 3.4 ms</small></td><td class="best">143.0 k<small>p99 0.6 ms</small></td><td>10.5 k<small>p99 5.7 ms</small></td><td class="best">27.2 k<small>p99 2.3 ms</small></td><td class="best">23.6 k<small>p99 2.8 ms</small></td><td class="best">22.9 k<small>p99 4.5 ms</small></td><td class="best">16.1 k<small>p99 4.9 ms</small></td></tr><tr><th scope="row">Postgres 17</th><td>8.0 k<small>p99 11 ms</small></td><td>16.7 k<small>p99 4.4 ms</small></td><td>33.7 k<small>p99 6.5 ms</small></td><td>94.6 k<small>p99 0.9 ms</small></td><td class="best">10.6 k<small>p99 68 ms</small></td><td>25.4 k<small>p99 68 ms</small></td><td>16.5 k<small>p99 4.1 ms</small></td><td>4.8 k<small>p99 102 ms</small></td><td>2.5 k<small>p99 148 ms</small></td></tr><tr><th scope="row">MariaDB 11.8</th><td>11.0 k<small>p99 8.0 ms</small></td><td>16.1 k<small>p99 5.1 ms</small></td><td>38.8 k<small>p99 5.0 ms</small></td><td>78.4 k<small>p99 0.9 ms</small></td><td>7.5 k<small>p99 68 ms</small></td><td>4.8 k<small>p99 82 ms</small></td><td>12.2 k<small>p99 6.3 ms</small></td><td>18.1 k<small>p99 4.0 ms</small></td><td>6.1 k<small>p99 18 ms</small></td></tr><tr><th scope="row">TiKV 8.5</th><td>4.1 k<small>p99 15 ms</small></td><td>3.6 k<small>p99 16 ms</small></td><td>10.0 k<small>p99 19 ms</small></td><td>36.1 k<small>p99 2.1 ms</small></td><td>2.6 k<small>p99 56 ms</small></td><td>9.7 k<small>p99 22 ms</small></td><td>2.7 k<small>p99 18 ms</small></td><td>1.1 k<small>p99 330 ms</small></td><td>0.4 k<small>p99 982 ms</small></td></tr><tr><th scope="row">FoundationDB 7.4</th><td>4.3 k<small>p99 57 ms</small></td><td>4.8 k<small>p99 36 ms</small></td><td>8.0 k<small>p99 21 ms</small></td><td>30.5 k<small>p99 4.7 ms</small></td><td>1.0 k<small>p99 131 ms</small></td><td>5.3 k<small>p99 32 ms</small></td><td>6.2 k<small>p99 24 ms</small></td><td>1.6 k<small>p99 280 ms</small></td><td>0.7 k<small>p99 1,071 ms</small></td></tr><tr><th scope="row">ScyllaDB</th><td>4.6 k<small>p99 46 ms</small></td><td>3.2 k<small>p99 66 ms</small></td><td>13.6 k<small>p99 29 ms</small></td><td>139.8 k<small>p99 0.6 ms</small></td><td>3.1 k<small>p99 15 ms</small></td><td>3.7 k<small>p99 12 ms</small></td><td>2.0 k<small>p99 106 ms</small></td><td>0.4 k<small>p99 1,673 ms</small></td><td>0.3 k<small>p99 3,092 ms</small></td></tr><tr class="ram"><th scope="row">Redis 7<span class="ramp">in-memory</span></th><td>12.5 k<small>p99 9.7 ms</small></td><td>14.0 k<small>p99 8.8 ms</small></td><td>11.6 k<small>p99 9.9 ms</small></td><td class="best">187.9 k<small>p99 0.4 ms</small></td><td>2.4 k<small>p99 21 ms</small></td><td>8.3 k<small>p99 6.4 ms</small></td><td>13.2 k<small>p99 9.2 ms</small></td><td>3.5 k<small>p99 17 ms</small></td><td>2.5 k<small>p99 20 ms</small></td></tr></tbody>
+    </table></div>
+    <div class="key"><span><i style="color:var(--acc)">■</i> best in its group</span><span><i style="color:#5468b8">■</i> faster still, but in-memory: the data can’t outgrow RAM</span></div>
+    <p class="note">“Failed” means that more than one request in a thousand did. Postgres checks out with row locks. Redis syncs its append-only file on every write and runs transactions as Lua scripts. ScyllaDB has no transactions across records and takes their steps one by one. TiKV and FoundationDB cannot filter, so their client picks the records by an index that holds both keys. <a href="https://github.com/ClaudioAlbertin/zetadb/blob/main/BENCHMARKS.md">Method and every result</a>.</p>
   </div></details>
 </div></section>
 
@@ -693,44 +710,59 @@ for ev, err := range sub.Events(ctx) {
     bs.forEach(function(b,i){b.onclick=function(){show(i)}});show(0)})();
 
   /* performance chart */
-  /* per workload, with 2,048 requests at once and with 32: thousands a second and p99 in ms, of Zeta and Postgres each */
-  var W=[['Transactions on hot records','several records each, some updated by many clients at once',[33.1,2.53,112.7,1515.5],[14.1,2.53,4.77,148.3]],
-    ['Transfers','between two accounts, all or nothing',[79.9,16.3,70.8,172],[20.0,16.5,3.348,4.06]],
-    ['Read','one record by key',[309.5,182.6,30.0,75.4],[147.6,94.6,.63,.86]],
-    ['Insert','with two indexes',[109.8,11.8,51.0,422.3],[25.4,16.7,3.74,4.44]],
-    ['Update','one record',[101.2,9.36,60.7,271.7],[27.0,7.98,2.73,10.6]],
-    ['Mixed','mostly reads',[80.8,37.3,81.5,95.5],[41.2,33.7,3.19,6.45]],
-    ['Range scan','100 records by index',[12.1,11.0,202,391.9],[10.3,10.6,5.52,68.2]]];
-  var LOAD=['2,048 requests at once','32 at once'],load=0;
-  var pb=$$('#pc [data-p]');
+  /* per workload: its name, what it does, and every database on three nodes and on one, each with 2,048 requests at once and with 32: thousands a second and p99 in ms, or 0 if too many failed. Zeta first, Postgres second */
+  var D=[['Update','change one record',[['Zeta',[82.2,60.61],[13.75,5.275]],['Postgres',[3.747,764.7],[3.676,34.25]],['TiKV',[7.338,607.2],[2.138,21.04]],['ScyllaDB',[3.691,8913],[2.204,59.97]]],
+      [['Zeta',[113.2,51.36],[27.11,2.957]],['Postgres',[9.358,271.7],[7.984,10.62]],['MariaDB',[10.66,432.1],[11.01,7.995]],['Redis',[52.73,71.1],[12.47,9.703]],['TiKV',[8.006,499.2],[4.073,14.89]],['FoundationDB',[10.18,646.1],[4.271,56.73]],['ScyllaDB',[13.1,376.8],[4.581,46.17]]]],
+    ['Insert','add one record',[['Zeta',[85.82,48.09],[14.39,5.271]],['Postgres',[9.102,297],[9.165,8.041]],['TiKV',[7.9,460],[2.009,25.39]],['ScyllaDB',[7.452,1394],[1.332,92.29]]],
+      [['Zeta',[110.9,52.7],[27.32,2.569]],['Postgres',[11.8,422.3],[16.7,4.439]],['MariaDB',[15.24,311.8],[16.09,5.071]],['Redis',[59.42,46.78],[13.96,8.767]],['TiKV',[7.827,486.1],[3.558,16.16]],['FoundationDB',[16.87,471.8],[4.832,36.19]],['ScyllaDB',[11.27,462.8],[3.166,66.3]]]],
+    ['Mixed','mostly reads, some writes',[['Zeta',[73.81,83.45],[31.951,4.081]],['Postgres',[17.54,221.4],[17.18,15.77]],['TiKV',[14.95,809],[6.333,26.56]],['ScyllaDB',[15.95,1174],[7.031,49.57]]],
+      [['Zeta',[82.02,69.31],[40.98,3.387]],['Postgres',[37.3,95.49],[33.7,6.453]],['MariaDB',[39.6,154.5],[38.85,4.959]],['Redis',[28.3,170.2],[11.62,9.863]],['TiKV',[13.32,392.2],[9.997,18.99]],['FoundationDB',[14.58,885.8],[8.028,21.12]],['ScyllaDB',[18.15,727.6],[13.63,29.02]]]],
+    ['Read','fetch one record',[['Zeta',[275.8,33.92],[140.3,0.665]],['Postgres',[182.3,75.52],[91.75,0.961]],['TiKV',[47.52,107.8],[41.08,1.91]],['ScyllaDB',[240.2,18.02],[81.38,0.977]]],
+      [['Zeta',[296.3,34.88],[143,0.646]],['Postgres',[182.6,75.36],[94.63,0.861]],['MariaDB',[77.76,67.01],[78.44,0.859]],['Redis',[545.2,8.107],[187.9,0.418]],['TiKV',[43.56,115.3],[36.07,2.141]],['FoundationDB',[59.33,89.34],[30.47,4.711]],['ScyllaDB',[241.9,16.37],[139.8,0.575]]]],
+    ['Range scan','fetch many records at once',[['Zeta',[11.41,214.4],[11.45,5.155]],['Postgres',[11.74,358.8],[11.32,66.69]],['TiKV',[3.134,1408],[3.402,52.67]],['ScyllaDB',[1.668,1923],[2.631,20.34]]],
+      [['Zeta',[11.49,222],[10.51,5.663]],['Postgres',[11.02,391.9],[10.62,68.19]],['MariaDB',[7.547,301.3],[7.538,68.29]],['Redis',[2.102,1013],[2.376,21.07]],['TiKV',[2.68,1144],[2.644,55.84]],['FoundationDB',0,[0.981,130.9]],['ScyllaDB',[1.916,1593],[3.059,15.13]]]],
+    ['Filtered scan','fetch only records that match',[['Zeta',[30.61,151.4],[27.3,2.193]],['Postgres',[29.2,203.4],[25.09,68.42]],['TiKV',[10.75,413.7],[11.65,5.115]],['ScyllaDB',[2.231,1384],[2.832,19.84]]],
+      [['Zeta',[29.78,145.2],[27.24,2.261]],['Postgres',[28.79,205.8],[25.38,68.29]],['MariaDB',[4.83,489.7],[4.845,82.17]],['Redis',[7.409,309],[8.261,6.395]],['TiKV',[10.55,438.5],[9.721,22.21]],['FoundationDB',[6.032,757.2],[5.291,31.5]],['ScyllaDB',[2.329,1411],[3.714,12.39]]]],
+    ['Transfers','move money, random accounts',[['Zeta',[69.59,71.04],[13.02,5.991]],['Postgres',[8.041,373],[8.142,8.379]],['TiKV',[4.533,794.1],[1.902,23.18]],['ScyllaDB',[3.451,1580],[1.346,107.5]]],
+      [['Zeta',[79.22,72.58],[23.59,2.767]],['Postgres',[16.33,172],[16.49,4.06]],['MariaDB',[8.921,309.2],[12.23,6.339]],['Redis',[113.8,29.95],[13.16,9.199]],['TiKV',[4.082,887.8],[2.659,18.37]],['FoundationDB',[20.12,326.1],[6.162,23.54]],['ScyllaDB',[5.697,753.7],[2.043,106.2]]]],
+    ['Hot transfers','move money, busy accounts',[['Zeta',[70.95,64.29],[13.69,5.455]],['Postgres',[2.34,1746],[2.44,191.1]],['TiKV',0,[0.575,668.2]],['ScyllaDB',0,[0.111,7786]]],
+      [['Zeta',[83.32,68.61],[22.93,4.467]],['Postgres',[5.436,763.4],[4.752,102.2]],['MariaDB',[15.87,246],[18.12,3.985]],['Redis',[114.2,32.13],[3.513,16.72]],['TiKV',[0.634,51315],[1.134,329.7]],['FoundationDB',[1.318,22151],[1.603,280.3]],['ScyllaDB',0,[0.418,1673]]]],
+    ['Checkout','buy popular items in a shop',[['Zeta',[28.95,119.9],[10.32,7.963]],['Postgres',[1.177,3114],[1.212,309]],['TiKV',0,[0.217,2169]],['ScyllaDB',0,[0.057,10035]]],
+      [['Zeta',[33.24,104.4],[16.11,4.879]],['Postgres',[2.534,1516],[2.527,148.3]],['MariaDB',[6.288,418.8],[6.144,18.27]],['Redis',[59.82,58.81],[2.492,20.24]],['TiKV',0,[0.4,981.5]],['FoundationDB',[0.701,24691],[0.727,1071]],['ScyllaDB',0,[0.26,3092]]]]];
+  /* what hovering a workload says, a paragraph for each | */
+  var INFO={"Checkout": "A customer buys 1 to 5 of 10,000 items. The checkout looks up the prices, and one transaction checks the stock and the customer’s credit, reduces both and saves the order.|A few items are very popular. The top one is in about a quarter of all checkouts, so many of them need the same record at the same moment.|With Zeta, that is one read and one transaction, sent whole. With Postgres, it is 8 to 12 round trips that hold row locks, as most applications write it.",
+    "Hot transfers": "The same transaction as Transfers, but some of the 200,000 accounts are far busier than others, like that of a popular shop.|The busiest one is part of about one transfer in seven, so many transactions need the same record at the same moment.",
+    "Transfers": "One transaction takes an amount from one account, adds it to another and records the transfer. It changes nothing if the first account would be overdrawn.|Both accounts are picked at random from 200,000, so transfers rarely meet. Zeta needs one round trip, Postgres four.",
+    "Update": "Replaces the 1 KiB value of one record, picked at random from 200,000. Its keys stay as they are.",
+    "Insert": "Adds a new 1 KiB record with a primary key and two indexed ones. One is shared by many records. The other must be unique, which the database checks.",
+    "Mixed": "Each request is drawn at random: 70% are reads, 20% updates, 5% inserts and 5% range scans, each the same as in its own row.",
+    "Read": "Fetches one 1 KiB record by its primary key, picked at random from 200,000. The answer is always the latest confirmed value.",
+    "Range scan": "Fetches all 100 records of one customer through an index, values included. That is about 100 KiB for each request.",
+    "Filtered scan": "Every customer has 100 tasks, 10 in each of ten states. This fetches one customer’s tasks in one state.|The index covers only the customer, so the database goes through all 100 tasks and returns 10."};
+  var TXN={Transfers:1,'Hot transfers':1,Checkout:1};
+  function pill(n){return TXN[n]?'<span class="txn">transaction</span>':''}
+  function ib(n,t){return '<button type="button" class="ib" data-w="'+n+'">'+t+'</button>'}
+  var nodes=0,load=0,wl=D.findIndex(function(w){return w[0]==='Mixed'}),m='ops',pb=$$('#pc [data-p]');
   function fmt(v,lat){return lat?(v<10?v.toFixed(1):Math.round(v).toLocaleString('en'))+' ms':v.toFixed(1)+' k/s'}
-  function pc(m){press(pb,'p',m);var lat=m==='p99',h='<div class="wk" role="group" aria-label="Load">'+LOAD.map(function(l,i){return '<button type="button" aria-pressed="'+(i===load)+'">'+l+'</button>'}).join('')+'</div>';
-    W.forEach(function(w){var v=w[2+load],z=v[lat?2:0],p=v[lat?3:1],mx=Math.max(z,p),r=lat?p/z:z/p,lo=r<1;if(lo)r=1/r;
-      h+='<div class="pr"><div class="w">'+w[0]+'<small>'+w[1]+'</small></div><div class="bars">'
+  function bars(){var lat=m==='p99',h='';
+    D.forEach(function(w){var z=w[2+nodes][0][1+load][+lat],p=w[2+nodes][1][1+load][+lat],mx=Math.max(z,p),r=lat?p/z:z/p,lo=r<1;if(lo)r=1/r;
+      h+='<div class="pr"><div class="w">'+ib(w[0],w[0])+pill(w[0])+'<small>'+w[1]+'</small></div><div class="bars">'
         +'<div class="br z"><div class="t"><i style="width:'+(z/mx*100)+'%"></i></div><span>'+fmt(z,lat)+'</span></div>'
         +'<div class="br"><div class="t"><i style="width:'+(p/mx*100)+'%"></i></div><span>'+fmt(p,lat)+'</span></div></div>'
-        +'<div class="x'+(lo?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(r<1.05?'level':lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
-    $('#pcr').innerHTML=h+'<p class="note">Bars start at zero. Each workload has its own scale, so compare bars within a row.</p>';
-    $$('#pcr .wk button').forEach(function(b,i){b.onclick=function(){load=i;$('#pcr').classList.add('go');pc(m)}})}
+        +'<div class="x'+(lo||r<1.05?' lo':'')+'">'+(r<10?r.toFixed(1):Math.floor(r))+'×<small>'+(r<1.05?'level':lo?'Postgres ahead':(lat?'lower':'throughput'))+'</small></div></div>'});
+    $('#pcr').innerHTML=h}
+  /* the table of every system, under one load or the other */
+  $$('#tll button').forEach(function(b,i,all){b.onclick=function(){all.forEach(function(o,n){o.setAttribute('aria-pressed',n===i)});$$('tbody[data-l]').forEach(function(t){t.hidden=+t.dataset.l!==i})}});
   /* every system: throughput against p99, on linear axes from zero */
-  var S={'Transactions on hot records':[['Zeta',18.3,8.5],['Postgres',2.0,388,'select for update'],['Postgres',1.9,136,'advisory locks'],['Postgres',0.6,759,'serializable'],['MariaDB',5.2,47],['Redis',5.9,18],['SQLite',1.0,1660],['TiKV',0.3,2630]],
-    'Read':[['Zeta',189.6,1.0],['Postgres',71.6,1.8],['MariaDB',73.9,1.7],['Redis',185.9,0.5],['SQLite',110.9,4.1],['TiKV',42.8,9.8]],
-    'Insert':[['Zeta',33.6,5.6],['Postgres',24.1,23.5],['MariaDB',21.1,19],['Redis',8.2,17],['SQLite',1.1,1664],['TiKV',3.8,30]],
-    'Update':[['Zeta',27.1,12.4],['Postgres',10.1,38.7],['MariaDB',13.8,16],['Redis',10.2,15],['SQLite',1.2,1737],['TiKV',4.3,30]],
-    'Mixed':[['Zeta',46.8,5.6],['Postgres',34.7,34.2],['MariaDB',35.3,38],['Redis',6.5,24],['SQLite',0.9,30],['TiKV',11.1,42]],
-    'Transfer':[['Zeta',28.4,5.2],['Postgres',15.2,36.3],['MariaDB',18.2,24]],
-    'Range scan':[['Zeta',5.9,21.7],['Postgres',7.9,82.7],['MariaDB',6.7,84],['Redis',2.2,52],['SQLite',6.3,123],['TiKV',2.5,72]]};
-  var NOTE={'Redis':'all data in RAM'};
-  var wcur='Transactions on hot records';
+  var NOTE={'Redis':'in-memory'};
   function axis(mx,k){var p=Math.pow(10,Math.floor(Math.log10(mx/k))),st=[1,2,2.5,5,10].map(function(m){return m*p}).filter(function(v){return v*k>=mx})[0],n=Math.ceil(mx/st-1e-9),t=[];for(var i=0;i<=n;i++)t.push(+(st*i).toPrecision(6));return t}
   function scatter(){
-    var sl0=$('#pcr .wk')?$('#pcr .wk').scrollLeft:0,pts=S[wcur],VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?330:370,L=nar?62:70,R=nar?14:24,T=12,B=56;
+    var all=D[wl][2+nodes],gone=all.filter(function(q){return !q[1+load]}).map(function(q){return q[0]}),one=D[wl][3].map(function(q){return q[0]}).filter(function(n){return !all.some(function(q){return q[0]===n})}),pts=all.filter(function(q){return q[1+load]}).map(function(q){return [q[0],q[1+load][0],q[1+load][1]]}),VW=Math.max(280,Math.min(960,$('#pcr').clientWidth)),nar=VW<600,VH=nar?330:370,L=nar?62:70,R=nar?14:24,T=12,B=56;
     /* a p99 over six times the median would flatten the rest: it gets an arrow at the edge, with its value */
     var ls=pts.map(function(q){return q[2]}).sort(function(a,b){return a-b}),md=(ls[(ls.length-1)>>1]+ls[ls.length>>1])/2,far=function(q){return q[2]>6*md},some=pts.some(far);
     var xt=axis(Math.max.apply(0,pts.map(function(q){return q[1]}))*1.04,nar?4:6),yt=axis(Math.max.apply(0,pts.filter(function(q){return !far(q)}).map(function(q){return q[2]}))*(some?1.2:1.04),5),xm=xt[xt.length-1],ym=yt[yt.length-1];
     var X=function(v){return L+v/xm*(VW-L-R)},Y=function(v){return VH-B-v/ym*(VH-T-B)};
-    var h='<div class="wk" role="group" aria-label="Workload">'+Object.keys(S).map(function(k){return '<button type="button" aria-pressed="'+(k===wcur)+'">'+k+'</button>'}).join('')+'</div>';
-    h+='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+wcur+'">';
+    var h='<svg class="sc" viewBox="0 0 '+VW+' '+VH+'" role="img" aria-label="Throughput against p99 latency for every system, '+D[wl][0]+'">';
     xt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+X(v)+'" x2="'+X(v)+'" y1="'+T+'" y2="'+(VH-B)+'"/><text x="'+X(v)+'" y="'+(VH-B+18)+'" text-anchor="middle">'+v+(v?'k':'')+'</text>'});
     yt.forEach(function(v){h+='<line class="'+(v?'gl':'ax')+'" x1="'+L+'" x2="'+(VW-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'"/><text x="'+(L-9)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v.toLocaleString('en')+'</text>'});
     h+='<text class="tt" x="'+((L+VW-R)/2)+'" y="'+(VH-6)+'" text-anchor="middle">'+(nar?'Throughput per second':'Throughput, operations per second')+'<tspan class="hint" dx="8">more is better</tspan></text>';
@@ -744,17 +776,46 @@ for ev, err := range sub.Events(ctx) {
       if(far(q)){var fx=X(q[1]),ft=fmt(q[2],1),fw=q[0].length*7+ft.length*6.2+6,fy,fl,fb=1e18;
         for(var f=0;f<6;f++)[fx+8,fx-8-fw].forEach(function(px,n){var o=cost([px-2,T+1+f*17,px+fw+2,T+15+f*17])+f*.02+n*.01;if(o<fb){fb=o;fl=px;fy=T+1+f*17}});
         boxes.push([fl-3,fy-1,fl+fw+3,fy+15],[fx-5,T,fx+5,fy+15]);
-        out+='<g class="pt"><title>'+q[0]+(q[3]?', '+q[3]:'')+': '+fmt(q[1])+', p99 '+ft+', off this scale</title><path class="far" d="M'+fx+' '+(fy+12)+'V'+(T+3)+'M'+(fx-2.75)+' '+(T+5.75)+'L'+fx+' '+(T+3)+'L'+(fx+2.75)+' '+(T+5.75)+'"/><text x="'+fl+'" y="'+(fy+11)+'">'+q[0]+'<tspan class="nt" dx="6">'+ft+'</tspan></text></g>';return}
-      var z=q[0]==='Zeta',nt=q[3]||(NOTE[q[0]]?(nar?'in RAM':NOTE[q[0]]):''),x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.6:7)+(nt?nt.length*6+6:0),yb=Math.min(y-7,VH-B-16),c=[[x+11,yb],[x-11-w,yb],[x-w/2,y-25]],best=1e18,k=0;
-      for(var e=1;e<20;e++)c.push([x-w/2,y-25-e*8],[x-8,y-25-e*8],[x+8-w,y-25-e*8]);
+        out+='<g class="pt"><title>'+q[0]+': '+fmt(q[1])+', p99 '+ft+', off this scale</title><path class="far" d="M'+fx+' '+(fy+12)+'V'+(T+3)+'M'+(fx-2.75)+' '+(T+5.75)+'L'+fx+' '+(T+3)+'L'+(fx+2.75)+' '+(T+5.75)+'"/><text x="'+fl+'" y="'+(fy+11)+'">'+q[0]+'<tspan class="nt" dx="6">'+ft+'</tspan></text></g>';return}
+      var z=q[0]==='Zeta',nt=NOTE[q[0]]?NOTE[q[0]]:'',x=X(q[1]),y=Y(q[2]),w=q[0].length*(z?7.6:7)+(nt?nt.length*6+6:0),yb=Math.min(y-7,VH-B-16),c=[[x+11,yb],[x-11-w,yb],[x-w/2,y-25]],best=1e18,k=0;
+      for(var e=1;e<20;e++)c.push([x-w/2,y-25-e*8],[Math.max(x-8,L+6),y-25-e*8],[x+8-w,y-25-e*8]);
       c.forEach(function(cc,n){var o=cost([cc[0]-2,cc[1],cc[0]+w+2,cc[1]+14])+n*.01;if(o<best){best=o;k=n}});
       var bx=c[k][0],by=c[k][1];boxes.push([bx-3,by-1,bx+w+3,by+15]);if(k>2){boxes.push([x-1,by+15,x+1,y]);h+='<line class="ld" x1="'+x+'" x2="'+x+'" y1="'+(by+16)+'" y2="'+y+'"/>'}
-      out+='<g class="pt'+(z?' z':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':'#7d8396')+'" stroke="#12151c" stroke-width="2"/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
-    $('#pcr').innerHTML=h+out+'</svg>'+(some?'<p class="note">↑ Off the scale: the label gives the actual p99.</p>':'');
-    $$('#pcr .wk button').forEach(function(b){b.onclick=function(){wcur=b.textContent;$('#pcr').classList.add('go');scatter()}});$('#pcr .wk').scrollLeft=sl0}
-  var lg0=$('#pclg').innerHTML;
-  function view(m){if(m==='both'){press(pb,'p',m);$('#pclg').innerHTML='<span><i style="background:#4C6FFF"></i>Zeta</span><span><i style="background:#7d8396"></i>others, one node each, in the earlier run of 21 December</span>';scatter()}else{$('#pclg').innerHTML=lg0;pc(m)}}
-  pb.forEach(function(b){b.onclick=function(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');view(b.dataset.p)}});pc('ops');
+      out+='<g class="pt'+(z?' z':nt?' ram':'')+'"><title>'+q[0]+(nt?', '+nt:'')+': '+fmt(q[1])+', p99 '+fmt(q[2],1)+'</title><circle cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/><circle cx="'+x+'" cy="'+y+'" r="'+(z?7:5)+'" fill="'+(z?'#4C6FFF':nt?'#12151c':'#7d8396')+'" stroke="'+(nt?'#6b7183':'#12151c')+'" stroke-width="'+(nt?1.5:2)+'"'+(nt?' stroke-dasharray="2.5 2"':'')+'/><text x="'+bx+'" y="'+(by+11)+'">'+q[0]+(nt?'<tspan class="nt" dx="6">'+nt+'</tspan>':'')+'</text></g>'});
+    $('#pcr').innerHTML=h+out+'</svg>'+'<p class="note">'+[pts.some(function(q){return NOTE[q[0]]})?'Redis is greyed out because it is an in-memory database: its data can’t outgrow RAM.':'',some?'↑ Off the scale: the label gives the actual p99.':'',gone.length?'Left out, as too many requests failed: '+gone.join(', ')+'.':'',one.length?'Measured on one node only: '+one.join(', ')+'.':''].filter(Boolean).join('<br>')+'</p>'}
+  /* one bar of settings for all three views */
+  var FAIR=['Each database on three nodes, where a write counts once two of them have it on disk. All three share one machine and its SSD. Zeta keeps the data of a transaction in one group.','Each database on one node.'];
+  function draw(){press(pb,'p',m);press($$('#pcn button'),'v',''+nodes);press($$('#pcl button'),'v',''+load);
+    var all=m==='both';$('#pcw').hidden=$('#pci').hidden=!all;$('#pci').innerHTML=ib(D[wl][0],D[wl][1])+pill(D[wl][0]);$('#pcg').textContent=all?'Others':'Postgres 17';$('#pcf').innerHTML=FAIR[nodes];
+    all?scatter():bars()}
+  function redraw(){$('#pcr').classList.remove('wait');$('#pcr').classList.add('go');draw()}
+  /* the plot starts on one node, where every system was measured, and the bars on three, until someone chooses */
+  var chosen=false;
+  pb.forEach(function(b){b.onclick=function(){m=b.dataset.p;if(!chosen)nodes=m==='both'?1:0;redraw()}});
+  $$('#pcn button').forEach(function(b){b.onclick=function(){chosen=true;nodes=+b.dataset.v;redraw()}});
+  $$('#pcl button').forEach(function(b){b.onclick=function(){load=+b.dataset.v;redraw()}});
+  $('#pcw select').innerHTML=D.map(function(w,i){return '<option value="'+i+'">'+w[0]+'</option>'}).join('');$('#pcw select').value=wl;
+  $('#pcw select').onchange=function(){wl=+this.value;redraw()};draw();
+  /* a workload's details: shown while its name and description are hovered or focused, by a tap until the next one */
+  (function(){var tip=document.createElement('div'),cur=null,was=null,t=0;tip.className='tip';tip.id='wtip';tip.setAttribute('role','tooltip');tip.hidden=true;document.body.appendChild(tip);
+    function hide(){clearTimeout(t);if(cur)cur.removeAttribute('aria-describedby');cur=null;tip.hidden=true}
+    function later(){clearTimeout(t);t=setTimeout(hide,140)}
+    function show(b){clearTimeout(t);if(cur===b)return;hide();cur=b;b.setAttribute('aria-describedby','wtip');
+      tip.innerHTML='<b>'+b.dataset.w+'</b>'+INFO[b.dataset.w].split('|').map(function(p){return '<p>'+p+'</p>'}).join('');tip.hidden=false;
+      var r=b.parentNode.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight,vw=document.documentElement.clientWidth,side=r.right+10+w<=vw-16,up=r.bottom+10+h>innerHeight&&r.top-10-h>60;
+      /* beside it if there is room, so that the next rows stay in reach */
+      tip.style.left=(side?r.right+10:Math.max(16,Math.min(r.left,vw-w-16)))+scrollX+'px';tip.style.top=(side?Math.max(60,Math.min(r.top-8,innerHeight-h-10)):up?r.top-10-h:r.bottom+10)+scrollY+'px'}
+    function ibOf(e){return e.target.closest&&e.target.closest('.ib')}
+    var pc=$('#pc');
+    pc.addEventListener('pointerover',function(e){var b=ibOf(e);if(b&&e.pointerType==='mouse')show(b)});
+    pc.addEventListener('pointerout',function(e){if(ibOf(e)&&e.pointerType==='mouse')later()});
+    tip.addEventListener('pointerenter',function(){clearTimeout(t)});tip.addEventListener('pointerleave',function(e){if(e.pointerType==='mouse')later()});
+    document.addEventListener('pointerdown',function(e){var b=ibOf(e);was=b&&b===cur&&e.pointerType!=='mouse'?b:null;if(!b&&!tip.contains(e.target))hide()});
+    pc.addEventListener('click',function(e){var b=ibOf(e);if(b){if(was===b)hide();else show(b);was=null}else hide()});
+    pc.addEventListener('focusin',function(e){var b=ibOf(e);if(b&&b.matches(':focus-visible'))show(b)});
+    pc.addEventListener('focusout',function(e){if(ibOf(e))later()});
+    pc.addEventListener('change',hide);addEventListener('resize',hide);
+    addEventListener('keydown',function(e){if(e.key==='Escape')hide()})})();
   addEventListener('resize',function(){if($('#pcr .sc')){$('#pcr').classList.remove('go');scatter()}});
   if(!RM&&'IntersectionObserver' in window){var pr=$('#pcr');pr.classList.add('wait');
     new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){pr.classList.remove('wait');pr.classList.add('go');o.disconnect()}},{threshold:.2}).observe(pr)}

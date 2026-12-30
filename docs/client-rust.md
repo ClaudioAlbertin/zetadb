@@ -119,7 +119,7 @@ out their imports. Between them they use:
 ```rust
 use std::time::{Duration, SystemTime};
 use zeta_client::{BatchOutcome, Client, Component, Condition, Error, Event, Op, ReadMode, Record,
-                  SubscribeFrom, Timestamp, TxnPart, index_key, key};
+                  SubscribeFrom, Timestamp, TxnPart, index_key, index_prefix, key};
 ```
 
 Reads and writes are builders: their options are methods, and awaiting one runs
@@ -611,6 +611,34 @@ last key to the first, and `limit(n)` ends the scan after `n` records:
 // Tenant 42's orders numbered 1000 up to, but not including, 2000: the last 50.
 let orders = db.scan("orders").key_range(key![42, 1000]..key![42, 2000]).reverse().limit(50);
 ```
+
+A **filter** leaves out records that are not in a second span as well:
+
+```rust
+// User 7's open orders, the last first.
+let orders = db
+    .scan("orders")
+    .index_prefix("user", key![7])
+    .filter(index_prefix("status", key!["open"]))
+    .reverse();
+```
+
+`index_prefix`, `index_range`, `key_prefix` and `key_range` name the span, as
+above. A record passes if scanning that span would return it. If it has several
+keys in the index, such as one for each tag, one of them is enough.
+
+| | Keeps the records |
+|---|---|
+| `filter(a)` | in `a` |
+| `filter(a).filter(b)` | in both |
+| `filter_any([a, b])` | in at least one of them |
+| `filter_not(a)` | not in `a` |
+
+Zeta does not look into values, so what you filter on must be in a key. The
+scan's own span alone decides the order, and how much is read: the scan above
+visits all of user 7's orders, open or not. That is fine if many of them are
+open. If few are, give the orders an index on both, `key![user, status]`, and
+scan its prefix. `limit` counts the records you get, not those visited.
 
 A web page that shows "the next 50" cannot keep a scan between requests. For
 that, `page` returns one page, with a cursor to send along and continue from:

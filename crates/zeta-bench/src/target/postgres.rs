@@ -10,6 +10,9 @@
 //! benchmark scripts set those up). With `--inflight` above 1, single
 //! statements pipeline on their connection.
 //!
+//! W9 reads from table `task (id, tenant, status, value)`, with an index on
+//! `(tenant, id)` and a condition on the status.
+//!
 //! W8 keeps the shop in `item`, `stock`, `customer`, `orders` and
 //! `order_line`, and places an order the way `--order-style` says:
 //!
@@ -40,8 +43,8 @@ use tokio_postgres::{Client, NoTls, Statement};
 use super::{Ledger, MAX_ATTEMPTS, Shop, Target};
 use crate::cli::Config;
 use crate::workload::{
-    CUSTOMERS, ITEMS, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT, price,
-    scan_records,
+    CUSTOMERS, ITEMS, MATCHES, OPENING_BALANCE, OPENING_CREDIT, OPENING_STOCK, Op, PER_TENANT,
+    STATUSES, price, scan_records,
 };
 
 pub struct Postgres {
@@ -69,6 +72,8 @@ struct Statements {
     insert: Statement,
     update: Statement,
     scan: Statement,
+    add_task: Statement,
+    tasks: Statement,
     transfer: Statement,
     record: Statement,
     customer: Statement,
@@ -105,7 +110,10 @@ impl Target for Postgres {
         connect(cfg)
             .await
             .batch_execute(
-                "DROP TABLE IF EXISTS bench, accounts, transfers;
+                "DROP TABLE IF EXISTS bench, accounts, transfers, task;
+                 CREATE TABLE task (id bigint PRIMARY KEY, tenant bigint NOT NULL, status bigint NOT NULL,
+                                    value bytea NOT NULL);
+                 CREATE INDEX task_tenant ON task (tenant, id);
                  CREATE TABLE bench (id bigint PRIMARY KEY, tenant bigint NOT NULL, ext text NOT NULL UNIQUE,
                                      version bigint NOT NULL, value bytea NOT NULL);
                  CREATE INDEX bench_tenant ON bench (tenant, id);
@@ -142,6 +150,16 @@ impl Target for Postgres {
                         "SELECT id, tenant, ext, version, value FROM bench WHERE tenant = $1 ORDER BY id LIMIT {}",
                         scan_records(cfg.value_size)
                     ),
+                )
+                .await,
+                add_task: prepare(
+                    &c,
+                    "INSERT INTO task (id, tenant, status, value) VALUES ($1, $2, $3, $4)",
+                )
+                .await,
+                tasks: prepare(
+                    &c,
+                    "SELECT id, tenant, status, value FROM task WHERE tenant = $1 AND status = $2 ORDER BY id",
                 )
                 .await,
                 // Both rows change in one statement, locked in index order,
@@ -267,6 +285,22 @@ impl Target for Postgres {
                 .await
                 .map(|_| ()),
             Op::Scan(t) => c.query(&s.scan, &[&(t as i64)]).await.map(|_| ()),
+            Op::AddTask(id) => c
+                .execute(
+                    &s.add_task,
+                    &[
+                        &(id as i64),
+                        &((id / PER_TENANT) as i64),
+                        &((id % STATUSES) as i64),
+                        &value,
+                    ],
+                )
+                .await
+                .map(|_| ()),
+            Op::Tasks { tenant, status } => c
+                .query(&s.tasks, &[&(tenant as i64), &(status as i64)])
+                .await
+                .map(|r| assert_eq!(r.len(), MATCHES, "tenant {tenant}")),
             Op::Transfer { .. } | Op::Order { .. } => unreachable!("handled above"),
         }
         .map_err(|e| explain(&e))
