@@ -173,9 +173,8 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .set select{appearance:none;-webkit-appearance:none;font:500 13px/1.5 var(--sans);color:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 30px 6px 12px;cursor:pointer;background:var(--bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%239AA0AE' stroke-width='1.5'%3E%3Cpath d='m1 1 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 11px center}
 .set select:hover{border-color:var(--mute)}
 #pci{font-size:13px;color:var(--dim)}
-.ib{padding:0;font:inherit;text-align:left;color:inherit;background:none;border:0;cursor:help;text-decoration:underline dotted 1px var(--mute);text-underline-offset:4px}
+.ib{padding:0;font:inherit;text-align:left;color:inherit;background:none;border:0;cursor:help}
 .pr .w,#pci{position:relative}.ib::after{content:'';position:absolute;inset:-4px 0}
-.ib:hover,.ib[aria-describedby]{text-decoration-color:var(--acc2)}
 .tip{position:absolute;z-index:9;width:340px;max-width:calc(100vw - 32px);padding:14px 16px;background:#1a1e28;border:1px solid #333a4b;border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.5);font-size:13.5px;line-height:1.5;color:#c3c7d1}
 .tip[hidden]{display:none}.tip b{font-weight:600;color:var(--paper)}.tip p{margin-top:6px}
 @media(max-width:640px){.set{gap:10px}.set>div,.set>label{width:100%}.set b{flex:none;width:80px;line-height:1.3}.seg,.set select{flex:1;min-width:0}}
@@ -713,7 +712,7 @@ for ev, err := range sub.Events(ctx) {
       [['Zeta',[33.24,104.4],[16.11,4.879]],['Postgres',[2.534,1516],[2.527,148.3]],['MariaDB',[6.288,418.8],[6.144,18.27]],['Redis',[59.82,58.81],[2.492,20.24]],['TiKV',0,[0.4,981.5]],['FoundationDB',[0.701,24691],[0.727,1071]],['ScyllaDB',0,[0.26,3092]]]],
     ['Hot transfers','move money, busy accounts',[['Zeta',[70.95,64.29],[13.69,5.455]],['Postgres',[2.34,1746],[2.44,191.1]],['TiKV',0,[0.575,668.2]],['ScyllaDB',0,[0.111,7786]]],
       [['Zeta',[83.32,68.61],[22.93,4.467]],['Postgres',[5.436,763.4],[4.752,102.2]],['MariaDB',[15.87,246],[18.12,3.985]],['Redis',[114.2,32.13],[3.513,16.72]],['TiKV',[0.634,51315],[1.134,329.7]],['FoundationDB',[1.318,22151],[1.603,280.3]],['ScyllaDB',0,[0.418,1673]]]],
-    ['Transfers','move money, any accounts',[['Zeta',[69.59,71.04],[13.02,5.991]],['Postgres',[8.041,373],[8.142,8.379]],['TiKV',[4.533,794.1],[1.902,23.18]],['ScyllaDB',[3.451,1580],[1.346,107.5]]],
+    ['Transfers','move money, random accounts',[['Zeta',[69.59,71.04],[13.02,5.991]],['Postgres',[8.041,373],[8.142,8.379]],['TiKV',[4.533,794.1],[1.902,23.18]],['ScyllaDB',[3.451,1580],[1.346,107.5]]],
       [['Zeta',[79.22,72.58],[23.59,2.767]],['Postgres',[16.33,172],[16.49,4.06]],['MariaDB',[8.921,309.2],[12.23,6.339]],['Redis',[113.8,29.95],[13.16,9.199]],['TiKV',[4.082,887.8],[2.659,18.37]],['FoundationDB',[20.12,326.1],[6.162,23.54]],['ScyllaDB',[5.697,753.7],[2.043,106.2]]]],
     ['Update','change one record',[['Zeta',[82.2,60.61],[13.75,5.275]],['Postgres',[3.747,764.7],[3.676,34.25]],['TiKV',[7.338,607.2],[2.138,21.04]],['ScyllaDB',[3.691,8913],[2.204,59.97]]],
       [['Zeta',[113.2,51.36],[27.11,2.957]],['Postgres',[9.358,271.7],[7.984,10.62]],['MariaDB',[10.66,432.1],[11.01,7.995]],['Redis',[52.73,71.1],[12.47,9.703]],['TiKV',[8.006,499.2],[4.073,14.89]],['FoundationDB',[10.18,646.1],[4.271,56.73]],['ScyllaDB',[13.1,376.8],[4.581,46.17]]]],
@@ -797,8 +796,9 @@ for ev, err := range sub.Events(ctx) {
     function later(){clearTimeout(t);t=setTimeout(hide,140)}
     function show(b){clearTimeout(t);if(cur===b)return;hide();cur=b;b.setAttribute('aria-describedby','wtip');
       tip.innerHTML='<b>'+b.dataset.w+'</b>'+INFO[b.dataset.w].split('|').map(function(p){return '<p>'+p+'</p>'}).join('');tip.hidden=false;
-      var r=b.parentNode.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight,vw=document.documentElement.clientWidth,up=r.bottom+10+h>innerHeight&&r.top-10-h>60;
-      tip.style.left=Math.max(16,Math.min(r.left,vw-w-16))+scrollX+'px';tip.style.top=(up?r.top-10-h:r.bottom+10)+scrollY+'px'}
+      var r=b.parentNode.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight,vw=document.documentElement.clientWidth,side=r.right+10+w<=vw-16,up=r.bottom+10+h>innerHeight&&r.top-10-h>60;
+      /* beside it if there is room, so that the next rows stay in reach */
+      tip.style.left=(side?r.right+10:Math.max(16,Math.min(r.left,vw-w-16)))+scrollX+'px';tip.style.top=(side?Math.max(60,Math.min(r.top-8,innerHeight-h-10)):up?r.top-10-h:r.bottom+10)+scrollY+'px'}
     function ibOf(e){return e.target.closest&&e.target.closest('.ib')}
     var pc=$('#pc');
     pc.addEventListener('pointerover',function(e){var b=ibOf(e);if(b&&e.pointerType==='mouse')show(b)});
