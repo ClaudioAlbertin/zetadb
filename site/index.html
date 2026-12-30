@@ -156,6 +156,67 @@ pre code{background:none;padding:0;border-radius:0;font:inherit;color:inherit}
 .also div{padding:14px 0;border-top:1px solid var(--line);font-size:14.5px;color:var(--mute)}
 .also b{display:block;color:var(--paper);font-weight:500;margin-bottom:2px}
 
+/* inside: the cluster in three dimensions, drawn by cluster-view.js */
+.c3{max-width:1280px;margin:36px auto 0;padding:0 28px}
+.c3 .box{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg)}
+.c3 .tabs{flex-wrap:nowrap;gap:4px;overflow-x:auto;scrollbar-width:none;padding:0 14px;background:var(--bg2);border-bottom:1px solid var(--line)}
+.c3 .tabs::-webkit-scrollbar,.c3 .steps::-webkit-scrollbar{display:none}
+.c3 .tabs button{flex:none;white-space:nowrap;border:0;border-bottom:2px solid transparent;border-radius:0;margin-bottom:-1px;padding:16px 10px 14px;font-size:14px}
+.c3 .tabs button[aria-pressed=true]{background:none;border-bottom-color:var(--acc)}
+.c3 button:focus-visible{outline-offset:-2px}
+.c3 .stage{position:relative;height:clamp(440px,56vw,690px);overflow:hidden;cursor:grab;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.c3 .stage.drag{cursor:grabbing}
+.c3 canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.c3 .over{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.c3 .over>*{position:absolute;left:0;top:0;white-space:nowrap}
+.c3 .saying{position:absolute;left:14px;top:14px;width:330px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:rgba(13,15,20,.9);cursor:auto;user-select:text;-webkit-user-select:text}
+.c3 .saying small{font:500 12px var(--mono);color:var(--acc)}
+.c3 .saying b{display:block;font:600 17px/1.35 var(--sans);margin:2px 0 6px}
+.c3 .saying p{font-size:14.5px;line-height:1.55;color:var(--mute)}
+.c3 .closer,.c3 .leave{margin-top:10px;font:500 13.5px var(--sans);color:var(--paper);background:none;border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer}
+.c3 .closer::before{content:"+";color:var(--acc);margin-right:8px;font-family:var(--mono)}
+.c3 .leave::before{content:"−";color:var(--acc);margin-right:8px;font-family:var(--mono)}
+.c3 .closer:hover,.c3 .leave:hover{border-color:var(--mute)}
+.tag3{font:500 12.5px/1 var(--sans);color:var(--paper);border-radius:99px;padding:5px 10px;background:rgba(13,15,20,.92);border:1px solid var(--c,var(--line))}
+.tag3.info{background:#2a3040;border:0;border-radius:6px;padding:6px 9px}
+.tag3.info::after{content:"";position:absolute;left:50%;top:100%;height:var(--stem,0);border-left:1px solid var(--mute)}
+.tag3.bad{color:var(--bg);background:var(--bad);border-color:var(--bad)}
+.tag3.good{color:var(--bg);background:var(--ok)}
+.power{pointer-events:auto;font:500 12.5px/1 var(--sans);color:var(--mute);background:rgba(18,21,28,.92);border:1px solid var(--line);border-radius:7px;padding:7px 10px;cursor:pointer}
+.power:hover{color:var(--paper);border-color:var(--mute)}
+.power.off{color:var(--paper);border-color:var(--bad)}
+.c3 .tip{pointer-events:none;width:300px;padding:12px 14px;font-size:13px}
+.c3 .tip p{margin-top:3px}.c3 .tip small{display:block;margin-top:6px;font-size:12px;color:var(--dim2,#7d8495)}
+.c3 .stage.aim{cursor:pointer}
+.c3 .zoom{position:absolute;right:14px;top:14px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:rgba(18,21,28,.92)}
+.c3 .zoom button{width:32px;height:32px;font:500 16px/1 var(--sans);color:var(--mute);background:none;border:0;cursor:pointer}
+.c3 .zoom button+button{border-top:1px solid var(--line)}
+.c3 .zoom button:hover{color:var(--paper)}
+.c3 .sorry{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:28px;color:var(--mute);font-size:15px}
+.c3 .steps{list-style:none;counter-reset:s;padding:0 8px;display:flex;overflow-x:auto;scrollbar-width:none;border-top:1px solid var(--line);background:var(--bg2)}
+.c3 .steps li{counter-increment:s;flex:1 0 auto;max-width:260px}
+.c3 .steps p{display:none}
+.c3 .steps button{width:100%;text-align:left;white-space:nowrap;font:500 13px var(--sans);color:var(--mute);background:none;border:0;border-top:2px solid transparent;margin-top:-1px;padding:12px 9px 13px;cursor:pointer}
+.c3 .steps button::before{content:counter(s);margin-right:6px;font:500 12px var(--mono);color:var(--dim)}
+.c3 .steps [data-deep] button::before{content:counter(s) " +"}
+.c3 .steps button:hover{color:var(--paper)}
+.c3 .steps .on button{color:var(--paper);border-top-color:var(--acc)}.c3 .steps .on button::before{color:var(--acc)}
+.c3 .legend{display:flex;flex-wrap:wrap;gap:8px 22px;padding:14px 18px;border-top:1px solid var(--line);background:var(--bg2);font-size:13.5px;color:var(--mute)}
+.c3 .legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:8px;vertical-align:-1px}
+.c3 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:10px 14px;border-top:1px solid var(--line);background:var(--bg2)}
+.c3 .bar .go{display:flex;gap:6px}
+.c3 .go button{min-width:34px;height:32px;display:grid;place-items:center;font:500 13.5px var(--sans);background:none;border:1px solid var(--line);border-radius:8px;color:var(--paper);padding:0 12px;cursor:pointer}
+.c3 .go button:hover{border-color:var(--mute)}.c3 .go button:disabled{color:var(--dim);border-color:var(--line);cursor:default}
+.c3 .play svg{width:12px;height:12px;fill:currentColor}.c3 .play .pa,.c3 .play.on .pl{display:none}.c3 .play.on .pa{display:block}
+.c3 .depth{margin-left:auto}
+.c3 .count{font:500 12.5px var(--mono);color:var(--mute);margin-left:auto;font-variant-numeric:tabular-nums}
+.c3 [hidden]{display:none!important}
+.c3.flat .go,.c3.flat .pace,.c3.flat .zoom,.c3.flat .over,.c3.flat .saying,.c3.flat [data-v=live],.c3.gone .tabs,.c3.gone .bar,.c3.gone .layers{display:none}
+.c3.flat .stage{height:150px;cursor:auto}
+.c3.flat .steps{display:block;padding:6px 18px 14px}.c3.flat .steps li{max-width:none;padding:8px 0}.c3.flat .steps button{padding:0;border:0;color:var(--paper)}.c3.flat .steps p{display:block;max-width:44em;font-size:14.5px;color:var(--mute)}
+.layers dt{font-weight:500}.layers dd{font-size:14.5px;color:var(--mute)}.layers dl div+div{margin-top:12px}
+@media(max-width:700px){.c3{padding:0 12px}.c3 .box{display:flex;flex-direction:column}.c3 .stage{height:auto;padding-top:min(430px,112vw);cursor:auto}.c3 canvas,.c3 .over{height:min(430px,112vw);bottom:auto}.c3 .saying{position:relative;left:0;top:0;width:auto;border-width:1px 0 0;border-radius:0;min-height:196px}.c3 .count{margin-left:0}.c3 .pace{display:none}.c3 .depth{margin:0;flex:1 0 100%}.c3 .depth button{padding:6px 4px}.c3 .go{flex:1}.c3 .go button{flex:1;height:38px}.tag3{font-size:11.5px}.power{font-size:11.5px;padding:6px 8px}.c3.flat .stage{padding:0}}
+
 /* performance */
 .perf{margin-top:36px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;padding:24px}
 .sc{display:block;width:100%;height:auto}
@@ -356,7 +417,7 @@ footer .docs{display:flex;flex-wrap:wrap;gap:6px 20px;width:100%;margin-top:4px}
   <a href="#top" aria-label="zetadb home"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="12 8 76 130" role="img" aria-label="zetadb">
 <rect x="14" y="10" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="14" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="18" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="22" width="72" height="2" fill="#F3F1EC"></rect><rect x="62.91" y="26" width="22" height="2" fill="#F3F1EC"></rect><rect x="58.57" y="30" width="22" height="2" fill="#F3F1EC"></rect><rect x="54.22" y="34" width="22" height="2" fill="#F3F1EC"></rect><rect x="49.87" y="38" width="22" height="2" fill="#F3F1EC"></rect><rect x="45.52" y="42" width="22" height="2" fill="#F3F1EC"></rect><rect x="41.17" y="46" width="22" height="2" fill="#F3F1EC"></rect><rect x="36.83" y="50" width="22" height="2" fill="#F3F1EC"></rect><rect x="32.48" y="54" width="22" height="2" fill="#F3F1EC"></rect><rect x="28.13" y="58" width="22" height="2" fill="#F3F1EC"></rect><rect x="23.78" y="62" width="22" height="2" fill="#F3F1EC"></rect><rect x="19.43" y="66" width="22" height="2" fill="#F3F1EC"></rect><rect x="15.09" y="70" width="22" height="2" fill="#F3F1EC"></rect><rect x="14" y="74" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="78" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="82" width="72" height="2" fill="#F3F1EC"></rect><rect x="14" y="86" width="72" height="2" fill="#F3F1EC"></rect><rect x="61.83" y="90" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="57.48" y="94" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="53.13" y="98" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="48.78" y="102" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="44.43" y="106" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="40.09" y="110" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="35.74" y="114" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="31.39" y="118" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="27.04" y="122" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="22.7" y="126" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="18.35" y="130" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect><rect x="14" y="134" width="22" height="2" fill="#F3F1EC" opacity="0.55"></rect>
 </svg></a>
-  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a></div>
+  <div class="links"><a href="#idea">The idea</a><a href="#model">Usage</a><a href="#inside">Inside</a><a href="#performance">Performance</a><a href="#stability">Stability</a><a href="#reliability">Reliability</a><a href="#engineering">Engineering</a></div>
   <a class="gh" href="https://github.com/ClaudioAlbertin/zetadb"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
   <span class="pill">early development</span>
 </div></nav>
@@ -550,6 +611,32 @@ for ev, err := range sub.Events(ctx) {
   </div>
 </div></section>
 
+<section id="inside"><div class="wrap">
+  <div class="eyebrow">Inside</div>
+  <h2>See what happens to your data.</h2>
+  <p class="sub">Follow one request at a time. Start with the big picture, and look closer wherever you like: into a site, its threads and files, and down to single bytes. Point at anything to see what it is, and click it to zoom in.</p>
+</div>
+<div class="c3" id="c3"><div class="box">
+  <div class="tabs" role="group" aria-label="What to follow"><button type="button" data-v="write" aria-pressed="true">A write</button><button type="button" data-v="read" aria-pressed="false">A read</button><button type="button" data-v="scan" aria-pressed="false">A scan</button><button type="button" data-v="txn" aria-pressed="false">A transaction</button><button type="button" data-v="outage" aria-pressed="false">An outage</button><button type="button" data-v="node" aria-pressed="false">Threads and network</button><button type="button" data-v="data" aria-pressed="false">How data is stored</button><button type="button" data-v="live" aria-pressed="false">Live</button></div>
+  <div class="stage">
+    <canvas role="img" aria-label="Diagram in three dimensions: your application above three sites. Each site is a stack of layers: network, threads, the memtable with the Raft log beside it, and three levels of files with the blob files beside them. The text beside it says what each step shows."></canvas>
+    <div class="over"></div>
+    <div class="saying"><div aria-live="polite"><small></small><b></b><p></p></div><button type="button" class="closer" hidden></button><button type="button" class="leave" hidden>Zoom out</button></div>
+    <div class="tip" hidden><b></b><p></p><small></small></div>
+    <div class="zoom"><button type="button" data-z="1" aria-label="Zoom in">+</button><button type="button" data-z="-1" aria-label="Zoom out">−</button><button type="button" data-z="0" aria-label="Reset the view">⌂</button></div>
+    <p class="sorry" hidden>Your browser can't draw this diagram, as it needs WebGL 2. The steps are described below.</p>
+  </div>
+  <ol class="steps"></ol>
+  <div class="legend" hidden><span><i style="background:#6A87FF"></i>users</span><span><i style="background:#E0A060"></i>orders</span><span><i style="background:#63CFA6"></i>events</span><span><i style="background:#F3F1EC"></i>not on disk yet</span><span><i style="background:#F2E27A"></i>election</span></div>
+  <div class="bar"><div class="go"><button type="button" class="back">Back</button><button type="button" class="play" aria-label="Play"><svg viewBox="0 0 12 12" aria-hidden="true"><path class="pl" d="M2 0l10 6-10 6z"/><path class="pa" d="M1 0h3.5v12H1zM7.5 0h3.5v12H7.5z"/></svg></button><button type="button" class="next">Next</button></div>
+    <div class="seg pace" role="group" aria-label="Speed"><button type="button" data-x=".5" aria-pressed="false">½×</button><button type="button" data-x="1" aria-pressed="true">1×</button><button type="button" data-x="2" aria-pressed="false">2×</button></div>
+    <div class="seg depth" role="group" aria-label="Level of detail"><button type="button" data-l="1" aria-pressed="true">Big picture</button><button type="button" data-l="2" aria-pressed="false">Inside</button><button type="button" data-l="3" aria-pressed="false">Under the hood</button></div>
+    <span class="count" hidden></span></div>
+</div>
+<details class="layers"><summary>What each layer is for</summary><div class="in"><dl></dl></div></details>
+<p class="note">How Zeta works, not how fast it is. Times are not to scale: what takes a millisecond takes about a second here, except for elections, which really take a second or two. Files, blocks and the numbers in them are examples, and much smaller than real ones.</p>
+</div></section>
+
 <section id="performance"><div class="wrap">
   <div class="eyebrow">Performance</div>
   <h2>Up to 30 times the throughput of Postgres, at a fraction of the latency.</h2>
@@ -571,7 +658,7 @@ for ev, err := range sub.Events(ctx) {
     <div><b>No query planner</b>Nothing to compute per request, no plan to flip.</div>
     <div><b>One write to disk</b>The replication log is the write-ahead log, and writes share each disk sync.</div>
     <div><b>Reads without a round trip</b>The leader answers strong reads from its lease.</div>
-    <div><b>Every node at work</b>Each node leads its share of the data and takes its writes. Relaxed reads spread over every copy.</div>
+    <div><b>Every node at work</b>Each node leads its share of the data and takes its writes. Scans and relaxed reads spread over every copy.</div>
   </div>
 
   <details><summary>Every database we compare against</summary><div class="in">
@@ -620,7 +707,7 @@ for ev, err := range sub.Events(ctx) {
     <ul class="list">
       <li><b>No data loss.</b> Confirmed writes survive any number of sites going offline, and losing one of them for good. That's an RPO of zero.</li>
       <li><b>Failover in a second or two.</b> The other sites elect a new leader by themselves, so your RTO doesn't depend on waking anyone.</li>
-      <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only follower reads can be behind, and you choose those.</li>
+      <li><b>Current by default.</b> Reads return the latest value, also right after a failover. Only reads that you allow to be older can be behind.</li>
       <li><b>Damaged data repairs itself.</b> Checksums catch corruption before it reaches you, and a good copy replaces the bad one.</li>
     </ul>
   </div>
@@ -916,5 +1003,15 @@ for ev, err := range sub.Events(ctx) {
     $$('.card,.pf,.lab,.prin div,.eng div,.mini div,.perf').forEach(function(e){e.classList.add('rv');io.observe(e)})}
 })();
 </script>
+<script>
+/* the diagram of the cluster loads when it is about to be seen */
+(function(){var e=document.getElementById('c3');
+  function fail(){e.classList.add('flat','gone');var p=e.querySelector('.sorry');p.hidden=false;p.textContent='The diagram could not be loaded. Reload the page to try again.'}
+  function load(f){if(!f.length){try{e.view=ZetaView(e)}catch(x){fail();throw x}return}var s=document.createElement('script');s.src=f[0];s.onload=function(){load(f.slice(1))};s.onerror=fail;document.body.appendChild(s)}
+  function go(){load(['cluster-sim.js','cluster-stories.js','cluster-parts.js','cluster-view.js'])}
+  if(!('IntersectionObserver' in window))return go();
+  new IntersectionObserver(function(es,o){if(es[es.length-1].isIntersecting){o.disconnect();go()}},{rootMargin:'900px'}).observe(e)})();
+</script>
+<noscript><style>.c3{display:none}</style></noscript>
 </body>
 </html>
