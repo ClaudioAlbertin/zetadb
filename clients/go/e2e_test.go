@@ -964,6 +964,12 @@ func TestHomes(t *testing.T) {
 	}
 	writers.Wait()
 	from := must(admin.ShardReport(ctx))(t).From
+	// Its leader may still be on its way home.
+	for i := 0; len(from) == 1 && from[0].LedIn != "a"; i++ {
+		require.Less(t, i, 3000, "%+v", from)
+		time.Sleep(10 * time.Millisecond)
+		from = must(admin.ShardReport(ctx))(t).From
+	}
 	require.Len(t, from, 1)
 	assert.Equal(t, "here", from[0].Keyspace)
 	require.Len(t, from[0].Regions, 1)

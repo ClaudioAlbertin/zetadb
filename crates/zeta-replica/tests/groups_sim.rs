@@ -2473,12 +2473,10 @@ fn run_in(mut sim: Sim, bulk: bool) -> (u64, u64, usize, u64, BTreeMap<&'static 
                 let mut all = m.drained.iter().zip(sim.regions);
                 all.any(|(drained, r)| !drained && r == *h)
             };
-            let home = table.home_of(r).iter().find(stays);
-            assert_eq!(
-                home.map(String::as_str),
-                Some(region_of(sim.regions, want)),
-                "{ctx}"
-            );
+            // With nobody left in any region of its list, it is led elsewhere.
+            if let Some(home) = table.home_of(r).iter().find(stays) {
+                assert_eq!(home, region_of(sim.regions, want), "{ctx}");
+            }
         }
         assert!(sim.holders(r).contains(&want));
         let led = sim.store(want).unwrap().replica(r).unwrap().is_leader();
