@@ -874,7 +874,15 @@ pub(crate) async fn read_ts(
     // If the group is only about to get the shard, the timestamp could be from
     // before the last writes that it had in its former group (R-PART-8).
     let (Records::Of(ks, _) | Records::By(ks, ..) | Records::All(ks)) = records;
-    db.catalog().get(ks)?;
+    if let Err(missing) = db.catalog().get(ks) {
+        // A node without a replica never gets it: whoever asked has to go elsewhere.
+        return Err(match ctx.leads(group) {
+            true => missing,
+            false => Error::NotLeader {
+                leader: ctx.leader_addr(group),
+            },
+        });
+    }
     if at.is_none()
         && let Some(ts) = read_aside(ctx, group, records)
     {

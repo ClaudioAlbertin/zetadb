@@ -4490,6 +4490,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
 // spec: R-REPL-4b, R-PART-7
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_admitted_late_is_in_or_out() {
+    use zeta_proto::pb;
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=5)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
@@ -4511,6 +4512,20 @@ async fn a_node_admitted_late_is_in_or_out() {
     // One without a replica of the only group: it is out as soon as the removal
     // applies.
     let slot = n.iter().find(|n| n.replicas == 0).unwrap().slot;
+    // A strong read that comes to it is told at once where to go.
+    let mut s = tokio::net::TcpStream::connect(nodes[&slot].addr)
+        .await
+        .unwrap();
+    let get = pb::request::Op::Get(pb::GetRequest {
+        keyspace: "k".into(),
+        pk: Some(zeta_proto::tuple_to_pb(&tuple![1u64])),
+    });
+    let r = raw_call_flags(&mut s, None, get, true).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}");
+    };
+    let e = zeta_proto::error_from_pb(e);
+    assert!(matches!(e, Error::NotLeader { leader: Some(_) }), "{e}");
     let (mut stayed, mut went) = (0, 0);
     for wait in [0, 20, 100, 2000] {
         let id = nodes[&slot].id();
