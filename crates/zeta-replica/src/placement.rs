@@ -16,9 +16,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use zeta_core::db::Nodes;
 use zeta_core::{Place, Placed, PlacedReplica, Placement, PlacementChange};
 
-use crate::membership::{SLOT_BITS, caught_up, founding_members, slot_of};
+use crate::membership::{SLOT_BITS, caught_up, founding_members, preferred_leaders, slot_of};
 use crate::{MemberChange, Replica};
 
 /// The first table, of a cluster founded by the nodes `slots`: the replicas
@@ -43,7 +44,36 @@ pub fn first_placement(
         factor: Some(factor as u32),
         in_use: groups.iter().map(|(g, _)| *g).max(),
         groups,
+        home: None,
     }
+}
+
+/// The voters of `group` in the order in which they are to lead it: as the
+/// table of placements names them, any others last. The meta group, and any
+/// before there is a table, has no entry: then those in the regions of its home
+/// first (R-PART-9), and otherwise as [`preferred_leaders`]. Those on removed
+/// nodes, which would hand it on, come after all others. `nodes` are the
+/// cluster's, in the order of their slots, and `known` the table of nodes.
+pub fn leaders(
+    group: u32,
+    voters: &[u64],
+    nodes: &[u64],
+    table: &Placement,
+    known: &Nodes,
+) -> Vec<u64> {
+    let mut all = preferred_leaders(group, voters, nodes);
+    match table.groups.get(&group) {
+        Some(p) => {
+            let at = |id: &u64| p.replicas.iter().position(|r| r.id == *id);
+            all.sort_by_key(|id| at(id).unwrap_or(p.replicas.len()));
+        }
+        None => all.sort_by_key(|id| {
+            let node = known.get(&slot_of(*id));
+            table.rank(group, node.map_or("", |n| &n.region))
+        }),
+    }
+    all.sort_by_key(|id| known.get(&slot_of(*id)).is_some_and(|n| n.removed));
+    all
 }
 
 /// What a group's leader does next.
@@ -104,9 +134,13 @@ pub fn plan_move(
     out.sort_unstable_by_key(|&v| (v == me, live(v)));
     let out = out.first().copied();
     let hand_over = || {
-        // The best informed first: it takes over at once.
-        let to = voters.iter().copied().filter(|&v| v != me && live(v));
-        to.max_by_key(|&v| (wanted(v), matched(v)))
+        // The first that is to lead of those that take over at once, or else
+        // the best informed.
+        let ids = placed.replicas.iter().map(|r| r.id);
+        let mut next = ids.filter(|&v| v != me && voters.contains(&v));
+        let to = next.find(|&v| matched(v).is_some_and(|m| caught_up(m, last)));
+        let others = voters.iter().copied().filter(|&v| v != me && live(v));
+        to.or_else(|| others.max_by_key(|&v| (wanted(v), matched(v))))
             .map(Move::HandOver)
     };
     if let Some(&id) = learners.iter().find(|&&l| ready(l)) {
@@ -255,6 +289,7 @@ pub fn follow(
         Some(Move::Change(c)) => x
             .propose_conf_change(c, placed.version)
             .then_some(Step::Proposed(c)),
+        Some(Move::HandOver(_)) if x.rests() => None,
         Some(Move::HandOver(to)) => {
             x.transfer_leader(to);
             Some(Step::HandingOver(to))
@@ -270,6 +305,8 @@ pub struct Node {
     pub id: u64,
     /// The zone it reported, empty if none: then it counts as one of its own.
     pub zone: String,
+    /// The region it reported, empty if none.
+    pub region: String,
     /// Removed from the cluster: its replicas go elsewhere.
     pub removed: bool,
     pub live: bool,
@@ -282,10 +319,12 @@ pub struct Node {
 struct Plan<'a> {
     table: &'a Placement,
     nodes: &'a BTreeMap<u64, Node>,
-    /// How many replicas of groups in use the table gives each node, and of how
-    /// many it is the preferred leader.
+    /// How many replicas of groups in use the table gives each node, and how
+    /// many groups it is to lead: those that it comes first for, and those that
+    /// it would lead of the ones whose first regions are lost, by the place of
+    /// its region on their list (R-PART-9).
     load: BTreeMap<u64, usize>,
-    leads: BTreeMap<u64, usize>,
+    leads: BTreeMap<(usize, u64), usize>,
     /// Nodes that are to take a replica up, and those giving one up.
     receiving: BTreeSet<u64>,
     giving: BTreeSet<u64>,
@@ -349,7 +388,25 @@ impl<'a> Plan<'a> {
             .map(|(s, n, _)| (s, n))
     }
 
-    fn change(&self, group: u32, place: Place) -> PlacementChange {
+    /// The place of the node's region on the group's list (R-PART-9). That of
+    /// one that said nothing is behind all.
+    fn rank(&self, group: u32, r: &PlacedReplica) -> usize {
+        let node = self.nodes.get(&slot_of(r.node));
+        self.table.rank(group, node.map_or("", |n| &n.region))
+    }
+
+    /// The group's replicas as they are named: those of each region on its list
+    /// together, and among them as they are.
+    fn in_order(&self, group: u32, on: &[PlacedReplica]) -> Vec<PlacedReplica> {
+        let mut on = on.to_vec();
+        on.sort_by_key(|r| self.rank(group, r));
+        on
+    }
+
+    fn change(&self, group: u32, mut place: Place) -> PlacementChange {
+        if let Place::On(on) = &mut place {
+            *on = self.in_order(group, on);
+        }
         PlacementChange {
             after: self.table.version,
             groups: vec![(group, place)],
@@ -376,7 +433,7 @@ impl<'a> Plan<'a> {
             let (id, node) = (slot, n.id);
             x.replicas.push(PlacedReplica { id, node });
         }
-        let first = |r: &PlacedReplica| self.leads(r);
+        let first = |r: &PlacedReplica| self.leads(self.rank(group, r), r);
         x.replicas.sort_by_key(first);
         for r in &mut x.replicas {
             r.id = 0;
@@ -384,9 +441,33 @@ impl<'a> Plan<'a> {
         (!x.replicas.is_empty()).then(|| self.change(group, Place::On(x.replicas)))
     }
 
-    /// How many groups in use prefer the replica's node as their leader.
-    fn leads(&self, r: &PlacedReplica) -> usize {
-        self.leads.get(&slot_of(r.id)).copied().unwrap_or(0)
+    /// How many groups in use the replica's node is to lead, as one in a region
+    /// at this place on their lists.
+    fn leads(&self, rank: usize, r: &PlacedReplica) -> usize {
+        self.leads.get(&(rank, slot_of(r.id))).copied().unwrap_or(0)
+    }
+
+    /// The group's leaders in another order, if that spreads them better: in
+    /// each region, the first is one that is that for two groups more than
+    /// another there.
+    fn spread(&self, group: u32, x: &Placed) -> Option<PlacementChange> {
+        let mut start = 0;
+        for same in x
+            .replicas
+            .chunk_by(|a, b| self.rank(group, a) == self.rank(group, b))
+        {
+            let rank = self.rank(group, &same[0]);
+            let all = same.iter().enumerate();
+            // Invariant: no chunk is empty.
+            let (at, to) = all.min_by_key(|(_, r)| self.leads(rank, r))?;
+            if self.leads(rank, &same[0]) >= self.leads(rank, to) + 2 {
+                let mut on = x.replicas.clone();
+                on.swap(start, start + at);
+                return Some(self.change(group, Place::On(on)));
+            }
+            start += same.len();
+        }
+        None
     }
 
     /// The group with the replica at `at` replaced by a new one on `node`, or
@@ -456,22 +537,25 @@ impl<'a> Plan<'a> {
 }
 
 /// The next change to the table, if any. The first that applies of:
-/// 1. the table says so once a group has carried out its entry, which is rid
+/// 1. a group's replicas are named in the order of the regions of its home,
+///    which moves none;
+/// 2. the table says so once a group has carried out its entry, which is rid
 ///    then of the replicas that were leaving;
-/// 2. a group that has not carried out its entry yet is left alone, unless it
+/// 3. a group that has not carried out its entry yet is left alone, unless it
 ///    cannot: a replica whose node lost its data, or a new one whose node was
 ///    lost, is replaced, by one that was leaving if possible;
-/// 3. so is a replica on a removed node, or on one that lost its data, of any
+/// 4. so is a replica on a removed node, or on one that lost its data, of any
 ///    other group;
-/// 4. a group on fewer nodes than the factor, and than there are, gets one
+/// 5. a group on fewer nodes than the factor, and than there are, gets one
 ///    more; one on more nodes than the factor gives one up;
-/// 5. a group that is to be in use and does not exist yet begins;
-/// 6. a replica moves to a zone that has two fewer of its group;
-/// 7. a replica moves to a node that has two fewer, unless zones got less
+/// 6. a group that is to be in use and does not exist yet begins;
+/// 7. a replica moves to a zone that has two fewer of its group;
+/// 8. a replica moves to a node that has two fewer, unless zones got less
 ///    even;
-/// 8. the preferred leader changes to a node that is it for two groups fewer.
+/// 9. the preferred leader changes to a node that is it for two groups fewer,
+///    in the same region if the group has a home.
 ///
-/// The last four wait until no replica is to be replaced (3). Spare groups
+/// The last four wait until no replica is to be replaced (4). Spare groups
 /// ([`Placement::in_use`]) count for none of the last three: they are where
 /// [`plan_shards`] wants them.
 ///
@@ -505,8 +589,12 @@ pub fn plan_placement(
         for r in x.replicas.iter().filter(|_| used) {
             *p.load.entry(slot_of(r.id)).or_default() += 1;
         }
-        if let Some(r) = x.replicas.first().filter(|_| used) {
-            *p.leads.entry(slot_of(r.id)).or_default() += 1;
+        let mut last = None;
+        for r in x.replicas.iter().filter(|_| used) {
+            let rank = p.rank(group, r);
+            if last.replace(rank) != Some(rank) {
+                *p.leads.entry((rank, slot_of(r.id))).or_default() += 1;
+            }
         }
         if x.done == x.version {
             if !busy.contains(&group) {
@@ -518,6 +606,14 @@ pub fn plan_placement(
         let taken_up: Vec<u64> = taken_up.map(|r| slot_of(r.id)).collect();
         p.receiving.extend(taken_up);
         p.giving.extend(x.leaving.iter().map(|r| slot_of(r.id)));
+    }
+    for (&group, x) in &table.groups {
+        // A group that begins needs its first entry as it is, and spare ones go
+        // where `plan_shards` wants them.
+        let may = group <= table.in_use && x.done > 0 && !busy.contains(&group);
+        if may && p.in_order(group, &x.replicas) != x.replicas {
+            return Some(p.change(group, Place::On(x.replicas.clone())));
+        }
     }
     for (&group, x) in &table.groups {
         if x.done == x.version {
@@ -592,16 +688,7 @@ pub fn plan_placement(
     if let Some((_, group, at, node)) = best {
         return Some(p.put(group, at, node));
     }
-    let leads = |r: &PlacedReplica| p.leads(r);
-    settled.iter().find_map(|(group, x)| {
-        let (first, rest) = x.replicas.split_first()?;
-        let (at, to) = rest.iter().enumerate().min_by_key(|(_, r)| leads(r))?;
-        (leads(first) >= leads(to) + 2).then(|| {
-            let mut on = x.replicas.clone();
-            on.swap(0, at + 1);
-            p.change(*group, Place::On(on))
-        })
-    })
+    settled.iter().find_map(|(group, x)| p.spread(*group, x))
 }
 
 mod shards;

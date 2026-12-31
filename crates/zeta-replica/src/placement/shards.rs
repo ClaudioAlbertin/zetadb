@@ -102,11 +102,18 @@ impl Plan<'_> {
         let Some(from) = self.shards.iter().find(stray).map(|d| d.home()) else {
             return Vec::new();
         };
+        // One with the same home, which there was when these were to go
+        // (R-PART-9), unless an operator changed one since.
+        let home = self.table.home_of(from);
+        let same = |g: &u32| self.table.home_of(*g) == home;
+        let any = !(1..=self.table.in_use).any(|g| same(&g));
+        let fits = |g: &u32| *g <= self.table.in_use && (any || same(g));
         // Where others of the group go already.
         let others = self.shards.iter().filter(|d| d.group == from);
-        let to = others.map(|d| d.home()).find(|g| *g <= self.table.in_use);
-        let takes = (1..=self.table.in_use).filter(|g| self.table.takes(*g));
-        let Some(to) = to.or_else(|| dir.emptiest(takes)) else {
+        let to = others.map(|d| d.home()).find(fits);
+        let all = (1..=self.table.in_use).filter(|g| self.table.takes(*g));
+        // If it has yet to begin, they wait.
+        let Some(to) = to.or_else(|| dir.emptiest(all.filter(fits))) else {
             return Vec::new();
         };
         let all = self.shards.iter().filter(|d| d.home() == from);

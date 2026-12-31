@@ -1,8 +1,9 @@
 //! The `zeta` command: operate a Zeta cluster through any of its nodes
 //! (R-REPL-4b, R-HA-5).
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
-use zeta_client::{Client, Node, Shard, ShardReport};
+use zeta_client::{Client, Homes, Node, Shard, ShardReport};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -18,6 +19,12 @@ Commands:
                                 as there are nodes. New groups begin empty: see
                                 `shards report` for what to move there. What is
                                 in groups after the Nth goes to the others
+  home                          in which regions the groups are led
+  home REGION...                lead them there, the best first: in the first
+                                that is up; name two if there are three or more
+  home --clear                  lead them anywhere, spread over all nodes
+  home --group G ...            the same for one group, which has the cluster's
+                                home again with --clear
   shards                        which group has each keyspace
   shards report                 what they are used for, which are used together
                                 in transactions, and which moves would help
@@ -41,6 +48,8 @@ enum Command {
     Replicate(u32),
     Groups,
     SetGroups(u32),
+    Homes,
+    SetHome(Option<u32>, Vec<String>),
     Shards,
     ShardReport,
     MoveShard(String, u32),
@@ -69,7 +78,20 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
             .collect()
     };
     let number = |n: &str| n.parse().map_err(|_| format!("not a number: {n}"));
+    let home = |group: Option<u32>, regions: &[&str]| match regions {
+        ["--clear"] => Ok(Command::SetHome(group, Vec::new())),
+        all if all.is_empty() || all.iter().any(|r| r.starts_with('-')) => {
+            Err("name the regions of the home, the best first, or --clear".to_string())
+        }
+        all => Ok(Command::SetHome(
+            group,
+            all.iter().map(|r| r.to_string()).collect(),
+        )),
+    };
     let cmd = match rest.as_slice() {
+        ["home"] => Command::Homes,
+        ["home", "--group", g, regions @ ..] => home(Some(number(g)?), regions)?,
+        ["home", regions @ ..] => home(None, regions)?,
         ["nodes"] | ["nodes", "list"] => Command::List,
         ["nodes", "remove", s @ ..] => Command::Remove(slots(s)?),
         ["nodes", "admit", s @ ..] => Command::Admit(slots(s)?),
@@ -124,6 +146,31 @@ fn print(nodes: &[Node]) {
             n.replicas
         );
     }
+}
+
+fn print_homes(homes: &Homes) {
+    if homes.cluster.is_empty() && homes.groups.is_empty() {
+        println!("none: leaders are spread over all nodes");
+        return;
+    }
+    let print = |of: &str, regions: &[String]| match regions {
+        [] => println!("{of:<10}  anywhere"),
+        r => println!("{of:<10}  {}", r.join(", ")),
+    };
+    print("cluster", &homes.cluster);
+    for (group, regions) in &homes.groups {
+        print(&format!("group {group}"), regions);
+    }
+}
+
+/// What to say of nodes in several regions of which none is the home.
+fn homeless(nodes: &[Node], homes: &Homes) -> Option<&'static str> {
+    let all = nodes.iter().filter(|n| !n.removed && !n.region.is_empty());
+    let regions: BTreeSet<&str> = all.map(|n| n.region.as_str()).collect();
+    (regions.len() > 1 && homes.cluster.is_empty()).then_some(
+        "\nThe cluster has no home, so groups are led in any region, and requests cross \
+         regions. Name the regions to lead them in, the best first: zeta home REGION...",
+    )
 }
 
 fn print_shards(shards: &[Shard]) {
@@ -225,7 +272,25 @@ async fn main() -> ExitCode {
     };
     let c = c.admin();
     let r = match cmd {
-        Command::List => c.nodes().await.map(|n| print(&n)),
+        Command::List => {
+            async {
+                let nodes = c.nodes().await?;
+                print(&nodes);
+                if let Some(hint) = homeless(&nodes, &c.homes().await?) {
+                    eprintln!("{hint}");
+                }
+                Ok(())
+            }
+            .await
+        }
+        Command::Homes => c.homes().await.map(|h| print_homes(&h)),
+        Command::SetHome(group, regions) => {
+            let regions: Vec<&str> = regions.iter().map(String::as_str).collect();
+            match group {
+                Some(g) => c.set_group_home(g, &regions).await,
+                None => c.set_home(&regions).await,
+            }
+        }
         Command::Remove(s) => c.remove_nodes(&s).await.map(|n| print(&n)),
         Command::Admit(s) => c.admit_nodes(&s).await.map(|n| print(&n)),
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
@@ -291,6 +356,26 @@ mod tests {
             Command::SetGroups(6)
         ));
         assert!(parse(&args("groups x")).is_err());
+        let home = |s: &str| match parse(&args(s)).map(|c| c.1) {
+            Ok(Command::SetHome(group, regions)) => Some((group, regions.join(" "))),
+            _ => None,
+        };
+        assert!(matches!(parse(&args("home")).unwrap().1, Command::Homes));
+        assert_eq!(home("home a b"), Some((None, "a b".into())));
+        assert_eq!(home("home --group 2 b a"), Some((Some(2), "b a".into())));
+        assert_eq!(home("home --clear"), Some((None, String::new())));
+        assert_eq!(
+            home("home --group 2 --clear"),
+            Some((Some(2), String::new()))
+        );
+        for bad in [
+            "home --group 2",
+            "home --group",
+            "home --group x a",
+            "home a --clear",
+        ] {
+            assert_eq!(home(bad), None, "{bad}");
+        }
         assert!(parse(&args("zone evacuate b")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());

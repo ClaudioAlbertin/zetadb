@@ -37,7 +37,7 @@ type cluster struct {
 }
 
 // start runs a cluster of n nodes with this many groups, for the test.
-func start(t *testing.T, n, groups int) *cluster {
+func start(t *testing.T, n, groups int, regions ...string) *cluster {
 	t.Helper()
 	bin := os.Getenv("ZETA_SERVER")
 	if bin == "" {
@@ -57,6 +57,9 @@ func start(t *testing.T, n, groups int) *cluster {
 			args = append(args, "--id", fmt.Sprint(i+1), "--peers", strings.Join(peers, ","))
 		}
 		cmd := testserver.Command(bin, args...)
+		if len(regions) > 0 {
+			cmd.Env = append(os.Environ(), "ZETA_REGION="+regions[i])
+		}
 		cl.args = append(cl.args, args)
 		log := &strings.Builder{}
 		cmd.Stdout, cmd.Stderr = log, log
@@ -916,6 +919,40 @@ func TestSubscription(t *testing.T) {
 	put("a", 5, "newer")
 	follow(t, now, fresh, c.SessionTS())
 	require.Len(t, fresh, 2)
+}
+
+// Groups get a home, and a keyspace goes to a group with the home it names.
+// spec: R-PART-9
+func TestHomes(t *testing.T) {
+	t.Parallel()
+	c, ctx := start(t, 3, 2, "a", "b", "c").connect(t), t.Context()
+	admin := c.Admin()
+	for i := 0; ; i++ {
+		n := must(admin.Nodes(ctx))(t)
+		if len(n) == 3 && n[0].Region == "a" && n[1].Region == "b" && n[2].Region == "c" && n[0].Replicas > 0 {
+			break
+		}
+		require.Less(t, i, 3000, "%+v", n)
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Empty(t, must(admin.Homes(ctx))(t).Cluster)
+	require.ErrorIs(t, admin.SetHome(ctx, "a"), zeta.ErrInvalidArgument, "every write waits for a second region")
+	require.ErrorIs(t, admin.SetGroupHome(ctx, 0, "a", "b"), zeta.ErrInvalidArgument)
+	require.NoError(t, admin.SetHome(ctx, "a", "b"))
+	require.NoError(t, admin.SetGroupHome(ctx, 2, "b", "a"))
+	want := zeta.Homes{Cluster: []string{"a", "b"}, Groups: map[uint32][]string{2: {"b", "a"}}}
+	assert.Equal(t, want, must(admin.Homes(ctx))(t))
+
+	require.NoError(t, c.CreateKeyspace(ctx, "here"))
+	require.NoError(t, c.CreateKeyspace(ctx, "there", zeta.Home("b")))
+	require.ErrorIs(t, c.CreateKeyspace(ctx, "nowhere", zeta.Home("c")), zeta.ErrInvalidArgument)
+	shards := must(admin.Shards(ctx))(t)
+	require.Len(t, shards, 2)
+	assert.EqualValues(t, []uint32{1, 2}, []uint32{shards[0].Group, shards[1].Group})
+
+	require.NoError(t, admin.SetGroupHome(ctx, 2))
+	require.NoError(t, admin.SetHome(ctx))
+	assert.Equal(t, zeta.Homes{Groups: map[uint32][]string{}}, must(admin.Homes(ctx))(t))
 }
 
 // Writers go on through the loss of a node, and each write counts exactly

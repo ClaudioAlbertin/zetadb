@@ -19,6 +19,7 @@ fn node(id: u64, zone: &str) -> Node {
     Node {
         id,
         zone: zone.into(),
+        region: String::new(),
         removed: false,
         live: true,
         lost: false,
@@ -616,7 +617,7 @@ fn shards_get_to_where_they_are_to_be() {
         for n in &names {
             c.index += 1;
             let at = Some(c.index);
-            c.db.define_keyspace_at(n, &[], false, 1, at).unwrap();
+            c.db.define_keyspace_at(n, &[], false, "", 1, at).unwrap();
         }
         for _ in 0..rng.range(1, 6) {
             for _ in 0..rng.below(30) {
@@ -713,7 +714,7 @@ fn a_shard_that_waits_holds_up_no_other() {
     };
     for k in ["a", "b"] {
         c.index += 1;
-        c.db.define_keyspace_at(k, &[], false, 1, Some(c.index))
+        c.db.define_keyspace_at(k, &[], false, "", 1, Some(c.index))
             .unwrap();
     }
     let group = |c: &Cluster, k: &str| c.db.directory().keyspaces.get(k).unwrap().group;
@@ -754,4 +755,119 @@ fn a_shard_that_waits_holds_up_no_other() {
         c.step(&mut rng);
     }
     assert_eq!(group(&c, "a"), far);
+}
+
+/// Each group's replicas are named in the order of its home, and in every region
+/// the nodes are first for as many groups, so that leaders are also spread if a
+/// region is lost. That moves no replica.
+// spec: R-PART-9, R-PART-3
+#[test]
+fn replicas_are_named_in_the_order_of_the_home() {
+    let mut c = Cluster::new(4, &["", "", "", "", ""], 5);
+    let regions = ["a", "a", "b", "b", "c"];
+    for (n, region) in c.nodes.values_mut().zip(regions) {
+        n.region = region.into();
+        c.index += 1;
+        let located = zeta_core::db::NodeChange::Located {
+            slot: n.id,
+            zone: String::new(),
+            region: region.into(),
+        };
+        c.db.change_nodes_at(&located, Some(c.index)).unwrap();
+    }
+    let home = |group, regions: &[&str]| PlacementChange {
+        home: Some((group, regions.iter().map(|r| r.to_string()).collect())),
+        ..PlacementChange::default()
+    };
+    c.apply(home(0, &["a", "b"]));
+    assert_eq!(c.settle(), 0);
+    let order = |c: &Cluster, g: u32| -> Vec<u64> {
+        let on = &c.db.placement().groups[&g].replicas;
+        on.iter().map(|r| slot_of(r.id)).collect()
+    };
+    let firsts = |c: &Cluster, groups: &[u32], place: usize| {
+        let mut all: Vec<u64> = groups.iter().map(|g| order(c, *g)[place]).collect();
+        all.sort_unstable();
+        all
+    };
+    for g in 1..=4 {
+        let regions = order(&c, g).into_iter().map(|s| regions[s as usize - 1]);
+        assert_eq!(regions.collect::<Vec<_>>(), ["a", "a", "b", "b", "c"]);
+    }
+    assert_eq!(firsts(&c, &[1, 2, 3, 4], 0), [1, 1, 2, 2]);
+    assert_eq!(firsts(&c, &[1, 2, 3, 4], 2), [3, 3, 4, 4]);
+    // One goes elsewhere, and all stay spread.
+    c.apply(home(3, &["b", "a"]));
+    c.apply(home(4, &["b", "a"]));
+    assert_eq!(c.settle(), 0);
+    assert_eq!(firsts(&c, &[3, 4], 0), [3, 4]);
+    assert_eq!(firsts(&c, &[1, 2], 0), [1, 2]);
+    // Its voters lead in that order, but for the meta group, which has no entry:
+    // that goes by where nodes say they are.
+    let (table, known) = (c.db.placement(), c.db.nodes());
+    let all = [1, 2, 3, 4, 5];
+    let led = |g, voters: &[u64]| leaders(g, voters, &all, &table, &known);
+    assert_eq!(led(3, &all), order(&c, 3));
+    assert_eq!(led(0, &[2, 3, 4, 5]), [2, 3, 4, 5]);
+    c.apply(home(0, &["b", "a"]));
+    let table = c.db.placement();
+    assert_eq!(leaders(0, &all, &all, &table, &known), [3, 4, 1, 2, 5]);
+    // One on a removed node would hand it on, so it is the last.
+    c.index += 1;
+    let gone = zeta_core::db::NodeChange::Remove(vec![3]);
+    c.db.change_nodes_at(&gone, Some(c.index)).unwrap();
+    let (known, home) = (c.db.nodes(), order(&c, 3));
+    assert_eq!(leaders(0, &all, &all, &table, &known), [4, 1, 2, 5, 3]);
+    let last = *leaders(3, &all, &all, &table, &known).last().unwrap();
+    assert_eq!((last, home.contains(&3)), (3, true));
+}
+
+/// With fewer groups, keyspaces go to one with the same home, though others of
+/// their group go elsewhere, and wait for one that has yet to begin.
+// spec: R-PART-9, R-PART-5
+#[test]
+fn keyspaces_keep_their_home_when_there_are_fewer_groups() {
+    let mut c = Cluster::new(4, &["", "", ""], 3);
+    for (slot, region) in [(1, "a"), (2, "b"), (3, "b")] {
+        c.nodes.get_mut(&slot).unwrap().region = region.into();
+        c.index += 1;
+        let located = zeta_core::db::NodeChange::Located {
+            slot,
+            zone: String::new(),
+            region: region.into(),
+        };
+        c.db.change_nodes_at(&located, Some(c.index)).unwrap();
+    }
+    let change = |home, in_use| PlacementChange {
+        home,
+        in_use,
+        ..PlacementChange::default()
+    };
+    for g in [2, 4] {
+        c.apply(change(Some((g, vec!["b".into()])), None));
+    }
+    c.apply(change(Some((0, vec!["a".into()])), None));
+    c.settle();
+    for k in ["k1", "k2", "k3", "k4"] {
+        c.index += 1;
+        let at = Some(c.index);
+        c.db.define_keyspace_at(k, &[], false, "b", 1, at).unwrap();
+    }
+    let of = |c: &Cluster, k: &str| c.db.directory().keyspaces.get(k).unwrap().group;
+    let four: Vec<&str> = ["k1", "k2", "k3", "k4"]
+        .into_iter()
+        .filter(|k| of(&c, k) == 4)
+        .collect();
+    assert_eq!(four.len(), 2);
+    // An operator sends one of them to group 1.
+    c.index += 1;
+    c.db.send_shard_at(four[0], 1, Some(c.index)).unwrap();
+    c.apply(change(None, Some(3)));
+    let steps = plan_shards(&c.db.placement(), &c.db.directory(), &c.nodes);
+    assert_eq!(steps.shards, [ShardStep::Send(four[1].into(), 2)]);
+    // Group 2 were just about to begin.
+    let mut table = (*c.db.placement()).clone();
+    table.groups.get_mut(&2).unwrap().done = 0;
+    let steps = plan_shards(&table, &c.db.directory(), &c.nodes);
+    assert_eq!(steps, ShardSteps::default());
 }

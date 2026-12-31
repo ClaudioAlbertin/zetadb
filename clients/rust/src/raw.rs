@@ -8,7 +8,7 @@ mod conn;
 mod route;
 mod session;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -100,6 +100,18 @@ pub enum ReadMode {
     Bounded(Duration),
     /// A consistent snapshot at exactly this timestamp.
     AsOf(u64),
+}
+
+/// The regions that groups are led in, the best first: the first with a node
+/// that is up and has what the others have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Homes {
+    /// Of every group that has none of its own. Empty if it does not matter
+    /// where they are led: then leaders are spread over all nodes.
+    pub cluster: Vec<String>,
+    /// Of the groups that have one of their own.
+    pub groups: BTreeMap<u32, Vec<String>>,
 }
 
 /// A keyspace's shard: all that is in it.
@@ -335,21 +347,25 @@ impl Client {
     /// Create a keyspace; whether it keeps a change feed is the cluster's
     /// default (R-CDC-5).
     pub async fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<(), Error> {
-        self.create_keyspace_with(name, indexes, None).await
+        self.create_keyspace_with(name, indexes, None, "").await
     }
 
     /// Create a keyspace that keeps a change feed or not, as `changes` says,
-    /// or as the cluster's default if `None` (R-CDC-5).
+    /// or as the cluster's default if `None` (R-CDC-5). It goes to a group whose
+    /// home begins with region `home`, or if that is empty, to one with the
+    /// cluster's home (R-PART-9).
     pub async fn create_keyspace_with(
         &self,
         name: &str,
         indexes: &[IndexDef],
         changes: Option<bool>,
+        home: &str,
     ) -> Result<(), Error> {
         self.call(pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: name.into(),
             indexes: wire::index_defs_to_pb(indexes),
             changes,
+            home: home.into(),
         }))
         .await
         .map(|_| ())
@@ -446,6 +462,34 @@ impl Client {
         let req = pb::NodesRequest {
             action: pb::nodes_request::Action::Groups as i32,
             groups,
+            ..Default::default()
+        };
+        self.nodes_request(req).await.map(drop)
+    }
+
+    /// In which regions groups are led (R-PART-9).
+    pub async fn homes(&self) -> Result<Homes, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        let all = list.homes.into_iter().map(|h| (h.group, h.regions));
+        let mut groups: BTreeMap<u32, Vec<String>> = all.collect();
+        Ok(Homes {
+            cluster: groups.remove(&0).unwrap_or_default(),
+            groups,
+        })
+    }
+
+    /// Change in which regions groups are led, the best first, or with `None`
+    /// for `group` all that have no home of their own (R-PART-9). No region
+    /// takes the home away. Returns once it is decided; leaders then go there.
+    pub async fn set_home(&self, group: Option<u32>, regions: &[&str]) -> Result<(), Error> {
+        if group == Some(0) {
+            let what = "group 0 is the meta group, which has the cluster's home";
+            return Err(Error::InvalidArgument(what.into()));
+        }
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Home as i32,
+            home: regions.iter().map(|r| r.to_string()).collect(),
+            group: group.unwrap_or(0),
             ..Default::default()
         };
         self.nodes_request(req).await.map(drop)
@@ -1649,6 +1693,7 @@ pub(crate) mod tests {
                                 nodes: nodes.lock().unwrap().clone(),
                                 replication_factor: 3,
                                 groups: 1,
+                                ..Default::default()
                             })
                         }
                         _ => {
@@ -1745,6 +1790,7 @@ pub(crate) mod tests {
                                 nodes: nodes.lock().unwrap().clone(),
                                 replication_factor: 3,
                                 groups: 1,
+                                ..Default::default()
                             })
                         }
                         pb::request::Op::Scan(s) => {

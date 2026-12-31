@@ -2,7 +2,7 @@
 
 use crate::{Error, raw};
 
-pub use crate::raw::{GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
+pub use crate::raw::{GroupUse, Homes, Node, Shard, ShardAdvice, ShardReport, Together};
 
 /// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).
 #[derive(Clone)]
@@ -62,6 +62,27 @@ impl Admin {
     /// others, which [`Admin::shards`] shows.
     pub async fn set_groups(&self, groups: u32) -> Result<(), Error> {
         Ok(self.raw.set_groups(groups).await?)
+    }
+
+    /// In which regions the groups are led.
+    pub async fn homes(&self) -> Result<Homes, Error> {
+        Ok(self.raw.homes().await?)
+    }
+
+    /// Lead the groups in these regions, the best first: in the first that has a
+    /// node which is up and has what the others have. With three regions or
+    /// more, name two, as every write waits for the second. No region at all
+    /// spreads leaders over all nodes again. Groups with a home of their own
+    /// keep it. Returns once it is decided; leaders then go there, within some
+    /// seconds each.
+    pub async fn set_home(&self, regions: &[&str]) -> Result<(), Error> {
+        Ok(self.raw.set_home(None, regions).await?)
+    }
+
+    /// Give one group a home of its own, or with no region the cluster's again.
+    /// One group in use has to keep that of the cluster.
+    pub async fn set_group_home(&self, group: u32, regions: &[&str]) -> Result<(), Error> {
+        Ok(self.raw.set_home(Some(group), regions).await?)
     }
 
     /// Every keyspace's shard, by name, and which group has it.

@@ -2,11 +2,14 @@
 //! server moves them: each node follows its copy of the table of placements,
 //! and the leader of group 0, the meta group, changes the table. Meanwhile
 //! nodes are drained and brought back, some lose their disks and come back as
-//! others, and an operator changes the replication factor.
+//! others, and an operator changes the replication factor. With regions
+//! ([`region_of`]), each group has a home (R-PART-9), which the operator changes
+//! instead, and every node has a replica of each group.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use zeta_core::db::NodeChange;
 use zeta_core::rng::SimRng;
 use zeta_core::{Placement, PlacementChange};
 use zeta_replica::membership::{SLOT_BITS, plan_member_change, slot_of};
@@ -18,6 +21,14 @@ use zeta_replica::*;
 pub const FACTOR: usize = 3;
 /// How often to call [`Mover::step`].
 pub const TICK_MS: u64 = 10;
+
+/// Two nodes in each of two regions, and one in a third.
+pub const REGIONS: [&str; 5] = ["a", "a", "b", "b", "c"];
+
+/// The region of the node at `slot`, in a run with regions.
+pub fn region_of(slot: u64) -> &'static str {
+    REGIONS[slot as usize - 1]
+}
 
 /// The nodes by slot, from 1 on: each one's own id, and what it holds unless
 /// it is down.
@@ -45,6 +56,8 @@ pub struct Mover {
     /// Its own draws.
     rng: SimRng,
     zones: bool,
+    /// The nodes are in [`REGIONS`].
+    pub regions: bool,
     /// The groups that there are at first, but for group 0.
     groups: Vec<u32>,
     /// How many an operator may have in use later. None if 0.
@@ -57,7 +70,7 @@ pub struct Mover {
     /// disk: a group with two replicas left must not count on that one.
     rebuilding: u64,
     /// Nodes to be emptied of their replicas.
-    drained: Vec<bool>,
+    pub drained: Vec<bool>,
     /// What happened since the caller last took it.
     pub stats: Vec<&'static str>,
 }
@@ -80,6 +93,7 @@ impl Mover {
         Mover {
             rng: SimRng::new(seed ^ 0x6d6f_7665),
             zones: (seed / 2).is_multiple_of(2),
+            regions: false,
             groups,
             most,
             idle: None,
@@ -235,9 +249,12 @@ impl Mover {
                 *heard = now;
             }
             let zone = ["a", "b", "c"][slot as usize % 3];
+            let known = meta.db().nodes();
+            let region = known.get(&slot).map(|n| n.region.clone());
             let info = placement::Node {
                 id,
                 zone: if self.zones { zone } else { "" }.to_string(),
+                region: region.unwrap_or_default(),
                 removed: self.drained[slot as usize - 1],
                 live,
                 lost: now - *heard > 700,
@@ -247,11 +264,24 @@ impl Mover {
             }
         }
         let carried = |r: u32| known.carried.get(&r).copied().unwrap_or(0);
+        if self.regions && set_up(&mut meta, table) {
+            return;
+        }
         // An operator changes the replication factor.
         if self.rebuilding == u64::MAX {
             self.rebuilding = now + 1_000;
         }
-        if load && now >= self.rebuilding && self.rng.chance(1, 200) {
+        if self.regions && load && self.rng.chance(1, 100) {
+            self.stats.push("homes changed");
+            let group = self.rng.below(self.groups.len() + 1) as u32;
+            let first = self.rng.below(2);
+            let mut home = vec!["a".to_string(), "b".to_string()];
+            home.rotate_left(first);
+            meta.propose_placement(&PlacementChange {
+                home: Some((group, home)),
+                ..PlacementChange::default()
+            });
+        } else if !self.regions && load && now >= self.rebuilding && self.rng.chance(1, 200) {
             self.stats.push("factor changed");
             meta.propose_placement(&PlacementChange {
                 factor: Some(2 + self.rng.below(3) as u32),
@@ -353,4 +383,30 @@ impl Mover {
                 })
             })
     }
+}
+
+/// Before anything else: every node says where it is, every node gets a
+/// replica of each group, and the groups a home. Whether something was
+/// missing.
+fn set_up(meta: &mut Replica, table: &Placement) -> bool {
+    let known = meta.db().nodes();
+    let mut change = PlacementChange::default();
+    let new = (1..=REGIONS.len() as u64).find(|s| !known.contains_key(s));
+    if let Some(slot) = new {
+        let located = NodeChange::Located {
+            slot,
+            zone: String::new(),
+            region: region_of(slot).into(),
+        };
+        meta.propose(Proposal::Nodes(0, located));
+        return true;
+    } else if table.homes.is_empty() {
+        change.home = Some((0, vec!["a".into(), "b".into()]));
+    } else if table.factor != REGIONS.len() as u32 {
+        change.factor = Some(REGIONS.len() as u32);
+    } else {
+        return false;
+    }
+    meta.propose_placement(&change);
+    true
 }

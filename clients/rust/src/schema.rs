@@ -22,6 +22,7 @@ impl Client {
             name: name.into(),
             indexes: Vec::new(),
             changes: None,
+            home: String::new(),
         }
     }
 
@@ -48,6 +49,7 @@ pub struct CreateKeyspace {
     name: String,
     indexes: Vec<IndexDef>,
     changes: Option<bool>,
+    home: String,
 }
 
 impl CreateKeyspace {
@@ -74,6 +76,16 @@ impl CreateKeyspace {
         self.changes = Some(keep);
         self
     }
+
+    /// The region that it is mostly used in: it is led there, by a group whose
+    /// home begins with that region ([`Admin::set_home`](crate::Admin::set_home)),
+    /// and creating it fails if there is none. Unset, it goes to a group with
+    /// the cluster's home. For a keyspace that exists already this says nothing:
+    /// [`Admin::move_shard`](crate::Admin::move_shard) moves it.
+    pub fn home(mut self, region: impl Into<String>) -> Self {
+        self.home = region.into();
+        self
+    }
 }
 
 impl IntoFuture for CreateKeyspace {
@@ -82,9 +94,9 @@ impl IntoFuture for CreateKeyspace {
 
     fn into_future(self) -> Call<()> {
         Box::pin(async move {
-            let created = self
-                .raw
-                .create_keyspace_with(&self.name, &self.indexes, self.changes);
+            let raw = self.raw;
+            let created =
+                raw.create_keyspace_with(&self.name, &self.indexes, self.changes, &self.home);
             Ok(created.await?)
         })
     }

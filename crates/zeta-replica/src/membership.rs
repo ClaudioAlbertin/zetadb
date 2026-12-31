@@ -206,17 +206,19 @@ pub fn plan_member_change(
     None
 }
 
-/// The voter that is to lead `group` in a cluster of the nodes `nodes`, in
-/// the order of their slots (R-PART-3): the first at or after the node at
-/// place `group`, counted round. A group is founded on the nodes from there on
-/// ([`founding_members`]), so each leads about as many as the others.
-pub fn preferred_leader(group: u32, voters: &[u64], nodes: &[u64]) -> Option<u64> {
+/// The voters of `group` in the order in which they are to lead it, in a
+/// cluster of the nodes `nodes`, in the order of their slots (R-PART-3): from
+/// the node at place `group` on, counted round. A group is founded on the nodes
+/// from there on ([`founding_members`]), so each leads about as many as the
+/// others.
+pub fn preferred_leaders(group: u32, voters: &[u64], nodes: &[u64]) -> Vec<u64> {
     let first = match nodes {
         [] => 0,
         n => n[group as usize % n.len()],
     };
-    let after = |v: u64| (slot_of(v) < first, slot_of(v), v);
-    voters.iter().copied().min_by_key(|&v| after(v))
+    let mut all = voters.to_vec();
+    all.sort_unstable_by_key(|&v| (slot_of(v) < first, slot_of(v), v));
+    all
 }
 
 /// Whether a leader must hand its leadership to another voter before its
@@ -390,7 +392,7 @@ mod tests {
             let mut leads: BTreeMap<u64, usize> = all.iter().map(|&n| (n, 0)).collect();
             for r in 1..=24 {
                 let voters = founding_members(r, &slots, 3).voters;
-                let to = preferred_leader(r, &voters, &all).unwrap();
+                let to = preferred_leaders(r, &voters, &all)[0];
                 assert!(voters.contains(&to));
                 *leads.get_mut(&to).unwrap() += 1;
             }
@@ -401,12 +403,14 @@ mod tests {
         // the one meant to has no vote, or is gone.
         let new = |s: u64| s | 7 << SLOT_BITS;
         assert_eq!(
-            preferred_leader(1, &[1, 3, new(2)], &[1, 2, 3]),
+            preferred_leaders(1, &[1, 3, new(2)], &[1, 2, 3])
+                .first()
+                .copied(),
             Some(new(2))
         );
-        assert_eq!(preferred_leader(1, &[1, 3], &[1, 2, 3]), Some(3));
-        assert_eq!(preferred_leader(3, &[1, 2], &[1, 2, 3, 4]), Some(1));
-        assert_eq!(preferred_leader(5, &[4, 6], &[]), Some(4));
+        assert_eq!(preferred_leaders(1, &[1, 3], &[1, 2, 3]), [3, 1]);
+        assert_eq!(preferred_leaders(3, &[1, 2], &[1, 2, 3, 4]), [1, 2]);
+        assert_eq!(preferred_leaders(5, &[4, 6], &[]), [4, 6]);
     }
 
     /// Every node joins the meta group, and up to five vote.

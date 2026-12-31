@@ -189,6 +189,7 @@ impl Placing {
             let node = Node {
                 id,
                 zone: known.map(|n| n.zone.clone()).unwrap_or_default(),
+                region: known.map(|n| n.region.clone()).unwrap_or_default(),
                 removed: known.is_some_and(|n| n.removed),
                 live,
                 lost: now.duration_since(last) >= LOST_AFTER,
@@ -577,8 +578,11 @@ impl Driver {
             if shutdown.is_some() {
                 self.hand_off();
             } else {
-                // Spread group leaders over the nodes (R-PART-3).
-                self.store.balance(&self.nodes, &self.meta.placement());
+                // Groups are led where they are to be (R-PART-3, R-PART-9).
+                let table = self.meta.placement();
+                let newer = |slot| self.announced.table_of(slot) > table.version;
+                self.store
+                    .balance(&self.nodes, &table, &self.meta.nodes(), newer);
                 self.reconcile();
                 self.install_catalogs();
             }
@@ -745,14 +749,15 @@ impl Driver {
             // A leader on a removed node hands its leadership on first: it
             // never removes itself.
             if must_hand_off(me, &removed) {
+                let order = |v: &[u64]| {
+                    let known = self.meta.nodes();
+                    let mut all = placement::leaders(group, v, &self.nodes, &table, &known);
+                    all.retain(|v| !removed.contains(&slot_of(*v)));
+                    all
+                };
                 if !x.transferring()
-                    && let Some(to) = voters
-                        .iter()
-                        .copied()
-                        .filter(|&v| {
-                            v != me && !removed.contains(&slot_of(v)) && matched(&x, v).is_some()
-                        })
-                        .max_by_key(|&v| matched(&x, v))
+                    && !x.rests()
+                    && let Some(to) = x.transfer_target(order)
                 {
                     x.transfer_leader(to);
                     tracing::info!(group, to, "handing leadership away from a removed node");
@@ -1016,12 +1021,12 @@ impl Driver {
                     x.step_peer(m);
                 }
             }
-            Input::CreateKeyspace(group, name, idx, changes, reply) => {
+            Input::CreateKeyspace(group, name, idx, changes, home, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 let groups = self.groups.count();
                 self.propose(
                     group,
-                    Proposal::CreateKeyspace(t, name, idx, changes, groups),
+                    Proposal::CreateKeyspace(t, name, idx, changes, home, groups),
                 );
             }
             Input::CreateIndex(group, ks, idx, reply) => {
@@ -1033,9 +1038,12 @@ impl Driver {
                 self.propose(group, Proposal::RegisterSession(t, shard, id));
             }
             Input::Nodes(group, req, reply)
-                if matches!(req.action(), Action::Replicate | Action::Groups) =>
+                if matches!(
+                    req.action(),
+                    Action::Replicate | Action::Groups | Action::Home
+                ) =>
             {
-                match self.new_table(&req) {
+                match self.new_table(req) {
                     Ok(c) => {
                         let t = self.token(Waiter::Write(reply, Instant::now()));
                         self.propose(group, Proposal::Placement(t, c));
@@ -1180,31 +1188,35 @@ impl Driver {
         }
     }
 
-    /// Hand each group this node leads to its most caught-up live
-    /// follower; Raft completes a transfer once the follower has
-    /// everything. Called on every pass while stopping, so a transfer Raft
+    /// Hand each group this node leads to the first that is to lead it of those
+    /// that can at once, or else to its most caught-up live follower
+    /// (R-PART-9); Raft completes a transfer once the follower has everything. Called on every pass while stopping, so a transfer Raft
     /// dropped (it gives up after an election timeout) is tried again.
     fn hand_off(&mut self) {
         if self.single {
             return;
         }
-        for (_, mut x) in self.store.replicas_mut() {
+        let (table, known) = (self.meta.placement(), self.meta.nodes());
+        for (group, mut x) in self.store.replicas_mut() {
+            let order = |v: &[u64]| placement::leaders(group, v, &self.nodes, &table, &known);
             if x.is_leader()
                 && !x.transferring()
-                && let Some(to) = x.transfer_target()
+                && let Some(to) = x.transfer_target(order)
             {
                 x.transfer_leader(to);
             }
         }
     }
 
-    /// The change that a request for another replication factor, or another
-    /// number of groups, asks for.
-    fn new_table(&self, req: &pb::NodesRequest) -> Result<PlacementChange, Error> {
-        let (factor, in_use) = match req.action() {
-            Action::Groups => (None, Some(req.groups)),
-            _ => (Some(req.replication_factor), None),
-        };
+    /// The change that a request for another replication factor, another
+    /// number of groups or another home asks for.
+    fn new_table(&self, req: pb::NodesRequest) -> Result<PlacementChange, Error> {
+        let (mut factor, mut in_use, mut home) = (None, None, None);
+        match req.action() {
+            Action::Groups => in_use = Some(req.groups),
+            Action::Home => home = Some((req.group, req.home)),
+            _ => factor = Some(req.replication_factor),
+        }
         if factor == Some(0) {
             return Err(Error::InvalidArgument(
                 "every group needs at least one replica".into(),
@@ -1226,6 +1238,7 @@ impl Driver {
             after: table.version,
             factor,
             in_use,
+            home,
             groups: Vec::new(),
         })
     }
@@ -1253,7 +1266,7 @@ impl Driver {
         let me = x.id();
         let action = req.action();
         let remove = match action {
-            Action::List | Action::Replicate | Action::Groups => {
+            Action::List | Action::Replicate | Action::Groups | Action::Home => {
                 return Err(Error::InvalidArgument("that changes no node".into()));
             }
             Action::Located => {

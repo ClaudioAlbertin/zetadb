@@ -247,6 +247,9 @@ struct Sim {
     place: Vec<u32>,
     /// If replicas move.
     mover: Option<Mover>,
+    /// If leaders go to other nodes by themselves: what decides which of their
+    /// transfers fail.
+    balance: Option<SimRng>,
     limits: Limits,
     /// The node that nobody hears, until when.
     cut: Option<(usize, u64)>,
@@ -368,6 +371,7 @@ impl Sim {
             busy: None,
             calm: true,
             late_at,
+            balance: None,
             logs: vec![BTreeMap::new(); ALL as usize],
             txns: BTreeMap::new(),
             sessions,
@@ -622,6 +626,14 @@ impl Sim {
             return;
         }
         for m in out.messages {
+            let transfer =
+                !self.calm && m.get_msg_type() == raft::eraftpb::MessageType::MsgTimeoutNow;
+            if let Some(rng) = self.balance.as_mut().filter(|_| transfer)
+                && rng.chance(1, 2)
+            {
+                self.stat("lost transfers");
+                continue;
+            }
             if let Some(ms) = self.delay() {
                 self.after(ms, Event::Raft(node, g, m, clock));
             }
@@ -681,8 +693,24 @@ impl Sim {
             }
             for g in 0..ALL {
                 let runs = tick && !self.busy(i, g);
+                // Another node is to lead each group every few seconds.
+                let first = (self.now / 1_500 + u64::from(g)) % self.nodes.len() as u64;
+                let order = |voters: &[u64]| {
+                    let mut all = voters.to_vec();
+                    all.sort_by_key(|id| (slot_of(*id) <= first, *id));
+                    all
+                };
+                let (mut went, mut again) = (false, false);
                 if let Some(mut r) = self.replica(i, g).filter(|_| runs) {
                     r.tick();
+                    let term = r.term();
+                    went = self.balance.is_some() && r.balance(order);
+                    again = r.term() > term;
+                }
+                for (what, did) in [("went to a better node", went), ("terms renewed", again)] {
+                    if did {
+                        self.stat(what);
+                    }
                 }
                 self.ready(i, g);
             }
@@ -704,6 +732,7 @@ impl Sim {
         let Some(mut m) = self.mover.take() else {
             // All of them stay as they are.
             let node = |n: &Node| placement::Node {
+                region: String::new(),
                 id: n.id,
                 zone: String::new(),
                 removed: false,
@@ -838,7 +867,7 @@ impl Sim {
             let g = self.rng.range(0, MOST.into()) as u32;
             let Some(i) = self.leader(g) else { return };
             let mut r = self.replica(i, g).unwrap();
-            if let Some(to) = r.transfer_target() {
+            if let Some(to) = r.transfer_target(<[u64]>::to_vec) {
                 r.transfer_leader(to);
                 drop(r);
                 self.stat("transfers");
@@ -1572,7 +1601,14 @@ impl Sim {
                     // In this order, so that each group's is in its group.
                     let mut r = self.replica(l, META).unwrap();
                     let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, GROUPS + 1);
-                    r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
+                    r.propose(Proposal::CreateKeyspace(
+                        p.0,
+                        p.1,
+                        p.2,
+                        p.3,
+                        String::new(),
+                        p.4,
+                    ));
                     drop(r);
                     self.ready(l, META);
                 }
@@ -2313,6 +2349,27 @@ fn ordered_groups_on_some_of_the_nodes() {
     );
 }
 
+/// The same while leaders go to the nodes that are to lead, and half of their
+/// transfers fail.
+// spec: R-PART-5, R-PART-9, R-HA-2, R-TXN-6, R-CONS-1, R-CONS-3, R-VER-2, R-VER-3
+#[test]
+fn ordered_groups_whose_leaders_go_elsewhere() {
+    let stats = run_with(40, 3, false, |s| {
+        s.balance = Some(SimRng::new(s.seed ^ 0x6c65_6164));
+    });
+    met(
+        &stats,
+        &[
+            ("happened", 500),
+            ("happened in several groups", 40),
+            ("strong reads", 100),
+            ("went to a better node", 100),
+            ("lost transfers", 50),
+            ("terms renewed", 30),
+        ],
+    );
+}
+
 /// The same while replicas move, with what their groups have not decided yet,
 /// and nodes lose their disks.
 // spec: R-TXN-6, R-CONS-1, R-PART-7, R-REPL-4, R-VER-2, R-VER-3
@@ -2359,9 +2416,17 @@ fn shards_move_while_replicas_do() {
 }
 
 fn run(count: u64, nodes: usize, moves: bool) -> Stats {
+    run_with(count, nodes, moves, |_| {})
+}
+
+fn run_with(count: u64, nodes: usize, moves: bool, set: fn(&mut Sim)) -> Stats {
     let mut stats = Stats::new();
     for seed in seeds(count) {
-        let run = std::panic::catch_unwind(|| Sim::new(seed, nodes, moves).run());
+        let run = std::panic::catch_unwind(|| {
+            let mut sim = Sim::new(seed, nodes, moves);
+            set(&mut sim);
+            sim.run()
+        });
         match run {
             Ok(s) => {
                 for (k, n) in s {

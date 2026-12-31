@@ -1756,3 +1756,11 @@ The owner approved [proposals/regions.md](proposals/regions.md), which has what 
 
 - **New settings,** `ZETA_REGION` for nodes and `ZETA_ZONE` for clients, as only the platform knows them. Kubernetes fills them in. A region cannot be told from a zone's name, as each cloud has names of its own.
 - **Learned:** the simulator's ticks are ten times as fast as real ones, so its usual delays are already round trips of 20 to 300 ms.
+
+## E-0350 · 2026-12-31 · Decision · Homes, and leaders that return under load
+
+Groups are led in the first region of a list that has a node which can take over (R-PART-9). The owner approved this with E-0349. Rejected: a home worked out from measured distances, which do not say where the application runs, and a zone as the home.
+
+- **The table of placements carries the order,** so nodes need no rule about regions, and two nodes that disagree can see whose table is older.
+- **Asking for the whole log kept leaders away for good.** In the simulation, under constant writes and with 3 to 7 ms between regions, they never returned. With what the log held one heartbeat ago they were home in about a third of a simulated second, ten times that in real time.
+- **A failed transfer cost the lease for the rest of the term.** The leader now has itself elected anew. Without that, it needed over 50 more rounds for its reads in the test.

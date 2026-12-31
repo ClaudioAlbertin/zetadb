@@ -108,6 +108,59 @@ func (a Admin) SetGroups(ctx context.Context, groups uint32) error {
 	return err
 }
 
+// Homes are the regions that groups are led in, the best first: the first with
+// a node that is up and has what the others have.
+type Homes struct {
+	// Cluster is that of every group that has none of its own. Empty if it
+	// does not matter where they are led: then leaders are spread over all
+	// nodes.
+	Cluster []string
+	// Groups has those of the groups that have one of their own.
+	Groups map[uint32][]string
+}
+
+// Homes returns in which regions the groups are led.
+func (a Admin) Homes(ctx context.Context) (Homes, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return Homes{}, err
+	}
+	out := Homes{Groups: map[uint32][]string{}}
+	for _, h := range list.GetHomes() {
+		if h.GetGroup() == 0 {
+			out.Cluster = h.GetRegions()
+		} else {
+			out.Groups[h.GetGroup()] = h.GetRegions()
+		}
+	}
+	return out, nil
+}
+
+// SetHome has the groups led in these regions, the best first: in the first
+// that has a node which is up and has what the others have. With three regions
+// or more, name two, as every write waits for the second. No region at all
+// spreads leaders over all nodes again. Groups with a home of their own keep
+// it. It returns once that is decided; leaders then go there, within some
+// seconds each.
+func (a Admin) SetHome(ctx context.Context, regions ...string) error {
+	_, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_HOME, Home: regions})
+	return err
+}
+
+// SetGroupHome gives one group a home of its own, or with no region the
+// cluster's again. One group in use has to keep that of the cluster.
+func (a Admin) SetGroupHome(ctx context.Context, group uint32, regions ...string) error {
+	if group == 0 {
+		return invalid("group 0 is the meta group, which has the cluster's home")
+	}
+	_, err := a.request(ctx, &pb.NodesRequest{
+		Action: pb.NodesRequest_HOME,
+		Group:  group,
+		Home:   regions,
+	})
+	return err
+}
+
 // Shard is a keyspace's shard: all that is in it.
 type Shard struct {
 	Keyspace string

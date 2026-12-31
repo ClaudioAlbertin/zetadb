@@ -45,8 +45,9 @@
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again,
-  evacuates a zone and changes the replication factor (R-REPL-4b, R-HA-5,
-  R-HA-1). Nodes learn their own zone and region; nothing goes by regions yet.
+  evacuates a zone, changes the replication factor and says in which regions
+  groups are led (R-REPL-4b, R-HA-5, R-HA-1, R-PART-9). Nodes learn their own zone
+  and region. Replicas are not placed by region yet.
 - On one node in containers of 2 CPUs, the newest full comparison has
   Zeta ahead of Postgres on six of seven workloads, from 1.35× on the mix
   to 9.2× on placing orders (W8); the index scan trails at 0.75×
@@ -433,7 +434,7 @@ starts with a number of four bytes: that of a shard, or that of a group.
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Directory (R-PART-6) | `0 · 11u16 · name`, meta group only | `KeyspaceDef`, which names the group that owns the keyspace |
 | Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), the length of the zone it reported (one byte), the zone, then the region (§3.6) |
-| Table of placements (R-PART-7) | `0 · 15u16 · group(u32 BE)`, meta group only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version, the replication factor and how many groups are in use |
+| Table of placements (R-PART-7) | `0 · 15u16 · group(u32 BE)`, meta group only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version, the replication factor, how many groups are in use, and the homes (R-PART-9), each as its group, 0 for the cluster's, and its regions |
 | Ordered group (E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
 
 Three details make this work:
@@ -1711,7 +1712,9 @@ flowchart LR
   whose node was removed or lost its data, and new ones whose node was lost, within
   a move by one that was leaving if possible (E-0265); brings groups to the replication factor;
   lets a group begin that is to be in use, once enough nodes are up for all its replicas; and
-  then evens out zones, replicas per node, and preferred leaders.
+  then evens out zones, replicas per node, and preferred leaders. Before all
+  that, it names a group's replicas in the order of its home
+  (`Placement::rank`), so nodes only follow the order in the table.
 
 `follow` runs the first two, one step per group and tick. When a replica of group
 `r` moves from node 1 to node 4:
@@ -1736,20 +1739,30 @@ version carried out travels with the leaders' announcements (`Led.placed`). The
 meta group's leader waits for two election timeouts after its election, so that
 it has heard from every node that is up. It founds the table with what the
 founders created (`first_placement`) before it lets any other node join. The replication factor and
-the number of groups in use are in the table
-too: a `nodes` request with `REPLICATE` or `GROUPS` changes them, and the planner does the rest. A node
+the number of groups in use and the homes are in the table
+too: a `nodes` request with `REPLICATE`, `GROUPS` or `HOME` changes them, and the planner does the rest. A node
 counts as lost, so that a replica only just placed there goes elsewhere, after
 60 s without a sign of it (`LOST_AFTER`).
 
 #### Leader placement and hand-off (R-PART-3, R-HA-4)
 
-- Leaders spread over nodes by a fixed preference (`Store::balance`,
-  called on every pass of a replica thread): group `r` prefers the
-  node at place `r mod n` by slot, or the next with a voter
-  (`membership::preferred_leader`). With an entry in the table of placements,
-  it is the first replica there that votes instead. Its leader hands over once it has led for three
-  election timeouts and the preferred node is active and caught up.
-- A node that is stopping hands off instead (`hand_off`), retrying until
+- **The order** (`placement::leaders`): a group's voters as the table of
+  placements names them. The meta group has no entry there, so its voters
+  go by where the table of nodes says they are. A group
+  that is not in a table yet starts at the node at place `r mod n`
+  (`membership::preferred_leaders`).
+- **Handing over** (`Store::balance`, called on every pass of a replica thread, looks
+  once a tick). A leader of three election timeouts hands over to the first voter
+  before it on that list that `can_take_over`: it answered lately, and has what the log
+  held at the heartbeat before the last. Nodes announce the version of
+  their table of placements each second (`Leads.table`), and none hands a group to one
+  whose table is newer.
+- **After a transfer that failed** the leader may grant itself no lease in its term. It
+  has itself elected for a new one (`renew_term`, with the message that
+  starts a transfer, sent to itself). No other transfer starts for three election
+  timeouts (`rests`), but for that of a node that stops.
+- A node that is stopping hands off in the same order (`hand_off`), or to the voter
+  that has most of the log if none can take over at once, retrying until
   it leads nothing. A stopped node closes incoming peer connections, so
   peers reconnect to whatever replaces it.
 
@@ -1798,8 +1811,9 @@ stateDiagram-v2
 
 - **Live.** A member counts as live if its leader heard from it within two
   election timeouts (`heard`, kept per replica thread because raft-rs
-  clears its own flag each election timeout). The planner, the hand-off
-  and the removal check all use this.
+  clears its own flag each election timeout). The planner
+  and the removal check use this. A hand-over asks for more: an answer within two
+  heartbeats (`can_take_over`).
 - **Checking a removal.** When the meta group's leader takes a removal, it
   checks it against its members: most of the nodes left must be live, and
   most of those that vote there. The leader takes one removal at a

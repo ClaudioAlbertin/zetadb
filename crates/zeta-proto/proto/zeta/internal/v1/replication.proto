@@ -123,6 +123,8 @@ message PlacementChange {
   repeated GroupPlacement groups = 3;
   // How many groups shards belong in from now on; 0 keeps it.
   uint32 in_use = 4;
+  // The new home of a group, or of the cluster (R-PART-9); unset keeps all.
+  zeta.v1.Home home = 5;
 }
 
 message GroupPlacement {
@@ -206,6 +208,10 @@ message ReplicaMessage {
 // once a second, so that nodes without a replica of them know too.
 message Leads {
   repeated Led groups = 1;
+  // The slot of the node that says so, and the version of its table of
+  // placements: a leader does not hand a group to a node by an older one.
+  uint64 node = 2;
+  uint64 table = 3;
 }
 
 message Led {

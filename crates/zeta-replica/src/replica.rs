@@ -31,7 +31,8 @@
 //!   stall can never stretch a lease.
 //! - No lease in a term in which a leadership transfer was started: a
 //!   delayed `TimeoutNow` lets its target win an election at once, even
-//!   after the transfer was abandoned.
+//!   after the transfer was abandoned. A leader that stays after all begins
+//!   a new term for one ([`Replica::balance`]).
 //! - Without a valid lease a read waits for its own ReadIndex round, which
 //!   is correct without any clock assumption. The leader renews the lease
 //!   ahead of expiry, so reads normally take the local path.
@@ -187,8 +188,9 @@ pub enum Proposal {
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
     /// A keyspace, in the meta group: name, indexes, whether it keeps a change feed,
-    /// and the cluster's group count to place it in (R-PART-6).
-    CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
+    /// the region it is to be led in, if it matters (R-PART-9), and the
+    /// cluster's group count to place it in (R-PART-6).
+    CreateKeyspace(Token, String, Vec<IndexDef>, bool, String, u32),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session of a shard (R-API-6); answered with
     /// `Reply::Ok`.
@@ -277,7 +279,7 @@ pub struct Output {
 }
 
 /// Election timeouts a leader holds a group before it hands the group to
-/// its preferred leader ([`Replica::balance`]).
+/// one that is to lead it rather ([`Replica::balance`]).
 const BALANCE_AFTER_ELECTIONS: u64 = 3;
 /// What a Raft snapshot message carries: only a marker. The state itself is
 /// fetched from the sender in chunks ([`Replica::step_peer`]).
@@ -460,6 +462,14 @@ pub struct Replica {
     ticks: u64,
     /// Ticks since this replica last became leader, 0 when it is not.
     led_ticks: u64,
+    /// While it leads: the log's last index at a heartbeat, and when that was;
+    /// and that of the heartbeat before it, 0 if there was none yet.
+    beat: (u64, u64),
+    beat_before: u64,
+    /// When [`Replica::balance`] last looked.
+    balanced: u64,
+    /// From when on another transfer may be tried after the last one.
+    rests_until: u64,
     lease: Lease,
     /// The lease as readers on other threads see it.
     gate: Arc<ReadGate>,
@@ -801,6 +811,10 @@ impl Replica {
             read_rounds: BTreeMap::new(),
             ticks: 0,
             led_ticks: 0,
+            beat: (0, 0),
+            beat_before: 0,
+            balanced: 0,
+            rests_until: 0,
             lease: Lease::default(),
             gate: Arc::new(ReadGate::default()),
             transfer_term: 0,
@@ -1170,6 +1184,12 @@ impl Replica {
         } else {
             0
         };
+        if !self.is_leader() {
+            (self.beat, self.beat_before) = ((0, 0), 0);
+        } else if self.ticks >= self.beat.1 + self.tuning.heartbeat_ticks as u64 {
+            self.beat_before = self.beat.0;
+            self.beat = (self.last_index(), self.ticks);
+        }
         let (now, lately) = (self.ticks, self.tuning.election_ticks as u64);
         self.heard.retain(|_, at| now <= *at + lately);
         self.check_recovered();
@@ -1304,11 +1324,17 @@ impl Replica {
             && self.node.raft.lead_transferee.is_none()
     }
 
-    /// The best voter to hand leadership to: the most caught-up one that
-    /// has been active recently, and that no swap is taking out.
-    pub fn transfer_target(&self) -> Option<u64> {
+    /// The best voter to hand leadership to now, whatever comes of it: of those
+    /// that `order` returns, given all, the first that can take over at once, or
+    /// else the most caught-up one that has been active recently. None that a
+    /// swap is taking out.
+    pub fn transfer_target(&self, order: impl FnOnce(&[u64]) -> Vec<u64>) -> Option<u64> {
         let me = self.id();
-        let voters = self.node.raft.prs().conf().to_conf_state().voters;
+        let voters = order(&self.node.raft.prs().conf().to_conf_state().voters);
+        let ready = |id: &u64| *id != me && self.can_take_over(*id);
+        if let Some(id) = voters.iter().copied().find(ready) {
+            return Some(id);
+        }
         self.node
             .raft
             .prs()
@@ -1319,6 +1345,28 @@ impl Replica {
             })
             .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
             .map(|(id, _)| *id)
+    }
+
+    /// Whether the group would hardly pause if voter `id` led it: it answered
+    /// the last heartbeats, and has all that the log held at the one before
+    /// them. It gets the rest during the transfer, while nothing is added.
+    /// Having the whole log now would be too much to ask: under constant
+    /// writes, a voter far away never does. False for the first two heartbeats of
+    /// a leader, which does not know yet.
+    fn can_take_over(&self, id: u64) -> bool {
+        let lately = 2 * self.tuning.heartbeat_ticks as u64;
+        let answers = self
+            .heard
+            .get(&id)
+            .is_some_and(|at| self.ticks <= at + lately);
+        answers
+            && self.beat_before > 0
+            && self.node.raft.prs().get(id).is_some_and(|pr| {
+                pr.recent_active
+                    && pr.pending_request_snapshot == 0
+                    && pr.state == raft::ProgressState::Replicate
+                    && pr.matched >= self.beat_before
+            })
     }
 
     pub fn step(&mut self, mut msg: Message) {
@@ -1885,34 +1933,66 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// Hand leadership to the one of the voters that `preferred` names, so that
-    /// leaders spread evenly over nodes (R-PART-3). Nodes that know the same
-    /// compute the same choice, so leadership does not move back and forth.
-    /// Only a leader of some standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
-    /// only to a voter that is active and holds the whole log: one that
-    /// just stopped has stopped counting as active by then, and a
-    /// caught-up one takes over at once, so writes pause only briefly.
-    /// Returns whether a transfer started.
-    pub fn balance(&mut self, preferred: impl FnOnce(&[u64]) -> Option<u64>) -> bool {
-        if !self.is_leader()
-            || self.transferring()
-            || self.led_ticks < BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
-        {
+    /// Hand leadership to the first of the voters, in the order in which
+    /// `order` returns them, that can take over at once and comes before this
+    /// one (R-PART-3, R-PART-9). Nodes that know the same compute the same
+    /// order, so leadership does not move back and forth. Only a leader of some
+    /// standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), counted
+    /// anew after a transfer that failed: each holds writes up for as long as
+    /// an election timeout.
+    ///
+    /// After one that failed, this leader first begins a new term, as it can
+    /// have no lease in this one. Looks once a tick. Returns whether a transfer
+    /// started.
+    pub fn balance(&mut self, order: impl FnOnce(&[u64]) -> Vec<u64>) -> bool {
+        if !self.is_leader() || self.transferring() || self.balanced == self.ticks {
+            return false;
+        }
+        self.balanced = self.ticks;
+        if self.transfer_term == self.term() {
+            self.renew_term();
+            return false;
+        }
+        // A transfer would fail while members change: the target may not stand
+        // for election, and raft-rs gives up if it is the one to go.
+        let changes = self.node.raft.has_pending_conf() || self.is_joint();
+        if self.led_ticks < self.standing() || self.rests() || changes {
             return false;
         }
         let voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
-        let Some(to) = preferred(&voters) else {
-            return false;
-        };
-        let last = self.node.raft.raft_log.last_index();
-        let ready = self.node.raft.prs().get(to).is_some_and(|pr| {
-            pr.recent_active && pr.matched == last && pr.pending_request_snapshot == 0
-        });
-        if to == self.id() || !ready {
-            return false;
+        let me = self.id();
+        let before = order(&voters).into_iter().take_while(|id| *id != me);
+        let ready = before.into_iter().find(|id| self.can_take_over(*id));
+        if let Some(to) = ready {
+            self.transfer_leader(to);
         }
-        self.transfer_leader(to);
-        true
+        ready.is_some()
+    }
+
+    /// As leader: be elected again, for a term in which no transfer was
+    /// started. The others vote for it although they hear from a leader, as
+    /// they do for the target of a transfer. Not while too few of them could
+    /// lead themselves, or a change of members is on its way, as it might lose.
+    /// The only voter needs no lease, and raft-rs has it campaign only once its
+    /// log is durable.
+    fn renew_term(&mut self) {
+        let raft = &self.node.raft;
+        let voters = raft.prs().conf().voters().ids();
+        let answers = |v: &u64| *v == self.id() || self.can_take_over(*v);
+        let most = voters.iter().filter(answers).count() * 2 > voters.len();
+        let changes = raft.has_pending_conf() || self.is_joint() || self.members_outdated();
+        if voters.len() == 1 || !most || changes {
+            return;
+        }
+        self.hand_over_order();
+        let (me, term) = (self.id(), self.term());
+        self.node.raft.become_follower(term, raft::INVALID_ID);
+        let mut now = Message::default();
+        now.set_msg_type(MessageType::MsgTimeoutNow);
+        (now.from, now.to, now.term) = (me, me, term);
+        let _ = self.node.step(now);
+        self.led_ticks = 0;
+        self.fix_election_timeout();
     }
 
     /// The group's voters and learners, each sorted. During a swap both the
@@ -2097,10 +2177,32 @@ impl Replica {
         self.node.raft.lead_transferee.is_some()
     }
 
+    /// How long a leader leads before it hands over to a better one, and how
+    /// long it waits after a transfer that failed.
+    fn standing(&self) -> u64 {
+        BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
+    }
+
+    /// Whether a transfer was tried so lately that another has to wait: each that
+    /// fails holds writes up for an election timeout.
+    pub fn rests(&self) -> bool {
+        self.ticks < self.rests_until
+    }
+
     /// Hand leadership to `to` (graceful shutdown, R-HA-4).
     pub fn transfer_leader(&mut self, to: u64) {
+        self.led_ticks = 0;
+        self.rests_until = self.ticks + self.standing();
         self.revoke_lease_for_transfer();
         // Raft takes no proposal once a transfer is under way.
+        self.hand_over_order();
+        self.node.transfer_leader(to);
+        self.fix_election_timeout();
+    }
+
+    /// Before another term: log what lets its leader go on in the group's order
+    /// without a gap.
+    fn hand_over_order(&mut self) {
         if let Some((e, entries)) = self.order.as_mut().and_then(Ordered::hand_over) {
             let _ = self.log_order(e, entries);
             let last = self.last_index();
@@ -2108,8 +2210,6 @@ impl Replica {
                 o.dropped(last, &[]);
             }
         }
-        self.node.transfer_leader(to);
-        self.fix_election_timeout();
     }
 
     fn revoke_lease_for_transfer(&mut self) {
@@ -2137,11 +2237,12 @@ impl Replica {
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
-            Proposal::CreateKeyspace(t, name, idx, changes, n) => (
+            Proposal::CreateKeyspace(t, name, idx, changes, home, n) => (
                 ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
                     name,
                     indexes: wire::index_defs_to_pb(&idx),
                     changes: Some(changes),
+                    home,
                 }),
                 Waiting::Admin(t),
                 n,
@@ -3140,7 +3241,7 @@ impl Replica {
                 let changes = c.changes.unwrap_or(true);
                 let r = self
                     .db
-                    .define_keyspace_at(&c.name, &idx, changes, cmd.groups, at)
+                    .define_keyspace_at(&c.name, &idx, changes, &c.home, cmd.groups, at)
                     .map(drop);
                 if let Err(e) = &r
                     && fatal(e)
@@ -3541,7 +3642,14 @@ mod tests {
             m.set_msg_type(MessageType::MsgAppendResponse);
             (m.from, m.to, m.term, m.index) = (2, 1, r.term(), r.last_index());
             r.step(m);
-            r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+            r.propose(Proposal::CreateKeyspace(
+                1,
+                "k".into(),
+                vec![],
+                true,
+                String::new(),
+                1,
+            ));
             r.handle_ready_with(Some(&mut |m| sent.extend(m)), None)
                 .unwrap();
             sent.extend(r.take_output().messages);
@@ -3582,7 +3690,14 @@ mod tests {
             settle(&mut r);
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         settle(&mut r);
         let put = |pk: u64, v: u8| WriteOp::Put {
             keyspace: "k".into(),
@@ -3912,7 +4027,14 @@ mod tests {
             }
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         for _ in 0..5 {
             r.handle_ready().unwrap();
         }
@@ -3962,7 +4084,14 @@ mod tests {
         while !r.is_leader() {
             step(&mut r);
         }
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         for _ in 0..5 {
             step(&mut r);
         }

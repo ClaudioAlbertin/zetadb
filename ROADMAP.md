@@ -357,7 +357,7 @@ Still to do:
   application ([proposals/regions.md](proposals/regions.md), approved
   2026-12-31). To do, each a pull request, numbered as there:
   1. nodes know their region, and clients their zone: done;
-  2. homes: an operator names regions, and leaders go there and return;
+  2. homes: an operator names regions, and leaders go there and return: done;
   3. copies by region, also for the meta group;
   4. scans go to a copy in the client's region (#272);
   5. strong reads do not wait for writes nobody was told of (#277);

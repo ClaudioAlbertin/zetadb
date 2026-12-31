@@ -22,7 +22,10 @@ use crate::lsm::Lsm;
 use crate::types::IndexDef;
 
 use super::shard::{Taken, owner_in};
-use super::{Db, Placement, WriterState, meta_u64_in, put_shard, record_applied, validate_name};
+use super::{
+    Db, MAX_ZONE_BYTES, Placement, WriterState, meta_u64_in, put_shard, record_applied,
+    validate_name,
+};
 
 /// In the meta group: the directory's version, raised by every change.
 const DIRECTORY_VERSION: &str = "directory_version";
@@ -163,19 +166,24 @@ impl Db {
     /// fewest keyspaces, or is to, lowest first, as a shard with the next
     /// number of all. Before there is a table of placements, the groups are
     /// the first `groups`, and never the meta group, unless there is no other:
-    /// a database on its own is one. Idempotent for the same definition;
-    /// another one with
-    /// the name is `AlreadyExists`. Returns the definition.
+    /// a database on its own is one. Only a group counts whose home begins with
+    /// the region `home`, or if that is empty, one with the cluster's home
+    /// (R-PART-9). Idempotent for the same definition, wherever it is by now;
+    /// another one with the name is `AlreadyExists`. Returns the definition.
     pub fn define_keyspace_at(
         &self,
         name: &str,
         indexes: &[IndexDef],
         changes: bool,
+        home: &str,
         groups: u32,
         at: Option<u64>,
     ) -> Result<KeyspaceDef> {
         self.is_meta()?;
         validate_keyspace(name, indexes)?;
+        if home.len() > MAX_ZONE_BYTES {
+            return Err(Error::LimitExceeded("region name too long"));
+        }
         let mut w = self.lock_writer();
         let dir = self.directory();
         if let Some(existing) = dir.keyspaces.by_name.get(name) {
@@ -190,9 +198,23 @@ impl Db {
         }
         // Fewest keyspaces first, so that they spread over the groups.
         let table = self.placement();
+        if !home.is_empty() && table.at_home(home).next().is_none() {
+            let homes = (1..=table.in_use).filter_map(|g| table.home_of(g).first());
+            let homes: BTreeSet<&str> = homes.map(String::as_str).collect();
+            let known = match homes.is_empty() {
+                true => "no group has one".into(),
+                false => {
+                    let homes: Vec<&str> = homes.into_iter().collect();
+                    format!("there are homes in {}", homes.join(", "))
+                }
+            };
+            return Err(Error::InvalidArgument(format!(
+                "no group has its home in region {home:?}: {known}"
+            )));
+        }
         let all: Vec<u32> = match table.version {
             0 => (u32::from(groups > 1)..groups).collect(),
-            _ => (1..=table.in_use).filter(|g| table.takes(*g)).collect(),
+            _ => table.at_home(home).filter(|g| table.takes(*g)).collect(),
         };
         let Some(group) = dir.emptiest(all) else {
             return Err(Error::Unavailable("no group has begun yet".into()));

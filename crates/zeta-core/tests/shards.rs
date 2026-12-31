@@ -456,7 +456,7 @@ fn the_directory_follows_a_shard_and_keeps_its_indexes() {
             db.install_catalog_at(&i, None).unwrap();
         }
     };
-    let def = meta.define_keyspace_at(KS, &[], true, 3, None).unwrap();
+    let def = meta.define_keyspace_at(KS, &[], true, "", 3, None).unwrap();
     assert_eq!((def.group, def.term), (1, 0));
     install(&a);
     install(&b);

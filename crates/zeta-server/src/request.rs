@@ -1005,7 +1005,7 @@ impl Call<'_> {
         // every replica (R-CDC-5).
         let changes = c.changes.unwrap_or(self.ctx.cfg.changes);
         let group = self.group;
-        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, tx);
+        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, c.home, tx);
         ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
         Ok(self.done())
@@ -1130,7 +1130,8 @@ impl Call<'_> {
                 moving: d.moving.is_some() || d.goal.is_some(),
             };
             let place = all.map(|d| (d.name.clone(), at(d))).collect();
-            crate::usage::report(counted, &place, &groups)
+            let alike = |a, b| table.home_of(a) == table.home_of(b);
+            crate::usage::report(counted, &place, &groups, alike)
         };
         let report = tokio::task::spawn_blocking(work)
             .await
@@ -1402,6 +1403,12 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
         nodes,
         replication_factor: placement.factor,
         groups: placement.in_use,
+        homes: (placement.homes.iter())
+            .map(|(group, regions)| pb::Home {
+                group: *group,
+                regions: regions.clone(),
+            })
+            .collect(),
     }
 }
 

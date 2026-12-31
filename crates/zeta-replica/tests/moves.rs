@@ -226,7 +226,7 @@ impl Cluster {
                 return;
             }
             if c == MemberChange::Remove(self.at(l).id()) {
-                let to = self.at(l).transfer_target().unwrap();
+                let to = self.at(l).transfer_target(<[u64]>::to_vec).unwrap();
                 self.at(l).transfer_leader(to);
             }
             self.at(l).propose_conf_change(c, 0);

@@ -2221,6 +2221,7 @@ impl Sim {
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
                             true,
+                            String::new(),
                             // One group, the meta group: placed there.
                             1,
                         ));
@@ -3442,7 +3443,14 @@ fn lone_voter_run(seed: u64) -> (u64, u64) {
             if i == 0 && r.is_leader() && faults && rng.chance(1, 3) {
                 token += 1;
                 if token == 1 || r.db().catalog_version() == 0 {
-                    r.propose(Proposal::CreateKeyspace(token, KS.into(), vec![], true, 1));
+                    r.propose(Proposal::CreateKeyspace(
+                        token,
+                        KS.into(),
+                        vec![],
+                        true,
+                        String::new(),
+                        1,
+                    ));
                 } else {
                     // No two writes are the same.
                     let op = BatchOp::Write(WriteOp::Put {

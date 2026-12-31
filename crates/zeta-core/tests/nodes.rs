@@ -77,6 +77,7 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
         after,
         factor: (after == 0).then_some(3),
         in_use: (after == 0).then_some(1),
+        home: None,
         groups,
     };
     let founders = vec![r(1, 1), r(2, 2), r(3, 3)];
@@ -168,6 +169,108 @@ fn the_table_of_placements_gives_each_replica_an_id_of_its_own() {
     let (index, data) = db.export_snapshot().unwrap();
     copy.import_snapshot(&data, index, 1).unwrap();
     assert_eq!(copy.placement(), t);
+    drop(db);
+    assert_eq!(open().placement(), t);
+}
+
+/// Groups are led in the regions of the cluster's home or their own. A home
+/// names regions that have nodes, and two if there are three; one group in use
+/// always has the cluster's. New keyspaces go where theirs is. All survives a
+/// restart, and an error changes nothing.
+// spec: R-PART-9
+#[test]
+fn homes_say_where_groups_and_keyspaces_belong() {
+    let vfs = Arc::new(SimVfs::new());
+    let open = || Db::open(vfs.clone(), "state", DbOptions::default()).unwrap();
+    let db = open();
+    let on = |id| Place::On(vec![PlacedReplica { id, node: id }]);
+    let first = PlacementChange {
+        factor: Some(1),
+        in_use: Some(3),
+        groups: vec![(1, on(1)), (2, on(2)), (3, on(3))],
+        ..PlacementChange::default()
+    };
+    db.change_placement_at(&first, Some(1)).unwrap();
+    let home = |group, regions: &[&str]| PlacementChange {
+        home: Some((group, regions.iter().map(|r| r.to_string()).collect())),
+        ..PlacementChange::default()
+    };
+    let refused = |c: PlacementChange, why: &str| {
+        let before = db.placement();
+        let e = db.change_placement_at(&c, Some(90)).unwrap_err();
+        assert!(matches!(e, Error::InvalidArgument(_)), "{e}");
+        assert!(e.to_string().contains(why), "{e}");
+        assert_eq!(db.placement(), before);
+    };
+    refused(home(0, &["a"]), "no node has reported its region");
+    for (slot, region) in [(1, "a"), (2, "b"), (3, "")] {
+        let located = NodeChange::Located {
+            slot,
+            zone: "z".into(),
+            region: region.into(),
+        };
+        db.change_nodes_at(&located, Some(1 + slot)).unwrap();
+    }
+    refused(home(0, &["x"]), "the nodes are in a, b");
+    refused(home(0, &["a", "a"]), "twice");
+    refused(home(4, &["a"]), "no group 4");
+    // One is enough for two regions, but not for three.
+    db.change_placement_at(&home(0, &["a"]), Some(5)).unwrap();
+    let located = NodeChange::Located {
+        slot: 3,
+        zone: String::new(),
+        region: "c".into(),
+    };
+    db.change_nodes_at(&located, Some(6)).unwrap();
+    refused(home(0, &["b"]), "second region");
+    db.change_placement_at(&home(0, &["a", "b"]), Some(7))
+        .unwrap();
+    db.change_placement_at(&home(2, &["b", "a"]), Some(8))
+        .unwrap();
+    let t = db.placement();
+    assert_eq!(t.home_of(1), ["a", "b"]);
+    assert_eq!(t.home_of(2), ["b", "a"]);
+    assert_eq!((t.rank(2, "b"), t.rank(2, "a"), t.rank(2, "c")), (0, 1, 2));
+
+    // Keyspaces: two groups have the cluster's home, one another.
+    let mut at = 8;
+    let mut define = |name: &str, home: &str| {
+        at += 1;
+        let d = db.define_keyspace_at(name, &[], false, home, 4, Some(at));
+        d.map(|d| d.group)
+    };
+    let groups = ["k1", "k2", "k3"].map(|k| define(k, "").unwrap());
+    assert_eq!(groups, [1, 3, 1]);
+    assert_eq!(define("k4", "b"), Ok(2));
+    assert_eq!(define("k5", "a"), Ok(3));
+    let e = define("k6", "c").unwrap_err();
+    assert!(e.to_string().contains("there are homes in a, b"), "{e}");
+    let e = define("k7", &"r".repeat(200)).unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
+    // One that exists stays where it is.
+    assert_eq!(define("k4", "a"), Ok(2));
+
+    // Fewer groups: not if what is in one has no other with the same home.
+    let in_use = |n| PlacementChange {
+        in_use: Some(n),
+        ..PlacementChange::default()
+    };
+    refused(in_use(1), "\"k4\" is in group 2");
+    db.change_placement_at(&in_use(2), Some(20)).unwrap();
+    refused(
+        home(1, &["b", "a"]),
+        "no group would have the cluster's home",
+    );
+    db.change_placement_at(&home(2, &[]), Some(21)).unwrap();
+    db.change_placement_at(&in_use(1), Some(22)).unwrap();
+    db.change_placement_at(&in_use(2), Some(23)).unwrap();
+    db.change_placement_at(&home(2, &["b", "a"]), Some(24))
+        .unwrap();
+
+    let t = db.placement();
+    while db.checkpoint().unwrap() < 24 {
+        db.background_work().unwrap();
+    }
     drop(db);
     assert_eq!(open().placement(), t);
 }

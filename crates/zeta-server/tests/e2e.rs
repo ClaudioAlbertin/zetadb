@@ -1549,8 +1549,7 @@ async fn any_node_forwards_to_the_group_leader() {
         let other = (1..=3).find(|id| *id != leaders[group as usize]).unwrap();
         let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: ks.clone(),
-            indexes: vec![],
-            changes: None,
+            ..Default::default()
         });
         let r = raw_call_retrying(addr(other), None, op).await;
         assert!(
@@ -1990,8 +1989,7 @@ async fn a_forwarded_retry_is_applied_once() {
     let ks = three_keyspaces_in_three_groups().swap_remove(1);
     let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
         name: ks.clone(),
-        indexes: vec![],
-        changes: None,
+        ..Default::default()
     });
     let r = raw_call_retrying(addr(1), None, create).await;
     assert!(
@@ -3826,6 +3824,99 @@ async fn groups_follow_the_number_of_nodes() {
         let got = old.get(ks, &tuple![1u64]).await.unwrap().unwrap();
         assert_eq!(got.value, n.to_le_bytes(), "{ks}");
     }
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// Groups are led in the regions of their home, best first: as soon as one is
+/// set, through restarts of every node there, and again once they are back. A
+/// keyspace goes to a group with the home it names.
+// spec: R-PART-9, R-PART-6, R-HA-4
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_are_led_at_home() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let region = |id: u64| ["a", "a", "b", "b", "c"][id as usize - 1];
+    let cfg = |id| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(region(id).into()),
+        replication_factor: 5,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 5 && n.iter().all(|n| !n.region.is_empty() && n.replicas == 2)
+    })
+    .await;
+    let homes = async || {
+        let h = c.homes().await.unwrap();
+        (h.cluster, h.groups)
+    };
+    assert_eq!(homes().await, (vec![], BTreeMap::new()));
+    for (group, regions) in [
+        (None, &["a"][..]),
+        (None, &["a", "x"]),
+        (Some(3), &["a", "b"]),
+        (Some(0), &["a", "b"]),
+    ] {
+        let r = c.set_home(group, regions).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    }
+    c.set_home(None, &["a", "b"]).await.unwrap();
+    c.set_home(Some(2), &["b", "a"]).await.unwrap();
+    let own = BTreeMap::from([(2, vec!["b".to_string(), "a".into()])]);
+    assert_eq!(homes().await, (vec!["a".to_string(), "b".into()], own));
+
+    async fn wait_led(nodes: &BTreeMap<u64, Server>, region: fn(u64) -> &'static str, want: &str) {
+        let mut led = String::new();
+        for _ in 0..3000 {
+            led = group_leaders(nodes, 3)
+                .await
+                .into_iter()
+                .map(region)
+                .collect();
+            if led == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("led in {led}, not in {want}");
+    }
+    wait_led(&nodes, region, "aab").await;
+
+    c.create_keyspace_with("k", &[], None, "").await.unwrap();
+    c.create_keyspace_with("near", &[], None, "b")
+        .await
+        .unwrap();
+    assert_eq!(placed(nodes[&1].addr, "k").await, 1);
+    assert_eq!(placed(nodes[&1].addr, "near").await, 2);
+    let r = c.create_keyspace_with("far", &[], None, "c").await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    let r = c.set_groups(1).await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+
+    // A node that stops hands over to the other one at home.
+    let first = wait_for_leader_of(&nodes, 1).await;
+    nodes.remove(&first).unwrap().stop().await;
+    let other = 3 - first;
+    assert_eq!(wait_for_leader_of(&nodes, 1).await, other);
+    nodes.remove(&other).unwrap().stop().await;
+    wait_led(&nodes, region, "bbb").await;
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+    for id in [first, other] {
+        nodes.insert(id, start_again(|| cfg(id)).await);
+    }
+    wait_led(&nodes, region, "aab").await;
+    assert!(c.get("k", &tuple![1u64]).await.unwrap().is_some());
+
+    c.set_home(Some(2), &[]).await.unwrap();
+    wait_led(&nodes, region, "aaa").await;
     for (_, n) in nodes {
         n.kill();
     }

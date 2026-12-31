@@ -69,6 +69,10 @@ message CreateKeyspaceRequest {
   // Whether the keyspace keeps a change feed (R-CDC-5). Unset: the
   // cluster's default. In a log entry it is always set.
   optional bool changes = 3;
+  // The region it is to be led in: it goes to a group whose home begins with
+  // that one (R-PART-9), and INVALID_ARGUMENT if there is none. Empty: to a
+  // group with the cluster's home.
+  string home = 4;
 }
 
 message CreateIndexRequest {
@@ -410,6 +414,10 @@ message NodesRequest {
     // Keep the keyspaces in `groups` groups from now on (R-PART-5): those that
     // are missing begin, and what is in any after them goes to these.
     GROUPS = 6;
+    // Lead the groups in the regions `home` from now on (R-PART-9), or if it
+    // is empty, wherever that spreads leaders evenly. With `group`, only that
+    // group, which has the cluster's home again if `home` is empty.
+    HOME = 7;
   }
   Action action = 1;
   repeated uint64 slots = 2;
@@ -418,6 +426,16 @@ message NodesRequest {
   uint32 groups = 5;
   // LOCATED only.
   string region = 6;
+  // The best first: the first that is up leads.
+  repeated string home = 7;
+  // 0: all that have no home of their own.
+  uint32 group = 8;
+}
+
+message Home {
+  // 0: the cluster's, which each group has that is not named.
+  uint32 group = 1;
+  repeated string regions = 2;
 }
 
 message NodesResponse {
@@ -427,6 +445,8 @@ message NodesResponse {
   uint32 replication_factor = 2;
   // In how many groups the keyspaces are, or are to be; 0 likewise.
   uint32 groups = 3;
+  // Where the groups are to be led, by group; none if that does not matter.
+  repeated Home homes = 4;
 }
 
 message Node {

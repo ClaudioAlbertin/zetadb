@@ -200,11 +200,13 @@ pub(crate) struct Place {
 }
 
 /// The report from what each node counted. `place` has every keyspace, and
-/// `groups` are those that shards belong in.
+/// `groups` are those that shards belong in. Moves are only between two groups
+/// that are `alike`: led in the same regions (R-PART-9).
 pub(crate) fn report(
     counted: Vec<pb::ShardReport>,
     place: &BTreeMap<String, Place>,
     groups: &[u32],
+    alike: impl Fn(u32, u32) -> bool,
 ) -> pb::ShardReport {
     let mut all: BTreeMap<Vec<String>, Rate> = BTreeMap::new();
     let mut over_ms = 0;
@@ -242,8 +244,9 @@ pub(crate) fn report(
         let with = sets.iter().flat_map(|(names, _)| *names);
         let mut to: BTreeSet<u32> = with.map(|k| place[k].group).collect();
         let work = |g: &u32| now.work[g];
-        to.extend(groups.iter().min_by(|a, b| work(a).total_cmp(&work(b))));
-        to.retain(|g| *g != group && groups.contains(g));
+        let near = groups.iter().filter(|g| alike(group, **g));
+        to.extend(near.min_by(|a, b| work(a).total_cmp(&work(b))));
+        to.retain(|g| *g != group && groups.contains(g) && alike(group, *g));
         for to in to {
             let mut then = now.clone();
             for (names, r) in &sets {
@@ -411,7 +414,7 @@ mod tests {
             ]),
         ];
         let at = place(&[("accounts", 1), ("transfers", 2), ("logs", 3), ("idle", 3)]);
-        let r = report(nodes.clone(), &at, &[1, 2, 3]);
+        let r = report(nodes.clone(), &at, &[1, 2, 3], |_, _| true);
         assert_eq!(
             r.together,
             [pb::Together {
@@ -428,7 +431,7 @@ mod tests {
             assert_eq!((m.work_after, m.busiest, m.busiest_after), (0.4, 0.4, 0.2));
         }
         // Not to a group that is no longer to be in use.
-        let r = report(nodes, &at, &[1, 3]);
+        let r = report(nodes, &at, &[1, 3], |_, _| true);
         assert!(r.moves.iter().all(|m| m.to != 2), "{:?}", r.moves);
     }
 
@@ -439,7 +442,7 @@ mod tests {
     fn it_tells_of_a_first_step() {
         let used = vec![rate(&["a", "b", "c"], 30.0)];
         let at = place(&[("a", 1), ("b", 2), ("c", 3)]);
-        let r = report(vec![counted(used)], &at, &[1, 2, 3]);
+        let r = report(vec![counted(used)], &at, &[1, 2, 3], |_, _| true);
         assert_eq!(r.moves.len(), 6);
         for m in &r.moves {
             assert_eq!((m.crossing, m.crossing_after), (30.0, 30.0));
@@ -459,7 +462,7 @@ mod tests {
             rate(&[], 5.0),
         ];
         let at = place(&[("a", 1), ("b", 1), ("c", 1)]);
-        let r = report(vec![counted(used)], &at, &[1, 2]);
+        let r = report(vec![counted(used)], &at, &[1, 2], |_, _| true);
         assert_eq!(r.other, 5.0);
         let [m] = &r.moves[..] else {
             panic!("{:?}", r.moves);
@@ -551,7 +554,7 @@ mod tests {
             .flat_map(|k| [rate(&[k], 1.0), rate(&["k00000", k], 1.0)]);
         let groups: Vec<u32> = (1..=100).collect();
         let began = std::time::Instant::now();
-        let r = report(vec![counted(used.collect())], &place, &groups);
+        let r = report(vec![counted(used.collect())], &place, &groups, |_, _| true);
         assert_eq!(r.together.len(), MAX_TOGETHER);
         // Far more than it takes, even in a debug build.
         assert!(

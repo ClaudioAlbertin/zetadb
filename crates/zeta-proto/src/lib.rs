@@ -764,6 +764,10 @@ pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementC
         factor: c.factor.unwrap_or(0),
         groups: c.groups.iter().map(group).collect(),
         in_use: c.in_use.unwrap_or(0),
+        home: c.home.as_ref().map(|(group, regions)| pb::Home {
+            group: *group,
+            regions: regions.clone(),
+        }),
     }
 }
 
@@ -787,6 +791,7 @@ pub fn placement_change_from_pb(
         factor: (c.factor > 0).then_some(c.factor),
         in_use: (c.in_use > 0).then_some(c.in_use),
         groups: c.groups.into_iter().map(group).collect(),
+        home: c.home.map(|h| (h.group, h.regions)),
     })
 }
 

@@ -64,7 +64,8 @@ and gives the application explicit control over how each value can be found.
    When there is a trade-off, a stable p99.9 beats a better median.
 3. **Speed and scale.** Beat Postgres on equivalent hardware and durability
    (§4.1). Throughput scales horizontally, and every node serves traffic; there
-   is no single leader for the whole cluster.
+   is no single leader for the whole cluster. Over several regions, those nodes
+   lead that are near the application (R-PART-9).
 4. **Operational simplicity.** It deploys onto Kubernetes as one chart, with
    close to zero required configuration, and recovers from node and zone loss
    by itself.
@@ -1138,7 +1139,8 @@ The system tolerates, with no data loss:
     automatically. The design MUST NOT rule it out: whoever decides, the steps
     are the same.
 - **R-PART-3** **Every node is active.** Write coordination for groups is
-  spread evenly across nodes and zones. Losing one node affects only the
+  spread evenly across nodes and zones, or if they have a home, over the nodes
+  there (R-PART-9). Losing one node affects only the
   groups it coordinated, about 1/N of them. No component is a cluster-wide
   single leader or a throughput bottleneck. This includes metadata: the
   partition map is itself a replicated group that clients cache (R-WIRE-2).
@@ -1191,13 +1193,25 @@ The system tolerates, with no data loss:
     it across the groups (R-TXN-6). It is sent in a session as any other
     (R-API-6).
   - **Versions** are commit timestamps (R-DATA-11), comparable across groups.
-  - **Leaders.** A group's preferred leader is the first replica that the
-    table of placements names for it and that votes, and the table makes every
-    node that of about as many groups (R-PART-3, R-PART-7). The meta group's is
-    the voter on the node with the lowest slot.
+  - **Leaders.** A group is to be led by the first of its voters that can take
+    over, in the order in which the table of placements names its replicas. The
+    table orders them by the group's home (R-PART-9) and makes every
+    node the first of about as many groups (R-PART-3, R-PART-7). The meta group's
+    come in the order of its home, and then of their slots.
     A leader that has held a group for three election timeouts hands it
-    to the preferred node once that node is active and has the whole
-    log. Zones are not considered for leaders yet.
+    to a voter before it on that list. A voter can take over if it answered
+    within the last two heartbeats and has all that the log held one heartbeat
+    before: it gets the rest during the transfer, while the group takes no
+    writes. Having the whole log would be too much to ask, as under constant
+    writes a distant voter never has it. A leader does not hand over to a node
+    whose table of placements is newer than its own, as that node may
+    hand the group back. A node that stops, or whose
+    replica is to go, hands over in the same order, but to the most caught-up
+    voter if none can take over at once. A transfer that failed is not tried
+    again for three election timeouts, unless the node is stopping, and the leader
+    first has itself elected for a new term, as it may have no lease in the old one
+    (R-HA-2a). Replicas on removed nodes are last on every list. Zones are not
+    considered for leaders.
 - **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
   **The meta group** (step M3 of `proposals/multi-raft.md`, E-0144,
   E-0250). Group 0 is the meta group. It holds the **directory**: every
@@ -1212,8 +1226,8 @@ The system tolerates, with no data loss:
     only make each majority larger. A removal can leave an even number.
   - **Schema changes** go to the meta group, and nowhere else. Creating
     a keyspace places it in the group that holds the fewest keyspaces,
-    the lowest-numbered on a tie, and gives it the next number,
-    which no other ever gets.
+    the lowest-numbered on a tie, of those with the home it asks for
+    (R-PART-9), and gives it the next number, which no other ever gets.
   - **Installing.** Every other group installs the definitions of its own
     keyspaces from the directory, as a command in its own log, so that
     its replicas apply writes against the same definitions in the same
@@ -1264,8 +1278,10 @@ The system tolerates, with no data loss:
     or that lost its data; each group on as many nodes as the factor, or on all
     if there are fewer; the replicas of a group in different zones, as far as
     there are enough; every node with as many replicas as the others, give or
-    take one; every node the preferred leader of as many groups (R-PART-3). Spare groups do
-    not count for the last three.
+    take one; every node the preferred leader of as many groups, or of as many as the
+    others in its region if they have a home (R-PART-3, R-PART-9). Spare groups do
+    not count for the last three. The order of a group's replicas follows its home
+    before all else, as that moves none, once none of its shards is on its way.
   - **What it leaves alone.** A node that is only down keeps its replicas
     (R-HA-5) and gets no new ones. A group moves one replica at a time, and a
     node takes up one at a time, except for those it lost with its data and
@@ -1300,6 +1316,29 @@ The system tolerates, with no data loss:
     group has the shard. What it had before that point is complete before
     the next group changes it, on every node, also one that lags, crashes, or
     goes on from a snapshot.
+- **R-PART-9** [PROPOSED] **Homes** (approved by the owner on 2026-12-31,
+  E-0350). Where nodes are far apart, requests are fast only if the leader is near
+  the application. An operator therefore names regions (R-K8S-3).
+  - **The home** is a list of regions, best first. The cluster has one for all its
+    groups, the meta group included, and a group can have its own instead.
+    `zeta home` shows and changes them. Without a home, leaders are spread over
+    all nodes, and a cluster in one region needs none.
+  - **What it says.** A group is led by a replica in the first region of its list
+    that has one which can take over. Regions that are not on the list come last.
+    Among replicas in one region, leaders are spread over the nodes, for each place
+    on the list on its own, so that they are also spread once a region is lost.
+  - **Leaders return** by themselves once a better place can lead again
+    (R-PART-5). To keep them where they are, an operator changes the list.
+  - **What is refused:** a region that no node reported, a list that names one
+    twice, and a single region if the nodes are in three or more: the second one
+    decides how long writes take, so it is not guessed. Also what would leave no
+    group in use with the cluster's home.
+  - **Keyspaces.** One can name a region when it is created. It then goes to a group
+    whose list begins with that region, and creating it fails if there is none.
+    One that names none goes to a group with the cluster's home. Moving it to
+    another group changes its home (R-PART-8). If there are to be fewer groups, a
+    keyspace goes to one with the same home, and the change is refused if none
+    would be left.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
@@ -1315,7 +1354,7 @@ The system tolerates, with no data loss:
   R-STOR-3 states its own loss window.)
 - **R-REPL-2** **Multi-Raft.** There are several Raft groups, each with its own log and leader. Pre-vote and
   check-quorum are enabled. Leaders are spread evenly across nodes and zones
-  (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
+  (R-PART-3), or over the nodes of their home (R-PART-9). Heartbeats are coalesced per node pair rather than sent per
   group. All of a node's groups share one write-ahead log (R-STOR-5).
 - **R-REPL-3** [PROPOSED] **The configuration is data** (E-0110). A
   group's voters and learners are recorded in its log when the group is
@@ -1787,7 +1826,8 @@ The system tolerates, with no data loss:
   transactions use together and whether they cross groups, and which moves of a
   shard would save work or relieve the busiest group, each with what it changes.
   It is counted from a sample of the requests, over the last ten to twenty
-  minutes, in memory of limited size. It names nodes that did not answer. Zeta
+  minutes, in memory of limited size. It names nodes that did not answer, and no
+  move to a group with another home (R-PART-9). Zeta
   acts on none of it: a person does (R-PART-8).
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.

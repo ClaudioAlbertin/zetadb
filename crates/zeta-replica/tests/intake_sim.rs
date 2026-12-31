@@ -430,7 +430,7 @@ impl Sim {
                 && let Some(n) = self.leader()
             {
                 let store = self.nodes[n].store.as_ref().unwrap();
-                let p = Proposal::CreateKeyspace(0, KS.into(), Vec::new(), false, 1);
+                let p = Proposal::CreateKeyspace(0, KS.into(), Vec::new(), false, String::new(), 1);
                 store.replica(GROUP).unwrap().propose(p);
             }
         }
@@ -458,7 +458,7 @@ impl Sim {
             && let Some(store) = &self.nodes[n].store
         {
             let mut x = store.replica(GROUP).unwrap();
-            if let Some(to) = x.transfer_target() {
+            if let Some(to) = x.transfer_target(<[u64]>::to_vec) {
                 x.transfer_leader(to);
             }
         }

@@ -143,7 +143,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"Bound":                 "unbounded included excluded",
 		"IndexKey":              "index key",
 		"IndexDef":              "name unique",
-		"CreateKeyspaceRequest": "name indexes changes",
+		"CreateKeyspaceRequest": "name indexes changes home",
 		"CreateIndexRequest":    "keyspace index",
 		"PutRequest":            "keyspace pk value replace_keys keys cond ttl_ms",
 		"IncrementRequest":      "keyspace pk cond delta min max ttl_ms",
@@ -176,9 +176,10 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"TopologyResponse": "groups leaders placements max_request_bytes leads holders",
 		"Holders":          "slots",
 		"Placement":        "keyspace group",
-		"NodesRequest": "action slots zone replication_factor groups " +
-			"region", // Between nodes only.,
-		"NodesResponse":          "nodes replication_factor groups",
+		"NodesRequest": "action slots zone replication_factor groups home group " +
+			"region", // Between nodes only.
+		"NodesResponse":          "nodes replication_factor groups homes",
+		"Home":                   "group regions",
 		"Node":                   "slot addr zone removed member live replicas region",
 		"ShardsRequest":          "move after use",
 		"MoveShard":              "keyspace group",

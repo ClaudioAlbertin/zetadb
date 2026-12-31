@@ -187,7 +187,8 @@ err = db.CreateIndex(ctx, "users", zeta.Index("country"))
 In a `UniqueIndex` only one record can have a key, so the key finds that
 record. In an `Index` any number can. A keyspace keeps a change feed unless the
 cluster's default is not to, or `NoChangeFeed()` says so; `ChangeFeed()` asks
-for one whatever the default.
+for one whatever the default. `Home("us-east-1")` has it led in
+[that region](client-rust.md#keyspaces-and-indexes).
 
 Creating a keyspace again succeeds only with the same indexes in the same
 order, so once `CreateIndex` has added one, the first line above fails
@@ -471,7 +472,7 @@ than the history is kept fails with `ErrSnapshotExpired`. See
 ## Managing the cluster
 
 `db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes`, `EvacuateZone`,
-`ReplicationFactor`, `SetReplicationFactor`, `Groups`, `SetGroups`, `Shards`, `ShardReport` and
+`ReplicationFactor`, `SetReplicationFactor`, `Groups`, `SetGroups`, `Homes`, `SetHome`, `SetGroupHome`, `Shards`, `ShardReport` and
 `MoveShard`, which do
 what [Managing the cluster](client-rust.md#managing-the-cluster) describes.
 

@@ -227,7 +227,7 @@ impl Turn {
 pub(crate) enum Input {
     Raft(u32, RaftMessage),
     Peer(u32, ipb::PeerMessage),
-    CreateKeyspace(u32, String, Vec<IndexDef>, bool, ReplyTx),
+    CreateKeyspace(u32, String, Vec<IndexDef>, bool, String, ReplyTx),
     CreateIndex(u32, String, IndexDef, ReplyTx),
     /// Register a client session of a shard (R-API-6).
     RegisterSession(u32, u32, u128, ReplyTx),

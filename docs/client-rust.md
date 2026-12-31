@@ -377,6 +377,19 @@ db.create_keyspace("sessions").change_feed(false).await?;
 Without `change_feed`, the cluster's default decides, which is on. The choice
 is fixed when the keyspace is created.
 
+In a cluster over several regions, a keyspace that is mostly used in one of them can be led
+there, so that its reads and writes are fast from there:
+
+```rust
+db.create_keyspace("orders_us").home("us-east-1").await?;
+```
+
+This needs a group whose home begins with that region, which an operator sets up
+([regions](cluster.md#regions)), and fails with `InvalidArgument` without one. Leave `home` out and the
+keyspace is led where the cluster's operator wants most to be. It says nothing about a
+keyspace that exists already. A transaction over keyspaces with different homes has to wait
+for both regions.
+
 ## Writing
 
 Every write is atomic: the record and all its index entries change
@@ -767,7 +780,8 @@ same account then never conflict.
 Cost: a transaction within one group costs about as much as a single
 write. One across groups takes an extra round of messages between the
 groups.
-Keyspaces are placed in groups by the cluster; you do not choose. A cluster has as
+Keyspaces are placed in groups by the cluster; you choose at most the
+[region](#keyspaces-and-indexes). A cluster has as
 many groups as it was created with nodes unless told otherwise, so with three nodes
 two keyspaces are often in different ones. An operator can bring them together
 ([running a Zeta cluster](cluster.md#routine-operations)).
@@ -1156,6 +1170,9 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
 | `groups()` | In how many groups the keyspaces are, or are to be. |
 | `set_groups(n)` | Changes that. Returns once it is decided: groups that are missing then begin, empty, and the keyspaces of those after the `n`th go to the others. |
+| `homes()` | In which regions the groups are led: the `cluster`'s list, best first, and those of the `groups` that have one of their own. |
+| `set_home(&[region])` | Changes the cluster's list, or with none, spreads leaders over all nodes. Returns once it is decided; leaders then go there. See [regions](cluster.md#regions). |
+| `set_group_home(group, &[region])` | The same for one group, which with no region has the cluster's list again. |
 | `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. If the deadline comes first, it fails with `UnknownOutcome`, and the move goes on; `shards()` shows where the keyspace is. When that helps, and how long it takes, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent

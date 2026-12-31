@@ -38,7 +38,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-pub use admin::{Admin, GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
+pub use admin::{Admin, GroupUse, Homes, Node, Shard, ShardAdvice, ShardReport, Together};
 pub use batch::{Batch, BatchOp, BatchOutcome};
 pub use error::{DeleteError, Error, TxnFailure, TxnPart};
 pub use reads::{Get, GetMany, Scan, ScanCursor, ScanItem, ScanPage, Span, WithTs};
