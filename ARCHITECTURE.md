@@ -294,7 +294,7 @@ Inside `zeta-server`, a request passes through these files in order:
 | `net.rs` | frames, a connection's task, the links to the other nodes |
 | `request.rs` | a client request, from its frame to its response |
 | `leads.rs` | which node leads each group, and telling the others |
-| `usage.rs` | what the keyspaces are used for, and which moves of shards would help |
+| `usage.rs` | what the keyspaces are used for and from which regions, and which moves of shards would help |
 | `debts.rs` | how far the storage of other nodes is behind, and telling them about this one's |
 | `forward.rs` | requests sent on to the group's leader |
 | `read.rs` | read modes, the permission a strong read needs, and strong scans on followers |
@@ -328,6 +328,11 @@ its periodic work. The rest:
   the groups it is used together with and to the one with the least to do. A
   transaction that crosses counts twice in each of its groups, which is about what it
   costs.
+  A client that knows its region says so in one of 16 requests, which counts for 16
+  (`Usage::count_from`): so no connection has to remember it, and handles with different
+  regions can share one. It counts once it was served, by keyspace and region, on the node that
+  the client is connected to. What a node near the client could answer does not count, as leading
+  the group elsewhere would not help it.
 - **Request stages** (`trace.rs`, R-OBS-4, R-OBS-5): each request has a
   timeline in a task-local value, to which whatever runs it adds the time
   spent waiting, so that no function passes it on. A write without a task has
@@ -2405,7 +2410,7 @@ refuses or delays work instead of running out of memory.
 | Client feed poll | pause doubling from 5 ms to 200 ms from one request to the next, after a round of all its keyspaces that brought no change; with one keyspace the node waits up to 1 s | — |
 | Change feed deletions | a day (`--cdc-retention`), or a size per node (`--cdc-retention-size`), checked every 5 s | the oldest purged; a consumer that needs them starts again |
 | Bulk requests | 1024 writes per `batch`, 1000 records per `delete_range` step; `get_many` records 4 MiB per response | `LimitExceeded`; the client splits a `get_many` at 1000 keys or 4 MiB of them, and a `batch` at 1024 writes or about 4 MiB per request and refuses what cannot be split and is over the leader's limit for requests (`request size`); a full `get_many` response is continued by the client at the same timestamp |
-| What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; a report lists 100 sets and 10 moves, and waits 2 s for each node | counted together as `other`; left out; named as silent |
+| What shards are used for (`usage.rs`) | 4096 sets of up to 16 keyspaces a node counts apart, in each of two periods; and from which of 64 regions each of 4096 keyspaces is used; a report lists 100 sets, 10 moves and 100 keyspaces by region, and waits 2 s for each node | counted together as `other`; left out; named as silent |
 | Spans for the trace collector | 128 per request; 16,384 per node queued or on their way; of requests that no client's trace holds, 50 slow ones and 5 others a second | a request's oldest left out; the whole trace dropped; not exported |
 | Cross-group transactions coordinated | 1024 at once per node (`MAX_COORDINATED`, E-0298, E-0302, E-0315) | the others wait their turn, first come, first served; `Overloaded` after half of their time |
 | Transactions of an ordered group with something yet to be stored (`Limits::unstored`) | 2048 per group on each node | the oldest are stored |

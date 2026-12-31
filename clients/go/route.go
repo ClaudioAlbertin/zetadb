@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -18,6 +19,9 @@ import (
 const (
 	// listNodesEvery is how often a client lists the live nodes, at most.
 	listNodesEvery = 10 * time.Second
+	// regionOneIn: a client that knows its region says so in one of so many
+	// requests.
+	regionOneIn = 16
 	// metaGroup is the group that holds the directory of keyspaces.
 	metaGroup = 0
 	// maxGroups is the most groups a cluster can have.
@@ -547,7 +551,7 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, group uint32, to s
 		retryAfterSend = true
 	}
 	// With room for what a request holds besides its operation.
-	size := uint64(proto.Size(req)) + 128
+	size := uint64(proto.Size(req)+len(c.region)) + 128
 	gaveUp := func() error {
 		if *maybeExecuted && !read {
 			return c.unanswered(ctx)
@@ -585,6 +589,10 @@ func (c *Client) sendTo(ctx context.Context, req *pb.Request, group uint32, to s
 				return nil, gaveUp()
 			}
 			attempt := &pb.Request{Origin: req.Origin, Read: req.Read, Trace: c.trace, Op: req.Op}
+			// The nodes report where requests come from (R-OBS-7).
+			if c.region != "" && rand.Uint32N(regionOneIn) == 0 {
+				attempt.Region = c.region
+			}
 			resp, ce = cn.call(ctx, attempt, left)
 		}
 		if ce == nil {

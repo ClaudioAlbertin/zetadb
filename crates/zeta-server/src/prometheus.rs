@@ -488,7 +488,15 @@ fn groups(ctx: &Ctx, page: &mut Page) {
             .by_region()
             .then(|| Value::from(u64::from(sites.fatal(voters, &heard).is_empty())))
     };
-    let metrics: [GroupMetric<'_>; 14] = [
+    let table = ctx.dbs[layout::META_GROUP as usize].placement();
+    // As the group's leader is placed, by what this node last reported.
+    let region = known.get(&ctx.cfg.id).map(|n| &n.region);
+    let away = |r: usize| {
+        let home = table.home_of(r as u32).first()?;
+        let away = region != Some(home);
+        leads(r).then(|| Value::from(u64::from(away)))
+    };
+    let metrics: [GroupMetric<'_>; 15] = [
         (
             "zeta_group_has_leader",
             Gauge,
@@ -544,6 +552,13 @@ fn groups(ctx: &Ctx, page: &mut Page) {
             "On the node that leads the group, in a cluster over several regions: 0 if losing \
              one of them would stop the group, by where its voters are and which are up.",
             &survives,
+        ),
+        (
+            "zeta_group_away",
+            Gauge,
+            "On the node that leads the group, if the group has a home: 1 if the node is not in \
+             the first region of it.",
+            &away,
         ),
         (
             "zeta_group_log_bytes",

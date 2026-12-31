@@ -385,7 +385,7 @@ each guarantees.
 - `db.WithZone(zone)` returns a handle that sends scans, and reads that are not strong, to
   the nodes in the application's own zone, while a live one there holds the
   data. `db.WithRegion(region)` does the same for its region, for when none in the zone
-  does. Without them, the environment variables `ZETA_ZONE` and `ZETA_REGION` count, if
+  does, and has the cluster report where requests come from. Without them, the environment variables `ZETA_ZONE` and `ZETA_REGION` count, if
   set when the client connects. See
   [reading from your own zone or region](client-rust.md#reading-from-your-own-zone-or-region).
 

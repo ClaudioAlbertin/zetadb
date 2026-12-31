@@ -329,7 +329,7 @@ Within a region the target of 2 s (R-HA-3) is just about met; the two kills meas
 
 The five copies are `zeta replication 5`, and the two groups `zeta groups 2`. Both exist, and both can be set when the cluster is created.
 
-**Is data led in the wrong region?** Clients say once per connection which region they are in. Nodes count it with the sample that `zeta shards report` already takes. The report gets one more part:
+**Is data led in the wrong region?** Clients say in one of 16 requests which region they are in, and nodes count those. The report gets one more part:
 
 ```
 Where requests come from:

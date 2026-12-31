@@ -28,6 +28,7 @@ use crate::metrics::{Dropped, Gauges, Link, Refused};
 use crate::queue::{Input, Turn, Working};
 use crate::request::execute;
 use crate::trace::{Finished, Trace};
+use crate::usage;
 use crate::{direct, metrics, trace};
 use zeta_replica::order::{MAX_GROUPS, Message, message_from_pb, message_to_pb};
 
@@ -633,7 +634,13 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             });
             continue;
         };
+        // The node that passed one on counts it.
+        let from_region = match link {
+            Link::Clients => usage::FromRegion::of(&req),
+            Link::Nodes => None,
+        };
         let asked = Asked {
+            from_region,
             op: metrics::op_index(req.op.as_ref()),
             trace: Trace::of(&req, ctx.exporter.is_some(), matches!(link, Link::Nodes)),
             id: req.id,
@@ -660,6 +667,8 @@ pub(crate) struct Asked {
     pub(crate) working: Working,
     id: u64,
     op: usize,
+    /// If it says from which region it came, what to count for that.
+    from_region: Option<usage::FromRegion>,
     /// The frame it came in.
     raw: Bytes,
     from: SocketAddr,
@@ -727,6 +736,9 @@ impl Asked {
             _ => None,
         };
         ctx.metrics.record(self.op, done.busy(), code);
+        if let Some(from) = self.from_region {
+            ctx.usage.count_from(from, &resp);
+        }
         if let Link::Nodes = self.link {
             resp.timing = Some(done.timing(ctx.cfg.id));
         }

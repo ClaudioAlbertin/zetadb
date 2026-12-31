@@ -256,6 +256,7 @@ for each group on each node.
 | `zeta_group_is_leader{group}` | 1 on the node that leads the group. |
 | `zeta_group_voters{group}`, `zeta_group_live_voters{group}` | On the node that leads the group: how many replicas vote, and how many of them it hears from. While one replica takes another's place, both count for a moment. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the group. |
 | `zeta_group_survives_region{group}` | On the node that leads the group, in a cluster over several [regions](#regions): 0 if losing one of them would stop the group, by where its replicas are and which are up. |
+| `zeta_group_away{group}` | On the node that leads the group, if the group has a [home](#regions): 1 if that node is not in the first region of it. That is as it should be while the nodes there are down. If it lasts, none there can catch up, or none has a copy. |
 | `zeta_group_term{group}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
 | `zeta_group_commit_index{group}`, `zeta_group_applied_index{group}`, `zeta_group_last_index{group}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
 | `zeta_group_resolved_lag_seconds{group}` | How far the group's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the group cannot advance, for example because it has no leader. Absent until the group's first commit reached the node. |
@@ -549,6 +550,26 @@ each of its groups. Every move is judged alone, so after one, ask again: keyspac
 groups take two moves. A move that gathers much in one group saves work, but that group's
 leader then does what is left: look at both numbers.
 
+In a cluster over several [regions](#regions), the report also says where requests come
+from, as far as applications [know their region](client-rust.md#reading-from-your-own-zone-or-region):
+
+```
+Where requests come from:
+
+KEYSPACE  LED IN     FROM
+orders    eu-west-1  us-east-1 91 %, eu-west-1 9 %
+accounts  eu-west-1  eu-west-1 97 %, us-east-1 3 %
+
+orders is used mostly in us-east-1. Group 2 has its home there:
+  zeta shards move orders 2
+```
+
+That counts writes, transactions and strong reads by key, which go to the
+group's leader. Scans and other reads are served nearby, so where it is led hardly matters to them.
+It lists the 100 keyspaces used most.
+
+A few things to know about moves:
+
 - If both groups are on the same nodes, as they always are when there are no more nodes than
   the replication factor, nothing is copied and it takes milliseconds. Otherwise
   the data is copied to the other nodes first, which takes as long as
@@ -600,7 +621,9 @@ zeta --server zeta-0.zeta-peers:7400 home eu-west-1 eu-central-1
   say their region. Those get no replicas until they do. If one that has some says none,
   replicas do not go by region at all.
 - Tell applications their region, so that their
-  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy.
+  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy,
+  and `zeta shards report` says what is used mostly in another region than it is led in.
+- `zeta_group_away` is for an alert if groups are led away from home for long.
 - To lead some keyspaces elsewhere, give one group a list of its own,
   `zeta home --group 2 us-east-1 us-east-2`. Keyspaces go there that name `us-east-1` when
   they are created, and others with `zeta shards move`. One group always keeps the

@@ -1147,6 +1147,20 @@ impl Call<'_> {
         let dir = self.db.directory();
         let table = self.db.placement();
         let groups: Vec<u32> = (1..=table.in_use).collect();
+        let known = self.db.nodes();
+        let site = |g| {
+            let led_by = known.get(&slot_of(self.ctx.leader(g)));
+            let site = crate::usage::Site {
+                led_in: led_by.map(|n| n.region.clone()).unwrap_or_default(),
+                home: table.home_of(g).first().cloned(),
+            };
+            (g, site)
+        };
+        let sites = (0..self.ctx.dbs.count()).map(site).collect();
+        let from: Vec<_> = counted
+            .iter_mut()
+            .flat_map(|c| std::mem::take(&mut c.from))
+            .collect();
         // Away from the network threads: there may be thousands of keyspaces.
         let work = move || {
             let all = dir.keyspaces.by_name.values();
@@ -1156,7 +1170,9 @@ impl Call<'_> {
             };
             let place = all.map(|d| (d.name.clone(), at(d))).collect();
             let alike = |a, b| table.home_of(a) == table.home_of(b);
-            crate::usage::report(counted, &place, &groups, alike)
+            let report = crate::usage::report(counted, &place, &groups, alike);
+            let from = crate::usage::from_where(from, &place, &report.groups, &sites);
+            pb::ShardReport { from, ..report }
         };
         let report = tokio::task::spawn_blocking(work)
             .await

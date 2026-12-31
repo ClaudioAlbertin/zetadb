@@ -668,7 +668,7 @@ keeps the guarantee of R-CONS-1.
     message, `Stream { repeated Frame frame = 1; }`: every frame is the
     byte 0x0A (field 1, length-delimited), its length as a varint, then
     one `Frame`, whose `oneof` holds a request or a response. A request carries its own `id`, which its response
-    echoes, and is not 0: a response with the id 0 only says that the node is there (R-HA-3). Frames are multiplexed and pipelined over one connection, and
+    echoes. The id 0 is for what nobody waits for: a client's question whether the node is there, and a node's word that it is (R-HA-3). Frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
     before the rest of its body is read, by closing the connection: a
@@ -1870,7 +1870,12 @@ The system tolerates, with no data loss:
   shard would save work or relieve the busiest group, each with what it changes.
   It is counted from a sample of the requests, over the last ten to twenty
   minutes, in memory of limited size. It names nodes that did not answer, and no
-  move to a group with another home (R-PART-9). Zeta
+  move to a group with another home (R-PART-9). For clients that know their region
+  (R-CONS-3), and say it in one of 16 requests, it also says from where each keyspace is
+  used, in which region it is led, and if more requests come from another one, which group
+  has its home there. Only what a group's leader has to answer counts for that: writes, transactions and
+  strong reads by key. `zeta_group_away` says of each group whether it is led outside the first
+  region of its home. Zeta
   acts on none of it: a person does (R-PART-8).
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.

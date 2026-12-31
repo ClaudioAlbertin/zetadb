@@ -240,6 +240,32 @@ type ShardReport struct {
 	Other float64
 	// Silent are the nodes that did not say what they counted, by slot.
 	Silent []uint64
+	// From is where requests come from that only a group's leader can answer, of
+	// clients that know their region ([Client.WithRegion]): the keyspaces used
+	// most first, 100 at most.
+	From []KeyspaceUse
+}
+
+// KeyspaceUse is where a keyspace is used, and where it is led.
+type KeyspaceUse struct {
+	Keyspace string
+	Group    uint32
+	// LedIn is the region of the node that leads the group; empty if unknown.
+	LedIn string
+	// Regions has where requests come from, the most first.
+	Regions []RegionUse
+	// Nearer is set if more requests come from another region than from the one
+	// it is led in: a group whose home begins with that region. That is its own
+	// one if only that is led elsewhere for now.
+	Nearer *uint32
+	// Moving: it is on its way to another group, and Nearer says nothing.
+	Moving bool
+}
+
+// RegionUse is how many requests per second come from a region.
+type RegionUse struct {
+	Region   string
+	Requests float64
 }
 
 // Together is keyspaces that transactions use together.
@@ -324,6 +350,19 @@ func (a Admin) ShardReport(ctx context.Context) (*ShardReport, error) {
 			Busiest:       m.GetBusiest(),
 			BusiestAfter:  m.GetBusiestAfter(),
 		})
+	}
+	for _, u := range r.GetFrom() {
+		use := KeyspaceUse{
+			Keyspace: u.GetKeyspace(),
+			Group:    u.GetGroup(),
+			LedIn:    u.GetLedIn(),
+			Nearer:   u.Nearer,
+			Moving:   u.GetMoving(),
+		}
+		for _, r := range u.GetRegions() {
+			use.Regions = append(use.Regions, RegionUse{Region: r.GetRegion(), Requests: r.GetRequests()})
+		}
+		out.From = append(out.From, use)
 	}
 	return out, nil
 }

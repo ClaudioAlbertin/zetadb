@@ -39,6 +39,10 @@ pub use generated::zeta::v1 as pb;
 /// it assumes: the largest frame between nodes, which trust each other, and
 /// the largest response a client takes.
 pub const MAX_MESSAGE_BYTES: usize = i32::MAX as usize;
+/// A client that knows its region says so in one of so many requests, picked by
+/// chance (R-OBS-7).
+pub const REGION_ONE_IN: u32 = 16;
+
 /// The largest request a node takes from a client, unless it allows values
 /// that need more: see [`max_request_bytes`].
 pub const DEFAULT_REQUEST_BYTES: usize = 10 << 20;

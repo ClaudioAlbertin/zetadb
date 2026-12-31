@@ -346,7 +346,9 @@ impl Conn {
             err,
         };
         // Asking is not sending the request itself.
-        let answer = self.call(op, None, None, Bytes::new(), timeout).await;
+        let answer = self
+            .call(op, None, None, Bytes::new(), String::new(), timeout)
+            .await;
         let t = match answer.map_err(|e| CallError { sent: false, ..e })? {
             (pb::response::Result::Topology(t), _) => t,
             _ => {
@@ -377,6 +379,7 @@ impl Conn {
         origin: Option<pb::Origin>,
         read: Option<pb::ReadMode>,
         trace: Bytes,
+        region: String,
         timeout: Duration,
     ) -> Result<(pb::response::Result, u64), CallError> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -393,6 +396,7 @@ impl Conn {
             origin,
             read,
             trace,
+            region,
             op: Some(op),
             ..Default::default()
         };

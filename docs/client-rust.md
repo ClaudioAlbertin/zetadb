@@ -895,7 +895,8 @@ env:
         fieldPath: metadata.labels['topology.kubernetes.io/region']
 ```
 
-`ZETA_REGION` counts in a cluster over several [regions](cluster.md#regions). Such reads
+`ZETA_REGION` counts in a cluster over several [regions](cluster.md#regions). The nodes also
+use it to [report](cluster.md#routine-operations) which keyspaces are led far from where they are used. Such reads
 then stay in your region while a node there has the data, though not in your zone. A
 strong scan still asks the leader once up to where it has to read, but the records come from
 nearby. If your region has no copy, or you leave it out, reads go to the region that the
@@ -1183,7 +1184,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 | `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |
-| `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
+| `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, which `moves` would help, and `from` which regions each is used. |
 | `groups()` | In how many groups the keyspaces are, or are to be. |
 | `set_groups(n)` | Changes that. Returns once it is decided: groups that are missing then begin, empty, and the keyspaces of those after the `n`th go to the others. |
 | `homes()` | In which regions the groups are led: the `cluster`'s list, best first, and those of the `groups` that have one of their own. |

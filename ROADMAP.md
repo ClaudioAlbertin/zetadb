@@ -362,8 +362,8 @@ Still to do:
   4. scans go to a copy in the client's region (#272): done;
   5. strong reads do not wait for writes nobody was told of (#277): done;
   6. snapshots over long distances (#75): done;
-  7. a report of where requests come from, and an alert for leaders that are
-     away from home;
+  7. a report of where requests come from, and a metric for leaders that are
+     away from home: done;
   8. one cluster over several Kubernetes clusters: *waits*;
   9. the near leader coordinates transactions between regions;
   10. clients give up silent connections at once (#276): done.

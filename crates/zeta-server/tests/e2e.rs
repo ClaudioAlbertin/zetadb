@@ -1556,7 +1556,7 @@ async fn raw_call_retrying(
 /// The nodes holding each group, as the node says (R-WIRE-2).
 async fn holders(addr: std::net::SocketAddr) -> Vec<Vec<u64>> {
     use zeta_proto::pb;
-    let ask = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+    let ask = pb::request::Op::Topology(pb::TopologyRequest::default());
     let r = raw_call(addr, None, ask).await;
     let Some(pb::response::Result::Topology(t)) = r.result else {
         panic!("{r:?}");
@@ -3982,6 +3982,30 @@ async fn groups_are_led_at_home() {
     let r = c.set_groups(1).await;
     assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
 
+    // Clients say where they are, and the report where each keyspace is used. It does
+    // so by a sample, but of this many there are always some.
+    for (region, n) in [("a", 300u64), ("b", 2700)] {
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        let c = c.with_region(region);
+        for i in 0..n {
+            c.put("k", tuple![i], b"v".to_vec()).await.unwrap();
+        }
+    }
+    let used = async || {
+        let all = c.shard_report().await.unwrap().from;
+        all.into_iter().find(|u| u.keyspace == "k").unwrap()
+    };
+    let u = used().await;
+    assert_eq!((u.group, &*u.led_in, u.nearer), (1, "a", Some(2)), "{u:?}");
+    let of: Vec<_> = u.regions.iter().map(|(r, _)| &**r).collect();
+    assert_eq!(of, ["b", "a"], "{u:?}");
+    let away = async |n: &Server, group: u32| {
+        let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+        metric(&m, &format!("zeta_group_away{{group=\"{group}\"}}"))
+    };
+    let leads = wait_for_leader_of(&nodes, 1).await;
+    assert_eq!(away(&nodes[&leads], 1).await, 0);
+
     // A node that stops hands over to the other one at home.
     let first = wait_for_leader_of(&nodes, 1).await;
     nodes.remove(&first).unwrap().stop().await;
@@ -3989,6 +4013,8 @@ async fn groups_are_led_at_home() {
     assert_eq!(wait_for_leader_of(&nodes, 1).await, other);
     nodes.remove(&other).unwrap().stop().await;
     wait_led(&nodes, region, "bbb").await;
+    let leads = wait_for_leader_of(&nodes, 1).await;
+    assert_eq!(away(&nodes[&leads], 1).await, 1);
     c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
     for id in [first, other] {
         nodes.insert(id, start_again(|| cfg(id)).await);
@@ -6409,7 +6435,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
     }
     // Clients go by what each node says it leads.
     for id in [leader, low] {
-        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+        let op = pb::request::Op::Topology(pb::TopologyRequest::default());
         let r = raw_call(peers[&id].parse().unwrap(), None, op).await;
         let Some(pb::response::Result::Topology(t)) = r.result else {
             panic!("{:?}", r.result);

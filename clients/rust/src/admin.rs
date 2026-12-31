@@ -3,7 +3,7 @@
 use crate::{Error, raw};
 
 pub use crate::raw::{
-    GroupUse, Homes, Node, RegionRisk, Shard, ShardAdvice, ShardReport, Together,
+    GroupUse, Homes, KeyspaceUse, Node, RegionRisk, Shard, ShardAdvice, ShardReport, Together,
 };
 
 /// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).

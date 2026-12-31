@@ -925,7 +925,8 @@ func TestSubscription(t *testing.T) {
 // spec: R-PART-9
 func TestHomes(t *testing.T) {
 	t.Parallel()
-	c, ctx := start(t, 3, 2, "a", "b", "c").connect(t), t.Context()
+	cl := start(t, 3, 2, "a", "b", "c")
+	c, ctx := cl.connect(t), t.Context()
 	admin := c.Admin()
 	for i := 0; ; i++ {
 		n := must(admin.Nodes(ctx))(t)
@@ -949,6 +950,19 @@ func TestHomes(t *testing.T) {
 	shards := must(admin.Shards(ctx))(t)
 	require.Len(t, shards, 2)
 	assert.EqualValues(t, []uint32{1, 2}, []uint32{shards[0].Group, shards[1].Group})
+
+	// Which region requests come from: a sample, but of this many there are always some.
+	far := cl.connect(t).WithRegion("b")
+	for i := range 2000 {
+		must(far.Put(ctx, "here", zeta.Key(i), []byte("v")))(t)
+	}
+	from := must(admin.ShardReport(ctx))(t).From
+	require.Len(t, from, 1)
+	assert.Equal(t, "here", from[0].Keyspace)
+	require.Len(t, from[0].Regions, 1)
+	assert.Equal(t, "b", from[0].Regions[0].Region)
+	assert.Equal(t, new(uint32(2)), from[0].Nearer, "%+v", from[0])
+	assert.Equal(t, "a", from[0].LedIn)
 
 	require.NoError(t, admin.SetGroupHome(ctx, 2))
 	require.NoError(t, admin.SetHome(ctx))

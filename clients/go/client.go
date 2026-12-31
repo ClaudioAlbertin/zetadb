@@ -182,7 +182,8 @@ func (c *Client) WithZone(zone string) *Client {
 // WithRegion returns a handle that knows its region, so that its scans, and reads
 // in every mode but strong, stay there while a live node in it holds the data
 // ([Client.WithZone]). A client that is told no region takes it from the
-// environment variable ZETA_REGION, if set. An empty region is none.
+// environment variable ZETA_REGION, if set. An empty region is none. The nodes also
+// report from which regions a keyspace is used ([Admin.ShardReport]).
 func (c *Client) WithRegion(region string) *Client {
 	h := *c
 	h.region = region

@@ -1,6 +1,8 @@
 //! Where a request goes: the group that holds its keyspace, the node that
 //! leads it, and trying again elsewhere.
 
+use std::cell::Cell;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -17,7 +19,10 @@ impl Client {
     pub(super) async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None, Instant::now() + CONNECT_TIMEOUT).await?;
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
-        let t = match c.call(op, None, None, Bytes::new(), self.timeout).await {
+        let t = match c
+            .call(op, None, None, Bytes::new(), String::new(), self.timeout)
+            .await
+        {
             Ok((pb::response::Result::Topology(t), _)) => t,
             Ok(_) => return Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -139,7 +144,10 @@ impl Client {
             return Err(Error::DeadlineExceeded);
         }
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces });
-        match c.call(op, None, None, Bytes::new(), left).await {
+        match c
+            .call(op, None, None, Bytes::new(), String::new(), left)
+            .await
+        {
             Ok((pb::response::Result::Topology(t), _)) => Ok(t),
             Ok(_) => Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -210,6 +218,23 @@ impl Client {
     fn forget(&self, c: &Conn) {
         self.drop_conn(c);
         self.forget_leader(&c.addr);
+    }
+
+    /// The client's region, if it knows it, for one of [`wire::REGION_ONE_IN`] requests, and
+    /// for the others nothing: the nodes report where requests come from (R-OBS-7).
+    fn region_now_and_then(&self) -> String {
+        // By chance, so that clients with few requests are counted too.
+        thread_local!(static SEEN: Cell<u32> = Cell::new(RandomState::new().hash_one(0) as u32));
+        let Some(region) = &self.region else {
+            return String::new();
+        };
+        let n = SEEN.get().wrapping_add(1);
+        SEEN.set(n);
+        // Evenly spread, but in no rhythm that requests could have too.
+        match n.wrapping_mul(0x9E37_79B1) < u32::MAX / wire::REGION_ONE_IN {
+            true => region.to_string(),
+            false => String::new(),
+        }
     }
 
     /// Close a connection: the next request to its node opens another.
@@ -476,7 +501,7 @@ impl Client {
                     | Op::Shards(_)
             );
         // With room for what a request holds besides its operation.
-        let size = op.encoded_len() + 128;
+        let size = op.encoded_len() + 128 + self.region.as_ref().map_or(0, |r| r.len());
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
@@ -508,7 +533,8 @@ impl Client {
                     if left.is_zero() {
                         return Err(gave_up(*maybe_executed));
                     }
-                    c.call(op.clone(), origin.clone(), mode, self.trace.clone(), left)
+                    let (trace, region) = (self.trace.clone(), self.region_now_and_then());
+                    c.call(op.clone(), origin.clone(), mode, trace, region, left)
                         .await
                 }
                 Err(e) => Err(e),

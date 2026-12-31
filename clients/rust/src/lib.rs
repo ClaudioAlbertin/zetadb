@@ -39,7 +39,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use admin::{
-    Admin, GroupUse, Homes, Node, RegionRisk, Shard, ShardAdvice, ShardReport, Together,
+    Admin, GroupUse, Homes, KeyspaceUse, Node, RegionRisk, Shard, ShardAdvice, ShardReport,
+    Together,
 };
 pub use batch::{Batch, BatchOp, BatchOutcome};
 pub use error::{DeleteError, Error, TxnFailure, TxnPart};
@@ -146,7 +147,9 @@ impl Client {
     /// A handle that knows its region, so that its scans, and reads in every mode
     /// but `Strong`, stay there while a live node in it holds the data
     /// ([`Client::with_zone`]). A client that is told no region takes it from the
-    /// environment variable `ZETA_REGION`, if set. An empty region is none.
+    /// environment variable `ZETA_REGION`, if set. An empty region is none. The nodes
+    /// also report from which regions a keyspace is used
+    /// ([`Admin::shard_report`](crate::admin::Admin::shard_report)).
     pub fn with_region(&self, region: &str) -> Client {
         Client {
             raw: self.raw.with_region(region),

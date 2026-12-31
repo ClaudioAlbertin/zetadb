@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
-use zeta_client::{Client, Homes, Node, RegionRisk, Shard, ShardReport};
+use zeta_client::{Client, Homes, KeyspaceUse, Node, RegionRisk, Shard, ShardReport};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -211,6 +211,64 @@ fn print_shards(shards: &[Shard]) {
     }
 }
 
+/// Where requests come from, and what would lead a keyspace nearer to them.
+fn from(uses: &[KeyspaceUse]) -> String {
+    use std::fmt::Write;
+    if uses.is_empty() {
+        return String::new();
+    }
+    let or = |s: &str| if s.is_empty() { "-" } else { s }.to_string();
+    let widest = |of: fn(&KeyspaceUse) -> &str, title: &str| {
+        let all = uses.iter().map(|u| of(u).chars().count());
+        all.chain([title.len()]).max().unwrap_or(0)
+    };
+    let (k, l) = (
+        widest(|u| &u.keyspace, "KEYSPACE"),
+        widest(|u| &u.led_in, "LED IN"),
+    );
+    let mut s = format!(
+        "\nWhere requests come from:\n\n{:<k$}  {:<l$}  FROM\n",
+        "KEYSPACE", "LED IN"
+    );
+    let mut advice = String::new();
+    // Writing to a string does not fail.
+    for u in uses {
+        let all: f64 = u.regions.iter().map(|(_, n)| n).sum();
+        let part = |(region, n): &(String, f64)| format!("{region} {:.0} %", n / all * 100.0);
+        let parts: Vec<_> = u.regions.iter().map(part).collect();
+        let (name, led_in) = (&u.keyspace, or(&u.led_in));
+        let _ = writeln!(s, "{name:<k$}  {led_in:<l$}  {}", parts.join(", "));
+        let there = u.regions.iter().find(|(r, _)| *r == u.led_in);
+        let there = there.map_or(0.0, |(_, n)| *n);
+        let Some((region, _)) = u.regions.first().filter(|(_, n)| *n > there) else {
+            continue;
+        };
+        if u.led_in.is_empty() {
+            continue;
+        }
+        let _ = write!(advice, "\n{name} is used mostly in {region}. ");
+        let _ = match u.nearer {
+            _ if u.moving => writeln!(advice, "It is on its way to another group."),
+            Some(g) if g == u.group => {
+                writeln!(
+                    advice,
+                    "Its group {g} has its home there, but is led elsewhere now."
+                )
+            }
+            Some(g) => writeln!(
+                advice,
+                "Group {g} has its home there:\n  zeta shards move {name} {g}"
+            ),
+            None => writeln!(
+                advice,
+                "No group has its home there. To give one a home, and then move it there:\n  \
+                 zeta home --group N {region} SECOND-REGION"
+            ),
+        };
+    }
+    s + &advice
+}
+
 /// Rates are estimates from a sample, so without digits after the point.
 fn report(r: &ShardReport) -> String {
     use std::fmt::Write;
@@ -252,6 +310,7 @@ fn report(r: &ShardReport) -> String {
             r.other
         );
     }
+    s += &from(&r.from);
     s += match r.moves.is_empty() {
         true => "\nNo single move would help much.\n",
         false => "\nMoves that would help, each on its own:\n",
@@ -416,5 +475,46 @@ mod tests {
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());
         assert!(parse(&args("frobnicate")).is_err());
+    }
+
+    // spec: R-OBS-7
+    #[test]
+    fn says_where_requests_come_from() {
+        assert_eq!(from(&[]), "");
+        let of = |name: &str, regions: &[(&str, f64)]| {
+            let mut u = KeyspaceUse::default();
+            (u.keyspace, u.group, u.led_in) = (name.into(), 1, "eu".into());
+            u.regions = regions.iter().map(|(r, n)| (r.to_string(), *n)).collect();
+            u
+        };
+        let away = &[("us", 91.0), ("eu", 9.0)][..];
+        let mut uses = ["orders", "stock", "bids", "carts"].map(|k| of(k, away));
+        (uses[0].nearer, uses[1].nearer) = (Some(2), Some(1));
+        uses[3].moving = true;
+        let mut lost = of("lost", away);
+        lost.led_in = String::new();
+        let uses = [&uses[..], &[of("accounts", &[("eu", 5.0)]), lost]].concat();
+        let want = "
+Where requests come from:
+
+KEYSPACE  LED IN  FROM
+orders    eu      us 91 %, eu 9 %
+stock     eu      us 91 %, eu 9 %
+bids      eu      us 91 %, eu 9 %
+carts     eu      us 91 %, eu 9 %
+accounts  eu      eu 100 %
+lost      -       us 91 %, eu 9 %
+
+orders is used mostly in us. Group 2 has its home there:
+  zeta shards move orders 2
+
+stock is used mostly in us. Its group 1 has its home there, but is led elsewhere now.
+
+bids is used mostly in us. No group has its home there. To give one a home, and then move it there:
+  zeta home --group N us SECOND-REGION
+
+carts is used mostly in us. It is on its way to another group.
+";
+        assert_eq!(from(&uses), want);
     }
 }

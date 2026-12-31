@@ -162,6 +162,28 @@ pub struct ShardReport {
     pub other: f64,
     /// The nodes that did not say what they counted, by slot.
     pub silent: Vec<u64>,
+    /// Where requests come from that only a group's leader can answer, of clients that
+    /// know their region ([`Client::with_region`]): the keyspaces used most first,
+    /// 100 at most.
+    pub from: Vec<KeyspaceUse>,
+}
+
+/// Where a keyspace is used, and where it is led.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct KeyspaceUse {
+    pub keyspace: String,
+    pub group: u32,
+    /// The region of the node that leads the group; empty if unknown.
+    pub led_in: String,
+    /// Requests per second from each region, the most first.
+    pub regions: Vec<(String, f64)>,
+    /// If more come from another region than from the one it is led in: a group
+    /// whose home begins with that region. That is its own one if only that is led
+    /// elsewhere for now.
+    pub nearer: Option<u32>,
+    /// It is on its way to another group: `nearer` says nothing.
+    pub moving: bool,
 }
 
 /// Keyspaces that transactions use together.
@@ -619,6 +641,22 @@ impl Client {
                 .collect(),
             other: r.other,
             silent: r.silent,
+            from: r
+                .from
+                .into_iter()
+                .map(|u| KeyspaceUse {
+                    keyspace: u.keyspace,
+                    group: u.group,
+                    led_in: u.led_in,
+                    regions: u
+                        .regions
+                        .into_iter()
+                        .map(|r| (r.region, r.requests))
+                        .collect(),
+                    nearer: u.nearer,
+                    moving: u.moving,
+                })
+                .collect(),
         })
     }
 
