@@ -666,6 +666,8 @@ message ReadPointRequest {
   // The scan need not be strong, and the replica would have served it alone
   // had the group been resolved closer to the clock (E-0154).
   bool stale = 3;
+  // Of which keyspace. The group has to have it already.
+  string keyspace = 4;
 }
 
 // A replica of the group that has applied its log up to `index`, and has

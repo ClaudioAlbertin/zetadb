@@ -862,8 +862,9 @@ let price = then.get("prices", key!["widget"]).await?;
 ```
 
 What was read is at most as old as `ts.time()` says, give or take the
-difference between the clocks. A strong read has about the time at which it ran.
-So has a `Bounded` one that the leader had to serve. The reads of a
+difference between the clocks. A strong read has about the time at which it
+ran, and so has a `Bounded` one that the leader had to serve. It can be up to 5 s earlier
+if nothing that it could have seen changed in between. The reads of a
 [batch](#bulk-operations) do not report theirs.
 
 A `Timestamp` is a wall-clock time in milliseconds with a counter within the

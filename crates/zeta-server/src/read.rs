@@ -189,6 +189,7 @@ pub(crate) async fn follow(
     ctx: &Ctx,
     db: &Db,
     group: u32,
+    keyspace: &str,
     at: Option<u64>,
     stale: bool,
     deadline: Instant,
@@ -204,6 +205,7 @@ pub(crate) async fn follow(
             group,
             at,
             stale,
+            keyspace: keyspace.into(),
         })),
         ..Default::default()
     };

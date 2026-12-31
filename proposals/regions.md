@@ -228,6 +228,8 @@ Nothing is measured or switched, so the same scan always takes the same way. In 
 
 ### Scans wait for writes they need not see
 
+*Built (#277), with one difference: a read takes the present time first, and the earlier one only if it would have to wait. SPEC R-TXN-7 has the rule. The rest describes how it was before.*
+
 A strong scan takes the present time and then waits for every write of its group that is under way at that moment **[code]**. On a busy group there always is one, so each scan waits for about one commit. In one region, that is hardly noticed. Between regions, it is 22 ms or more, even at the leader. The same holds for a strong read of a record that is just being written.
 
 **A strong read should instead go by the latest write that a client can have seen.** Writes that no majority has yet were shown to nobody, so leaving them out is correct (R-CONS-1). The rule:

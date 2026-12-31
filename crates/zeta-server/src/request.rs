@@ -697,7 +697,15 @@ impl Call<'_> {
     /// As of when another replica of the group may serve a strong scan, and what
     /// it has to have applied for that (R-HA-7).
     async fn read_point(self, r: pb::ReadPointRequest) -> Result<pb::Response, Error> {
-        let ts = order::read_ts(self.ctx, self.group, Records::All, r.at, self.deadline).await?;
+        let ts = order::read_ts(
+            self.ctx,
+            self.db,
+            self.group,
+            Records::All(&r.keyspace),
+            r.at,
+            self.deadline,
+        )
+        .await?;
         let status = &self.ctx.status[self.group as usize];
         // Invariant: only a group that has them gives a read its timestamp.
         let reads = status.order_reads.get().expect("an ordered group");
@@ -739,15 +747,23 @@ impl Call<'_> {
             Fresh::Strong | Fresh::Elsewhere if self.scan && !self.leads() => {
                 let stale = self.mode.is_some() && exact.is_none();
                 let (ctx, group) = (self.ctx, self.group);
-                match follow(ctx, self.db, group, exact, stale, self.deadline).await {
+                let (Records::All(keyspace) | Records::Of(keyspace, _) | Records::By(keyspace, ..)) =
+                    records(&asked);
+                match follow(ctx, self.db, group, keyspace, exact, stale, self.deadline).await {
                     Some(snapshot) => snapshot,
                     None => return Box::pin(self.redirect()).await,
                 }
             }
             Fresh::Strong => {
-                let ts =
-                    order::read_ts(self.ctx, self.group, records(&asked), exact, self.deadline)
-                        .await?;
+                let ts = order::read_ts(
+                    self.ctx,
+                    self.db,
+                    self.group,
+                    records(&asked),
+                    exact,
+                    self.deadline,
+                )
+                .await?;
                 self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return Box::pin(self.redirect()).await,
@@ -846,7 +862,7 @@ impl Call<'_> {
         self.read(
             cursor,
             req,
-            |_| Records::All,
+            |req| Records::All(&req.keyspace),
             async |ctx, req, at| {
                 let ts = at.ts();
                 let page = move |req: &ScanRequest| {
@@ -960,7 +976,15 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let ts = order::read_ts(self.ctx, self.group, Records::All, None, self.deadline).await?;
+        let ts = order::read_ts(
+            self.ctx,
+            self.db,
+            self.group,
+            Records::All(&d.keyspace),
+            None,
+            self.deadline,
+        )
+        .await?;
         let at = self.db.as_of(ts)?;
         let page = from_disk(self.ctx, self.deadline, req, move |req| at.scan(req)).await?;
         // The next step starts at the last key, not after it: under a

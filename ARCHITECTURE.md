@@ -1111,6 +1111,12 @@ flowchart TD
   it shares with it. A scan, or a read through a unique index, does so only
   while no transaction of the group is open at all. It then reads as of the
   timestamp (`Db::as_of`).
+  If it would have to wait, it takes an earlier timestamp once, as soon as this
+  replica has applied all that was committed when the read came (`Group::earlier`,
+  `Replica::may_read`): just before the first transaction still open, but not before
+  the last place in the committed log. In a group with writes of its own only, nothing is left to
+  wait for then. "Applied here" would not do in place of "committed", as a
+  follower can apply an entry, and show it, before the leader does.
   Only the meta group reads its latest state.
 
 #### Strong scans on followers (R-HA-7)
@@ -2246,7 +2252,8 @@ agree, whatever each has deleted:
   a filter leaves out. Its cursor is
   the last key visited, so a page can be empty and have a cursor.
   `delete_range` takes its next step from the cursor.
-- **Strong reads** need nothing more, as they are at or after the leader's clock.
+- **Strong reads** are at or after the leader's clock if any record of the group has
+  expired by then, so they need nothing more.
 - **Change feeds** give records as stored, and report an expiry when the
   record is deleted.
 - **`set_ttl`** rewrites the stored record with another expiry and the

@@ -108,6 +108,12 @@ impl Line {
         lines.any(|line| line.first < p)
     }
 
+    /// The first on any of these.
+    pub fn first(&self, keys: &[u64]) -> Option<Place> {
+        let lines = keys.iter().filter_map(|k| self.lines.get(k));
+        lines.map(|line| line.first).min()
+    }
+
     pub fn any_from(&self, keys: &[u64], p: Place) -> bool {
         let mut lines = keys.iter().filter_map(|k| self.lines.get(k));
         lines.any(|line| line.last() >= p)

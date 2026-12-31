@@ -5052,7 +5052,9 @@ type ReadPointRequest struct {
 	At    *uint64                `protobuf:"fixed64,2,opt,name=at,proto3,oneof" json:"at,omitempty"`
 	// The scan need not be strong, and the replica would have served it alone
 	// had the group been resolved closer to the clock (E-0154).
-	Stale         bool `protobuf:"varint,3,opt,name=stale,proto3" json:"stale,omitempty"`
+	Stale bool `protobuf:"varint,3,opt,name=stale,proto3" json:"stale,omitempty"`
+	// Of which keyspace. The group has to have it already.
+	Keyspace      string `protobuf:"bytes,4,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5106,6 +5108,13 @@ func (x *ReadPointRequest) GetStale() bool {
 		return x.Stale
 	}
 	return false
+}
+
+func (x *ReadPointRequest) GetKeyspace() string {
+	if x != nil {
+		return x.Keyspace
+	}
+	return ""
 }
 
 // A replica of the group that has applied its log up to `index`, and has
@@ -6294,11 +6303,12 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\x04next\x18\x02 \x01(\v2\x0e.zeta.v1.BoundR\x04next\"U\n" +
 	"\bScanItem\x12 \n" +
 	"\x03key\x18\x01 \x01(\v2\x0e.zeta.v1.TupleR\x03key\x12'\n" +
-	"\x06record\x18\x02 \x01(\v2\x0f.zeta.v1.RecordR\x06record\"Z\n" +
+	"\x06record\x18\x02 \x01(\v2\x0f.zeta.v1.RecordR\x06record\"v\n" +
 	"\x10ReadPointRequest\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\rR\x05group\x12\x13\n" +
 	"\x02at\x18\x02 \x01(\x06H\x00R\x02at\x88\x01\x01\x12\x14\n" +
-	"\x05stale\x18\x03 \x01(\bR\x05staleB\x05\n" +
+	"\x05stale\x18\x03 \x01(\bR\x05stale\x12\x1a\n" +
+	"\bkeyspace\x18\x04 \x01(\tR\bkeyspaceB\x05\n" +
 	"\x03_at\")\n" +
 	"\x11ReadPointResponse\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\"O\n" +

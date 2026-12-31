@@ -5503,6 +5503,20 @@ async fn strong_scans_run_on_every_node() {
     for o in others {
         o.await.unwrap();
     }
+    // A leader names no time for a keyspace that its group does not have, or not yet:
+    // it could be from before writes in the group that had it (R-PART-8).
+    let point = async |keyspace: &str| {
+        use zeta_proto::pb::{ReadPointRequest, request::Op, response::Result};
+        let ask = ReadPointRequest {
+            group: 1,
+            keyspace: keyspace.into(),
+            ..Default::default()
+        };
+        let r = raw_call(nodes[&leader].addr, None, Op::ReadPoint(ask)).await;
+        matches!(r.result, Some(Result::ReadPoint(_)))
+    };
+    assert!(point("k").await);
+    assert!(!point("other").await);
     // One may have been behind for a moment, and passed a scan on.
     for id in nodes.keys() {
         let n = served(*id).await;

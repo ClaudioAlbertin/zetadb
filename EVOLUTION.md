@@ -1764,3 +1764,11 @@ Groups are led in the first region of a list that has a node which can take over
 - **The table of placements carries the order,** so nodes need no rule about regions, and two nodes that disagree can see whose table is older.
 - **Asking for the whole log kept leaders away for good.** In the simulation, under constant writes and with 3 to 7 ms between regions, they never returned. With what the log held one heartbeat ago they were home in about a third of a simulated second, ten times that in real time.
 - **A failed transfer cost the lease for the rest of the term.** The leader now has itself elected anew. Without that, it needed over 50 more rounds for its reads in the test.
+
+## E-0351 · 2026-12-31 · Decision · A strong read leaves out what nobody can have seen
+
+A strong read took the present time and waited for every open write before it, about one commit on a busy group. Over regions that is 22 ms or more. Now, if it would have to wait, it reads just before the first open write (R-TXN-7), as the owner approved with [proposals/regions.md](proposals/regions.md).
+
+- **"In the log of a majority" is the test,** not "applied by the leader": a follower can apply a write and show it before the leader does.
+- **Found by a test and a review:** how far back such a time lies needs a limit. After a group was without a leader, its last place is older than the history, so a scan failed at its second page.
+- **A group must have the shard before the read gets its time.** Otherwise it could be from before the shard's last writes in its former group.

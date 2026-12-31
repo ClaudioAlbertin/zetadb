@@ -2508,6 +2508,32 @@ impl Replica {
         !self.order_paused() && self.applied >= index && self.order.as_ref().is_some_and(has_all)
     }
 
+    /// Whether this replica, which leads an ordered group under a lease, has all
+    /// that a strong read needs. `ts` is what [`order::Group::read_at`] gave it.
+    /// `came` is [`Replica::committed`] as of then, or none if it has to be at
+    /// that timestamp. Else it may get an earlier one, once ([`order::Group::earlier`]).
+    pub fn may_read(
+        &mut self,
+        now_ms: u64,
+        ts: &mut u64,
+        came: &mut Option<u64>,
+        names: Option<&order::Names>,
+    ) -> bool {
+        let applied = self.applied;
+        let Some(o) = self.ordered() else {
+            return false;
+        };
+        if o.readable(*ts, names) {
+            return true;
+        }
+        // Another replica may have applied more than this one, and shown it.
+        if came.take_if(|index| *index <= applied).is_none() {
+            return false;
+        }
+        *ts = o.earlier(now_ms, *ts, names);
+        o.readable(*ts, names)
+    }
+
     /// What the node's clock last gave out or saw (R-TXN-7).
     pub fn clock(&self) -> u64 {
         self.hlc.peek()

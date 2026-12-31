@@ -263,7 +263,14 @@ type AskedRead = (
     oneshot::Sender<Result<u64, Error>>,
 );
 
-type OrderRead = (u32, u64, Option<Names>, oneshot::Sender<Result<u64, Error>>);
+/// A strong read that has a timestamp, and what [`Replica::may_read`] needs.
+struct OrderRead {
+    group: u32,
+    ts: u64,
+    came: Option<u64>,
+    names: Option<Names>,
+    reply: oneshot::Sender<Result<u64, Error>>,
+}
 
 /// Send what ordered groups say to where it goes, each destination's in one.
 fn send_order(
@@ -1145,9 +1152,16 @@ impl Driver {
             }
             false => Err(Error::NotLeader { leader: None }),
         };
+        let came = at.is_none().then(|| x.committed());
         drop(x);
         match ts {
-            Ok(ts) => self.order_reads.push((group, ts, names, reply)),
+            Ok(ts) => self.order_reads.push(OrderRead {
+                group,
+                ts,
+                came,
+                names,
+                reply,
+            }),
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
@@ -1444,6 +1458,7 @@ impl Driver {
             cfg,
             wakers,
             order_reads,
+            hlc,
             behind,
             order_clients,
             unsent,
@@ -1565,19 +1580,22 @@ impl Driver {
             if x.is_ordered() && s.order_reads.get().is_none() {
                 let _ = s.order_reads.set(x.order_reads().clone());
             }
-            if order_reads.iter().any(|r| r.0 == group) {
+            if order_reads.iter().any(|r| r.group == group) {
                 let leads = x.orders();
-                order_reads.retain_mut(|(r, ts, names, reply)| {
-                    if *r != group || reply.is_closed() {
-                        return *r != group;
+                let now = zeta_core::hlc::millis(hlc.wall());
+                order_reads.retain_mut(|r| {
+                    if r.group != group || r.reply.is_closed() {
+                        return r.group != group;
                     }
-                    let done = match names {
-                        _ if !leads => Err(Error::NotLeader { leader: None }),
-                        n if x.ordered().is_some_and(|o| o.readable(*ts, n.as_ref())) => Ok(*ts),
-                        _ => return true,
+                    let done = match leads {
+                        false => Err(Error::NotLeader { leader: None }),
+                        true if x.may_read(now, &mut r.ts, &mut r.came, r.names.as_ref()) => {
+                            Ok(r.ts)
+                        }
+                        true => return true,
                     };
                     let (tx, _) = oneshot::channel();
-                    let _ = std::mem::replace(reply, tx).send(done);
+                    let _ = std::mem::replace(&mut r.reply, tx).send(done);
                     false
                 });
             }

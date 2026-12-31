@@ -166,7 +166,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ChangeEvent":           "pk ts record cursor",
 		"ChangesResponse":       "changes watermark cursor resolved",
 		"ReadMode":              "session bounded_ms as_of",
-		"ReadPointRequest":      "group at stale", // Between nodes only, as its answer.
+		"ReadPointRequest":      "group at stale keyspace", // Between nodes only, as its answer.
 		"ReadPointResponse":     "index",
 		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +

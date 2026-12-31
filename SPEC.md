@@ -461,7 +461,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     - for a write or transaction, across groups too, its commit timestamp;
     - for any read, the timestamp it reads at.
   - **Strong reads are up to date.** A `strong` read is at a timestamp no
-    earlier than the leader's clock (R-TXN-7), so once a record's expiry has
+    earlier than the leader's clock, unless no record of its group has expired
+    since (R-TXN-7), so once a record's expiry has
     passed there, no `strong` read that begins then returns it, and none
     ever returns it again, whichever node leads next. Clocks that disagree
     between nodes can shift an expiry by as much.
@@ -614,7 +615,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `batch`. An `as_of` read at it sees the same state. What was read is at
     most as old as its timestamp says, but for clock skew, and can be more
     recent: a leader that serves a read as a strong one reports the timestamp
-    it read at, which is about its clock's (R-TXN-7), and the data is current
+    it read at (R-TXN-7), which can be behind its clock, and the data is current
     until the read ends.
 
 ### 3.3 Transactions [PROPOSED]
@@ -1578,8 +1579,8 @@ The system tolerates, with no data loss:
     those that may yet turn out to be earlier. One no decides it, but for the
     group that keeps the reply for a session (R-API-6): that one waits for all
     answers.
-  - **Reads.** A strong read takes a timestamp later than any place that may
-    have been acknowledged, and waits for the undecided transactions before it
+  - **Reads.** A strong read takes a timestamp at or after any place that may
+    have been acknowledged (R-TXN-7), and waits for the undecided transactions before it
     on the records it reads. It holds up nobody.
   - **Refusals.** A group that hears nothing from another one for too long,
     has too much waiting, or no longer has the keyspace (R-PART-8), refuses its part. That is logged as well, and
@@ -1623,6 +1624,14 @@ The system tolerates, with no data loss:
   - **Single-group strong reads.** The leaseholder serves the read at its
     current HLC or later, or a little earlier if nothing changed or expired since. It waits only for transactions on the keys being
     read whose place is at or below the read timestamp, or may turn out to be.
+    If it would have to wait there, it reads just before the first of those
+    instead, but no earlier than the last place in its log that a majority
+    has. Nobody can have been told of a later one, or have read it. So it waits only for what may have
+    been acknowledged through another group, what stands behind such a transaction
+    on the same keys, and what may yet get a place that early. It does not
+    do so if a record of the group has expired since, as somebody may have seen that,
+    nor if it would read more than 5 s back, whose history may soon be gone
+    (R-CONS-2).
   - **Multi-group strong reads**, such as scans across groups or `get`s of
     several keys:
     - **First round.** The coordinator picks a read timestamp `ts` from its
