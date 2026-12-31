@@ -11,6 +11,7 @@ use bytes::{Bytes, BytesMut};
 use prost::Message as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use zeta_core::Error;
 use zeta_core::hlc::Hlc;
@@ -356,6 +357,10 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// much and takes nothing cannot fill the memory.
 const MAX_UNSENT: usize = 128 << 20;
 
+/// How often a node says that it is still there on a connection that it reads no
+/// further. A client gives it up after a second of silence (R-HA-3).
+const STILL_HERE: Duration = Duration::from_millis(250);
+
 /// The size of the answer to a read; 0 for any other, which is small.
 fn read_bytes(resp: &pb::Response) -> usize {
     use pb::response::Result as R;
@@ -423,9 +428,24 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
     let unsent = Arc::new(AtomicUsize::new(0));
     let sent = unsent.clone();
     let gauges = ctx.gauges.clone();
+    let here = Arc::new(Notify::new());
+    let still_here = here.clone();
     let writer = tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(64 << 10);
-        while let Some(r) = resp_rx.recv().await {
+        loop {
+            let r = tokio::select! {
+                biased;
+                r = resp_rx.recv() => match r {
+                    Some(r) => r,
+                    None => break,
+                },
+                // The answer to no request.
+                _ = still_here.notified() => Reply {
+                    id: 0,
+                    resp: pb::Response::default(),
+                    bytes: 0,
+                },
+            };
             // A log entry answers many requests at once: let the others that
             // it woke add theirs, so that one write takes them all.
             tokio::task::yield_now().await;
@@ -548,9 +568,16 @@ async fn handle_conn(mut stream: TcpStream, from: SocketAddr, ctx: Arc<Ctx>) {
             Err(TrySendError::Closed(_)) => break,
             Err(TrySendError::Full(tx)) => {
                 ctx.gauges.conn_waits.fetch_add(1, Relaxed);
-                let Ok(slot) = tx.reserve_owned().await else {
-                    break;
+                // Meanwhile, nobody hears the sender ask whether this node
+                // is still there (R-HA-3).
+                let mut slot = pin!(tx.reserve_owned());
+                let slot = loop {
+                    match tokio::time::timeout(STILL_HERE, &mut slot).await {
+                        Ok(slot) => break slot,
+                        Err(_) => here.notify_one(),
+                    }
                 };
+                let Ok(slot) = slot else { break };
                 slot
             }
         };
@@ -740,10 +767,17 @@ mod tests {
     }
 
     async fn answer(conn: &mut TcpStream) -> (u64, pb::response::Result) {
-        let frame = read_frame(conn, |_| 8 << 20).await.unwrap();
-        match pb::Frame::decode(frame).unwrap().body {
-            Some(pb::frame::Body::Response(r)) => (r.id, r.result.unwrap()),
-            other => panic!("not a response: {other:?}"),
+        loop {
+            let frame = read_frame(conn, |_| 8 << 20).await.unwrap();
+            let r = match pb::Frame::decode(frame).unwrap().body {
+                Some(pb::frame::Body::Response(r)) => r,
+                other => panic!("not a response: {other:?}"),
+            };
+            match r.result {
+                // It only says that it is there.
+                None => assert_eq!(r.id, 0),
+                Some(result) => return (r.id, result),
+            }
         }
     }
 

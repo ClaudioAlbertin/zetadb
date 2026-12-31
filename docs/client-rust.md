@@ -288,6 +288,9 @@ Behind the handle, the client:
 - sends each request to the node that leads the part of the cluster
   (the group) holding its keyspace, and follows the cluster through
   failovers by itself;
+- gives a node up once that owes it an answer and has been silent for about a
+  second, as when its machine is gone, and goes on with the others. A node that
+  merely takes long still says that it is there;
 - retries reads, and retries writes safely, so that a retry after a lost
   answer is never applied twice; what cannot be sent again safely is not
   (see [Retries](#retries-sessions-and-unknown-outcomes)).
@@ -823,7 +826,7 @@ unaffected.
 flowchart LR
     App["Your application"]
     Leader["Group leader"]
-    Replica["A replica<br/>(in your zone, if the client knows it)"]
+    Replica["A replica<br/>(in your zone or region, if the client knows it)"]
     App -- "Strong get" --> Leader
     App -- "Session, Bounded, AsOf, and all scans" --> Replica
     Replica -- "fresh enough: answers" --> App

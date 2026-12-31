@@ -667,7 +667,7 @@ keeps the guarantee of R-CONS-1.
     message, `Stream { repeated Frame frame = 1; }`: every frame is the
     byte 0x0A (field 1, length-delimited), its length as a varint, then
     one `Frame`, whose `oneof` holds a request or a response. A request carries its own `id`, which its response
-    echoes; frames are multiplexed and pipelined over one connection, and
+    echoes, and is not 0: a response with the id 0 only says that the node is there (R-HA-3). Frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
     before the rest of its body is read, by closing the connection: a
@@ -1684,6 +1684,15 @@ The system tolerates, with no data loss:
   groups whose leader was lost resume within **≤ 2 s *(tbd)*** of the failure,
   once a new leader is elected and the old lease expires. Other groups are not
   interrupted. Clients retry transparently within the request deadline.
+  - [PROPOSED] **A node that vanishes** closes no connection. A client therefore gives
+    one up once the node owes it an answer and has sent nothing for 1 s, whatever
+    deadline the calls on it have. They end as on a connection that was closed
+    (R-API-5), and are sent elsewhere if that is safe. A request may well
+    take longer than that: after half a second of silence, the client asks for the topology
+    (R-WIRE-2), which a node answers at once, and goes by that. It waits longer if that
+    may still be behind a large write, by the time that takes at 1 MiB/s, at most 4 s.
+    A node that reads no further from a connection, as that has as many requests in hand
+    as it may, sends a response with the id 0 and no result every quarter of a second.
 - **R-HA-4** Graceful shutdown (rolling upgrades, node drains) MUST **hand off
   coordination before stopping**. A planned restart MUST NOT cause an
   availability blip larger than one in-flight request retry.

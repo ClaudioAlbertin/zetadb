@@ -2719,7 +2719,7 @@ type Request struct {
 	// Reads only: get, get_by and scan.
 	Read *ReadMode `protobuf:"bytes,3,opt,name=read,proto3" json:"read,omitempty"`
 	// Names the request on its connection; the response echoes it. Set
-	// only on the request a frame carries, not on those inside it.
+	// only on the request a frame carries, not on those inside it. Never 0.
 	Id uint64 `protobuf:"fixed64,4,opt,name=id,proto3" json:"id,omitempty"`
 	// Answer NOT_LEADER with the leader's address instead of forwarding the
 	// request there (R-WIRE-2). Smart clients set it, since they learn
@@ -5553,7 +5553,8 @@ type Response struct {
 	// timestamp, or a later one of its group; 0 if none (R-CONS-4).
 	Ts uint64 `protobuf:"fixed64,9,opt,name=ts,proto3" json:"ts,omitempty"`
 	// The id of the request answered. Set only on the response a frame
-	// carries, not on those inside it.
+	// carries, not on those inside it. 0, and no result, if it answers none and
+	// only says that the node is still there (R-HA-3).
 	Id uint64 `protobuf:"fixed64,15,opt,name=id,proto3" json:"id,omitempty"`
 	// Between nodes only: how the node that answers spent its time (R-OBS-5).
 	Timing *Timing `protobuf:"bytes,16,opt,name=timing,proto3" json:"timing,omitempty"`

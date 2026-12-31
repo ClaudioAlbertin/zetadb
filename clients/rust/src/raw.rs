@@ -1949,11 +1949,16 @@ pub(crate) mod tests {
         assert!(matches!(refused, Error::InvalidArgument(_)), "{refused}");
     }
 
-    /// A connection that brings no answers is given up on, though every call
+    /// A connection that brings nothing is given up on, though every call
     /// on it ends before its own deadline because its caller drops it.
     #[tokio::test]
     async fn silent_connection_is_replaced() {
-        let addr = fake_node(|_| None, |_| true).await;
+        let mut asked = 0;
+        let connects_only = move |_: &mut pb::TopologyResponse| {
+            asked += 1;
+            asked == 1
+        };
+        let addr = fake_node(|_| None, connects_only).await;
         let c = Client::connect(addr).await.unwrap();
         let open = |c: &Client| c.shared.conns.lock().unwrap().values().next().cloned();
         let first = open(&c).expect("connected");
@@ -1965,6 +1970,41 @@ pub(crate) mod tests {
         }
         let last = open(&c.raw);
         assert!(!last.is_some_and(|l| l.is_same(&first)), "still on it");
+    }
+
+    /// A node that takes long to answer is waited for, as it still says that it is
+    /// there. Once it falls silent, as if its machine were gone, a call goes to
+    /// another node soon after a second, long before its deadline.
+    // spec: R-HA-3, R-API-5
+    #[tokio::test]
+    async fn a_node_that_falls_silent_is_left_at_once() {
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = silent.clone();
+        let slow = fake_node(|_| None, move |_| !s.load(Ordering::Relaxed)).await;
+        let found = || pb::response::Result::Get(pb::GetResponse { record: None });
+        let other = fake_server(move |_| found()).await;
+        let seeds = [slow.to_string(), other.to_string()];
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        // The first seed says that it leads.
+        let get = async |timeout| {
+            let start = Instant::now();
+            let r = c.with_timeout(timeout).get("k", &tuple![1]).await;
+            (r, start.elapsed())
+        };
+        let (r, took) = get(Duration::from_secs(3)).await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(took >= Duration::from_secs(3), "given up after {took:?}");
+
+        c.set_leader(0, Some(slow.to_string()));
+        let (r, took) = tokio::join!(get(Duration::from_secs(20)), async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            silent.store(true, Ordering::Relaxed);
+        })
+        .0;
+        assert_eq!(r, Ok(None));
+        // It may be asked once more, over a new connection.
+        let some = Duration::from_secs(1)..Duration::from_secs(5);
+        assert!(some.contains(&took), "{took:?}");
     }
 
     /// Scans go on past pages that are short or empty, to their limit.

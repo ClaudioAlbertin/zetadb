@@ -182,6 +182,13 @@ A keyspace may have moved since the client looked it up (R-PART-8).
 and the client notes that and goes on there. Of a batch, only the writes
 to what moved are sent again.
 
+Each client connection is watched (`watch` in `raw/conn.rs` and in `conn.go`). If the node owes
+an answer and has sent no byte for 0.5 s, a topology request goes out; if still nothing
+comes until a second has passed, the connection is closed and its calls end or are sent again. While
+a long write goes on, its progress counts instead, and what may still be in this machine's buffers
+gets time to get away. A node that reads no further from a connection would not see that request, so
+it says every quarter of a second that it is there (`STILL_HERE` in `net.rs`).
+
 A client (`zeta-client`, or the Go one, §2.1) keeps one multiplexed connection per node,
 a leader hint per group, a session per keyspace it writes to, and its session
 timestamp (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to

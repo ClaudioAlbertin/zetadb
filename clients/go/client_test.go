@@ -806,10 +806,75 @@ func TestCanceledBatch(t *testing.T) {
 	require.ErrorIs(t, out[2].Err, context.Canceled)
 }
 
+// A node that takes long to answer is waited for, as it still says that it is
+// there. Once it falls silent, as if its machine were gone, a call goes to
+// another node soon after a second, long before its deadline.
+// spec: R-HA-3, R-API-5
+func TestANodeThatFallsSilentIsLeftAtOnce(t *testing.T) {
+	var silent atomic.Bool
+	slow, _ := fakeNode(t, func(*pb.Request) *pb.Response { return nil },
+		func(*pb.TopologyResponse) bool { return !silent.Load() },
+	)
+	other, _ := fakeServer(t, func(*pb.Request) *pb.Response {
+		return &pb.Response{Result: &pb.Response_Get{Get: &pb.GetResponse{}}}
+	})
+	c := connect(t, slow, other)
+	// The first seed says that it leads.
+	get := func(timeout time.Duration) (error, time.Duration) {
+		start := time.Now()
+		_, err := c.WithTimeout(timeout).Get(t.Context(), "k", Key(1))
+		return err, time.Since(start)
+	}
+	err, took := get(3 * time.Second)
+	require.NotErrorIs(t, err, ErrNotFound)
+	require.GreaterOrEqual(t, took, 3*time.Second, "given up")
+
+	c.shared.setLeader(0, slow)
+	time.AfterFunc(700*time.Millisecond, func() { silent.Store(true) })
+	err, took = get(20 * time.Second)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.GreaterOrEqual(t, took, time.Second)
+	// It may be asked once more, over a new connection.
+	require.Less(t, took, 5*time.Second)
+}
+
+// A sign of life that has to wait behind a large write gets the time that takes
+// over a slow link, and one behind a write that is stuck does not wait forever.
+// spec: R-HA-3
+func TestALargeWriteGivesTheNodeLonger(t *testing.T) {
+	start := time.Now()
+	asked := func(unheard int) *conn {
+		return &conn{
+			silentSince: start,
+			asked:       start.Add(maxSilence / 2),
+			unheard:     unheard,
+		}
+	}
+	end := func(c *conn) int {
+		c.askedOutLocked()
+		return int(c.nextLocked().Sub(start).Seconds())
+	}
+	require.Equal(t, 1, end(asked(200)))
+	require.Equal(t, 4, end(asked(3*slowest+slowest/2)))
+	require.Equal(t, 4, end(asked(1<<30)), "what cannot be buffered counts")
+
+	c := asked(1 << 30)
+	require.Equal(t, start.Add(maxSilence*3/2), c.nextLocked())
+	c.wrote = start.Add(maxSilence * 5)
+	require.Equal(t, start.Add(maxSilence*6), c.nextLocked())
+	c.pending = map[uint64]chan *pb.Response{}
+	c.heardLocked()
+	require.True(t, c.silentSince.IsZero())
+	require.Zero(t, c.unheard)
+}
+
 // A client whose calls all end sooner than a second still gives up on a
 // node that has stopped answering.
 func TestSilentConnectionIsReplaced(t *testing.T) {
-	addr, conns := fakeServer(t, func(*pb.Request) *pb.Response { return nil })
+	asked := 0
+	addr, conns := fakeNode(t, func(*pb.Request) *pb.Response { return nil },
+		func(*pb.TopologyResponse) bool { asked++; return asked == 1 },
+	)
 	c := connect(t, addr)
 	for range 8 {
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)

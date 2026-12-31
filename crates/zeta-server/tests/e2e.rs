@@ -722,12 +722,19 @@ async fn raw_request(
     req: &zeta_proto::pb::Request,
     no_forward: bool,
 ) -> zeta_proto::pb::Response {
-    use prost::Message;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use zeta_proto::{self as wire, pb};
+    use tokio::io::AsyncWriteExt;
     let mut out = bytes::BytesMut::new();
-    wire::request_frame(&mut out, 1, no_forward, req.clone());
+    zeta_proto::request_frame(&mut out, 1, no_forward, req.clone());
     s.write_all(&out).await.unwrap();
+    let r = raw_response(s).await;
+    assert_eq!(r.id, 1);
+    r
+}
+
+async fn raw_response(s: &mut tokio::net::TcpStream) -> zeta_proto::pb::Response {
+    use prost::Message;
+    use tokio::io::AsyncReadExt;
+    use zeta_proto::{self as wire, pb};
     // The frame's tag, its length as a varint, then the frame.
     let mut prefix = wire::FramePrefix::default();
     let len = loop {
@@ -738,12 +745,63 @@ async fn raw_request(
     let mut body = vec![0u8; len];
     s.read_exact(&mut body).await.unwrap();
     match pb::Frame::decode(&body[..]).unwrap().body {
-        Some(pb::frame::Body::Response(r)) => {
-            assert_eq!(r.id, 1);
-            r
-        }
+        Some(pb::frame::Body::Response(r)) => r,
         b => panic!("not a response: {b:?}"),
     }
+}
+
+/// While a connection has as many requests in hand as it may, the node reads
+/// nothing from it, so no question either. It says by itself that it is there.
+// spec: R-HA-3, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_reads_no_further_says_that_it_is_there() {
+    use tokio::io::AsyncWriteExt;
+    use zeta_proto::{self as wire, pb};
+    let (peers, data) = three_peers();
+    let cfg = |id| Config {
+        max_inflight_per_conn: 1,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    let node = nodes.remove(&leader).unwrap();
+    let c = Client::connect(node.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    // Alone it commits nothing, and writes wait until it is too late.
+    for (_, n) in nodes {
+        n.kill();
+    }
+    let mut s = tokio::net::TcpStream::connect(node.addr).await.unwrap();
+    let mut out = bytes::BytesMut::new();
+    for id in 1..=2u64 {
+        let put = wire::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![id],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
+        let req = pb::Request {
+            timeout_ms: 1500,
+            op: Some(put),
+            ..Default::default()
+        };
+        wire::request_frame(&mut out, id, false, req);
+    }
+    s.write_all(&out).await.unwrap();
+    let mut signs = 0;
+    loop {
+        let r = raw_response(&mut s).await;
+        if r.id > 0 {
+            break;
+        }
+        assert_eq!(r.result, None);
+        signs += 1;
+    }
+    // The first write has 1.5 s.
+    assert!((2..=6).contains(&signs), "{signs} signs of life");
+    node.kill();
 }
 
 /// A write sent twice in a session with the same sequence number, as a
