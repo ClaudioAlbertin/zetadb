@@ -172,13 +172,14 @@ func TestEveryFieldIsHandled(t *testing.T) {
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
 			"get_many batch delete_range set_ttl shards " +
 			"read_point", // Between nodes only.
-		"TopologyRequest":        "keyspaces",
-		"TopologyResponse":       "groups leaders placements max_request_bytes leads holders",
-		"Holders":                "slots",
-		"Placement":              "keyspace group",
-		"NodesRequest":           "action slots zone replication_factor groups",
+		"TopologyRequest":  "keyspaces",
+		"TopologyResponse": "groups leaders placements max_request_bytes leads holders",
+		"Holders":          "slots",
+		"Placement":        "keyspace group",
+		"NodesRequest": "action slots zone replication_factor groups " +
+			"region", // Between nodes only.,
 		"NodesResponse":          "nodes replication_factor groups",
-		"Node":                   "slot addr zone removed member live replicas",
+		"Node":                   "slot addr zone removed member live replicas region",
 		"ShardsRequest":          "move after use",
 		"MoveShard":              "keyspace group",
 		"ShardsResponse":         "shards more report",

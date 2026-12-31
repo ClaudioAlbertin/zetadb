@@ -1,6 +1,6 @@
 //! The meta group's table of nodes (R-REPL-4b): for each node, by its
-//! slot, whether it was removed from the cluster and the zone it last
-//! reported. Group leaders read it to take a removed node's replicas out
+//! slot, whether it was removed from the cluster and the zone and region it
+//! last reported. Group leaders read it to take a removed node's replicas out
 //! of their groups and never to add one back; an evacuation (R-HA-5)
 //! finds a zone's nodes in it, including nodes that are down.
 
@@ -21,27 +21,32 @@ pub struct NodeInfo {
     pub removed: bool,
     /// The zone it last reported (R-K8S-3); empty if none.
     pub zone: String,
+    /// The region it last reported (R-K8S-3); empty if none.
+    pub region: String,
 }
 
 impl NodeInfo {
     fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(1 + self.zone.len());
+        let mut v = Vec::with_capacity(2 + self.zone.len() + self.region.len());
         v.push(u8::from(self.removed));
+        // Invariant: a zone is at most MAX_ZONE_BYTES long.
+        v.push(u8::try_from(self.zone.len()).expect("a zone's length fits in a byte"));
         v.extend_from_slice(self.zone.as_bytes());
+        v.extend_from_slice(self.region.as_bytes());
         v
     }
 
     fn decode(b: &[u8]) -> Result<NodeInfo> {
-        let (&flag, zone) = b
-            .split_first()
-            .ok_or_else(|| Error::Corruption("empty node entry".into()))?;
-        if flag > 1 {
-            return Err(Error::Corruption("bad node entry".into()));
-        }
+        let bad = || Error::Corruption("bad node entry".into());
+        let &[flag @ (0 | 1), len, ref names @ ..] = b else {
+            return Err(bad());
+        };
+        let (zone, region) = names.split_at_checked(len.into()).ok_or_else(bad)?;
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
         Ok(NodeInfo {
             removed: flag == 1,
-            zone: String::from_utf8(zone.to_vec())
-                .map_err(|_| Error::Corruption("node zone is not UTF-8".into()))?,
+            zone: text(zone)?,
+            region: text(region)?,
         })
     }
 }
@@ -53,11 +58,17 @@ pub enum NodeChange {
     Remove(Vec<u64>),
     /// Admit these removed nodes again.
     Admit(Vec<u64>),
-    /// Record that node `slot` runs in `zone`.
-    Zone(u64, String),
+    /// Record where node `slot` runs. Of an empty zone or region, what was
+    /// recorded stays, as the node could not tell this time; but no region
+    /// stays with another zone than the one it was recorded with.
+    Located {
+        slot: u64,
+        zone: String,
+        region: String,
+    },
 }
 
-/// Nodes one change names at most, and the longest zone name.
+/// Nodes one change names at most, and the longest name of a zone or region.
 pub const MAX_NODE_CHANGE: usize = 256;
 pub const MAX_ZONE_BYTES: usize = 128;
 
@@ -121,7 +132,8 @@ impl Db {
 
     /// In the meta group: apply `change` to the table of nodes, as the
     /// command at log index `at`. Removing a removed node or admitting a
-    /// present one changes nothing; so does recording the zone it has.
+    /// present one changes nothing; so does recording the zone and region
+    /// it has.
     pub fn change_nodes_at(&self, change: &NodeChange, at: Option<u64>) -> Result<()> {
         if self.sys != layout::system_ks(layout::META_GROUP) {
             return Err(Error::InvalidArgument(
@@ -130,11 +142,11 @@ impl Db {
         }
         let slots = match change {
             NodeChange::Remove(s) | NodeChange::Admit(s) => s.clone(),
-            NodeChange::Zone(s, zone) => {
-                if zone.len() > MAX_ZONE_BYTES {
-                    return Err(Error::LimitExceeded("zone name"));
+            NodeChange::Located { slot, zone, region } => {
+                if zone.len().max(region.len()) > MAX_ZONE_BYTES {
+                    return Err(Error::LimitExceeded("name of a zone or region"));
                 }
-                vec![*s]
+                vec![*slot]
             }
         };
         if slots.len() > MAX_NODE_CHANGE {
@@ -151,7 +163,15 @@ impl Db {
                 match change {
                     NodeChange::Remove(_) => info.removed = true,
                     NodeChange::Admit(_) => info.removed = false,
-                    NodeChange::Zone(_, zone) => info.zone = zone.clone(),
+                    NodeChange::Located { zone, region, .. } => {
+                        if !zone.is_empty() && *zone != info.zone {
+                            info.zone.clone_from(zone);
+                            info.region.clear();
+                        }
+                        if !region.is_empty() {
+                            info.region.clone_from(region);
+                        }
+                    }
                 }
                 tx.insert(&layout::node_key(slot), &info.encode())?;
                 next.insert(slot, info);
@@ -176,11 +196,17 @@ mod tests {
             NodeInfo {
                 removed: true,
                 zone: "eu-west-1b".into(),
+                region: "eu-west-1".into(),
+            },
+            NodeInfo {
+                region: "eu-west-1".into(),
+                ..Default::default()
             },
         ] {
             assert_eq!(NodeInfo::decode(&info.encode()).unwrap(), info);
         }
         assert!(NodeInfo::decode(&[]).is_err());
-        assert!(NodeInfo::decode(&[2]).is_err());
+        assert!(NodeInfo::decode(&[2, 0]).is_err());
+        assert!(NodeInfo::decode(&[0, 2, b'a']).is_err());
     }
 }

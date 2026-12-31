@@ -227,11 +227,12 @@ fn status(ctx: &Ctx) -> String {
     let up = ctx.started.elapsed().as_secs();
     let _ = writeln!(
         out,
-        "zeta {} · node {} · replica {} · zone {} · up {}h {}m {}s",
+        "zeta {} · node {} · replica {} · zone {} · region {} · up {}h {}m {}s",
         env!("CARGO_PKG_VERSION"),
         ctx.cfg.id,
         ctx.id,
         ctx.cfg.zone.as_deref().unwrap_or("unknown"),
+        ctx.cfg.region.as_deref().unwrap_or("unknown"),
         up / 3600,
         up / 60 % 60,
         up % 60

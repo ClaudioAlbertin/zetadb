@@ -369,8 +369,8 @@ In order of benefit (step 10 may come at any time), after the first, which the o
 
 | Step | What | Gated | Done when |
 |---|---|---|---|
-| 1 | **Regions are known.** Nodes learn their region, and clients their zone; clients need theirs only in step 4. Shown in `zeta nodes`, `/status`, metrics. The simulator gets distances between nodes. | yes, setting | A cluster shows its regions; a client on Kubernetes 1.35 needs only the manifest |
-| 2 | **Homes and leaders.** `zeta home`, the home of a keyspace, leaders by the list, also in planned restarts; the flaws of §4 | yes | The simulation loses and returns regions under constant writes, leaders end where the list says, and failed hand-overs do not repeat at once |
+| 1 | **Regions are known.** Nodes learn their region, and clients their zone; clients need theirs only in step 4. Shown in `zeta nodes`, `/status`, metrics. | yes, setting | A cluster shows its regions; a client on Kubernetes 1.35 needs only the manifest |
+| 2 | **Homes and leaders.** `zeta home`, the home of a keyspace, leaders by the list, also in planned restarts; the flaws of §4 | yes | The simulation loses and returns regions under constant writes, leaders end where the list says, and failed hand-overs do not repeat at once. For this, its nodes get regions with set distances between them |
 | 3 | **Copies by region,** the meta group's voters too; `zeta region evacuate`; `zeta_group_survives_region` | yes | In the simulation, losing any one region of three stops no group |
 | 4 | **Scans by region** (#272) | no | Both clients' tests show the three cases |
 | 5 | **Strong reads do not wait for writes that nobody can have seen** | yes | The simulation covers each case of §5, also a follower that is ahead of its leader, and fails if one is left out |

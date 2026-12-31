@@ -33,6 +33,7 @@ use opentelemetry_sdk::trace::{
     SpanProcessor as _,
 };
 
+use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::logs::Outage;
 use crate::metrics;
@@ -76,7 +77,8 @@ struct Counts {
 
 impl Exporter {
     /// Export to the collector at `url`, as [`endpoint`] made it.
-    pub(crate) fn start(url: &str, node: u64, zone: Option<&str>) -> Result<Exporter, String> {
+    pub(crate) fn start(url: &str, cfg: &Config) -> Result<Exporter, String> {
+        let node = cfg.id;
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
@@ -108,7 +110,12 @@ impl Exporter {
             KeyValue::new("service.instance.id", node.to_string()),
             KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
         ];
-        about.extend(zone.map(|z| KeyValue::new("cloud.availability_zone", z.to_string())));
+        for (key, place) in [
+            ("cloud.availability_zone", &cfg.zone),
+            ("cloud.region", &cfg.region),
+        ] {
+            about.extend(place.clone().map(|p| KeyValue::new(key, p)));
+        }
         queue.set_resource(&Resource::builder_empty().with_attributes(about).build());
         Ok(Exporter {
             queue,

@@ -1749,3 +1749,10 @@ An experiment without leaders did twice as many scans, as all three nodes ran th
 - **An index with the timestamp.** In an idle group a follower learns only once a second that nothing comes before a timestamp.
 - **The cursor names the node,** which holds the snapshot. A hash of the scan sent all scans of one shape to one node.
 - **Given up:** a strong scan whose pages a load balancer spreads has only the history window, unless the leader served its first page.
+
+## E-0349 · 2026-12-31 · Decision · Regions: one home for all leaders, and a region for each node
+
+The owner approved [proposals/regions.md](proposals/regions.md), which has what was rejected and why: over three regions, all leaders beside the application, and copies as 2+2+1, or 1+1+1 in three near regions as the affordable start.
+
+- **New settings,** `ZETA_REGION` for nodes and `ZETA_ZONE` for clients, as only the platform knows them. Kubernetes fills them in. A region cannot be told from a zone's name, as each cloud has names of its own.
+- **Learned:** the simulator's ticks are ten times as fast as real ones, so its usual delays are already round trips of 20 to 300 ms.

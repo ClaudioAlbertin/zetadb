@@ -1256,12 +1256,19 @@ impl Driver {
             Action::List | Action::Replicate | Action::Groups => {
                 return Err(Error::InvalidArgument("that changes no node".into()));
             }
-            Action::Zone => {
+            Action::Located => {
+                let longest = req.zone.len().max(req.region.len());
+                let told = (1..=zeta_core::db::MAX_ZONE_BYTES).contains(&longest);
                 return match req.slots.as_slice() {
-                    [slot] if !req.zone.is_empty() => Ok(NodeChange::Zone(*slot, req.zone)),
-                    _ => Err(Error::InvalidArgument(
-                        "a zone report names one node and its zone".into(),
-                    )),
+                    [slot] if told => Ok(NodeChange::Located {
+                        slot: *slot,
+                        zone: req.zone,
+                        region: req.region,
+                    }),
+                    _ => Err(Error::InvalidArgument(format!(
+                        "say of one node in which zone or region it runs, in at most {} bytes each",
+                        zeta_core::db::MAX_ZONE_BYTES
+                    ))),
                 };
             }
             Action::Admit => {

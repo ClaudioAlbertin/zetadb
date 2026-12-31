@@ -1,6 +1,6 @@
 {{- $name := include "zeta.fullname" . -}}
 {{- /* The one permission a node needs: reading the Kubernetes node it runs
-       on, for its zone label (R-K8S-3). Nodes are cluster-wide, so this
+       on, for its zone and region labels (R-K8S-3). Nodes are cluster-wide, so this
        takes a ClusterRole; it grants nothing else. */ -}}
 apiVersion: v1
 kind: ServiceAccount

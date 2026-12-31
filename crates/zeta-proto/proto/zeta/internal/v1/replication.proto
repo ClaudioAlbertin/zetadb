@@ -98,19 +98,20 @@ message InstallCatalog {
   uint64 after = 3;
 }
 
-// Remove nodes from the cluster, admit removed ones again, or record a
-// node's zone (Db::change_nodes_at).
+// Remove nodes from the cluster, admit removed ones again, or record
+// where a node runs (Db::change_nodes_at).
 message NodeChange {
   enum Kind {
     KIND_UNSPECIFIED = 0;
     REMOVE = 1;
     ADMIT = 2;
-    ZONE = 3;
+    LOCATED = 3;
   }
   Kind kind = 1;
   repeated uint64 slots = 2;
-  // ZONE only, for its one slot.
+  // LOCATED only, for its one slot. Of an empty one, what was recorded stays.
   string zone = 3;
+  string region = 4;
 }
 
 // Change where groups are to be (Db::change_placement_at), planned against

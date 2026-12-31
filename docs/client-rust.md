@@ -809,7 +809,7 @@ unaffected.
 flowchart LR
     App["Your application"]
     Leader["Group leader"]
-    Replica["A replica<br/>(in your zone, with with_zone)"]
+    Replica["A replica<br/>(in your zone, if the client knows it)"]
     App -- "Strong get" --> Leader
     App -- "Session, Bounded, AsOf, and all scans" --> Replica
     Replica -- "fresh enough: answers" --> App
@@ -860,10 +860,22 @@ history is kept for about 30 seconds, unless the operator sets another time
 Scans, and reads that are not strong, are spread over the live nodes that hold
 the data. To send
 them to those in the zone your application runs in instead, which is cheaper and
-faster in most clouds, name the zone:
+faster in most clouds, set the environment variable `ZETA_ZONE` to that zone.
+The client reads it when it connects. Kubernetes 1.35 and later can fill it in, in
+the manifest of your application:
+
+```yaml
+env:
+  - name: ZETA_ZONE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['topology.kubernetes.io/zone']
+```
+
+Or name the zone in the code, which goes before the variable:
 
 ```rust
-let db = db.with_zone(&std::env::var("ZETA_ZONE").unwrap_or_default());
+let db = db.with_zone("eu-west-1a");
 ```
 
 The client follows the cluster: while it sends such reads, it lists the nodes
@@ -1134,7 +1146,7 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 
 | Call | What it does |
 |---|---|
-| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
+| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, `region`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
 | `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster, or of the nodes that vote in the meta group. |
 | `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
 | `evacuate_zone(zone)` | Removes every node of a zone. |

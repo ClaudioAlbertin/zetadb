@@ -712,17 +712,18 @@ pub fn node_change_to_pb(c: &zeta_core::NodeChange) -> ipb::NodeChange {
         C::Remove(s) => ipb::NodeChange {
             kind: Kind::Remove as i32,
             slots: s.clone(),
-            zone: String::new(),
+            ..Default::default()
         },
         C::Admit(s) => ipb::NodeChange {
             kind: Kind::Admit as i32,
             slots: s.clone(),
-            zone: String::new(),
+            ..Default::default()
         },
-        C::Zone(slot, zone) => ipb::NodeChange {
-            kind: Kind::Zone as i32,
+        C::Located { slot, zone, region } => ipb::NodeChange {
+            kind: Kind::Located as i32,
             slots: vec![*slot],
             zone: zone.clone(),
+            region: region.clone(),
         },
     }
 }
@@ -733,9 +734,13 @@ pub fn node_change_from_pb(c: ipb::NodeChange) -> Result<zeta_core::NodeChange, 
     Ok(match Kind::try_from(c.kind) {
         Ok(Kind::Remove) => C::Remove(c.slots),
         Ok(Kind::Admit) => C::Admit(c.slots),
-        Ok(Kind::Zone) => match c.slots.as_slice() {
-            [slot] => C::Zone(*slot, c.zone),
-            _ => return Err(bad("a zone change names one node")),
+        Ok(Kind::Located) => match c.slots.as_slice() {
+            [slot] => C::Located {
+                slot: *slot,
+                zone: c.zone,
+                region: c.region,
+            },
+            _ => return Err(bad("where a node runs is told for one node")),
         },
         _ => return Err(bad("unknown node change")),
     })

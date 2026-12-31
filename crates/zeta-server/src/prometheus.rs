@@ -184,10 +184,12 @@ fn node(ctx: &Ctx, page: &mut Page) {
     page.family(
         "zeta_node_info",
         Gauge,
-        "This node's id, and the zone it runs in, empty if unknown (R-K8S-3).",
+        "This node's id, and the zone and region it runs in, empty if unknown (R-K8S-3).",
     );
     let zone = ctx.cfg.zone.as_deref().unwrap_or_default();
-    let labels: [(_, &dyn Display); 2] = [("node", &ctx.cfg.id), ("zone", &zone)];
+    let region = ctx.cfg.region.as_deref().unwrap_or_default();
+    let labels: [(_, &dyn Display); 3] =
+        [("node", &ctx.cfg.id), ("zone", &zone), ("region", &region)];
     page.sample(&labels, true);
     page.gauge(
         "zeta_ready",

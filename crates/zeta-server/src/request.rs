@@ -1389,6 +1389,7 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
                 slot,
                 addr: ctx.peer_addr(slot).unwrap_or_default(),
                 zone: info.map(|n| n.zone.clone()).unwrap_or_default(),
+                region: info.map(|n| n.region.clone()).unwrap_or_default(),
                 removed: info.is_some_and(|n| n.removed),
                 member: members.iter().any(|&v| slot_of(v) == slot),
                 // This node is live: it is answering.

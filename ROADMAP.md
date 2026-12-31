@@ -271,9 +271,9 @@ Still to do:
     and checked in every mode by both simulators under faults, in the
     single-group one by the linearizability checker too (E-0283);
     idle groups, when read at followers are advanced every 200 ms (E-0154);
-    reads go to the client's zone once it names it (E-0155).
-    Left out: the client does not find its own zone, and does not report
-    the timestamps of a batch's reads.
+    reads go to the client's zone, which it or `ZETA_ZONE` names (E-0155,
+    E-0349). Left out: the client does not report the timestamps of a
+    batch's reads.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
   - ~~Filters on scans (R-API-12)~~: done (E-0344). Left, if they are needed:
@@ -310,7 +310,7 @@ Still to do:
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves
-  health, readiness, Prometheus metrics (including the node's zone) and
+  health, readiness, Prometheus metrics (including the node's zone and region) and
   a status page; logs are JSON lines on stderr (R-OBS-2, E-0147).
   Requests are measured by stage, and slow ones explained across nodes by a
   trace id (R-OBS-4, R-OBS-5, E-0242), and traces are exported to an
@@ -356,7 +356,7 @@ Still to do:
 - **Regions (R-HA-6).** Three regions, with all leaders beside the
   application ([proposals/regions.md](proposals/regions.md), approved
   2026-12-31). To do, each a pull request, numbered as there:
-  1. nodes know their region, and clients their zone;
+  1. nodes know their region, and clients their zone: done;
   2. homes: an operator names regions, and leaders go there and return;
   3. copies by region, also for the meta group;
   4. scans go to a copy in the client's region (#272);

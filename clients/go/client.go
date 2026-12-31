@@ -33,6 +33,7 @@ package zeta
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,7 +60,8 @@ type Client struct {
 	// timeout is nil unless WithTimeout set it.
 	timeout *time.Duration
 	mode    ReadMode
-	// zone is where the client runs; empty: it did not say.
+	// zone is where the client runs, as ZETA_ZONE or WithZone said; empty:
+	// neither did.
 	zone string
 	// trace is what its requests are part of, or empty.
 	trace []byte
@@ -109,6 +111,7 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 		return nil, invalid("no seed addresses")
 	}
 	c := &Client{
+		zone: os.Getenv("ZETA_ZONE"),
 		shared: &shared{
 			seeds:       append([]string(nil), seeds...),
 			closed:      make(chan struct{}),
@@ -160,10 +163,11 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 	return &h
 }
 
-// WithZone returns a handle whose reads in every mode but strong go to the
-// live nodes in zone, the zone this client runs in, which are nearest. While
+// WithZone returns a handle whose scans, and reads in every mode but strong, go
+// to the live nodes in zone, the zone this client runs in, which are nearest. While
 // none there holds the data, or if the zone is empty, they go to any live node
-// that does.
+// that does. A client that is told no zone takes it from the environment
+// variable ZETA_ZONE, if set.
 func (c *Client) WithZone(zone string) *Client {
 	h := *c
 	h.zone = zone

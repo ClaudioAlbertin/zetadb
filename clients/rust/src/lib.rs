@@ -128,10 +128,11 @@ impl Client {
         self.raw.session_ts().into()
     }
 
-    /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone`, the zone this client runs in, which are nearest. While none
+    /// A handle whose scans, and reads in every mode but `Strong`, go to the
+    /// live nodes in `zone`, the zone this client runs in, which are nearest. While none
     /// there holds the data, or if the zone is empty, they go to any live
-    /// node that does.
+    /// node that does. A client that is told no zone takes it from the
+    /// environment variable `ZETA_ZONE`, if set.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             raw: self.raw.with_zone(zone),

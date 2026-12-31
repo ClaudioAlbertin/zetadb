@@ -24,7 +24,7 @@
   coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and scans in all of
-  them (R-HA-7), and clients can prefer replicas in their own zone. Scans hold their snapshot across
+  them (R-HA-7), and clients prefer replicas in their own zone if they know it. Scans hold their snapshot across
   pages, and can filter on further keys (R-API-12). Bulk reads, writes
   and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
@@ -46,7 +46,7 @@
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again,
   evacuates a zone and changes the replication factor (R-REPL-4b, R-HA-5,
-  R-HA-1). Nodes learn their own zone.
+  R-HA-1). Nodes learn their own zone and region; nothing goes by regions yet.
 - On one node in containers of 2 CPUs, the newest full comparison has
   Zeta ahead of Postgres on six of seven workloads, from 1.35× on the mix
   to 9.2× on placing orders (W8); the index scan trails at 0.75×
@@ -186,7 +186,7 @@ timestamp (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Which
 nodes hold a group it learns from the topology answer, on connecting and
 with its list of live nodes (E-0258). Reads
-from the client's zone are E-0155. A node it cannot connect to gets no such
+from the client's zone, which the application or `ZETA_ZONE` names, are E-0155. A node it cannot connect to gets no such
 read until the next list. Once it has a list, a scan sends all its pages to
 the node that got the first, because that node holds the scan's snapshot (E-0152): the client puts
 its slot before the server's cursor.
@@ -336,8 +336,8 @@ its periodic work. The rest:
   repeat, and says once when the link to a node goes and comes, with a warning
   if it stays away. `--log-level` sets the level, for Zeta's own lines
   below INFO only.
-- **Zone** (`zone.rs`, R-K8S-3): `ZETA_ZONE`, or the zone label of the
-  pod's Kubernetes node, read from the API server at startup.
+- **Zone and region** (`zone.rs`, R-K8S-3): `ZETA_ZONE` and `ZETA_REGION`, or
+  the labels of the pod's Kubernetes node, read from the API server at startup.
 - **Deletions** (E-0228): a task adds up what the change feeds' deletions
   take every 5 s, for their retention by size (§3.10).
 - The binary allocates with jemalloc (E-0106).
@@ -432,7 +432,7 @@ starts with a number of four bytes: that of a shard, or that of a group.
 | Shard it gave away | `sys · 17u16 · ks(u32)` | the group that got it (u32 BE), in which term (u32 BE), and the keyspace's name |
 | Metadata | `sys · 1u16 · name` | e.g. `applied_index`, `last_version`, `catalog_version`, `catalog_installs`; in the meta group also `directory_version` |
 | Directory (R-PART-6) | `0 · 11u16 · name`, meta group only | `KeyspaceDef`, which names the group that owns the keyspace |
-| Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), then the zone it reported (§3.6) |
+| Table of nodes (R-REPL-4b) | `0 · 12u16 · slot(u64 BE)`, meta group only | removed flag (one byte), the length of the zone it reported (one byte), the zone, then the region (§3.6) |
 | Table of placements (R-PART-7) | `0 · 15u16 · group(u32 BE)`, meta group only | the version of the entry, the latest one the group carried out, how many replicas the group is to have, then those and the ones leaving, each with its id and its node's (§3.6). Under group 0: the table's version, the replication factor and how many groups are in use |
 | Ordered group (E-0309) | `sys · 16u16 · id(birth u64 BE, nonce u64 BE)` | a transaction that is waiting or remembered (protobuf `OrderRow`); under no id, how far the group has closed and reserved time (`OrderMarks`). The metadata key `ordered` says that the group began to order. What changed last may be only in the replica's memory (§3.2, E-0315) |
 
@@ -1756,10 +1756,10 @@ counts as lost, so that a replica only just placed there goes elsewhere, after
 #### Removing and admitting nodes (R-REPL-4b, E-0150)
 
 The meta group holds a table of nodes (`NODES_INDEX`,
-`zeta_core::db::nodes`): by slot, whether the node was removed and its
-zone. Each `Db` caches it. It changes only through a `NodeChange` log
-command, proposed for a client's `nodes` request or for a node's zone
-report (`report_zone`, every 10 s until the table has it).
+`zeta_core::db::nodes`): by slot, whether the node was removed, its zone
+and its region. Each `Db` caches it. It changes only through a `NodeChange` log
+command, proposed for a client's `nodes` request or for a node's
+report of where it runs (`report_location`, every 10 s until the table has it).
 
 This is a slot's life in that table:
 
@@ -2290,7 +2290,7 @@ a varint takes 8 or 9 bytes.
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | how many groups the node knows, leaders, nodes holding each group, keyspace groups |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
-| `nodes` | 25 | list, remove, admit, evacuate a zone, report a zone, change the replication factor or how many groups are in use |
+| `nodes` | 25 | list, remove, admit, evacuate a zone, report where a node runs, change the replication factor or how many groups are in use |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |

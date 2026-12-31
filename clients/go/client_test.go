@@ -1143,6 +1143,20 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 	require.EqualValues(t, 2, out[3].Version)
 }
 
+// A client that is told no zone takes the one in its environment.
+// spec: R-CONS-3
+func TestTheZoneComesFromTheEnvironment(t *testing.T) {
+	t.Setenv("ZETA_ZONE", "test-zone")
+	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return nil },
+		func(*pb.TopologyResponse) bool { return true })
+	c, err := Connect(t.Context(), addr)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	assert.Equal(t, "test-zone", c.zone)
+	assert.Equal(t, "b", c.WithZone("b").zone)
+	assert.Empty(t, c.WithZone("").zone)
+}
+
 // Reads that need not be strong go to every live node, not only to the seeds,
 // and with a zone to those in it; but to one holding the group before any
 // other. All follow the cluster.
@@ -1178,7 +1192,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	c, err := Connect(t.Context(), list[0].Addr)
 	require.NoError(t, err)
 	t.Cleanup(c.Close)
-	c = c.WithReadMode(ReadSession())
+	c = c.WithReadMode(ReadSession()).WithZone("")
 	// The nodes that 30 reads of a keyspace reach, once the list has come.
 	reachedFor := func(c *Client, ks string, want [3]int) {
 		t.Helper()

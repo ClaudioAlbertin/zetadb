@@ -202,8 +202,9 @@ const (
 	NodesRequest_ADMIT NodesRequest_Action = 2
 	// Remove every node of zone `zone`, as REMOVE does.
 	NodesRequest_EVACUATE NodesRequest_Action = 3
-	// Between nodes only: node `slots[0]` runs in zone `zone`.
-	NodesRequest_ZONE NodesRequest_Action = 4
+	// Between nodes only: node `slots[0]` runs in zone `zone` and region
+	// `region`, of which one may be empty if it cannot tell.
+	NodesRequest_LOCATED NodesRequest_Action = 4
 	// Keep `replication_factor` replicas of each group from now on, or one on
 	// every node if there are fewer nodes. Replicas are added or taken out one
 	// after the other.
@@ -220,7 +221,7 @@ var (
 		1: "REMOVE",
 		2: "ADMIT",
 		3: "EVACUATE",
-		4: "ZONE",
+		4: "LOCATED",
 		5: "REPLICATE",
 		6: "GROUPS",
 	}
@@ -229,7 +230,7 @@ var (
 		"REMOVE":    1,
 		"ADMIT":     2,
 		"EVACUATE":  3,
-		"ZONE":      4,
+		"LOCATED":   4,
 		"REPLICATE": 5,
 		"GROUPS":    6,
 	}
@@ -3407,8 +3408,10 @@ type NodesRequest struct {
 	Zone              string                 `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
 	ReplicationFactor uint32                 `protobuf:"varint,4,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
 	Groups            uint32                 `protobuf:"varint,5,opt,name=groups,proto3" json:"groups,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// LOCATED only.
+	Region        string `protobuf:"bytes,6,opt,name=region,proto3" json:"region,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodesRequest) Reset() {
@@ -3474,6 +3477,13 @@ func (x *NodesRequest) GetGroups() uint32 {
 		return x.Groups
 	}
 	return 0
+}
+
+func (x *NodesRequest) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
 }
 
 type NodesResponse struct {
@@ -3556,7 +3566,9 @@ type Node struct {
 	Live bool `protobuf:"varint,6,opt,name=live,proto3" json:"live,omitempty"`
 	// How many replicas of the other groups it has, those on their way in or
 	// out included (R-PART-7).
-	Replicas      uint32 `protobuf:"varint,7,opt,name=replicas,proto3" json:"replicas,omitempty"`
+	Replicas uint32 `protobuf:"varint,7,opt,name=replicas,proto3" json:"replicas,omitempty"`
+	// The region it reported; empty if none.
+	Region        string `protobuf:"bytes,8,opt,name=region,proto3" json:"region,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3638,6 +3650,13 @@ func (x *Node) GetReplicas() uint32 {
 		return x.Replicas
 	}
 	return 0
+}
+
+func (x *Node) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
 }
 
 // The shards, each of which holds a keyspace, and the groups that have them
@@ -5985,27 +6004,28 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\tPlacement\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\x05group\x18\x02 \x01(\rH\x00R\x05group\x88\x01\x01B\b\n" +
-	"\x06_group\"\x93\x02\n" +
+	"\x06_group\"\xae\x02\n" +
 	"\fNodesRequest\x124\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1c.zeta.v1.NodesRequest.ActionR\x06action\x12\x14\n" +
 	"\x05slots\x18\x02 \x03(\x04R\x05slots\x12\x12\n" +
 	"\x04zone\x18\x03 \x01(\tR\x04zone\x12-\n" +
 	"\x12replication_factor\x18\x04 \x01(\rR\x11replicationFactor\x12\x16\n" +
-	"\x06groups\x18\x05 \x01(\rR\x06groups\"\\\n" +
+	"\x06groups\x18\x05 \x01(\rR\x06groups\x12\x16\n" +
+	"\x06region\x18\x06 \x01(\tR\x06region\"_\n" +
 	"\x06Action\x12\b\n" +
 	"\x04LIST\x10\x00\x12\n" +
 	"\n" +
 	"\x06REMOVE\x10\x01\x12\t\n" +
 	"\x05ADMIT\x10\x02\x12\f\n" +
-	"\bEVACUATE\x10\x03\x12\b\n" +
-	"\x04ZONE\x10\x04\x12\r\n" +
+	"\bEVACUATE\x10\x03\x12\v\n" +
+	"\aLOCATED\x10\x04\x12\r\n" +
 	"\tREPLICATE\x10\x05\x12\n" +
 	"\n" +
 	"\x06GROUPS\x10\x06\"{\n" +
 	"\rNodesResponse\x12#\n" +
 	"\x05nodes\x18\x01 \x03(\v2\r.zeta.v1.NodeR\x05nodes\x12-\n" +
 	"\x12replication_factor\x18\x02 \x01(\rR\x11replicationFactor\x12\x16\n" +
-	"\x06groups\x18\x03 \x01(\rR\x06groups\"\xa4\x01\n" +
+	"\x06groups\x18\x03 \x01(\rR\x06groups\"\xbc\x01\n" +
 	"\x04Node\x12\x12\n" +
 	"\x04slot\x18\x01 \x01(\x04R\x04slot\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12\x12\n" +
@@ -6013,7 +6033,8 @@ const file_zeta_v1_zeta_proto_rawDesc = "" +
 	"\aremoved\x18\x04 \x01(\bR\aremoved\x12\x16\n" +
 	"\x06member\x18\x05 \x01(\bR\x06member\x12\x12\n" +
 	"\x04live\x18\x06 \x01(\bR\x04live\x12\x1a\n" +
-	"\breplicas\x18\a \x01(\rR\breplicas\"r\n" +
+	"\breplicas\x18\a \x01(\rR\breplicas\x12\x16\n" +
+	"\x06region\x18\b \x01(\tR\x06region\"r\n" +
 	"\rShardsRequest\x12&\n" +
 	"\x04move\x18\x01 \x01(\v2\x12.zeta.v1.MoveShardR\x04move\x12\x14\n" +
 	"\x05after\x18\x02 \x01(\tR\x05after\x12#\n" +

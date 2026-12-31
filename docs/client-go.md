@@ -383,7 +383,8 @@ each guarantees.
   tell the age of a read from it.
 - `db.WithZone(zone)` returns a handle that sends scans, and reads that are not strong, to
   the nodes in the application's own zone, while a live one there holds the
-  data. See
+  data. Without it, the environment variable `ZETA_ZONE` names the zone, if set
+  when the client connects. See
   [reading from your own zone](client-rust.md#reading-from-your-own-zone).
 
 ## Change feeds

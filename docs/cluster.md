@@ -138,9 +138,15 @@ clusters; nodes may differ while you change them with a rolling restart:
 Sizes are written `512B`, `512KiB`, `64MiB`, `2GiB`, and durations `30s`, `5m`,
 `1h`, `7d`.
 
-A node learns its zone from the environment variable `ZETA_ZONE`, or
-under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
-shows the zone on `/status` and as a label of `zeta_node_info` in its metrics.
+A node learns its zone and its region from the environment variables `ZETA_ZONE`
+and `ZETA_REGION`, or under Kubernetes from its node's labels
+`topology.kubernetes.io/zone` and `topology.kubernetes.io/region`. It
+shows both on `/status` and as labels of `zeta_node_info` in its metrics.
+Zones decide where replicas go (see
+[more nodes than replicas](#more-nodes-than-replicas)). A node that cannot tell its zone or region keeps the one it last
+reported in `zeta nodes`; to correct a wrong one, set the variable to the right
+one. With both variables set, a node does not ask Kubernetes. Regions are only
+shown so far, and Zeta is not made for clusters over several regions yet.
 
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
@@ -200,7 +206,7 @@ The chart sets up:
 - **topology spread**: pods spread evenly over zones, and at most one per
   node;
 - a **ServiceAccount** allowed to read nodes and nothing else, so each
-  pod can read its node's zone label;
+  pod can read its node's zone and region labels;
 - **probes** on the admin endpoint (below).
 
 Values:
@@ -255,7 +261,7 @@ for each group on each node.
 | `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
 | `zeta_recovering_groups` | With `--ack memory`, how many of this node's groups are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a group cannot reach its leader. |
 | `zeta_moving_groups` | How many groups are still moving a replica to another node, as this node last heard. 0 but for a while after nodes come or go, or the replication factor changes; one that stays above 0 means a move that cannot finish, usually because a node is down. |
-| `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
+| `zeta_node_info{node,zone,region}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
 | `process_start_time_seconds` | When the server started. A change is a restart. |
 
 A follower is behind by the entries between its leader's commit index and
@@ -486,7 +492,7 @@ zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
 
 Their replicas move to other nodes, one after the other, and every group keeps
 as many as it had; if there are too few nodes for that, it is on fewer.
-`zeta nodes` lists the nodes with their zones, replicas and states: `joining`,
+`zeta nodes` lists the nodes with their regions, zones, replicas and states: `joining`,
 `member`, `leaving` or `removed`, and `down` if the cluster does not hear from
 it. While a node
 is `leaving` it still serves, and `zeta nodes admit SLOT` keeps it. Once it is

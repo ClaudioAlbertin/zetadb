@@ -21,6 +21,8 @@ type Node struct {
 	Addr string
 	// Zone is the zone it reported; empty if none.
 	Zone string
+	// Region is the region it reported; empty if none.
+	Region string
 	// Removed from the cluster: it is leaving while it has Replicas or is a
 	// Member, and out after.
 	Removed bool
@@ -271,7 +273,7 @@ func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) 
 	var out []Node
 	for _, n := range list.GetNodes() {
 		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
-			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
+			Region: n.GetRegion(), Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
 			Replicas: n.GetReplicas(),
 		})
 	}

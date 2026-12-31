@@ -569,7 +569,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
   - [PROPOSED] **Nearest** (E-0155). A client sends scans, and reads in every
     mode but `strong`, to the live nodes, as the meta group's leader lists them
     (R-K8S-3), that hold the group (R-WIRE-2), in turn. One told the zone it
-    runs in sends them to those in that zone, while there are any. While no
+    runs in, by the application or else by the environment variable
+    `ZETA_ZONE`, sends them to those in that zone, while there are any. While no
     live node is known to hold the group, any will do. It lists the nodes
     again every 10 s while it sends such reads, and uses its seeds until it
     has the first list. One it cannot reach gets none until it lists them
@@ -1393,7 +1394,7 @@ The system tolerates, with no data loss:
     groups come to a node, new or empty, by the table of placements.
   - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta group
     keeps a table of nodes by slot: whether each was removed, and the
-    zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
+    zone and region it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
     removed; `zeta nodes admit SLOT...` lets them back in. A removed node's
     replicas move to other nodes first (R-PART-7), or if every other node has
     one, the group is on one node fewer. Only once no group has a replica there
@@ -1662,15 +1663,20 @@ The system tolerates, with no data loss:
   headless Service's DNS. The cluster forms once the expected initial size (the
   StatefulSet's replica count) is visible. Bootstrap MUST be safe against races:
   a restart or a partial view MUST NOT produce two clusters.
-- **R-K8S-3** **Zone awareness.** Each node finds out its zone from the
-  `topology.kubernetes.io/zone` label of its Kubernetes node, which needs only
-  minimal RBAC. An environment-variable override exists for other platforms. The
+- **R-K8S-3** **Zone and region awareness.** Each node finds out its zone and
+  its region from the labels `topology.kubernetes.io/zone` and
+  `topology.kubernetes.io/region` of its Kubernetes node, which needs only
+  minimal RBAC. Environment variables override them, for other platforms. The
   chart uses `topologySpreadConstraints` to spread pods across zones.
   - [PROPOSED] The node reads its Node object from the API server once at
-    startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE`
-    overrides it. A node without a zone runs without one. Each node
-    records its zone in the meta group's table of nodes (R-REPL-4b), so
-    that an evacuation finds a zone's nodes even while they are down.
+    startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE` and
+    `ZETA_REGION` override it. A node that finds no zone or no region runs
+    without. Each node records both in the meta group's table of nodes
+    (R-REPL-4b), so that an evacuation finds a zone's nodes even while they are
+    down. What a node cannot tell stays as it last
+    reported it, but no region stays with another zone.
+  - [PROPOSED] Nothing goes by regions yet: leaders, copies and scans are to
+    (`proposals/regions.md`).
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md. Limits that applications run into are

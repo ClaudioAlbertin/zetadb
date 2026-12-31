@@ -400,8 +400,9 @@ message NodesRequest {
     ADMIT = 2;
     // Remove every node of zone `zone`, as REMOVE does.
     EVACUATE = 3;
-    // Between nodes only: node `slots[0]` runs in zone `zone`.
-    ZONE = 4;
+    // Between nodes only: node `slots[0]` runs in zone `zone` and region
+    // `region`, of which one may be empty if it cannot tell.
+    LOCATED = 4;
     // Keep `replication_factor` replicas of each group from now on, or one on
     // every node if there are fewer nodes. Replicas are added or taken out one
     // after the other.
@@ -415,6 +416,8 @@ message NodesRequest {
   string zone = 3;
   uint32 replication_factor = 4;
   uint32 groups = 5;
+  // LOCATED only.
+  string region = 6;
 }
 
 message NodesResponse {
@@ -443,6 +446,8 @@ message Node {
   // How many replicas of the other groups it has, those on their way in or
   // out included (R-PART-7).
   uint32 replicas = 7;
+  // The region it reported; empty if none.
+  string region = 8;
 }
 
 // The shards, each of which holds a keyspace, and the groups that have them

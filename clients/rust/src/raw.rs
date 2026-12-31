@@ -42,6 +42,8 @@ pub struct Node {
     pub addr: String,
     /// The zone it reported; empty if none.
     pub zone: String,
+    /// The region it reported; empty if none.
+    pub region: String,
     /// Removed from the cluster: it is leaving while it has `replicas` or is
     /// a `member`, and out after.
     pub removed: bool,
@@ -76,7 +78,8 @@ pub struct Client {
     /// When that one call ends, once it has begun.
     ends: Option<Instant>,
     read_mode: ReadMode,
-    /// Where the client runs, if it said ([`Client::with_zone`]).
+    /// Where the client runs, if the environment variable `ZETA_ZONE` or the
+    /// application said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
     /// What its requests are part of ([`Client::with_trace`]).
     trace: Bytes,
@@ -254,7 +257,10 @@ impl Client {
             one_call: false,
             ends: None,
             read_mode: ReadMode::Strong,
-            zone: None,
+            zone: std::env::var("ZETA_ZONE")
+                .ok()
+                .filter(|z| !z.is_empty())
+                .map(Into::into),
             trace: Bytes::new(),
         };
         // Learn the groups, and fail fast if no seed is reachable at all.
@@ -361,9 +367,9 @@ impl Client {
         .map(|_| ())
     }
 
-    /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone` that hold the data, while there are any (R-CONS-3); with an
-    /// empty zone, to any that do.
+    /// A handle whose scans, and reads in every mode but `Strong`, go to the
+    /// live nodes in `zone` that hold the data, while there are any (R-CONS-3);
+    /// with an empty zone, to any that do. Without it, `ZETA_ZONE` names one.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             zone: (!zone.is_empty()).then(|| zone.into()),
@@ -558,6 +564,7 @@ impl Client {
                 slot: n.slot,
                 addr: n.addr,
                 zone: n.zone,
+                region: n.region,
                 removed: n.removed,
                 member: n.member,
                 live: n.live,
@@ -1599,6 +1606,29 @@ pub(crate) mod tests {
         assert!(matches!(out[2], Err(Error::UnknownOutcome(_))), "{out:?}");
     }
 
+    /// A client that is told no zone takes the one in its environment. A process
+    /// has one environment for all its tests, so this one runs itself again.
+    // spec: R-CONS-3
+    #[tokio::test]
+    async fn the_zone_comes_from_the_environment() {
+        const NAME: &str = "raw::tests::the_zone_comes_from_the_environment";
+        if std::env::var("ZETA_ZONE").as_deref() != Ok("test-zone") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("ZETA_ZONE", "test-zone")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let addr = fake_node(|_| None, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        assert_eq!(c.zone.as_deref(), Some("test-zone"));
+        assert_eq!(c.with_zone("b").zone.as_deref(), Some("b"));
+        assert_eq!(c.with_zone("").zone, None);
+    }
+
     /// Reads that need not be strong go to every live node, not only to the
     /// seeds, and with a zone to those in it; but to one holding the group
     /// before any other. All follow the cluster.
@@ -1644,7 +1674,7 @@ pub(crate) mod tests {
             });
         }
         let c = Client::connect(addrs[0]).await.unwrap();
-        let c = c.with_read_mode(ReadMode::Session);
+        let c = c.with_read_mode(ReadMode::Session).with_zone("");
         // The nodes that 30 reads of a keyspace reach, once the list has come.
         let reached_for = async |c: &Client, ks: &str| {
             c.shared.nodes.lock().unwrap().due = Instant::now();

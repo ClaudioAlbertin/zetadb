@@ -2426,9 +2426,9 @@ async fn metrics_are_well_formed_and_documented() {
 
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
-const METRIC_LABELS: [&str; 15] = [
-    "code", "dir", "le", "level", "link", "node", "op", "peer", "group", "reason", "stage",
-    "thread", "version", "work", "zone",
+const METRIC_LABELS: [&str; 16] = [
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "group", "reason", "region",
+    "stage", "thread", "version", "work", "zone",
 ];
 
 /// A node that restarts behind is not ready until it has applied what its
@@ -3929,24 +3929,28 @@ async fn the_meta_group_places_keyspaces_and_their_groups_install_them() {
     ));
 }
 
-/// A node reports the zone it was given on its status page and in its
-/// metrics; one without a zone says so.
+/// A node reports the zone and region it was given on its status page and in its
+/// metrics; one without them says so.
 // spec: R-K8S-3, R-OBS-3
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_reports_its_zone() {
     let server = Server::start(Config {
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some("eu-west-1b".into()),
+        region: Some("eu-west-1".into()),
         ..single_node_config()
     })
     .await
     .unwrap();
     let admin = server.admin_addr.unwrap();
     let (_, status) = admin_get(admin, "/status").await;
-    assert!(status.contains("zone eu-west-1b"), "{status}");
+    assert!(
+        status.contains("zone eu-west-1b · region eu-west-1 "),
+        "{status}"
+    );
     let (_, m) = admin_get(admin, "/metrics").await;
     assert!(
-        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\"} 1"),
+        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\",region=\"eu-west-1\"} 1"),
         "{m}"
     );
     server.kill();
@@ -3958,9 +3962,9 @@ async fn a_node_reports_its_zone() {
     .unwrap();
     let admin = server.admin_addr.unwrap();
     let (_, status) = admin_get(admin, "/status").await;
-    assert!(status.contains("zone unknown"), "{status}");
+    assert!(status.contains("zone unknown · region unknown"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(m.contains(",zone=\"\"} 1"), "{m}");
+    assert!(m.contains(",zone=\"\",region=\"\"} 1"), "{m}");
 }
 
 /// Nodes report their zones; removing nodes is refused when the nodes
@@ -3980,6 +3984,8 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         groups: 2,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some(zone(id)),
+        // One cannot tell its region.
+        region: (id != 4).then(|| "r".to_string()),
         replication_factor: 4,
         ..node_config(id, &peers, &data)
     };
@@ -4007,6 +4013,10 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member && n.live)
     })
     .await;
+    assert_eq!(
+        n.iter().map(|n| n.region.as_str()).collect::<Vec<_>>(),
+        ["r", "r", "r", ""]
+    );
     assert_eq!(
         n.iter().map(|n| n.zone.as_str()).collect::<Vec<_>>(),
         ["a", "a", "b", "c"]
