@@ -353,10 +353,27 @@ Still to do:
 - **Bulk operations.** Done: batched gets and writes, and range deletes in
   bounded steps (R-API-8, E-0157).
 
-- **Regions (R-HA-6, Q-24).** Replicas spread over regions need little
-  beyond placement and timeouts derived from measured round trips. Standby
-  regions with asynchronous replication need their own design: what is
-  shipped, how lag is bounded and reported, and how failover is decided.
+- **Regions (R-HA-6).** Three regions, with all leaders beside the
+  application ([proposals/regions.md](proposals/regions.md), approved
+  2026-12-31). To do, each a pull request, numbered as there:
+  1. nodes know their region, and clients their zone;
+  2. homes: an operator names regions, and leaders go there and return;
+  3. copies by region, also for the meta group;
+  4. scans go to a copy in the client's region (#272);
+  5. strong reads do not wait for writes nobody was told of (#277);
+  6. snapshots over long distances (#75);
+  7. a report of where requests come from, and an alert for leaders that are
+     away from home;
+  8. one cluster over several Kubernetes clusters: *waits*;
+  9. the near leader coordinates transactions between regions;
+  10. clients give up silent connections at once (#276).
+
+  Several regions are not to be recommended to users before 1 to 4, 6 and 10.
+
+- **A standby region (Q-24),** for those who can have only two regions. It may
+  fall behind a little, and a person switches to it. Needs its own design: how
+  the delay is reported, how all groups go back to one moment, and how the old
+  region is kept out when it returns.
 
 - **Deferred indexes (Q-25).** Indexes declared as filled in after the
   write is acknowledged, for queries that tolerate a short lag, such as

@@ -1,6 +1,6 @@
 # Proposal: zones and regions
 
-Date: 2026-12-30. Status: **for the owner to decide** (§11). Nothing of it is built.
+Date: 2026-12-30, updated 2026-12-31. Status: **approved by the owner on 2026-12-31**, with the answers in §11. [ROADMAP.md](../ROADMAP.md) says what is built.
 
 Builds on [multi-region.md](../research/multi-region.md) (other systems, distances) and on a reading of the code at 4fc54c8, marked **[code]**. The rest is **[analysis]**. The numbers in §2 and §9 are **calculated** from round trips between regions, without the time for disks and processors, which is a few milliseconds at most when a cluster is not busy. No benchmark was run for this.
 
@@ -32,6 +32,8 @@ flowchart LR
 - **Writes** take one round trip to the near region longer: about 22 ms between Ireland and Frankfurt, 13 ms between Virginia and Ohio.
 - **Losing a whole region loses nothing.** Another region takes over by itself, usually within 1 to 3 seconds. Clients can need up to 5 seconds today to notice (§7).
 - **One lost or restarted node** slows things down for some seconds at most. Then the other node at home leads, and all is as before. With three copies, the leader would stay in another region until the node is back.
+
+**Three nodes are the affordable start,** one in each region, best with all three regions near each other (row 3). They survive the loss of a region as well, but a node that restarts at home moves its leaders to another region until it is back. With Ireland, Paris and Frankfurt, reads then take 18 ms and writes 28 ms. Two nodes and `zeta replication 5` later make five of them.
 
 One region with three zones stays the default, and is enough for most applications. Zeta should be spread over regions only if the application has to survive the loss of one.
 
@@ -87,7 +89,7 @@ What each survives by itself, without losing an acknowledged write. The pauses a
 |---|---|
 | losing a region may stop the service until it is back | **1**, one region |
 | losing a region must neither lose data nor stop the service | **4**, 2+2+1 |
-| the same, but disk or traffic matters more than steady latency | 3: a restarted node moves its leaders to another region for a while |
+| the same, but cost matters more than steady latency | 3, with all three regions near each other: a restarted node moves its leaders to another region for a while |
 | two continents have data of their own | **7** |
 | writes must stay near 1 ms, and a second of lost writes in a disaster is acceptable | a standby region (R-HA-6, Q-24): not designed here, not built |
 
@@ -110,7 +112,7 @@ What it does give: the smaller region serves older reads nearby, and has a copy 
 
 **Clients** read `ZETA_ZONE` and `ZETA_REGION` too, unless the application says where it runs (`with_zone`, and a new `with_region`). A client that names neither works as well as one that is far from everything: correctly, and close to the best (§5).
 
-**On Kubernetes** pods carry both labels from version 1.35 on, so an application passes them on with two lines in its manifest and no permissions. The chart does the same for Zeta's nodes, and asks the API server only where the labels are missing. Then nothing needs to be configured in one region.
+**On Kubernetes** pods carry both labels from version 1.35 on, so an application passes them on with two lines in its manifest and no permissions. Zeta's own nodes go on asking the API server, which works on every version. So nothing needs to be configured in one region.
 
 **Between regions** there is usually one Kubernetes cluster in each. The chart cannot form one Zeta cluster out of those yet: it derives all peers from one StatefulSet. It needs two values: the number of the first node in this cluster, and the list of all nodes. That their pods reach each other is up to the operator, as with CockroachDB. Two things to watch:
 
@@ -363,18 +365,18 @@ Today's figures are high because leaders are spread over all three regions: a fi
 
 ## 10. Steps
 
-In order of benefit, after the first, which the others need. Each is one pull request, with its changes to the spec, both clients and the documents. "Gated" marks what needs the owner's approval: it changes a decided item, touches consensus, membership, leases or failover, or adds a setting.
+In order of benefit (step 10 may come at any time), after the first, which the others need. Each is one pull request, with its changes to the spec, both clients and the documents. "Gated" marks what needs the owner's approval: it changes a decided item, touches consensus, membership, leases or failover, or adds a setting.
 
 | Step | What | Gated | Done when |
 |---|---|---|---|
-| 1 | **Regions are known.** Nodes and clients learn zone and region; shown in `zeta nodes`, `/status`, metrics. The simulator gets distances between nodes. | yes, setting | A cluster shows its regions; a client on Kubernetes 1.35 needs only the manifest |
+| 1 | **Regions are known.** Nodes learn their region, and clients their zone; clients need theirs only in step 4. Shown in `zeta nodes`, `/status`, metrics. The simulator gets distances between nodes. | yes, setting | A cluster shows its regions; a client on Kubernetes 1.35 needs only the manifest |
 | 2 | **Homes and leaders.** `zeta home`, the home of a keyspace, leaders by the list, also in planned restarts; the flaws of §4 | yes | The simulation loses and returns regions under constant writes, leaders end where the list says, and failed hand-overs do not repeat at once |
 | 3 | **Copies by region,** the meta group's voters too; `zeta region evacuate`; `zeta_group_survives_region` | yes | In the simulation, losing any one region of three stops no group |
 | 4 | **Scans by region** (#272) | no | Both clients' tests show the three cases |
 | 5 | **Strong reads do not wait for writes that nobody can have seen** | yes | The simulation covers each case of §5, also a follower that is ahead of its leader, and fails if one is left out |
 | 6 | **Copies over long distances,** several pieces at once; the scan's wait | yes | In the simulation, a node 150 ms away takes over a group that is being written to |
 | 7 | **The report** of where requests come from, `zeta_group_away` | no | It names a keyspace led in the wrong region |
-| 8 | **The chart** over several Kubernetes clusters; the guide "Over several regions" | yes, setting | One Zeta cluster over three local Kubernetes clusters |
+| 8 | *Waits.* **The chart** over several Kubernetes clusters; the guide "Over several regions" | yes, setting | One Zeta cluster over three local Kubernetes clusters |
 | 9 | **The near leader coordinates** transactions across regions | no | A test counts the trips |
 | 10 | **Clients give up silent connections** at once (§7). Useful in one region too, and independent of the rest | no | In both clients' tests, a node that falls silent holds calls up for little more than 1 s |
 
@@ -382,7 +384,9 @@ In order of benefit, after the first, which the others need. Each is one pull re
 
 **One measurement** is worth making after step 5, in Docker with added delay as on 2026-12-30: reads, scans and the mixed workload with 22 ms and 68 ms between nodes, 20 s each, and three kills of the home region, timed from a client. It would confirm §9 and settle the target of 5 s. #273 should be understood before, as it may distort the result: in the same run, Postgres' reads, which ask no other node either, also had single ones of up to 6.5 ms. So the simulated delay may play a part.
 
-## 11. Decisions for the owner
+## 11. Decisions
+
+**The owner's answers, 2026-12-31:** yes to 1 to 6, but for the chart over several Kubernetes clusters (step 8), which waits. 7 stays open: a standby region that may fall behind a little would need a way for a person to switch to it, which is a design of its own. 8 is not built now.
 
 | | Question | Recommendation |
 |---|---|---|
