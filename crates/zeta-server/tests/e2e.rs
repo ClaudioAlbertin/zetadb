@@ -3987,8 +3987,9 @@ async fn groups_are_led_at_home() {
     for (region, n) in [("a", 300u64), ("b", 2700)] {
         let c = Client::connect_cluster(&seeds).await.unwrap();
         let c = c.with_region(region);
-        for i in 0..n {
-            c.put("k", tuple![i], b"v".to_vec()).await.unwrap();
+        c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+        for _ in 0..n {
+            c.get("k", &tuple![1u64]).await.unwrap();
         }
     }
     let used = async || {
@@ -4024,6 +4025,97 @@ async fn groups_are_led_at_home() {
 
     c.set_home(Some(2), &[]).await.unwrap();
     wait_led(&nodes, region, "aaa").await;
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A transaction across groups that are led in two regions goes to the leader in the
+/// client's region. So the only trips between the regions are those between the
+/// leaders: none of its requests goes to the other region.
+// spec: R-WIRE-2, R-PART-9, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_near_leader_coordinates_transactions_across_regions() {
+    let (peers, data) = three_peers();
+    let cfg = |id: u64| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(["a", "b", "c"][id as usize - 1].into()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 3 && n.iter().all(|n| !n.region.is_empty() && n.replicas == 2)
+    })
+    .await;
+    c.set_home(None, &["a", "b"]).await.unwrap();
+    c.set_home(Some(2), &["b", "a"]).await.unwrap();
+    for i in 0.. {
+        if group_leaders(&nodes, 3).await[1..] == [1, 2] {
+            break;
+        }
+        assert!(i < 3000, "not led at home");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.create_keyspace_with("here", &[], None, "").await.unwrap();
+    c.create_keyspace_with("there", &[], None, "b")
+        .await
+        .unwrap();
+    let put = |ks: &str, i: u64| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![i],
+        value: vec![1],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // How many transactions each node was sent.
+    let sent = async |id: u64| {
+        let (_, m) = admin_get(nodes[&id].admin_addr.unwrap(), "/metrics").await;
+        let count = "zeta_request_duration_seconds_count{op=\"txn\"}";
+        // Not there before the first one.
+        if m.contains(count) {
+            metric(&m, count)
+        } else {
+            0
+        }
+    };
+    let mut near = None;
+    // Both ways: the first group that it names is the far one, or the near one.
+    // And with nothing led in its region, to the first one's.
+    for (region, node, other) in [("b", 2, 1), ("a", 1, 2), ("c", 1, 2)] {
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        let c = c.with_region(region);
+        let run = async |i: u64| {
+            let txn = Txn {
+                conditions: vec![],
+                ops: vec![put("here", i), put("there", i)],
+            };
+            let r = c.txn(&txn).await.unwrap();
+            assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+        };
+        run(0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // The nodes are listed.
+        let before = (sent(node).await, sent(other).await, sent(3).await);
+        for i in 1..=20 {
+            run(i).await;
+        }
+        let after = (sent(node).await, sent(other).await, sent(3).await);
+        assert_eq!(after, (before.0 + 20, before.1, before.2), "{region}");
+        if region == "b" {
+            // Without the near leader, another node coordinates.
+            near = Some(c);
+        }
+    }
+    nodes.remove(&2).unwrap().kill();
+    let txn = Txn {
+        conditions: vec![],
+        ops: vec![put("here", 1), put("there", 1)],
+    };
+    let r = near.unwrap().txn(&txn).await.unwrap();
+    assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
     for (_, n) in nodes {
         n.kill();
     }

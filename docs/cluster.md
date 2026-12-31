@@ -621,7 +621,7 @@ zeta --server zeta-0.zeta-peers:7400 home eu-west-1 eu-central-1
   say their region. Those get no replicas until they do. If one that has some says none,
   replicas do not go by region at all.
 - Tell applications their region, so that their
-  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy,
+  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy, transactions across regions save a trip,
   and `zeta shards report` says what is used mostly in another region than it is led in.
 - `zeta_group_away` is for an alert if groups are led away from home for long.
 - To lead some keyspaces elsewhere, give one group a list of its own,

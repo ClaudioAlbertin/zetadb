@@ -266,6 +266,8 @@ If two groups are led in different regions, their leaders first agree on a time,
 
 "Both" holds if the near leader coordinates. Today, the leader of the first group that the transaction names does. If that is the distant one, it takes 158 ms instead of 91 (step 9).
 
+*Built (2026-12-31): a client that knows its region sends such a transaction to a leader there.*
+
 - **It costs hardly more than writing to the other region alone.** What is expensive is that the data is there.
 - **Records in it are held up.** Until it is decided, a strong read or write of the same record waits, also of clients that are near. So a record that many use, such as a total or a stock level, should not be part of such transactions often.
 - **A node coordinates at most 1,024 of them at once** **[code]**, so about 11,000 a second at 91 ms. More than that wait, and are refused if it lasts. That should be enough for transactions that are meant to be rare.

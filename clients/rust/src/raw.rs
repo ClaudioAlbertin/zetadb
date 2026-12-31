@@ -262,6 +262,9 @@ struct LiveNodes {
     leaders: Vec<String>,
     /// The slots of the nodes holding each group; empty if unknown.
     holders: Vec<pb::Holders>,
+    /// The group of each keyspace that a transaction across several named; none until
+    /// the nodes are listed the next time.
+    groups: HashMap<String, Option<u32>>,
     /// When to list them again.
     due: Instant,
 }
@@ -297,6 +300,7 @@ impl Client {
                     leaders: Vec::new(),
                     list: Vec::new(),
                     holders: Vec::new(),
+                    groups: HashMap::new(),
                     due: Instant::now(),
                 }),
                 session_ts: AtomicU64::new(0),
@@ -435,7 +439,8 @@ impl Client {
     }
 
     /// The same for the region, for when there are none in the zone. If there are
-    /// none in the region either, they go to those in the leader's.
+    /// none in the region either, they go to those in the leader's. A transaction
+    /// across groups goes to a leader in the region, if there is one.
     pub fn with_region(&self, region: &str) -> Client {
         Client {
             region: (!region.is_empty()).then(|| region.into()),

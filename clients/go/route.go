@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -26,6 +27,9 @@ const (
 	metaGroup = 0
 	// maxGroups is the most groups a cluster can have.
 	maxGroups = 1 << 16
+	// askedAtOnce is how many keyspaces one topology request names: as many as
+	// a node takes.
+	askedAtOnce = 64
 	// maxPlacements is how many keyspaces' groups a client remembers.
 	maxPlacements = 1 << 16
 	// retryPause comes before retrying when no leader is known or a node
@@ -429,10 +433,7 @@ func (c *Client) pickNode(group uint32, again *uint64) (uint64, string) {
 	s := c.shared
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if now := time.Now(); !now.Before(s.listDue) {
-		s.listDue = now.Add(listNodesEvery)
-		go c.listNodes()
-	}
+	c.keepListedLocked()
 	if again != nil {
 		for _, n := range s.live {
 			if n.Slot == *again {
@@ -481,6 +482,81 @@ func (c *Client) pickNode(group uint32, again *uint64) (uint64, string) {
 	return 0, s.nextSeedLocked()
 }
 
+// nearLeader returns a leader in the client's region for a transaction across
+// groups whose first group is led elsewhere (R-WIRE-2). It sends each group its
+// part at once, so this saves the way to the first one's leader. It returns ""
+// if no group is led in the region, or that is not known. A keyspace named for the first
+// time is looked up when the nodes are listed next: no transaction waits for that.
+func (c *Client) nearLeader(keyspaces []string) string {
+	other := func(k string) bool { return k != keyspaces[0] }
+	if c.region == "" || !slices.ContainsFunc(keyspaces, other) {
+		return ""
+	}
+	s := c.shared
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer c.keepListedLocked()
+	var groups []uint32
+	known, before := true, ""
+	for _, k := range keyspaces {
+		if k == before {
+			continue
+		}
+		before = k
+		g, named := s.groups[k]
+		if !named {
+			if len(s.groups) >= maxPlacements {
+				clear(s.groups)
+			}
+			s.groups[k] = nil
+		}
+		if g == nil {
+			known = false
+		} else if !slices.Contains(groups, *g) {
+			groups = append(groups, *g)
+		}
+	}
+	if !known || len(groups) < 2 {
+		return ""
+	}
+	for i, g := range groups {
+		if int(g) >= len(s.leads) {
+			continue
+		}
+		near := func(n Node) bool { return n.Addr == s.leads[g] && n.Region == c.region }
+		if slices.ContainsFunc(s.live, near) {
+			if i == 0 {
+				return ""
+			}
+			return s.leads[g]
+		}
+	}
+	return ""
+}
+
+// nearLeaderFailed takes in how a transaction sent to a near leader failed. Maybe that
+// one is cut off from the others: they all go to the first group's until the nodes are
+// listed again. One that the caller canceled says nothing.
+func (c *Client) nearLeaderFailed(err error) {
+	failed := errors.Is(err, ErrDeadlineExceeded) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnknownOutcome)
+	if !failed || errors.Is(err, context.Canceled) {
+		return
+	}
+	c.shared.mu.Lock()
+	defer c.shared.mu.Unlock()
+	for k := range c.shared.groups {
+		c.shared.groups[k] = nil
+	}
+}
+
+// keepListedLocked lists the nodes again if that is due.
+func (c *Client) keepListedLocked() {
+	if now := time.Now(); !now.Before(c.shared.listDue) {
+		c.shared.listDue = now.Add(listNodesEvery)
+		go c.listNodes()
+	}
+}
+
 // listNodes learns which nodes are live, and what they hold. After an error,
 // what was known stands.
 func (c *Client) listNodes() {
@@ -493,14 +569,25 @@ func (c *Client) listNodes() {
 	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return !n.Live || n.Removed || n.Addr == "" })
 	c.shared.mu.Lock()
 	c.shared.live = nodes
+	named := slices.Collect(maps.Keys(c.shared.groups))
 	c.shared.mu.Unlock()
-	t, err := c.askTopology(ctx, time.Now().Add(listNodesEvery))
-	if err != nil {
-		return
+	for last := false; !last; {
+		some := named[:min(len(named), askedAtOnce)]
+		named = named[len(some):]
+		last = len(some) < askedAtOnce
+		t, err := c.askTopology(ctx, time.Now().Add(listNodesEvery), some...)
+		if err != nil {
+			return
+		}
+		c.shared.mu.Lock()
+		c.shared.learnPlaces(t.GetLeaders(), t.GetHolders())
+		for _, p := range t.GetPlacements() {
+			if p.Group != nil {
+				c.shared.groups[p.GetKeyspace()] = p.Group
+			}
+		}
+		c.shared.mu.Unlock()
 	}
-	c.shared.mu.Lock()
-	defer c.shared.mu.Unlock()
-	c.shared.learnPlaces(t.GetLeaders(), t.GetHolders())
 }
 
 // learnPlaces takes in which node leads each group and which hold it. Of a group

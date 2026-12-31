@@ -11,7 +11,48 @@ use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
 use super::conn::{CONNECT_TIMEOUT, CallError, Conn};
-use super::{Client, Node, ReadMode};
+use super::{Client, LiveNodes, Node, ReadMode};
+
+impl LiveNodes {
+    /// A leader in `region` for a transaction across groups whose first group is led
+    /// elsewhere (R-WIRE-2). It sends each group its part at once, so this saves the
+    /// way to the first one's leader. None if no group is led in the region, or that is
+    /// not known. A keyspace named for the first time is looked up when the nodes are listed
+    /// next: no transaction waits for that.
+    fn near_leader<'a>(
+        &mut self,
+        keyspaces: impl Iterator<Item = &'a str>,
+        region: &str,
+    ) -> Option<String> {
+        let (mut groups, mut known, mut before) = (Vec::new(), true, "");
+        for k in keyspaces.filter(|k| *k != std::mem::replace(&mut before, k)) {
+            match self.groups.get(k) {
+                Some(Some(g)) if groups.contains(g) => {}
+                Some(Some(g)) => groups.push(*g),
+                Some(None) => known = false,
+                None => {
+                    if self.groups.len() >= MAX_PLACEMENTS {
+                        self.groups.clear();
+                    }
+                    self.groups.insert(k.into(), None);
+                    known = false;
+                }
+            }
+        }
+        if !known || groups.len() < 2 {
+            return None;
+        }
+        let near = |g: &u32| {
+            let leader = self.leaders.get(*g as usize)?;
+            let mut list = self.list.iter();
+            list.find(|n| n.addr == *leader && n.region == region)
+        };
+        if near(&groups[0]).is_some() {
+            return None;
+        }
+        groups.iter().find_map(near).map(|n| n.addr.clone())
+    }
+}
 
 impl Client {
     /// Ask the next seed how many groups the cluster has, and who leads
@@ -388,12 +429,7 @@ impl Client {
     /// such reads. It is the node with slot `again` while that is live.
     fn pick_node(&self, group: u32, again: Option<u64>) -> (u64, String) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
-        let now = Instant::now();
-        if nodes.due <= now {
-            nodes.due = now + LIST_NODES_EVERY;
-            let c = self.with_timeout(LIST_NODES_EVERY);
-            tokio::spawn(async move { c.list_nodes().await });
-        }
+        self.keep_listed(&mut nodes);
         if let Some(n) = nodes.list.iter().find(|n| Some(n.slot) == again) {
             return (n.slot, n.addr.clone());
         }
@@ -433,6 +469,40 @@ impl Client {
         (slot, addr.clone())
     }
 
+    /// The node that a transaction goes to instead of the leader of its first group:
+    /// see [`LiveNodes::near_leader`].
+    pub(super) fn near_leader(&self, op: &pb::request::Op) -> Option<String> {
+        let region = self.region.as_deref()?;
+        let pb::request::Op::Txn(t) = op else {
+            return None;
+        };
+        let first = wire::txn_keyspaces(t).next()?;
+        if wire::txn_keyspaces(t).all(|k| k == first) {
+            return None;
+        }
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        let near = nodes.near_leader(wire::txn_keyspaces(t), region);
+        self.keep_listed(&mut nodes);
+        near
+    }
+
+    /// A transaction sent to a near leader failed, maybe as that one is cut off from
+    /// the others: they all go to the first group's until the nodes are listed again.
+    pub(super) fn near_leader_failed(&self) {
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        nodes.groups.values_mut().for_each(|g| *g = None);
+    }
+
+    /// List the nodes again if that is due.
+    fn keep_listed(&self, nodes: &mut LiveNodes) {
+        let now = Instant::now();
+        if nodes.due <= now {
+            nodes.due = now + LIST_NODES_EVERY;
+            let c = self.with_timeout(LIST_NODES_EVERY);
+            tokio::spawn(async move { c.list_nodes().await });
+        }
+    }
+
     /// Learn which nodes are live, and what they hold. After an error, what
     /// was known stands.
     async fn list_nodes(&self) {
@@ -445,8 +515,25 @@ impl Client {
             .filter(|n| n.live && !n.removed && !n.addr.is_empty())
             .collect();
         self.shared.nodes.lock().expect("client lock").list = live;
-        if let Ok(t) = self.ask_topology(vec![], deadline).await {
+        let named: Vec<String> = {
+            let nodes = self.shared.nodes.lock().expect("client lock");
+            nodes.groups.keys().cloned().collect()
+        };
+        let mut named = named.into_iter();
+        loop {
+            let some: Vec<String> = named.by_ref().take(ASKED_AT_ONCE).collect();
+            let last = some.len() < ASKED_AT_ONCE;
+            let Ok(t) = self.ask_topology(some, deadline).await else {
+                return;
+            };
             self.learn_places(t.leaders, t.holders);
+            let mut nodes = self.shared.nodes.lock().expect("client lock");
+            for p in t.placements.into_iter().filter(|p| p.group.is_some()) {
+                nodes.groups.insert(p.keyspace, p.group);
+            }
+            if last {
+                return;
+            }
         }
     }
 
@@ -469,7 +556,7 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_to(
+    pub(super) async fn send_to(
         &self,
         op: pb::request::Op,
         mut group: u32,
@@ -626,6 +713,9 @@ impl Client {
 
 /// How often a client lists the live nodes, at most.
 const LIST_NODES_EVERY: Duration = Duration::from_secs(10);
+
+/// Keyspaces in one topology request: as many as a node takes.
+const ASKED_AT_ONCE: usize = 64;
 
 /// Keyspace placements a client remembers at most.
 const MAX_PLACEMENTS: usize = 1 << 16;
@@ -888,5 +978,53 @@ mod tests {
                 Err(e) => assert!(!ok && matches!(e, Error::Unavailable(_)), "{groups}: {e}"),
             }
         }
+    }
+
+    // spec: R-WIRE-2, R-PART-9
+    #[test]
+    fn a_transaction_goes_to_a_near_leader() {
+        let node = |slot: u64, region: &str| Node {
+            slot,
+            addr: format!("n{slot}"),
+            region: region.into(),
+            zone: String::new(),
+            removed: false,
+            member: true,
+            live: true,
+            replicas: 1,
+        };
+        let mut nodes = LiveNodes {
+            list: vec![node(1, "x"), node(2, "y"), node(3, "z")],
+            leaders: vec![String::new(), "n1".into(), "n2".into()],
+            holders: Vec::new(),
+            groups: Default::default(),
+            due: Instant::now(),
+        };
+        let near =
+            |n: &mut LiveNodes, all: &[&str], region| n.near_leader(all.iter().copied(), region);
+        // Not looked up yet.
+        assert_eq!(near(&mut nodes, &["k", "far", "k"], "y"), None);
+        assert_eq!(
+            nodes.groups,
+            [("k".into(), None), ("far".into(), None)].into()
+        );
+        let at = |k: &str, g| (k.to_string(), Some(g));
+        nodes.groups = [at("k", 1), at("k2", 1), at("far", 2)].into();
+        let y = Some("n2".to_string());
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), y);
+        assert_eq!(near(&mut nodes, &["k", "k2", "far"], "y"), y);
+        // The first group's leader is near: as any other request.
+        assert_eq!(near(&mut nodes, &["k", "far"], "x"), None);
+        assert_eq!(near(&mut nodes, &["k", "far"], "z"), None); // None is led there.
+        assert_eq!(near(&mut nodes, &["k", "k2"], "y"), None); // One group.
+        assert_eq!(near(&mut nodes, &["k", "far", "new"], "y"), None);
+        nodes.groups.insert("far".into(), Some(1)); // It moved.
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
+        nodes.groups.insert("far".into(), Some(2));
+        nodes.leaders[2].clear();
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
+        nodes.leaders[2] = "n2".into();
+        nodes.list.remove(1); // It could not be reached.
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
     }
 }

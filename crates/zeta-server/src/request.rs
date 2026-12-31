@@ -1218,7 +1218,7 @@ impl Call<'_> {
     /// Run a write or a transaction.
     async fn write(self, p: Prepared, origin: Option<Origin>) -> Result<pb::Response, Error> {
         // One across groups runs on any node, but a client that follows
-        // leaders is better served by the first one's.
+        // leaders chose this one for a group that it should lead.
         let runs = self.leads() || (p.parts.len() > 1 && !self.no_forward);
         if let Some(over) = p.too_large(self.ctx) {
             return Err(match runs {

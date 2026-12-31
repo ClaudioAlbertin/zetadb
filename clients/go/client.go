@@ -88,6 +88,9 @@ type shared struct {
 	leads []string
 	// holders are the nodes that hold each group; empty if unknown.
 	holders []*pb.Holders
+	// groups has the group of each keyspace that a transaction across several
+	// named; nil until the nodes are listed the next time.
+	groups  map[string]*uint32
 	listDue time.Time
 	// conns holds the open connections, and dials those being opened, by
 	// node address.
@@ -123,6 +126,7 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 			dials:       make(map[string]*dial),
 			leaders:     make([]string, 1),
 			placements:  make(map[string]uint32),
+			groups:      make(map[string]*uint32),
 			sessions:    make(map[string]*session),
 			registering: make(map[string]chan struct{}),
 		},
@@ -182,7 +186,8 @@ func (c *Client) WithZone(zone string) *Client {
 // WithRegion returns a handle that knows its region, so that its scans, and reads
 // in every mode but strong, stay there while a live node in it holds the data
 // ([Client.WithZone]). A client that is told no region takes it from the
-// environment variable ZETA_REGION, if set. An empty region is none. The nodes also
+// environment variable ZETA_REGION, if set. An empty region is none. A transaction
+// across groups that are led in several regions goes to a leader in this one. The nodes also
 // report from which regions a keyspace is used ([Admin.ShardReport]).
 func (c *Client) WithRegion(region string) *Client {
 	h := *c
@@ -327,7 +332,7 @@ func (c *Client) write(ctx context.Context, op WriteOp) (WriteOutcome, error) {
 	if e.err != nil {
 		return WriteOutcome{}, e.err
 	}
-	resp, err := c.callInSession(ctx, op.keyspace, req, c.deadline(ctx))
+	resp, err := c.callInSession(ctx, op.keyspace, "", req, c.deadline(ctx))
 	if err != nil {
 		return WriteOutcome{}, op.failure(err)
 	}
@@ -369,9 +374,10 @@ func (c *Client) Txn(ctx context.Context, parts ...TxnPart) ([]WriteOutcome, err
 		return nil, invalid("an empty transaction")
 	}
 	// It goes to the group of its first condition, or else of its first
-	// operation (R-PART-5).
+	// operation (R-PART-5), or to another of its groups if that is led nearer.
 	req := &pb.Request{Op: &pb.Request_Txn{Txn: txn}}
-	resp, err := c.callInSession(ctx, keyspaces[0], req, c.deadline(ctx))
+	near := c.nearLeader(keyspaces)
+	resp, err := c.callInSession(ctx, keyspaces[0], near, req, c.deadline(ctx))
 	if err != nil {
 		return nil, err
 	}

@@ -900,7 +900,8 @@ use it to [report](cluster.md#routine-operations) which keyspaces are led far fr
 then stay in your region while a node there has the data, though not in your zone. A
 strong scan still asks the leader once up to where it has to read, but the records come from
 nearby. If your region has no copy, or you leave it out, reads go to the region that the
-group is led in.
+group is led in. A transaction across groups that are led in several regions goes to the
+leader in yours, if there is one, which saves a trip between regions.
 
 Or name the zone in the code, which goes before the variable:
 
@@ -908,7 +909,7 @@ Or name the zone in the code, which goes before the variable:
 let db = db.with_zone("eu-west-1a").with_region("eu-west-1");
 ```
 
-The client follows the cluster: while it sends such reads, it lists the nodes
+The client follows the cluster: while it sends such reads or transactions, it lists the nodes
 again every 10 seconds, so a node that joins, leaves or fails is noticed
 within about that time. If the nodes name no regions, reads go to any live node that
 has the data while none in your zone does. Strong reads of single records

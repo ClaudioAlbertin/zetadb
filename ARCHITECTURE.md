@@ -168,7 +168,7 @@ by the kind of request.
 flowchart TD
   REQ["client request"] --> MAP["map the keyspace to its group<br/>(cached, topology request on a miss)"]
   MAP --> KIND{"kind of request?"}
-  KIND -->|"write, transaction, strong read<br/>but for a scan, schema change"| LDR["send to the group's leader<br/>(the client's leader hint)"]
+  KIND -->|"write, transaction, strong read<br/>but for a scan, schema change"| LDR["send to the group's leader<br/>(the client's leader hint), a transaction<br/>across groups to one in the client's region"]
   KIND -->|"scan, session, bounded or as_of<br/>read, change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone, else its<br/>region, else the leader's region"]
   LDR --> SRV{"does this node<br/>lead the group?"}
   SRV -->|"yes"| RUN["serve it"]
@@ -1947,6 +1947,12 @@ sequenceDiagram
   Note over A,B: each does it; outcomes are logged later, many at once
 ```
 
+- **Who coordinates.** Any node can. A client sends a transaction to the leader of the first
+  group it names, or, if it knows its region, to that of the first group led in it
+  (`near_leader` in `raw/route.rs`, `nearLeader` in `route.go`). It learns the regions of the
+  leaders from the list of nodes, which it reads every 10 s while it needs it, and with it
+  where the keyspaces are that its transactions named so far. Until a keyspace was looked up
+  so, and after a failure at the near leader, the first group's coordinates.
 - **Within one group** the leader gives the place by itself, and the part runs
   as soon as its log entry is committed. One consensus round (R-TXN-3). It
   takes the same way as any other. But a part is entered in the tables of

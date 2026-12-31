@@ -31,6 +31,7 @@ impl Client {
         deadline: Instant,
     ) -> Result<(pb::response::Result, u64), Error> {
         let mut pause = FIRST_PAUSE;
+        let near = self.near_leader(&op);
         loop {
             // Every write names one.
             let empty = || Error::InvalidArgument("an empty transaction".into());
@@ -40,10 +41,12 @@ impl Client {
             let held = self.take_seq(keyspace, group, deadline).await?;
             let mut maybe_executed = false;
             let r = self
-                .send(
+                .send_to(
                     op.clone(),
                     group,
                     Some(held.origin()),
+                    None,
+                    near.clone(),
                     deadline,
                     &mut maybe_executed,
                 )
@@ -57,7 +60,17 @@ impl Client {
                     // Never executed: send it again in a new session.
                     group = self.group_again(&op, &mut pause, deadline).await?;
                 }
-                r => return r,
+                r => {
+                    use Error::{DeadlineExceeded, Unavailable, UnknownOutcome};
+                    let failed = matches!(
+                        r,
+                        Err(DeadlineExceeded | Unavailable(_) | UnknownOutcome(_))
+                    );
+                    if failed && near.is_some() {
+                        self.near_leader_failed();
+                    }
+                    return r;
+                }
             }
         }
     }

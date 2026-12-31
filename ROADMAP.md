@@ -365,7 +365,7 @@ Still to do:
   7. a report of where requests come from, and a metric for leaders that are
      away from home: done;
   8. one cluster over several Kubernetes clusters: *waits*;
-  9. the near leader coordinates transactions between regions;
+  9. the near leader coordinates transactions between regions: done;
   10. clients give up silent connections at once (#276): done.
 
   Several regions are not to be recommended to users before 1 to 4, 6 and 10.

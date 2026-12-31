@@ -1353,6 +1353,96 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(x, [3]int{0, 0, 30}) // None in the region.
 }
 
+// A transaction across groups goes to a leader in the client's region, if one of
+// them is led there, and otherwise to that of the first group it names.
+// spec: R-WIRE-2, R-PART-9
+func TestTransactionsGoToANearLeader(t *testing.T) {
+	var mu sync.Mutex
+	var list []*pb.Node
+	var txns [3]int
+	silent := make(chan struct{})
+	t.Cleanup(func() { close(silent) })
+	cutOff := false
+	for i, region := range []string{"x", "y", "z"} {
+		addr, _ := fakeNode(t, func(r *pb.Request) *pb.Response {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.GetNodes() != nil:
+				var nodes []*pb.Node
+				for _, n := range list {
+					nodes = append(nodes, proto.CloneOf(n))
+				}
+				return &pb.Response{Result: &pb.Response_Nodes{Nodes: &pb.NodesResponse{Nodes: nodes}}}
+			case r.GetTxn() == nil:
+				return &pb.Response{Result: &pb.Response_Ok{Ok: &pb.Empty{}}}
+			}
+			txns[i]++
+			if cutOff && i == 1 {
+				mu.Unlock()
+				<-silent
+				mu.Lock()
+			}
+			var results []*pb.WriteResult
+			for range r.GetTxn().GetOps() {
+				results = append(results, &pb.WriteResult{})
+			}
+			return &pb.Response{Result: &pb.Response_Txn{Txn: &pb.TxnResponse{Committed: true, Results: results}}}
+		}, func(top *pb.TopologyResponse) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if len(list) == 3 {
+				top.Leaders = []string{list[0].Addr, list[1].Addr}
+			}
+			return true
+		})
+		mu.Lock()
+		list = append(list, &pb.Node{Slot: uint64(i + 1), Addr: addr, Region: region, Live: true})
+		mu.Unlock()
+	}
+	c, err := Connect(t.Context(), list[0].Addr)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	both := []TxnPart{PutOp("k", Key(1), []byte("v")), PutOp("far", Key(1), []byte("v"))}
+	reached := func(c *Client, want [3]int, parts ...TxnPart) {
+		t.Helper()
+		mu.Lock()
+		txns = [3]int{}
+		mu.Unlock()
+		for range 5 {
+			_, err := c.Txn(t.Context(), parts...)
+			require.NoError(t, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, want, txns, "transactions that reached each node")
+	}
+	_, err = c.WithRegion("y").Txn(t.Context(), both...)
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond) // The nodes are listed.
+	reached(c.WithRegion("y"), [3]int{0, 5, 0}, both...)
+	reached(c.WithRegion("x"), [3]int{5, 0, 0}, both[1], both[0])
+	reached(c.WithRegion("z"), [3]int{5, 0, 0}, both...) // None is led there.
+	reached(c.WithRegion(""), [3]int{5, 0, 0}, both...)
+	reached(c.WithRegion("y"), [3]int{5, 0, 0}, both[0]) // All in one group.
+	elsewhere := append([]TxnPart{PutOp("k2", Key(1), nil)}, both...)
+	reached(c.WithRegion("y"), [3]int{5, 0, 0}, elsewhere...) // One is not known yet.
+
+	// After one that failed there, they go to the first group's. One that was
+	// canceled did not fail.
+	mu.Lock()
+	cutOff = true
+	mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	_, err = c.WithRegion("y").Txn(ctx, both...)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotEmpty(t, c.WithRegion("y").nearLeader([]string{"k", "far"}))
+	_, err = c.WithRegion("y").WithTimeout(100*time.Millisecond).Txn(t.Context(), both...)
+	require.ErrorIs(t, err, ErrUnknownOutcome)
+	reached(c.WithRegion("y"), [3]int{5, 0, 0}, both...)
+}
+
 // Strong scans go to every node in turn, all pages of one to the same, and none
 // to a node that cannot be reached.
 // spec: R-HA-7, R-CONS-2, R-WIRE-2

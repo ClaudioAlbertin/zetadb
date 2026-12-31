@@ -361,7 +361,7 @@ message TopologyResponse {
   // the meta group chose when the keyspace was created, and where it stays
   // until it is moved (`shards`, R-PART-8). A request about a keyspace goes
   // to its group's leader; a transaction to that of the first keyspace it
-  // names. A schema change goes to the meta group.
+  // names, or to a nearer leader of another one it names. A schema change goes to the meta group.
   uint32 groups = 1;
   // Each group's leader's client address; empty if unknown.
   repeated string leaders = 2;

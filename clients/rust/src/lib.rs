@@ -147,7 +147,8 @@ impl Client {
     /// A handle that knows its region, so that its scans, and reads in every mode
     /// but `Strong`, stay there while a live node in it holds the data
     /// ([`Client::with_zone`]). A client that is told no region takes it from the
-    /// environment variable `ZETA_REGION`, if set. An empty region is none. The nodes
+    /// environment variable `ZETA_REGION`, if set. An empty region is none. A transaction
+    /// across groups that are led in several regions goes to a leader in this one. The nodes
     /// also report from which regions a keyspace is used
     /// ([`Admin::shard_report`](crate::admin::Admin::shard_report)).
     pub fn with_region(&self, region: &str) -> Client {

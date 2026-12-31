@@ -3234,7 +3234,7 @@ type TopologyResponse struct {
 	// the meta group chose when the keyspace was created, and where it stays
 	// until it is moved (`shards`, R-PART-8). A request about a keyspace goes
 	// to its group's leader; a transaction to that of the first keyspace it
-	// names. A schema change goes to the meta group.
+	// names, or to a nearer leader of another one it names. A schema change goes to the meta group.
 	Groups uint32 `protobuf:"varint,1,opt,name=groups,proto3" json:"groups,omitempty"`
 	// Each group's leader's client address; empty if unknown.
 	Leaders []string `protobuf:"bytes,2,rep,name=leaders,proto3" json:"leaders,omitempty"`

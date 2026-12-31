@@ -953,9 +953,16 @@ func TestHomes(t *testing.T) {
 
 	// Which region requests come from: a sample, but of this many there are always some.
 	far := cl.connect(t).WithRegion("b")
-	for i := range 2000 {
-		must(far.Put(ctx, "here", zeta.Key(i), []byte("v")))(t)
+	var writers sync.WaitGroup
+	for w := range 50 {
+		writers.Go(func() {
+			for i := range 40 {
+				_, err := far.Put(ctx, "here", zeta.Key(w, i), []byte("v"))
+				assert.NoError(t, err)
+			}
+		})
 	}
+	writers.Wait()
 	from := must(admin.ShardReport(ctx))(t).From
 	require.Len(t, from, 1)
 	assert.Equal(t, "here", from[0].Keyspace)

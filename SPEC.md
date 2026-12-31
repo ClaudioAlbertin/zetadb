@@ -723,6 +723,11 @@ keeps the guarantee of R-CONS-1.
   - `NOT_LEADER` also names the group that the request is for. A keyspace
     may have moved since the client learned where it is (R-PART-8); the client
     then goes on with that group. In a batch, this concerns single writes.
+  - A transaction across groups may go to any node, which sends each group its
+    part. A client that knows its region sends it to a leader there if one of
+    the groups is led there, and otherwise to the first group's. That saves a trip between
+    regions. It goes by the last list of nodes, and no transaction waits for one. After
+    one that failed at such a leader, they go to the first group's until the next list.
   - A node also tells clients which nodes hold each group, as the leaders
     announce it (E-0258). A client sends what any replica may serve (scans,
     reads that need not be strong, change feeds) to a live one of those, near
@@ -1193,7 +1198,7 @@ The system tolerates, with no data loss:
     a topology request, and caches the keyspaces' groups.
   - **Transactions.** A transaction whose keyspaces lie in different
     groups goes to the group of its first condition or else of its first
-    operation, and the node that receives it coordinates
+    operation, or to a nearer leader of another one (R-WIRE-2), and the node that receives it coordinates
     it across the groups (R-TXN-6). It is sent in a session as any other
     (R-API-6).
   - **Versions** are commit timestamps (R-DATA-11), comparable across groups.
