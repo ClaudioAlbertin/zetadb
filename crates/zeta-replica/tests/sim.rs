@@ -156,6 +156,7 @@ impl NetMsg {
 // were wiped as its incarnation ([`slot_of`]). A wiped node comes back as
 // a new replica that joins the group (E-0113), as the server's nodes do.
 use zeta_replica::membership::{Members, SLOT_BITS, must_hand_off, plan_member_change, slot_of};
+use zeta_replica::sites::Sites;
 
 /// Seeds that run with `Ack::Memory` (E-0185).
 fn acks_memory(seed: u64) -> bool {
@@ -1356,6 +1357,8 @@ impl Sim {
         }
         let change = plan_member_change(
             NODES as usize,
+            &Sites::default(),
+            &[],
             &voters,
             &learners,
             view,

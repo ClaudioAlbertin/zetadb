@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
-use zeta_client::{Client, Homes, Node, Shard, ShardReport};
+use zeta_client::{Client, Homes, Node, RegionRisk, Shard, ShardReport};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -34,6 +34,7 @@ Commands:
                                 remove every node of a lost zone; the
                                 surviving nodes, or new nodes started in
                                 NEW-ZONE, hold its replicas
+  region evacuate REGION        remove every node of a region lost for good
 
 Options:
   --server ADDR   a node's client address (host:port); repeat for several.
@@ -44,6 +45,7 @@ enum Command {
     Remove(Vec<u64>),
     Admit(Vec<u64>),
     Evacuate(String),
+    EvacuateRegion(String),
     Replication,
     Replicate(u32),
     Groups,
@@ -108,6 +110,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
         ["replication", n] => Command::Replicate(number(n)?),
         ["groups"] => Command::Groups,
         ["groups", n] => Command::SetGroups(number(n)?),
+        ["region", "evacuate", region] => Command::EvacuateRegion((*region).into()),
         ["zone", "evacuate", ..] => {
             return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
         }
@@ -163,14 +166,41 @@ fn print_homes(homes: &Homes) {
     }
 }
 
-/// What to say of nodes in several regions of which none is the home.
-fn homeless(nodes: &[Node], homes: &Homes) -> Option<&'static str> {
-    let all = nodes.iter().filter(|n| !n.removed && !n.region.is_empty());
-    let regions: BTreeSet<&str> = all.map(|n| n.region.as_str()).collect();
-    (regions.len() > 1 && homes.cluster.is_empty()).then_some(
-        "\nThe cluster has no home, so groups are led in any region, and requests cross \
-         regions. Name the regions to lead them in, the best first: zeta home REGION...",
-    )
+/// What is not as it should be, in a cluster over several regions.
+fn warnings(nodes: &[Node], homes: &Homes, risks: &[RegionRisk]) -> Vec<String> {
+    let stay = || nodes.iter().filter(|n| !n.removed);
+    let named = stay().filter(|n| !n.region.is_empty());
+    let regions: BTreeSet<&str> = named.map(|n| n.region.as_str()).collect();
+    if regions.len() < 2 {
+        return Vec::new();
+    }
+    let list = |all: &mut dyn Iterator<Item = u64>| -> String {
+        let all: Vec<String> = all.map(|n| n.to_string()).collect();
+        all.join(", ")
+    };
+    let mut out = Vec::new();
+    let silent = list(&mut stay().filter(|n| n.region.is_empty()).map(|n| n.slot));
+    if !silent.is_empty() {
+        out.push(format!(
+            "Nodes that did not say their region: {silent}. Until they do, they get no \
+             replicas, or if they have some, replicas do not go by region. Set ZETA_REGION."
+        ));
+    }
+    if homes.cluster.is_empty() {
+        out.push(
+            "The cluster has no home, so groups are led in any region, and requests cross \
+             regions. Name the regions to lead them in, the best first: zeta home REGION..."
+                .into(),
+        );
+    }
+    for r in risks {
+        let groups = list(&mut r.groups.iter().map(|g| u64::from(*g)));
+        out.push(format!(
+            "Losing region {} would stop groups {groups}.",
+            r.region
+        ));
+    }
+    out
 }
 
 fn print_shards(shards: &[Shard]) {
@@ -276,8 +306,8 @@ async fn main() -> ExitCode {
             async {
                 let nodes = c.nodes().await?;
                 print(&nodes);
-                if let Some(hint) = homeless(&nodes, &c.homes().await?) {
-                    eprintln!("{hint}");
+                for w in warnings(&nodes, &c.homes().await?, &c.region_risks().await?) {
+                    eprintln!("\n{w}");
                 }
                 Ok(())
             }
@@ -294,6 +324,7 @@ async fn main() -> ExitCode {
         Command::Remove(s) => c.remove_nodes(&s).await.map(|n| print(&n)),
         Command::Admit(s) => c.admit_nodes(&s).await.map(|n| print(&n)),
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
+        Command::EvacuateRegion(r) => c.evacuate_region(&r).await.map(|n| print(&n)),
         Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
         Command::Replicate(n) => c.set_replication_factor(n).await,
         Command::Groups => c.groups().await.map(|n| println!("{n}")),
@@ -377,6 +408,11 @@ mod tests {
             assert_eq!(home(bad), None, "{bad}");
         }
         assert!(parse(&args("zone evacuate b")).is_err());
+        assert!(matches!(
+            parse(&args("region evacuate r")).unwrap().1,
+            Command::EvacuateRegion(r) if r == "r"
+        ));
+        assert!(parse(&args("region evacuate")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());
         assert!(parse(&args("frobnicate")).is_err());

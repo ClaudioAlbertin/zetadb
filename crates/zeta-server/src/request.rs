@@ -1,6 +1,6 @@
 //! Client requests, from a decoded frame to its response.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicUsize,
@@ -18,6 +18,7 @@ use zeta_core::{
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
+use zeta_replica::sites::Sites;
 
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
@@ -1401,6 +1402,7 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
         .collect();
     pb::NodesResponse {
         nodes,
+        risks: risks(ctx),
         replication_factor: placement.factor,
         groups: placement.in_use,
         homes: (placement.homes.iter())
@@ -1410,6 +1412,34 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
             })
             .collect(),
     }
+}
+
+/// The regions whose loss would stop groups in use, as the meta group's leader
+/// sees it.
+fn risks(ctx: &Ctx) -> Vec<pb::RegionRisk> {
+    let meta = &ctx.dbs[layout::META_GROUP as usize];
+    let (known, table) = (meta.nodes(), meta.placement());
+    let s = &ctx.status[layout::META_GROUP as usize];
+    // Invariant: no code panics while holding these locks.
+    let voters = s.members.lock().expect("members lock poisoned").0.clone();
+    let live = s.live.lock().expect("live lock poisoned").clone();
+    let live: BTreeSet<u64> = live.into_iter().map(slot_of).collect();
+    let used = table.groups.range(..=table.in_use);
+    let used = used.map(|(g, p)| (*g, p.holding().iter().map(|r| r.id).collect()));
+    let mut all: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for (group, on) in std::iter::once((layout::META_GROUP, voters)).chain(used) {
+        let sites = Sites::of(&known, on.iter().copied());
+        let up: Vec<u64> = on.iter().map(|id| slot_of(*id)).collect();
+        let up: Vec<u64> = up.into_iter().filter(|s| live.contains(s)).collect();
+        for region in sites.fatal(on.len(), &up) {
+            all.entry(region).or_default().push(group);
+        }
+    }
+    let risk = |(region, groups): (&str, _)| pb::RegionRisk {
+        region: region.into(),
+        groups,
+    };
+    all.into_iter().map(risk).collect()
 }
 
 #[cfg(test)]

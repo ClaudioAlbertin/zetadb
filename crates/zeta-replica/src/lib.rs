@@ -10,6 +10,7 @@ pub mod membership;
 pub mod order;
 pub mod placement;
 pub mod replica;
+pub mod sites;
 pub mod store;
 
 pub use replica::{

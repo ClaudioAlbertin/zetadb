@@ -45,9 +45,10 @@
 - Applications use it from Rust or Go, through clients that offer the same
   (§2.1).
 - The `zeta` command removes nodes for good, admits them again,
-  evacuates a zone, changes the replication factor and says in which regions
-  groups are led (R-REPL-4b, R-HA-5, R-HA-1, R-PART-9). Nodes learn their own zone
-  and region. Replicas are not placed by region yet.
+  evacuates a zone or a region, changes the replication factor and says in which
+  regions groups are led (R-REPL-4b, R-HA-5, R-HA-1, R-PART-9). Nodes learn their own
+  zone and region, and replicas are spread so that no loss of one stops a group, if there are at
+  least three regions.
 - On one node in containers of 2 CPUs, the newest full comparison has
   Zeta ahead of Postgres on six of seven workloads, from 1.35× on the mix
   to 9.2× on placing orders (W8); the index scan trails at 0.75×
@@ -271,10 +272,10 @@ Arrows point from a crate to what it depends on.
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries of the meta group in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, what else ordering needs in `db/order.rs`, shards that change hands in `db/shard.rs`, reads in `db/read.rs`, their filters in `db/filter.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`, the table of placements in `db/placement.rs`, where each kind of key lies in `layout.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over groups (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the one hash map and set that the whole server uses (`map.rs`: a fast hash, the same in every run), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), which places are best for both by region and zone (`sites.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); scans, and reads that need not be strong, from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
-| `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), list and move shards and report what they are used for (R-PART-8, R-OBS-7), change the number of groups (R-PART-5), through any node. Shipped in the server image. | zeta-client, tokio |
+| `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone or a region, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), list and move shards and report what they are used for (R-PART-8, R-OBS-7), change the number of groups (R-PART-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W9 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, or for tests of Zeta alone at a fixed rate (R-PERF-5, E-0306). It counts its TCP connections during a run (on Linux). `zeta-bench report` turns results into tables: the median and range of the rounds. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 
 Inside `zeta-server`, a request passes through these files in order:
@@ -1652,9 +1653,12 @@ and learns of the others from it.
   1. add an announced replica (an announcement counts for 5 s) as a learner;
   2. once a learner holds some of the log and is within 64 entries of the
      leader's last index, swap it for the voter of its slot that the leader no
-     longer hears from, or promote it if too few nodes vote: up to five do;
+     longer hears from, or promote it if too few nodes vote: up to five do, the
+     best placed first (`Sites`);
   3. remove a voter the leader no longer hears from, if another voter of
-     its slot is active.
+     its slot is active;
+  4. have a learner in a better region or zone change places with a voter, while
+     all are up (`MemberChange::Exchange`).
 - On opening its log, a replica takes each membership change that another one
   follows as committed (`RaftLog::followed_conf_change`): the commit index that
   said so is written after the entries, and a power loss may have torn it off
@@ -1712,9 +1716,17 @@ flowchart LR
   whose node was removed or lost its data, and new ones whose node was lost, within
   a move by one that was leaving if possible (E-0265); brings groups to the replication factor;
   lets a group begin that is to be in use, once enough nodes are up for all its replicas; and
-  then evens out zones, replicas per node, and preferred leaders. Before all
+  then evens out regions, zones, replicas per node, and preferred leaders. Before all
   that, it names a group's replicas in the order of its home
   (`Placement::rank`), so nodes only follow the order in the table.
+- **Which place is better** (`Sites::crowd`) is the same question for a new replica,
+  for one to give up, for a move and for the meta group's votes. In this order: a
+  region with room left, which is `(factor - 1) / 2` replicas; one earlier in the
+  group's home; a zone with fewer of the group's replicas. A move for balance has to
+  better the region, or else the zones, or else the nodes' load, and worsen none
+  before it. So moves come to an end. Votes move by
+  `MemberChange::Exchange`: a learner and a voter change places through a joint
+  configuration.
 
 `follow` runs the first two, one step per group and tick. When a replica of group
 `r` moves from node 1 to node 4:
@@ -1780,7 +1792,7 @@ This is a slot's life in that table:
 stateDiagram-v2
   direction LR
   [*] --> Member: founded or joined
-  Member --> Leaving: zeta nodes remove, or zeta zone evacuate
+  Member --> Leaving: zeta nodes remove, zeta zone evacuate<br/>or zeta region evacuate
   Leaving --> Member: zeta nodes admit
   Leaving --> Out: no group has a replica on it, the meta group included
   Out --> Member: zeta nodes admit, then rejoins with empty data
@@ -2304,7 +2316,7 @@ a varint takes 8 or 9 bytes.
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | how many groups the node knows, leaders, nodes holding each group, keyspace groups |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
-| `nodes` | 25 | list, remove, admit, evacuate a zone, report where a node runs, change the replication factor or how many groups are in use |
+| `nodes` | 25 | list, remove, admit, evacuate a zone or a region, report where a node runs, change the replication factor or how many groups are in use |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |

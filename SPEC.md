@@ -1223,7 +1223,10 @@ The system tolerates, with no data loss:
     five of them vote, or as many as the replication factor if that is more;
     the others are learners. A lower factor takes no vote away. One of those becomes a voter when there are too
     few, but none if that made an even number of three or more: it would
-    only make each majority larger. A removal can leave an even number.
+    only make each majority larger. A removal can leave an even number. Votes
+    are spread over regions and zones as replicas are (R-PART-9): the best placed
+    learner is first to get one, and once enough vote, one that is better placed
+    than a voter changes places with it, in one step, while both are up.
   - **Schema changes** go to the meta group, and nowhere else. Creating
     a keyspace places it in the group that holds the fewest keyspaces,
     the lowest-numbered on a tie, of those with the home it asks for
@@ -1279,8 +1282,9 @@ The system tolerates, with no data loss:
     if there are fewer; the replicas of a group in different zones, as far as
     there are enough; every node with as many replicas as the others, give or
     take one; every node the preferred leader of as many groups, or of as many as the
-    others in its region if they have a home (R-PART-3, R-PART-9). Spare groups do
-    not count for the last three. The order of a group's replicas follows its home
+    others in its region if they have a home (R-PART-3, R-PART-9). In several
+    regions, R-PART-9 says how they are shared out first, and zones count within
+    each. Spare groups do not count for the last three. The order of a group's replicas follows its home
     before all else, as that moves none, once none of its shards is on its way.
   - **What it leaves alone.** A node that is only down keeps its replicas
     (R-HA-5) and gets no new ones. A group moves one replica at a time, and a
@@ -1329,6 +1333,17 @@ The system tolerates, with no data loss:
     on the list on its own, so that they are also spread once a region is lost.
   - **Leaders return** by themselves once a better place can lead again
     (R-PART-5). To keep them where they are, an operator changes the list.
+  - **Copies by region.** No region holds more replicas of a group than it can
+    lose, one of three or two of five, if there are regions enough for that. So
+    no loss of one region stops a group. The regions on the group's list are filled
+    first, in their order, then the others by zone and load. With too few regions
+    the first ones on the list get more. The meta group's votes go the same way.
+  - **Nodes that did not say their region** (R-K8S-3) take no replica while those
+    that hold replicas all did, as nobody could tell what is lost with them. If one that
+    holds any did not, regions do not count until it does.
+  - **What a lost region would stop** is reported, by where the replicas are and which
+    are up: `zeta nodes` names the region and the groups, and
+    `zeta_group_survives_region` is for alerts.
   - **What is refused:** a region that no node reported, a list that names one
     twice, and a single region if the nodes are in three or more: the second one
     decides how long writes take, so it is not guessed. Also what would leave no
@@ -1348,7 +1363,8 @@ The system tolerates, with no data loss:
   placements holds it, and the settings nodes are started with later do not
   count. Placed so that **every zone
   holds at most one replica** of each group, if there are as many zones
-  (R-PART-7). A write is acknowledged only after
+  (R-PART-7), and over several regions, so that none holds a majority
+  (R-PART-9). A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
   no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
   R-STOR-3 states its own loss window.)
@@ -1374,7 +1390,8 @@ The system tolerates, with no data loss:
   learner, making a learner a voter, removing a member, putting a learner
   in the place of a voter, or only recording
   the version of the table that the members follow. Putting one in the place
-  of another changes two voters, so it goes through a joint configuration
+  of another, or having a voter and a learner change places (R-PART-6), changes two
+  voters, so it goes through a joint configuration
   (E-0267): until the leader ends it, which it does at once, whatever needs a
   majority needs one of the voters before and one of those after. So a group
   that moves a replica survives what it survives at rest: with a voter more
@@ -1384,7 +1401,9 @@ The system tolerates, with no data loss:
   final change that it has not carried out neither stands for election nor starts
   another, though it votes (E-0269): otherwise the members from before could elect a second
   leader. A leader removes a voter only after a majority of those that stay has
-  answered it since it was to do so: one that answered shortly before may be lost
+  answered it since it was to do so, and has a voter and a learner change places
+  only while all voters are up and a majority of those that vote then has
+  answered in the same way: one that answered shortly before may be lost
   by now, and the group would be left without a majority for good.
   A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
@@ -1676,6 +1695,8 @@ The system tolerates, with no data loss:
   - [PROPOSED] An evacuation removes every node that reported the zone
     (R-REPL-4b), even nodes that are down. Both forms do the same: the
     replicas go to the nodes that are left, whatever their zone (R-PART-7).
+  - [PROPOSED] **A lost region** is the same: the cluster waits for it, and
+    `zeta region evacuate <region>` removes its nodes for good.
   - Evacuation runs on a priority budget that is higher than normal
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
@@ -1684,7 +1705,7 @@ The system tolerates, with no data loss:
   supported by the design from the start (§1.4 principle 11):
   - **Replicas spread over three or more regions:** ordinary Raft, RPO = 0
     even when a region is lost, at the cost of an inter-region round trip
-    on every write.
+    on every write. Leaders and replicas go by region (R-PART-9).
   - **A primary region and standby regions** that replicate asynchronously:
     writes keep in-region latency; losing the primary region loses at most
     **about 1 s *(tbd)*** of acknowledged writes, and the standby region
@@ -1714,7 +1735,7 @@ The system tolerates, with no data loss:
     (R-REPL-4b), so that an evacuation finds a zone's nodes even while they are
     down. What a node cannot tell stays as it last
     reported it, but no region stays with another zone.
-  - [PROPOSED] Nothing goes by regions yet: leaders, copies and scans are to
+  - [PROPOSED] Leaders and replicas go by region (R-PART-9). Scans do not yet
     (`proposals/regions.md`).
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a

@@ -65,7 +65,14 @@ use zeta_replica::store::Store;
 use zeta_replica::*;
 
 mod moving;
-use moving::{Carried, FACTOR, Mover, REGIONS, TICK_MS, region_of};
+use moving::{COPIES, Carried, FACTOR, Mover, TICK_MS, region_of};
+
+/// Two nodes in each of two regions, and one in a third.
+const REGIONS: [&str; 5] = ["a", "a", "b", "b", "c"];
+
+/// More nodes than each group has replicas or the meta group voters. The first
+/// five found it, so without the first region it would have no majority.
+const MORE: [&str; 8] = ["a", "a", "a", "b", "b", "b", "c", "c"];
 
 /// Group 0 holds keyspaces here like the others, unlike a cluster's meta
 /// group (R-PART-6): to this crate it is a group like any.
@@ -631,7 +638,7 @@ struct Sim {
     isolated: Option<(u64, u64)>,
     /// The nodes are in regions, and those of the first are cut off from the
     /// others until then.
-    regions: bool,
+    regions: &'static [&'static str],
     lost: Option<(&'static str, u64)>,
     /// `MsgTimeoutNow` to other nodes is lost.
     no_transfers: bool,
@@ -679,11 +686,11 @@ impl Sim {
         Sim::of(FACTOR as u64, seed, false)
     }
 
-    /// A cluster over [`REGIONS`].
-    fn over_regions(seed: u64) -> Sim {
-        let mut sim = Sim::of(REGIONS.len() as u64, seed, true);
-        sim.regions = true;
-        sim.moving.as_mut().unwrap().regions = true;
+    /// A cluster whose nodes are in these regions.
+    fn over(regions: &'static [&'static str], seed: u64) -> Sim {
+        let mut sim = Sim::of(regions.len() as u64, seed, true);
+        sim.regions = regions;
+        sim.moving.as_mut().unwrap().regions = regions;
         sim
     }
 
@@ -751,7 +758,7 @@ impl Sim {
             net: Vec::new(),
             seq: 0,
             isolated: None,
-            regions: false,
+            regions: &[],
             lost: None,
             no_transfers: false,
             tables: vec![BTreeMap::new(); count as usize],
@@ -794,7 +801,7 @@ impl Sim {
     fn cut(&self, a: u64, b: u64) -> bool {
         if let Some((region, until)) = self.lost
             && self.now < until
-            && (region_of(a) == region) != (region_of(b) == region)
+            && (region_of(self.regions, a) == region) != (region_of(self.regions, b) == region)
         {
             return true;
         }
@@ -816,9 +823,9 @@ impl Sim {
         };
         for _ in 0..copies {
             let at = self.now
-                + match self.regions {
+                + match !self.regions.is_empty() {
                     false => self.rng.range(1, 15),
-                    true => distance(from, to) + self.rng.range(0, 3),
+                    true => distance(self.regions, from, to) + self.rng.range(0, 3),
                 };
             self.seq += 1;
             self.net.push((at, self.seq, group, m.clone()));
@@ -1562,11 +1569,11 @@ impl Sim {
             let n = self.rng.range(1, self.count() + 1);
             self.isolated = Some((n, self.now + self.rng.range(100, 800)));
         }
-        if self.regions
+        if !self.regions.is_empty()
             && self.lost.is_none_or(|(_, until)| self.now >= until)
             && self.rng.chance(1, 1500)
         {
-            let region = REGIONS[self.rng.below(REGIONS.len())];
+            let region = self.regions[self.rng.below(self.regions.len())];
             self.lost = Some((region, self.now + self.rng.range(100, 1500)));
             self.stat("regions lost");
         }
@@ -1737,7 +1744,7 @@ impl Sim {
                 }
             }
             self.process(id);
-            if self.regions && self.now % (5 * TICK_MS) == id {
+            if !self.regions.is_empty() && self.now % (5 * TICK_MS) == id {
                 self.tell_table(id);
             }
         }
@@ -1764,6 +1771,24 @@ impl Sim {
 
     fn settled(&self) -> bool {
         (self.moving.as_ref()).is_some_and(|m| m.settled(&self.held()))
+    }
+
+    /// Whether nothing is left to move either, voters of the meta group included:
+    /// no region has more than two of any group's five.
+    fn rests(&self) -> bool {
+        let idle = self.moving.as_ref().is_some_and(|m| m.idle.is_some());
+        let spread = |r: u32| {
+            let all = self
+                .nodes
+                .iter()
+                .filter_map(|n| n.store.as_ref()?.replica(r));
+            let voters = all.map(|x| x.conf().0).max_by_key(Vec::len);
+            let of = |v: &u64| region_of(self.regions, slot_of(*v));
+            let voters: Vec<_> = voters.unwrap_or_default().iter().map(of).collect();
+            let many = |x: &&str| voters.iter().filter(|v| *v == x).count();
+            voters.len() == COPIES as usize && self.regions.iter().all(|x| many(x) <= 2)
+        };
+        idle && self.settled() && ALL_GROUPS.iter().all(|r| spread(*r))
     }
 
     /// Replicas that applied the same entries are at the same timestamp, at
@@ -2278,8 +2303,8 @@ impl Sim {
 /// How long a message takes from one node to another in milliseconds, a tenth
 /// of what it would take between regions that far apart: everything here is ten
 /// times faster.
-fn distance(from: u64, to: u64) -> u64 {
-    match (region_of(from), region_of(to)) {
+fn distance(regions: &[&'static str], from: u64, to: u64) -> u64 {
+    match (region_of(regions, from), region_of(regions, to)) {
         (a, b) if a == b => 1,
         ("c", _) | (_, "c") => 7,
         _ => 3,
@@ -2434,17 +2459,26 @@ fn run_in(mut sim: Sim, bulk: bool) -> (u64, u64, usize, u64, BTreeMap<&'static 
             Some(p) => slot_of(p.replicas[0].id),
             None => 1 + u64::from(r) % sim.count(),
         };
-        if sim.regions && r == 0 {
-            let first = |s: &u64| table.rank(0, region_of(*s));
-            want = (1..=sim.count()).min_by_key(first).unwrap();
-        } else if sim.regions {
+        if !sim.regions.is_empty() && r == 0 {
+            let first = |s: &u64| table.rank(0, region_of(sim.regions, *s));
+            let leader = sim.leader(0).unwrap();
+            let at = sim.store(leader).unwrap();
+            let mut voters: Vec<u64> = at.replica(0).unwrap().conf().0;
+            voters.iter_mut().for_each(|v| *v = slot_of(*v));
+            voters.sort_unstable();
+            want = voters.into_iter().min_by_key(first).unwrap();
+        } else if !sim.regions.is_empty() {
             let m = sim.moving.as_ref().unwrap();
             let stays = |h: &&String| {
-                let mut all = m.drained.iter().zip(REGIONS);
+                let mut all = m.drained.iter().zip(sim.regions);
                 all.any(|(drained, r)| !drained && r == *h)
             };
             let home = table.home_of(r).iter().find(stays);
-            assert_eq!(home.map(String::as_str), Some(region_of(want)), "{ctx}");
+            assert_eq!(
+                home.map(String::as_str),
+                Some(region_of(sim.regions, want)),
+                "{ctx}"
+            );
         }
         assert!(sim.holders(r).contains(&want));
         let led = sim.store(want).unwrap().replica(r).unwrap().is_leader();
@@ -2800,7 +2834,9 @@ fn groups_that_move_stay_consistent_under_faults() {
 fn groups_with_homes_stay_consistent_under_faults() {
     let total = std::sync::Mutex::new(BTreeMap::<&'static str, u64>::new());
     for_each_seed(16, |seed| {
-        let (_, crashes, _, transfers, stats) = run_in(Sim::over_regions(seed), false);
+        // Some with more nodes than a group has replicas.
+        let regions: &[_] = if seed % 4 == 3 { &MORE } else { &REGIONS };
+        let (_, crashes, _, transfers, stats) = run_in(Sim::over(regions, seed), false);
         let more = [("crashes", crashes), ("hand-overs", transfers)];
         let mut total = total.lock().unwrap();
         for (k, v) in stats.into_iter().chain(more) {
@@ -2816,6 +2852,7 @@ fn groups_with_homes_stay_consistent_under_faults() {
             "regions lost",
             "homes changed",
             "disks lost",
+            "votes moved",
         ] {
             assert!(total.get(k).is_some_and(|n| *n > 0), "{k}: none");
         }
@@ -2831,14 +2868,15 @@ struct Busy {
 }
 
 impl Busy {
-    fn new(seed: u64) -> Busy {
-        let mut sim = Sim::over_regions(seed);
+    fn new(regions: &'static [&'static str], seed: u64) -> Busy {
+        let mut sim = Sim::over(regions, seed);
         sim.faults = false;
         sim.create_schema();
         for i in 0.. {
-            let at_home = |sim: &mut Sim, r| sim.leader(r).is_some_and(|l| region_of(l) == "a");
-            let factor = sim.table().factor as usize == REGIONS.len();
-            if factor && sim.settled() && ALL_GROUPS.iter().all(|r| at_home(&mut sim, *r)) {
+            let at_home =
+                |sim: &mut Sim, r| sim.leader(r).is_some_and(|l| region_of(regions, l) == "a");
+            let factor = sim.table().factor == COPIES;
+            if factor && sim.rests() && ALL_GROUPS.iter().all(|r| at_home(&mut sim, *r)) {
                 return Busy { sim, written: 0 };
             }
             assert!(i < 20_000, "seed {seed}: never settles");
@@ -2873,7 +2911,8 @@ impl Busy {
 
     /// The region that leads each group, `-` where nobody does.
     fn led_in(&mut self) -> Vec<&'static str> {
-        let of = |r: &u32| self.sim.leader(*r).map_or("-", region_of);
+        let regions = self.sim.regions;
+        let of = |r: &u32| self.sim.leader(*r).map_or("-", |l| region_of(regions, l));
         ALL_GROUPS.iter().map(of).collect()
     }
 }
@@ -2885,7 +2924,7 @@ impl Busy {
 #[test]
 fn leaders_return_home_under_constant_writes() {
     for_each_seed(16, |seed| {
-        let mut busy = Busy::new(seed);
+        let mut busy = Busy::new(&REGIONS, seed);
         busy.sim.lost = Some(("a", u64::MAX));
         let mut gone = 0;
         // Leaders in the lost region stand down after an election timeout, and
@@ -2916,6 +2955,59 @@ fn leaders_return_home_under_constant_writes() {
     });
 }
 
+/// Whichever region is lost, every group goes on without it, the meta group too,
+/// though at first all that a group has may be in one.
+// spec: R-PART-9, R-HA-1, R-PART-6
+#[test]
+fn losing_a_region_stops_no_group() {
+    for_each_seed(8, |seed| {
+        let mut busy = Busy::new(&MORE, seed);
+        assert!(busy.sim.stats["votes moved"] > 0, "seed {seed}");
+        for region in ["c", "a", "b"] {
+            busy.sim.lost = Some((region, u64::MAX));
+            // Old leaders there may hold on for an election timeout, and their
+            // last entries may still be on the way.
+            for _ in 0..500 {
+                busy.step();
+            }
+            let commits = |busy: &mut Busy| -> Vec<Option<u64>> {
+                let all = ALL_GROUPS.iter().map(|r| {
+                    let leader = busy.sim.leader(*r)?;
+                    let away = region_of(&MORE, leader) != region;
+                    let x = busy.sim.store(leader)?.replica(*r)?.committed();
+                    away.then_some(x)
+                });
+                all.collect()
+            };
+            let before = commits(&mut busy);
+            let mut waited = 0;
+            while !commits(&mut busy)
+                .iter()
+                .zip(&before)
+                .all(|(now, was)| now > was)
+            {
+                // Nothing else is written to the meta group.
+                if let Some(l) = busy.sim.leader(0) {
+                    let store = busy.sim.store(l).unwrap();
+                    let change = PlacementChange::default();
+                    store.replica_mut(0).unwrap().propose_placement(&change);
+                }
+                busy.step();
+                waited += 1;
+                assert!(waited < 2_000, "seed {seed}: without {region}: {before:?}");
+            }
+            busy.sim.lost = None;
+            for i in 0.. {
+                if busy.sim.rests() && busy.led_in() == ["a"; 4] {
+                    break;
+                }
+                busy.step();
+                assert!(i < 20_000, "seed {seed}: never settles after {region}");
+            }
+        }
+    });
+}
+
 /// A hand-over that fails is not tried again at once, and the leader that
 /// stays gets its lease back in between, in a new term.
 // spec: R-PART-9, R-HA-2
@@ -2923,7 +3015,7 @@ fn leaders_return_home_under_constant_writes() {
 fn a_failed_hand_over_costs_little() {
     for_each_seed(8, |seed| {
         const TOOK: u64 = 4_000;
-        let mut busy = Busy::new(seed);
+        let mut busy = Busy::new(&REGIONS, seed);
         busy.sim.no_transfers = true;
         let home = Some((0, vec!["b".to_string(), "a".to_string()]));
         let leader = busy.sim.leader(0).unwrap();

@@ -218,6 +218,7 @@ impl Cluster {
             let done = match c {
                 MemberChange::AddLearner(id) => learners.contains(&id),
                 MemberChange::Promote(id) => voters.contains(&id),
+                MemberChange::Exchange(id, old) => voters.contains(&id) && learners.contains(&old),
                 MemberChange::Swap(id, old) => voters.contains(&id) && !voters.contains(&old),
                 MemberChange::Remove(id) => !voters.contains(&id) && !learners.contains(&id),
                 MemberChange::Record => unreachable!("changes no member"),
@@ -243,6 +244,34 @@ impl Cluster {
         let store = open(n, &vfs);
         self.nodes.insert(n, (vfs, store));
     }
+}
+
+/// A learner is to change places with a voter, and is lost before the group's leader
+/// notices, as another voter is. The leader keeps the voter, or the group would be left
+/// without a majority until one of the two is back.
+// spec: R-REPL-4, R-PART-9
+#[test]
+fn no_vote_goes_to_a_learner_that_was_just_lost() {
+    let mut c = Cluster::with_spare(4);
+    let new = 4 | 9 << membership::SLOT_BITS;
+    assert!(c.at(4).assign(new).unwrap());
+    c.change(MemberChange::AddLearner(new));
+    c.put(1, 1);
+    c.run(10);
+    let l = c.leader();
+    let others: Vec<u64> = (1..=3).filter(|n| *n != l).collect();
+    let (lost, healthy) = (others[0], others[1]);
+    let swap = MemberChange::Exchange(new, healthy);
+    c.network = Box::new(move |m| ![m.from, m.to].iter().any(|n| *n == lost || *n == new));
+    for _ in 0..100 {
+        assert!(!c.at(l).propose_conf_change(swap, 0));
+        c.run(1);
+    }
+    c.put(2, 2);
+    // With both back, they change places.
+    c.network = Box::new(|_| true);
+    c.change(swap);
+    c.put(3, 3);
 }
 
 /// A node is lost, and before its group's leader notices, the group is to do

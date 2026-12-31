@@ -472,6 +472,7 @@ than the history is kept fails with `ErrSnapshotExpired`. See
 ## Managing the cluster
 
 `db.Admin()` has `Nodes`, `RemoveNodes`, `AdmitNodes`, `EvacuateZone`,
+`EvacuateRegion`, `RegionRisks`,
 `ReplicationFactor`, `SetReplicationFactor`, `Groups`, `SetGroups`, `Homes`, `SetHome`, `SetGroupHome`, `Shards`, `ShardReport` and
 `MoveShard`, which do
 what [Managing the cluster](client-rust.md#managing-the-cluster) describes.

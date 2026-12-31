@@ -114,6 +114,15 @@ pub struct Homes {
     pub groups: BTreeMap<u32, Vec<String>>,
 }
 
+/// A region whose loss would stop groups ([`Client::region_risks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RegionRisk {
+    pub region: String,
+    /// Group 0 is the one without which nothing can be created or repaired.
+    pub groups: Vec<u32>,
+}
+
 /// A keyspace's shard: all that is in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -467,6 +476,28 @@ impl Client {
         self.nodes_request(req).await.map(drop)
     }
 
+    /// Remove every node that reported region `region`, as
+    /// [`Client::remove_nodes`] does.
+    pub async fn evacuate_region(&self, region: &str) -> Result<Vec<Node>, Error> {
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Evacuate as i32,
+            region: region.into(),
+            ..Default::default()
+        };
+        self.changed_nodes(req).await
+    }
+
+    /// The regions whose loss would stop groups, by where their replicas are and
+    /// which are up. None if the nodes are not in several regions.
+    pub async fn region_risks(&self) -> Result<Vec<RegionRisk>, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        let risk = |r: pb::RegionRisk| RegionRisk {
+            region: r.region,
+            groups: r.groups,
+        };
+        Ok(list.risks.into_iter().map(risk).collect())
+    }
+
     /// In which regions groups are led (R-PART-9).
     pub async fn homes(&self) -> Result<Homes, Error> {
         let list = self.nodes_request(pb::NodesRequest::default()).await?;
@@ -600,6 +631,10 @@ impl Client {
             zone: zone.into(),
             ..Default::default()
         };
+        self.changed_nodes(req).await
+    }
+
+    async fn changed_nodes(&self, req: pb::NodesRequest) -> Result<Vec<Node>, Error> {
         let list = self.nodes_request(req).await?;
         Ok(list
             .nodes

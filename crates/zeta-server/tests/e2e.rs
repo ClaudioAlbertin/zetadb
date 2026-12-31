@@ -2491,6 +2491,29 @@ async fn wait_ready(server: &Server, what: &str) -> String {
     panic!("{what} never became ready:\n{status}");
 }
 
+/// Wait until the server knows that each of the first `groups` groups has this
+/// many voters.
+async fn wait_for_votes(server: &Server, groups: usize, voters: usize) {
+    let mut status = String::new();
+    for _ in 0..3000 {
+        status = admin_get(server.admin_addr.unwrap(), "/status").await.1;
+        let members = status.split("group  voters  (learners)\n").nth(1).unwrap();
+        // A group's number, its voters, and its learners in brackets.
+        let vote = |l: &str| {
+            l.split_whitespace()
+                .skip(1)
+                .filter(|t| !t.starts_with('('))
+                .count()
+        };
+        let mut lines = members.lines().take(groups);
+        if lines.all(|l| vote(l) == voters) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not {voters} voters in each group:\n{status}");
+}
+
 async fn check_values(c: &Client, to: u64) {
     for i in 0..to {
         let r = c.get("k", &tuple![i]).await.unwrap();
@@ -3922,6 +3945,104 @@ async fn groups_are_led_at_home() {
     }
 }
 
+/// Over three regions, every group has a replica in each, so that none stops with
+/// one of them. The cluster says so, and what else would stop with a second loss.
+/// Once a region is evacuated, its replicas go to the others.
+// spec: R-PART-9, R-HA-1, R-HA-5, R-OBS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_spread_over_the_regions() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=6)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let region = |id: u64| ["a", "a", "b", "b", "c", "c"][id as usize - 1];
+    let cfg = |id| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(region(id).into()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=6).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 6 && n.iter().all(|n| !n.region.is_empty())
+    })
+    .await;
+    c.set_home(None, &["b", "a"]).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    // Which regions would stop which groups.
+    let wait_risks = async |what: &str, want: &[(&str, &[u32])]| {
+        let want: Vec<(String, Vec<u32>)> = want
+            .iter()
+            .map(|(r, g)| (r.to_string(), g.to_vec()))
+            .collect();
+        let mut last = Vec::new();
+        for _ in 0..3000 {
+            if let Ok(risks) = c.region_risks().await {
+                last = risks.into_iter().map(|r| (r.region, r.groups)).collect();
+                if last == want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {last:?}");
+    };
+    wait_risks("three regions", &[]).await;
+    wait_nodes(&c, "one replica of each group in each region", |n| {
+        let of = |r: &str| -> u32 {
+            let there = n.iter().filter(|n| n.region == r);
+            there.map(|n| n.replicas).sum()
+        };
+        ["a", "b", "c"].iter().all(|r| of(r) == 2)
+    })
+    .await;
+    // What the group's leader says of it, which hears from the others by itself.
+    let shows = async |nodes: &BTreeMap<u64, Server>, want: &str| {
+        let mut last = None;
+        for _ in 0..1000 {
+            let leader = wait_for_leader_of(nodes, 1).await;
+            let (_, page) = admin_get(nodes[&leader].admin_addr.unwrap(), "/metrics").await;
+            let name = "zeta_group_survives_region{group=\"1\"} ";
+            last = page
+                .lines()
+                .find_map(|l| l.strip_prefix(name).map(str::to_string));
+            if last.as_deref() == Some(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{last:?} and not {want}");
+    };
+    shows(&nodes, "1").await;
+
+    for id in [5, 6] {
+        nodes.remove(&id).unwrap().kill();
+    }
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+    // Of three replicas, two are up, one in each region.
+    wait_risks("without c", &[("a", &[0, 1, 2]), ("b", &[0, 1, 2])]).await;
+    shows(&nodes, "0").await;
+
+    let r = c.evacuate_region("x").await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    c.evacuate_region("c").await.unwrap();
+    // Two of the three are in the first region then.
+    wait_nodes(&c, "c is out", |n| {
+        n.iter()
+            .all(|n| n.region != "c" || !n.member && n.replicas == 0)
+            && n.iter()
+                .filter(|n| n.region == "b")
+                .all(|n| n.replicas == 2)
+    })
+    .await;
+    c.put("k", tuple![1u64], b"w".to_vec()).await.unwrap();
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
 /// The meta group places each new keyspace in the group with the fewest,
 /// whichever node the request reaches, and a keyspace or an index is in
 /// place in its group as soon as its creation is answered.
@@ -4295,7 +4416,10 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         n.iter().any(|n| n.slot == 3 && n.member && !n.removed),
         "{n:?}"
     );
-    // Voters 1, 2 and 3's new replica: losing one leaves a quorum.
+    // Voters 1, 2 and 3's new replica, once each group took that in, which a
+    // node that is ready may still wait for: losing one leaves a quorum.
+    wait_for_votes(&nodes[&2], 3, 3).await;
+    wait_for_votes(&nodes[&3], 3, 3).await;
     nodes.remove(&1).unwrap().kill();
     write_range(&c, 400, 500).await;
     check_values(&c, 500).await;

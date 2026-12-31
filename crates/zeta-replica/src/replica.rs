@@ -177,6 +177,8 @@ pub enum MemberChange {
     Remove(u64),
     /// Make this learner a voter in the place of that voter, in one step.
     Swap(u64, u64),
+    /// The same, but the voter stays as a learner: they change places.
+    Exchange(u64, u64),
     /// No change of the members: the configuration only records which version
     /// of the group's placement it follows.
     Record,
@@ -2043,10 +2045,12 @@ impl Replica {
 
     /// As leader, with no configuration change in progress: propose one
     /// change to the group's members (R-REPL-4): add a learner, make a
-    /// learner a voter, remove a member, or swap one for another. Returns
+    /// learner a voter, remove a member, or swap one for another, which goes or
+    /// becomes a learner. Returns
     /// whether it was proposed; it then takes effect once applied. To remove a
-    /// voter takes asking again every tick: it waits until a majority of those
-    /// that stay has answered since it was first asked.
+    /// voter that is up, or to have it change places with a learner, takes asking
+    /// again every tick: it waits until a majority of those that vote then has
+    /// answered since it was first asked.
     ///
     /// A swap changes two voters, so it takes a joint configuration: until the
     /// leader ends it ([`Replica::tick`]), whatever needs a majority needs one
@@ -2071,9 +2075,16 @@ impl Replica {
                 (ConfChangeType::AddLearnerNode, id)
             }
             MemberChange::Promote(id) if learners.contains(&id) => (ConfChangeType::AddNode, id),
-            MemberChange::Swap(id, old)
+            MemberChange::Swap(id, old) | MemberChange::Exchange(id, old)
                 if learners.contains(&id) && voters.contains(&old) && old != self.id() =>
             {
+                if matches!(change, MemberChange::Exchange(..)) {
+                    let mut then = voters.clone();
+                    then.push(id);
+                    if !self.others_answer(old, &then) {
+                        return false;
+                    }
+                }
                 (ConfChangeType::AddNode, id)
             }
             // Never the leader itself, and never the last voter.
@@ -2101,8 +2112,13 @@ impl Replica {
         // The default transition with one change is a simple change; any other
         // enters a joint configuration. raft-rs would leave that by itself, but
         // not if the leader changes at the wrong moment, so the leader does.
-        if let MemberChange::Swap(_, old) = change {
-            push(ConfChangeType::RemoveNode, old);
+        let out = match change {
+            MemberChange::Swap(_, old) => Some((ConfChangeType::RemoveNode, old)),
+            MemberChange::Exchange(_, old) => Some((ConfChangeType::AddLearnerNode, old)),
+            _ => None,
+        };
+        if let Some((kind, old)) = out {
+            push(kind, old);
             cc.set_transition(ConfChangeTransition::Explicit);
         }
         self.propose_members(cc, placed)

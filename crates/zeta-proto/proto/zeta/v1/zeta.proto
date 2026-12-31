@@ -391,7 +391,7 @@ message Placement {
 
 // The cluster's nodes (R-REPL-4b), answered with `nodes`: list them,
 // remove nodes from the cluster for good, admit removed ones again, or
-// remove every node of a zone (R-HA-5). Goes to the meta group's leader.
+// remove every node of a zone or a region (R-HA-5). Goes to the meta group's leader.
 message NodesRequest {
   enum Action {
     // List the nodes; changes nothing.
@@ -402,7 +402,8 @@ message NodesRequest {
     REMOVE = 1;
     // Admit the removed nodes `slots` names again.
     ADMIT = 2;
-    // Remove every node of zone `zone`, as REMOVE does.
+    // Remove every node of zone `zone` or of region `region`, whichever is
+    // named, as REMOVE does.
     EVACUATE = 3;
     // Between nodes only: node `slots[0]` runs in zone `zone` and region
     // `region`, of which one may be empty if it cannot tell.
@@ -424,7 +425,7 @@ message NodesRequest {
   string zone = 3;
   uint32 replication_factor = 4;
   uint32 groups = 5;
-  // LOCATED only.
+  // For EVACUATE and LOCATED.
   string region = 6;
   // The best first: the first that is up leads.
   repeated string home = 7;
@@ -447,6 +448,15 @@ message NodesResponse {
   uint32 groups = 3;
   // Where the groups are to be led, by group; none if that does not matter.
   repeated Home homes = 4;
+  // The regions whose loss would stop groups, by where their replicas are and
+  // which are up; none if the nodes are not in several regions.
+  repeated RegionRisk risks = 5;
+}
+
+message RegionRisk {
+  string region = 1;
+  // 0 is the meta group, without which nothing can be created or repaired.
+  repeated uint32 groups = 2;
 }
 
 message Node {

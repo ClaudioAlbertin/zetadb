@@ -51,6 +51,17 @@ impl Placed {
         r.id >> SLOT_BITS > self.done
     }
 
+    /// The replicas that have the group's data for certain: until it has carried
+    /// this entry out, those it had before. While it begins, all.
+    pub fn holding(&self) -> Vec<PlacedReplica> {
+        let had = self.all().filter(|r| self.done > 0 && !self.is_new(r));
+        let had: Vec<_> = had.copied().collect();
+        if self.done == self.version || had.is_empty() {
+            return self.replicas.clone();
+        }
+        had
+    }
+
     /// The replicas that a group begins with, while it may not have carried
     /// out any entry: those of its first. Each founds it with all of them as
     /// members, as the nodes of a new cluster do with its first groups. None

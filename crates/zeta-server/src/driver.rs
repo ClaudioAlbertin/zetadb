@@ -21,6 +21,7 @@ use zeta_replica::placement::{
     self, Node, ShardSteps, Step, first_placement, plan_placement, plan_shards,
 };
 use zeta_replica::raft::prelude::Message as RaftMessage;
+use zeta_replica::sites::Sites;
 use zeta_replica::store::Store;
 use zeta_replica::{MemberChange, Proposal, Replica, Reply, Token};
 
@@ -814,8 +815,12 @@ impl Driver {
                 }
             }
             let last = x.last_index();
+            let known = self.meta.nodes();
+            let sites = Sites::of(&known, voters.iter().copied());
             if let Some(c) = plan_member_change(
                 table.factor as usize,
+                &sites,
+                table.home_of(group),
                 &voters,
                 &learners,
                 &announced_ids,
@@ -1301,13 +1306,26 @@ impl Driver {
             Action::Evacuate => {
                 let slots: Vec<u64> = table
                     .iter()
-                    .filter(|(_, n)| n.zone == req.zone && !n.removed)
+                    .filter(|(_, n)| match (&*req.zone, &*req.region) {
+                        (zone, "") => n.zone == zone,
+                        ("", region) => n.region == region,
+                        _ => false,
+                    })
+                    .filter(|(_, n)| !n.removed)
                     .map(|(&s, _)| s)
                     .collect();
-                if req.zone.is_empty() || slots.is_empty() {
+                if req.zone.is_empty() == req.region.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "name the zone or the region to remove the nodes of".into(),
+                    ));
+                }
+                if slots.is_empty() {
+                    let (what, name) = match &*req.region {
+                        "" => ("zone", req.zone),
+                        r => ("region", r.into()),
+                    };
                     return Err(Error::InvalidArgument(format!(
-                        "no node that is not removed reported zone {:?}",
-                        req.zone
+                        "no node that is not removed reported {what} {name:?}"
                     )));
                 }
                 slots

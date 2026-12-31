@@ -14,6 +14,7 @@ use zeta_core::rng::SimRng;
 use zeta_core::{Placement, PlacementChange};
 use zeta_replica::membership::{SLOT_BITS, plan_member_change, slot_of};
 use zeta_replica::placement::{self, Step, first_placement, plan_placement};
+use zeta_replica::sites::Sites;
 use zeta_replica::store::Store;
 use zeta_replica::*;
 
@@ -22,12 +23,12 @@ pub const FACTOR: usize = 3;
 /// How often to call [`Mover::step`].
 pub const TICK_MS: u64 = 10;
 
-/// Two nodes in each of two regions, and one in a third.
-pub const REGIONS: [&str; 5] = ["a", "a", "b", "b", "c"];
+/// How many replicas each group gets, in a run with regions.
+pub const COPIES: u32 = 5;
 
-/// The region of the node at `slot`, in a run with regions.
-pub fn region_of(slot: u64) -> &'static str {
-    REGIONS[slot as usize - 1]
+/// The region of the node at `slot`, one of these nodes.
+pub fn region_of(regions: &[&'static str], slot: u64) -> &'static str {
+    regions[slot as usize - 1]
 }
 
 /// The nodes by slot, from 1 on: each one's own id, and what it holds unless
@@ -56,8 +57,8 @@ pub struct Mover {
     /// Its own draws.
     rng: SimRng,
     zones: bool,
-    /// The nodes are in [`REGIONS`].
-    pub regions: bool,
+    /// The nodes are in these, by slot. None: they say nothing of regions.
+    pub regions: &'static [&'static str],
     /// The groups that there are at first, but for group 0.
     groups: Vec<u32>,
     /// How many an operator may have in use later. None if 0.
@@ -93,7 +94,7 @@ impl Mover {
         Mover {
             rng: SimRng::new(seed ^ 0x6d6f_7665),
             zones: (seed / 2).is_multiple_of(2),
-            regions: false,
+            regions: &[],
             groups,
             most,
             idle: None,
@@ -241,6 +242,9 @@ impl Mover {
         let (voters, learners) = meta.conf();
         let me = meta.id();
         let mut all = BTreeMap::new();
+        let zones = self.zones;
+        let zone = |slot: u64| ["a", "b", "c"][slot as usize % 3];
+        let zone = |slot| if zones { zone(slot) } else { "" };
         for &id in voters.iter().chain(&learners) {
             let live = id == me || meta.matched(id).is_some();
             let slot = slot_of(id);
@@ -248,12 +252,11 @@ impl Mover {
             if live {
                 *heard = now;
             }
-            let zone = ["a", "b", "c"][slot as usize % 3];
             let known = meta.db().nodes();
             let region = known.get(&slot).map(|n| n.region.clone());
             let info = placement::Node {
                 id,
-                zone: if self.zones { zone } else { "" }.to_string(),
+                zone: zone(slot).to_string(),
                 region: region.unwrap_or_default(),
                 removed: self.drained[slot as usize - 1],
                 live,
@@ -264,14 +267,14 @@ impl Mover {
             }
         }
         let carried = |r: u32| known.carried.get(&r).copied().unwrap_or(0);
-        if self.regions && set_up(&mut meta, table) {
+        if !self.regions.is_empty() && set_up(&mut meta, table, self.regions) {
             return;
         }
         // An operator changes the replication factor.
         if self.rebuilding == u64::MAX {
             self.rebuilding = now + 1_000;
         }
-        if self.regions && load && self.rng.chance(1, 100) {
+        if !self.regions.is_empty() && load && self.rng.chance(1, 100) {
             self.stats.push("homes changed");
             let group = self.rng.below(self.groups.len() + 1) as u32;
             let first = self.rng.below(2);
@@ -281,7 +284,11 @@ impl Mover {
                 home: Some((group, home)),
                 ..PlacementChange::default()
             });
-        } else if !self.regions && load && now >= self.rebuilding && self.rng.chance(1, 200) {
+        } else if self.regions.is_empty()
+            && load
+            && now >= self.rebuilding
+            && self.rng.chance(1, 200)
+        {
             self.stats.push("factor changed");
             meta.propose_placement(&PlacementChange {
                 factor: Some(2 + self.rng.below(3) as u32),
@@ -305,8 +312,15 @@ impl Mover {
             .map(|(id, _)| (slot_of(*id), *id))
             .filter(|(slot, id)| slot != id)
             .collect();
+        let known = meta.db().nodes();
+        let region = |slot| known.get(&slot).map_or("", |n| n.region.as_str());
+        let slots = 1..=nodes.len() as u64;
+        let votes = voters.iter().map(|id| slot_of(*id)).collect();
+        let sites = Sites::new(slots.map(|s| (s, region(s), zone(s))), &votes);
         let change = plan_member_change(
             table.factor as usize,
+            &sites,
+            table.home_of(0),
             &voters,
             &learners,
             &joined,
@@ -316,8 +330,11 @@ impl Mover {
             |id| meta.matched(id),
             meta.last_index(),
         );
-        if let Some(c) = change {
-            meta.propose_conf_change(c, 0);
+        if let Some(c) = change
+            && meta.propose_conf_change(c, 0)
+            && matches!(c, MemberChange::Exchange(..))
+        {
+            self.stats.push("votes moved");
         }
     }
 
@@ -388,22 +405,22 @@ impl Mover {
 /// Before anything else: every node says where it is, every node gets a
 /// replica of each group, and the groups a home. Whether something was
 /// missing.
-fn set_up(meta: &mut Replica, table: &Placement) -> bool {
+fn set_up(meta: &mut Replica, table: &Placement, regions: &[&'static str]) -> bool {
     let known = meta.db().nodes();
     let mut change = PlacementChange::default();
-    let new = (1..=REGIONS.len() as u64).find(|s| !known.contains_key(s));
+    let new = (1..=regions.len() as u64).find(|s| !known.contains_key(s));
     if let Some(slot) = new {
         let located = NodeChange::Located {
             slot,
             zone: String::new(),
-            region: region_of(slot).into(),
+            region: region_of(regions, slot).into(),
         };
         meta.propose(Proposal::Nodes(0, located));
         return true;
     } else if table.homes.is_empty() {
         change.home = Some((0, vec!["a".into(), "b".into()]));
-    } else if table.factor != REGIONS.len() as u32 {
-        change.factor = Some(REGIONS.len() as u32);
+    } else if table.factor != COPIES {
+        change.factor = Some(COPIES);
     } else {
         return false;
     }

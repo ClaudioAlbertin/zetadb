@@ -2,7 +2,9 @@
 
 use crate::{Error, raw};
 
-pub use crate::raw::{GroupUse, Homes, Node, Shard, ShardAdvice, ShardReport, Together};
+pub use crate::raw::{
+    GroupUse, Homes, Node, RegionRisk, Shard, ShardAdvice, ShardReport, Together,
+};
 
 /// Manages the cluster's nodes and shards: see [`Client::admin`](crate::Client::admin).
 #[derive(Clone)]
@@ -35,6 +37,17 @@ impl Admin {
     /// Remove every node of a zone, as [`Admin::remove_nodes`] does.
     pub async fn evacuate_zone(&self, zone: &str) -> Result<Vec<Node>, Error> {
         Ok(self.raw.evacuate_zone(zone).await?)
+    }
+
+    /// Remove every node of a region, as [`Admin::remove_nodes`] does.
+    pub async fn evacuate_region(&self, region: &str) -> Result<Vec<Node>, Error> {
+        Ok(self.raw.evacuate_region(region).await?)
+    }
+
+    /// The regions whose loss would stop groups, by where their replicas are and
+    /// which are up. None if the nodes are not in several regions.
+    pub async fn region_risks(&self) -> Result<Vec<RegionRisk>, Error> {
+        Ok(self.raw.region_risks().await?)
     }
 
     /// On how many nodes each group is kept, or on all of them if there are

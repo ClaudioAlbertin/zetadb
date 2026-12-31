@@ -1163,7 +1163,8 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 | `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, `region`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
 | `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster, or of the nodes that vote in the meta group. |
 | `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
-| `evacuate_zone(zone)` | Removes every node of a zone. |
+| `evacuate_zone(zone)`, `evacuate_region(region)` | Removes every node of a zone, or of a region. |
+| `region_risks()` | In a cluster over several regions, those whose loss would stop groups: each `region` with the `groups`, where 0 is the group that manages the cluster. Empty if there are none, or if a node with replicas did not say its region. |
 | `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 | `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |

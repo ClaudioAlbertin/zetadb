@@ -108,6 +108,33 @@ func (a Admin) SetGroups(ctx context.Context, groups uint32) error {
 	return err
 }
 
+// EvacuateRegion removes every node of a region, as [Admin.RemoveNodes] does.
+func (a Admin) EvacuateRegion(ctx context.Context, region string) ([]Node, error) {
+	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_EVACUATE, Region: region})
+}
+
+// RegionRisk is a region whose loss would stop groups.
+type RegionRisk struct {
+	Region string
+	// Groups are those it would stop. Group 0 is the one without which nothing
+	// can be created or repaired.
+	Groups []uint32
+}
+
+// RegionRisks returns the regions whose loss would stop groups, by where their
+// replicas are and which are up. None if the nodes are not in several regions.
+func (a Admin) RegionRisks(ctx context.Context) ([]RegionRisk, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return nil, err
+	}
+	var out []RegionRisk
+	for _, r := range list.GetRisks() {
+		out = append(out, RegionRisk{Region: r.GetRegion(), Groups: r.GetGroups()})
+	}
+	return out, nil
+}
+
 // Homes are the regions that groups are led in, the best first: the first with
 // a node that is up and has what the others have.
 type Homes struct {
