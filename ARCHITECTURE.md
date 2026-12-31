@@ -1058,7 +1058,7 @@ read modes is how the node knows its snapshot is fresh enough.
 
 | Mode | Served by | Reads at |
 |---|---|---|
-| strong (R-CONS-1) | the leader, under a lease or after a ReadIndex round | a timestamp at or after the leader's clock, and after every transaction that a client may know of |
+| strong (R-CONS-1) | the leader, under a lease or after a ReadIndex round | a timestamp after every transaction that a client may know of: the leader's clock or later, or a little earlier if it would otherwise have to wait (below) |
 | session (R-CONS-3) | any replica whose resolved timestamp is at or after the session's timestamp | the replica's resolved timestamp |
 | bounded | any replica whose resolved timestamp is within the staleness bound by the node's clock | the replica's resolved timestamp |
 | as of | any replica that has resolved the timestamp and still keeps its history | the given timestamp |
@@ -2361,7 +2361,7 @@ a varint takes 8 or 9 bytes.
 | `increment` | 21 | `delta`, `min`, `max` (§3.9) |
 | `topology` | 22 | how many groups the node knows, leaders, nodes holding each group, keyspace groups |
 | `changes` | 24 | a keyspace, key bounds, where to start (`beginning`, `now`, a timestamp or a cursor), a limit of entries to visit (a page also ends at 4 MiB of records) and an optional round end `upto`. The response holds the changes, each with its cursor, the watermark if the round ended, the page's cursor and the replica's resolved timestamp |
-| `nodes` | 25 | list, remove, admit, evacuate a zone or a region, report where a node runs, change the replication factor or how many groups are in use |
+| `nodes` | 25 | list, remove, admit, evacuate a zone or a region, report where a node runs, change the replication factor, how many groups are in use or the homes |
 | `get_many` | 26 | a keyspace and keys, of which clients ask for up to 1000; the response holds fewer once the records reach 4 MiB |
 | `batch` | 27 | up to 1024 single writes, each with its own origin; one response per item |
 | `delete_range` | 28 | one step; the response says how many records it deleted and where the next step starts |

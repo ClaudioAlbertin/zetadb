@@ -368,7 +368,8 @@ Still to do:
   9. the near leader coordinates transactions between regions: done;
   10. clients give up silent connections at once (#276): done.
 
-  Several regions are not to be recommended to users before 1 to 4, 6 and 10.
+  What several regions need before they can be recommended to users, 1 to 4, 6 and 10,
+  is built. How fast they are is calculated, not measured.
 
 - **A standby region (Q-24),** for those who can have only two regions. It may
   fall behind a little, and a person switches to it. Needs its own design: how

@@ -143,9 +143,10 @@ and `ZETA_REGION`, or under Kubernetes from its node's labels
 `topology.kubernetes.io/zone` and `topology.kubernetes.io/region`. It
 shows both on `/status` and as labels of `zeta_node_info` in its metrics.
 Zones decide where replicas go (see
-[more nodes than replicas](#more-nodes-than-replicas)). A node that cannot tell its zone or region keeps the one it last
-reported in `zeta nodes`; to correct a wrong one, set the variable to the right
-one. With both variables set, a node does not ask Kubernetes. [Regions](#regions)
+[more nodes than replicas](#more-nodes-than-replicas)). A node that cannot tell its zone
+or region keeps the one it last reported in `zeta nodes`, but one that reports another
+zone and no region has none from then on. To correct a wrong one, set the variable to the
+right one. With both variables set, a node does not ask Kubernetes. [Regions](#regions)
 decide where groups are led and where replicas go, and scans stay in one if they can.
 
 Run the process under a supervisor that restarts it (systemd, for
@@ -614,6 +615,9 @@ zeta --server zeta-0.zeta-peers:7400 home eu-west-1 eu-central-1
 - Replicas are spread so that no region has more of a group than it can lose: one of
   three, or two of five. Regions on the list get theirs first. This takes nodes in three
   regions. With two, the first has most of the replicas, and nothing goes on without it.
+- The Helm chart does not yet run one Zeta cluster over several Kubernetes clusters.
+  Unless yours spans the regions, run the nodes yourself and give each the full list of
+  `--peers`.
 - Five replicas over three regions, with two nodes in each of the first two and one in
   the third, are better than three: when a node of the first region restarts, the other one
   there takes over, and leaders stay near the application (`zeta replication 5`).
