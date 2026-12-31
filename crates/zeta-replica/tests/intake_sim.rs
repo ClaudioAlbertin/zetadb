@@ -15,7 +15,8 @@
 //! - no task gives up before its deadline or, once it runs, waits past it, and
 //!   a result that is there by then is not thrown away;
 //! - a write waits in the pacer for at most half its time, and one that
-//!   pacing refuses is refused at once, with a hint (R-LAT-4, R-LAT-2);
+//!   pacing refuses is refused at once, or when that time is over, with a hint
+//!   (R-LAT-4, R-LAT-2);
 //! - at every moment the admission budget is exactly what is queued or waits
 //!   in the pacer (R-LAT-2).
 //!
@@ -157,8 +158,6 @@ struct Host {
     admission: Admission,
     /// `None` once the node has stopped.
     queue: Mutex<Option<Queue>>,
-    /// The turn in the pacer that the task being polled began to wait for.
-    turn: Mutex<Option<u64>>,
     stats: Mutex<Stats>,
 }
 
@@ -169,6 +168,8 @@ struct Told {
     any: AtomicBool,
     /// How it ended, though its deadline had passed when the task looked.
     late: AtomicBool,
+    /// Whether it waits in the pacer.
+    paced: AtomicBool,
 }
 
 struct Answer {
@@ -211,9 +212,11 @@ impl Shell for Seen {
         Sleep(&self.host.clock, at)
     }
 
-    fn wait_turn(&self, at: u64) -> impl Future<Output = ()> + Send {
-        *self.host.turn.lock().unwrap() = Some(at);
-        self.sleep_until(at)
+    async fn pacing<T>(&self, f: impl Future<Output = T> + Send) -> T {
+        self.told.paced.store(true, Ordering::Relaxed);
+        let r = f.await;
+        self.told.paced.store(false, Ordering::Relaxed);
+        r
     }
 
     fn leads(&self, group: u32) -> bool {
@@ -284,8 +287,8 @@ struct Task {
     woken: Arc<Woken>,
     told: Arc<Told>,
     polled: bool,
-    /// It waits in the pacer, until then.
-    turn: Option<u64>,
+    /// It waits in the pacer, until then at most.
+    paced_until: Option<u64>,
 }
 
 /// What may be in the replicas in the end.
@@ -378,7 +381,6 @@ impl Sim {
                     pacer: Pacer::new(),
                     admission: Admission::new(MAX_QUEUED, MAX_BYTES),
                     queue: Mutex::new(Some(VecDeque::new())),
-                    turn: Mutex::default(),
                     stats: Mutex::default(),
                 }),
                 store: Some(store.unwrap()),
@@ -517,7 +519,7 @@ impl Sim {
             woken: Arc::new(Woken(AtomicBool::new(true))),
             told,
             polled: false,
-            turn: None,
+            paced_until: None,
         });
     }
 
@@ -534,10 +536,10 @@ impl Sim {
                 // Its client went away: whatever it held must come back.
                 let t = self.tasks.remove(at);
                 // Before it was queued, nothing can have carried it out.
-                if t.polled && t.turn.is_none() {
+                if t.polled && t.paced_until.is_none() {
                     self.fates[t.key as usize] = Fate::Unknown;
                 }
-                let what = match (t.polled, t.turn) {
+                let what = match (t.polled, t.paced_until) {
                     (false, _) => "gave up before it ran",
                     (_, Some(_)) => "gave up in the pacer",
                     (_, None) => "gave up once queued",
@@ -563,17 +565,18 @@ impl Sim {
         let waker = Waker::from(t.woken.clone());
         let polled = t.run.as_mut().poll(&mut Context::from_waker(&waker));
         let first = !std::mem::replace(&mut t.polled, true);
-        let was_paced = t.turn.is_some();
-        if let Some(turn) = host.turn.lock().unwrap().take() {
+        let was_paced = t.paced_until;
+        if !t.told.paced.load(Ordering::Relaxed) {
+            t.paced_until = None;
+        } else if was_paced.is_none() {
             assert!(first, "seed {seed}: {} waits a turn", t.key);
             let leads = host.leads.load(Ordering::Relaxed);
             assert!(leads, "seed {seed}: a follower paces {}", t.key);
-            let (wait, left) = (turn - now, t.deadline.saturating_sub(now));
-            assert!(wait <= left / 2, "seed {seed}: {wait} of {left} ns to wait");
-            t.turn = Some(turn);
+            t.paced_until = Some(now + t.deadline.saturating_sub(now) / 2);
             count(&host.stats, "paced");
-        } else if t.turn.is_some_and(|turn| turn <= now) {
-            t.turn = None;
+        }
+        if let Some(until) = t.paced_until {
+            assert!(now < until, "seed {seed}: {} waits too long", t.key);
         }
         match polled {
             Poll::Ready(r) => {
@@ -583,7 +586,11 @@ impl Sim {
                 if let Err(e @ Error::Overloaded { .. }) = &r
                     && *e != by_pacing
                 {
-                    assert!(first && !was_paced, "seed {seed}: refused late: {e}");
+                    let over = was_paced.is_some_and(|until| until <= now);
+                    assert!(first || over, "seed {seed}: refused late: {e}");
+                    if over {
+                        count(&host.stats, "refused: turn did not come");
+                    }
                 }
                 Some(r)
             }
@@ -757,7 +764,7 @@ impl Sim {
             let queued = queue.iter().flatten().map(|(w, _)| w.bytes);
             let count = queued.clone().count();
             let paced = self.tasks.iter().filter(|t| t.node == i);
-            let paced = paced.filter(|t| t.turn.is_some()).map(|t| t.bytes);
+            let paced = paced.filter(|t| t.paced_until.is_some()).map(|t| t.bytes);
             let taken: usize = queued.chain(paced).sum();
             let a = &n.host.admission;
             let ctx = format!("seed {}: node {i}", self.seed);
@@ -854,6 +861,7 @@ fn writes_end_as_their_clients_are_told() {
         "refused: pacing",
         "refused: queue",
         "refused: replication",
+        "refused: turn did not come",
         "stopped",
         "unknown, not stored",
         "unknown, stored",

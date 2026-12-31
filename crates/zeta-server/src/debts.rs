@@ -36,6 +36,7 @@ impl Debts {
             return;
         }
         let debt = Debt {
+            active_percent: d.active_percent as usize,
             frozen: d.frozen as usize,
             max_frozen: d.max_frozen as usize,
             l0_runs: d.l0_runs as usize,
@@ -67,6 +68,7 @@ fn report(node: u64, d: Debt) -> ipb::NodeDebt {
         l0_runs: n(d.l0_runs),
         log_unsynced: n(d.log_unsynced),
         max_log_unsynced: n(d.max_log_unsynced),
+        active_percent: n(d.active_percent),
     }
 }
 
@@ -121,6 +123,7 @@ mod tests {
             l0_runs: 3,
             log_unsynced: 4,
             max_log_unsynced: 5,
+            active_percent: 6,
         };
         debts.hear(&report(2, debt), now);
         debts.hear(&report(0, debt), now);

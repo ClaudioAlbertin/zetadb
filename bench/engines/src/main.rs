@@ -33,7 +33,7 @@ mod hashlog;
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use hdrhistogram::Histogram;
-use zeta_core::lsm::pace::Pacer;
+use zeta_core::lsm::pace::{Pacer, PERIOD_NS};
 use zeta_core::lsm::{Lsm, LsmOptions};
 use zeta_core::rng::SimRng;
 use zeta_server::vfs::DirVfs;
@@ -97,7 +97,7 @@ struct Zeta {
     tag: std::sync::Mutex<u64>,
     /// Paces writes to what the engine absorbs, as the server does
     /// (R-LAT-4).
-    pacer: std::sync::Mutex<Pacer>,
+    pacer: Pacer,
     epoch: Instant,
     stop: Arc<AtomicBool>,
     /// Background threads inside the engine now, for `settle`.
@@ -144,7 +144,7 @@ impl Zeta {
         Zeta {
             lsm,
             tag: std::sync::Mutex::new(0),
-            pacer: std::sync::Mutex::new(Pacer::new()),
+            pacer: Pacer::new(),
             epoch: Instant::now(),
             stop,
             working,
@@ -165,18 +165,20 @@ impl Drop for Zeta {
 impl Engine for Zeta {
     fn write_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) {
         let bytes = kvs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() as u64;
-        let now = self.epoch.elapsed().as_nanos() as u64;
-        let debt = self.lsm.debt();
+        let now = || self.epoch.elapsed().as_nanos() as u64;
+        let (began, debt) = (now(), self.lsm.debt());
         // No deadline here: a write always waits its turn.
-        let wait = self
-            .pacer
-            .lock()
-            .unwrap()
-            .admit(now, bytes, debt, u64::MAX)
-            .unwrap_or(0);
-        if wait > 0 {
-            std::thread::sleep(Duration::from_nanos(wait));
+        let turn = self.pacer.admit(began, bytes, debt, u64::MAX);
+        if let Some(turn) = turn.expect("no limit") {
+            loop {
+                let left = self.pacer.wait(now(), &turn, self.lsm.debt());
+                if left == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_nanos(left.min(PERIOD_NS)));
+            }
         }
+        let wait = now() - began;
         let trace = std::env::var_os("ENGINE_TRACE").is_some();
         if trace && wait > 2_000_000 {
             eprintln!("slow: paced {:.1} ms, debt {debt:?}", wait as f64 / 1e6);
@@ -951,4 +953,3 @@ impl zeta_core::vfs::Vfs for UncachedVfs {
         self.0.sync_dir()
     }
 }
-

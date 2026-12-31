@@ -1451,8 +1451,8 @@ Compaction is leveled, as in RocksDB.
 - Compactions claim their input runs and reserve the key range they write
   in their output level, so several can run at once without sharing a run
   or writing overlapping runs into one level.
-- Write pacing starts at 24 runs in level 0; at 36, writers stall and
-  compact.
+- Write pacing starts at 12 runs in level 0, gently; at 36, writers stall
+  and compact.
 
 #### Background work
 
@@ -1484,32 +1484,42 @@ Writes are slowed before they are queued, so storage's backlog (the
 engine's, and with `--ack memory` the log's fsyncs) cannot grow without
 limit.
 
-- The leader asks a `Pacer` how long a write must wait, given the node's
-  storage debt (frozen memtables, level-0 runs and, with `--ack memory`,
-  the log's lag behind its fsyncs), and the write waits on a
-  request task. It may wait at most half the time left before its
-  deadline; otherwise it is answered `Overloaded` at once and reserves
-  nothing. A transaction across groups is paced once, as one that the first of
+- The leader asks a `Pacer` whether a write may go ahead, given the node's
+  storage debt (memtables, level-0 runs and, with `--ack memory`,
+  the log's lag behind its fsyncs). If not, the write takes a place in line and
+  waits on a request task, for at most half the time left before its deadline.
+  One that would wait longer is answered `Overloaded` at once and takes no
+  place. A transaction across groups is paced once, as one that the first of
   its groups led by the node that coordinates it takes, before any group
   hears of it.
-- Past the soft limit (24 level-0 runs, the frozen-memtable limit, or a
-  log 512 batches ahead of its fsyncs, half the writer's queue,
-  E-0188; the highest lag over the last 100-200 ms, so
-  that each fsync's sawtooth does not stop and restart pacing) the
-  admitted rate starts at 80% of the arriving rate. Every 100 ms it then
-  falls by 20% while debt grows and rises by 25% while it shrinks, never
-  below 1 MiB/s.
+- A place is counted in bytes, not in time: a turn comes when all bytes before it
+  have gone ahead. A waiting write asks again when its turn should have come, and
+  at least every 100 ms. So those in line slow down as storage falls further
+  behind and go at once when it has caught up. One whose turn has not come when
+  half of its time is over gives its place up and is answered `Overloaded`.
+- The debt's `pressure` is 0 while storage keeps up and 1 at the hard limit,
+  where writes stop. It is the worst of three: memtables from the first full one to
+  one more than may be frozen; level-0 runs from 12, where a compaction is due, to 36,
+  with the memtables that will become runs; and the log from 512 batches
+  ahead of its fsyncs, half the writer's queue, to all of it (E-0188; the
+  highest lag over the last 100-200 ms, as each fsync makes it jump). The
+  memtable being written counts by how full it is, so that the pressure rises evenly.
+- Above 0, writes go ahead at the average rate of the last ten seconds, times
+  (1 - pressure) / pressure, never below 1 MiB/s (E-0345). So a steady load is slowed only
+  from about 0.5 on, where the debt settles when writes keep coming faster than
+  storage absorbs them, and nobody has to know how fast that is. Writes may go
+  100 ms ahead of that rate, so that those which come together do not wait for each other.
 - The pacer takes the time as an argument, so it is deterministic
   (E-0071). The code around it, from admission to the answer or the
   deadline, asks a `Shell` for the time, the timers and the queue: the
   server's is its `Ctx`, and the simulator has its own (E-0304).
 - Every connection shares the pacer, but no write waits for another in it
-  (E-0292): a write reads the rate and takes its turn with atomic
-  operations. A lock guards only what changes the rate, about once in
+  (E-0292): a write reads the recent rate and takes its place with atomic
+  operations. A lock guards only measuring that rate, about once in
   100 ms, and a write that finds it taken goes by the rate as it is.
-- Pacing does not hold the debt below the hard limits under every load: in
-  the simulation it does with 240 MB/s of writes on a disk of 1 GB/s, but
-  not with twice as many (issue #150).
+- In the simulation this holds the debt below the hard limits with up to 720 MB/s
+  of writes on a disk of 1 GB/s, but for less than 0.1 s in a minute. While level 0
+  is merged, the slowest second takes about a tenth of the average.
 - A write waiting in the pacer holds its bytes of the node's queued-bytes
   budget (section 5) but no place in the input queue, so its body counts
   against memory while reads still get in.
@@ -2383,8 +2393,8 @@ flowchart LR
 | Filters on scans | `zeta-core/tests/filters.rs` | how filters combine, and how much a page passes over; random ones are compared with the model in the next line's tests and in `read_at.rs` |
 | Model-based | `zeta-core/tests/model_based.rs` | random op sequences give identical results in the engine and the reference model (`model.rs`), including errors, versions, paging and records that expire |
 | Crash recovery | `zeta-core/tests/crash.rs` | `Db` with every batch at a log index; crashes, also in the middle of flushes and merges: the database comes back at exactly the state of its applied index, and replaying the log from there gives the same results as the first time |
-| Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits and every second takes writes, where the same writes unpaced stand still for seconds |
-| Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered early and never executed, and those waiting their turn are committed |
+| Write pacing | `zeta-core/tests/pacing.rs` | the engine and the pacer on a disk with virtual time and bandwidth, for a minute of writes that make storage fall behind: the debt stays below the hard limits, but for moments, and every second takes writes, however long they may wait, where the same writes unpaced stand still for seconds |
+| Paced writes in a server | `zeta-server/src/queue.rs` tests | a real server whose compaction is held back: writes refused by pacing are answered well before their deadline and never executed, and those waiting their turn are committed |
 | A write's way in | `zeta-replica/tests/intake_sim.rs` | the server's own code for admission, pacing, the queue and the deadline (`intake.rs`), its tasks polled by hand in virtual time, over three real replicas whose storage falls behind, threads stall and leaders change, and clients that give up: a write ends as its client was told, no later than its deadline, and the budget is always what is queued or paced |
 | Log crash safety | `zeta-replica/src/log.rs` tests | after crashes with torn writes and injected I/O failures, the log reopens to exactly its last synced state |
 | Order between groups | `zeta-replica/tests/order_sim.rs` | the rules in `order.rs`: three groups of three replicas with lost, repeated and late messages, wrong clocks, crashes and deposed leaders, against the model run one by one in the order of places; the log is a list, without Raft or the engine |

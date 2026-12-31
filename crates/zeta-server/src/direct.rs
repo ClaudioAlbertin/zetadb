@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use zeta_core::{Error, TxnOutcome, layout};
 use zeta_proto::{self as wire, pb, pb::request::Op};
-use zeta_replica::intake::{self, Shell as _};
+use zeta_replica::intake::{self, Paced};
 use zeta_replica::order::{Id, Message};
 
 use crate::ctx::Ctx;
@@ -35,8 +35,8 @@ pub(crate) struct InHand {
 
 /// What a task goes on with.
 enum From {
-    /// Send it, but not before this time.
-    Later(u64),
+    /// Send it, once its turn in the pacer has come.
+    Later(Paced),
     /// It was sent, and there is news.
     Sent(Arc<Waiting>),
 }
@@ -87,7 +87,7 @@ pub(crate) fn start(asked: Asked, req: pb::Request) -> Option<(Asked, pb::Reques
                 used,
             };
             match wait {
-                Some(at) => Box::new(w).go_on(From::Later(at)),
+                Some(paced) => Box::new(w).go_on(From::Later(paced)),
                 None => ctx.order.send_direct(&ctx, Box::new(w)),
             }
         }
@@ -114,7 +114,7 @@ struct Taken {
     order: Order,
     txn: bool,
     used: Option<Used>,
-    wait: Option<u64>,
+    wait: Option<Paced>,
 }
 
 /// Prepare it, unless a shard has moved since [`led_here`] and it is not all in
@@ -211,8 +211,8 @@ impl InHand {
             let (began, trace) = (asked.began, asked.trace);
             let run = Box::pin(async {
                 let sent = match from {
-                    From::Later(at) => {
-                        ctx.wait_turn(at).await;
+                    From::Later(paced) => {
+                        intake::turn(&*ctx, paced).await?;
                         order.start_now();
                         None
                     }

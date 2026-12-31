@@ -298,6 +298,8 @@ message NodeDebt {
   // (--ack memory; both 0 otherwise).
   uint32 log_unsynced = 5;
   uint32 max_log_unsynced = 6;
+  // How full the memtable being written is.
+  uint32 active_percent = 7;
 }
 
 // Ask for the entries after the version `after_ts` of key `after` (from the

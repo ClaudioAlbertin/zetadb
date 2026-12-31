@@ -532,7 +532,7 @@ nodes(
 )
 nodes(
     "LSM Debt",
-    "Compaction that is behind. From 1 on, writes are throttled.",
+    "How far flushes and compaction are behind. The nearer to 1, the more writes are throttled. At 1 they stop.",
     of("zeta_storage_debt_pressure"),
 )
 nodes(

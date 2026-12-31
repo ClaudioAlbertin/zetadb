@@ -5632,7 +5632,7 @@
    "id": 39,
    "type": "timeseries",
    "title": "LSM Debt",
-   "description": "Compaction that is behind. From 1 on, writes are throttled.",
+   "description": "How far flushes and compaction are behind. The nearer to 1, the more writes are throttled. At 1 they stop.",
    "gridPos": {
     "x": 12,
     "y": 48,

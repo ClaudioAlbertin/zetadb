@@ -969,23 +969,24 @@ Latency targets, measured at the server and excluding the client's network hop:
   and MUST be scheduled on the same deterministic scheduler as foreground work.
   "Run when idle, catch up when behind" is forbidden.
 - **R-LAT-4** [PROPOSED] Writes are not admitted faster than storage
-  absorbs them for long. When storage falls behind (frozen memtables or
-  level-0 runs past a soft limit, or, with `--ack memory`, a log at
-  least half its bound of batches ahead of its fsyncs, E-0188), on the leader or on
+  absorbs them for long. When storage falls behind (more memtables or level-0
+  runs than normal work leaves, or, with `--ack memory`, a log more than
+  half its bound of batches ahead of its fsyncs, E-0188), on the leader or on
   enough followers that no quorum keeps up, the leader slows the
-  writes it admits smoothly: the admitted rate starts below the rate
-  writes were arriving at, falls while the debt grows and rises while it
-  shrinks, rather than letting the debt reach the hard limit where writes
-  stop. A write that cannot be admitted in time to commit before its
-  deadline is rejected at once with `Overloaded`, unexecuted (R-LAT-2,
+  writes it admits smoothly: to the rate of the last seconds, times what is
+  left before the hard limit, where writes stop, over what is used of it. So a
+  small debt hardly slows anybody, and a large one is not left to reach the
+  limit (E-0345). Writes that wait follow the debt as it changes. One that
+  cannot be admitted in time to commit before its deadline is rejected with
+  `Overloaded`, unexecuted: at once if that can be told when it arrives, else
+  when half of its time is over (R-LAT-2,
   R-API-5), and a rejected write does not delay later ones. A transaction
   across groups is paced once, by the node that coordinates it, before any
   group hears of it (R-TXN-6). The hard
   limits remain only as a backstop. The pacing is deterministic: it
   depends only on the debts, times and write sizes it is given (E-0071).
-  The present policy does not reach this under every load: with far more
-  writes than storage absorbs, the debt still meets the hard limits
-  (E-0292, issue #150).
+  With several times more writes than storage absorbs, the debt can still
+  meet the hard limits for moments.
 
 ### 4.3 Execution model [PROPOSED]
 

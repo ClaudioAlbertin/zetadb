@@ -4,21 +4,27 @@
 //!
 //! The pacer is deterministic: its answers depend only on the debts, times
 //! and write sizes it has been given, so it runs the same under the
-//! simulator. The caller owns the clock and the waiting: it asks how long a
-//! write must wait, up to a limit, and waits. A write that would wait past
-//! the limit is refused and reserves nothing, so refused writes never slow
-//! the ones that follow.
+//! simulator. The caller owns the clock and the waiting.
 //!
-//! The admitted rate adapts as RocksDB's delayed writes do (E-0071): below
-//! the soft limit writes are not paced at all. Past it, pacing starts a
-//! little below the rate writes were arriving at; then every adjustment
-//! period the rate falls while the debt grows and rises while it shrinks.
+//! While storage is behind, writes go ahead at the rate of the last ten
+//! seconds, times what is left before the hard limit over what is used of it.
+//! So a small debt hardly holds anybody back, a debt half way to the limit
+//! keeps the rate as it is, and one near it lets hardly anything through
+//! (E-0345). What storage can absorb need not be known: it is the rate at which
+//! the debt stays where it is.
+//!
+//! Writes stand in line by their bytes, not by times: a write's [`Turn`] comes
+//! when all bytes before it have gone ahead, and how fast that is follows the debt
+//! while it waits. So the writes in line slow down too when storage falls further
+//! behind, and none waits on once it has caught up. A write that would wait
+//! too long is refused and takes no place, so refused writes never slow the
+//! ones that follow.
 //!
 //! Every connection shares one pacer, as every group shares the engine whose
 //! debt it follows. No write ever waits for another in it (R-EXEC-1, E-0292):
-//! a write reads the rate and takes its turn with atomic operations, and only
-//! what changes the rate, about once per adjustment period while writes keep coming, is behind a lock,
-//! which a write that finds it taken passes by.
+//! a write reads the recent rate and takes its turn with atomic operations, and
+//! only measuring that rate, about once in [`PERIOD_NS`] while writes keep
+//! coming, is behind a lock, which a write that finds it taken passes by.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
@@ -26,6 +32,8 @@ use std::sync::{Mutex, TryLockError};
 /// How far behind storage is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Debt {
+    /// How full the memtable being written is, in percent.
+    pub active_percent: usize,
     /// Frozen memtables waiting for a flush, and the most allowed before a
     /// writer flushes one itself.
     pub frozen: usize,
@@ -39,32 +47,42 @@ pub struct Debt {
     pub max_log_unsynced: usize,
 }
 
-/// Level-0 runs at which pacing starts: twice the most that level 0
-/// gathers before a compaction, below the hard stall.
-const L0_SLOW: usize = 2 * super::L0_RUNS;
-/// How often the rate is adjusted.
-const PERIOD_NS: u64 = 100_000_000;
-/// The shortest stretch of writes whose rate pacing may start from.
-const MIN_SAMPLE_NS: u64 = PERIOD_NS / 10;
-/// Factors by which the rate falls while debt grows, and rises while it
-/// shrinks.
-const SLOWER: f64 = 0.8;
-const FASTER: f64 = 1.25;
-/// The rate pacing starts at, as a share of the rate writes arrived at.
-const START: f64 = 0.8;
+/// How often the rate of the writes is measured, and a write in line should ask
+/// again whether its turn has come.
+pub const PERIOD_NS: u64 = 100_000_000;
+/// The time that the recent rate is an average over: longer than most merges,
+/// so that the rate does not follow each of them.
+const RECENT_NS: f64 = 10e9;
+/// How far ahead of the rate writes may go, so that those which come together
+/// do not wait for each other while there is room for all of them.
+const AHEAD_NS: f64 = PERIOD_NS as f64;
 /// The admitted rate never falls below this, so writes always progress.
 const MIN_RATE: f64 = (1 << 20) as f64;
 
+/// How far `used` is from `start`, where storage is behind, to `limit`, where
+/// writes stop.
+fn part(used: f64, start: f64, limit: f64) -> f64 {
+    ((used - start) / (limit - start)).max(0.0)
+}
+
 impl Debt {
-    /// 1.0 at the soft limit; more beyond it.
+    /// 0 while storage keeps up, 1 at the hard limit where writes stop.
     pub fn pressure(&self) -> f64 {
-        let l0 = self.l0_runs as f64 / L0_SLOW as f64;
-        let frozen = self.frozen as f64 / self.max_frozen.max(1) as f64;
-        // Pacing starts with the log half its bound behind the disk.
-        let log = if self.max_log_unsynced == 0 {
-            0.0
-        } else {
-            2.0 * self.log_unsynced as f64 / self.max_log_unsynced as f64
+        // Counted in memtables, the one being written by how full it is, so that the
+        // pressure rises evenly instead of by a whole memtable at once.
+        let memtables = self.frozen as f64 + self.active_percent.min(100) as f64 / 100.0;
+        // One is always being written. The limit is one more than may be frozen.
+        let frozen = part(memtables, 1.0, self.max_frozen.max(1) as f64 + 1.0);
+        // Each memtable becomes a run. Behind is what calls for a compaction.
+        let l0 = part(
+            self.l0_runs as f64 + memtables,
+            super::L0_RUNS as f64,
+            super::L0_STALL as f64,
+        );
+        // With the log more than half its bound behind the disk.
+        let log = match self.max_log_unsynced as f64 {
+            0.0 => 0.0,
+            max => part(self.log_unsynced as f64, max / 2.0, max),
         };
         l0.max(frozen).max(log)
     }
@@ -72,30 +90,36 @@ impl Debt {
 
 #[derive(Debug, Default)]
 pub struct Pacer {
-    /// Bytes per second while pacing, as the bits of an `f64`; 0 when not.
-    /// Changed only while holding `control`.
-    rate: AtomicU64,
-    /// When the next write may start, in nanoseconds.
-    next: AtomicU64,
-    /// Bytes admitted since `Control::window_start`.
-    window_bytes: AtomicU64,
-    /// When `control` next has something to do, if the debt stays on the
-    /// same side of the soft limit.
+    /// The recent rate in bytes per second, as the bits of an `f64`; 0 until
+    /// measured. Changed only while holding `measured`.
+    recent: AtomicU64,
+    /// The bytes that have taken a place in line so far, how many of them may
+    /// have gone ahead by now, and until when that is counted, in nanoseconds.
+    taken: AtomicU64,
+    gone: AtomicU64,
+    counted: AtomicU64,
+    /// Bytes admitted since the last measurement, and when the next is due.
+    bytes: AtomicU64,
     due: AtomicU64,
     /// Only ever tried, never waited for.
-    control: Mutex<Control>,
+    measured: Mutex<Average>,
 }
 
-/// What decides the rate.
+/// An average over about [`RECENT_NS`], or over all time while that is less.
 #[derive(Debug, Default)]
-struct Control {
-    /// The pressure at the last adjustment, and when that was.
-    pressure: f64,
-    adjusted: u64,
-    /// The rate writes were admitted at over the last full period, if one
-    /// has been measured since the last idle gap.
-    arrived: Option<f64>,
-    window_start: u64,
+struct Average {
+    /// When it was last added to, once it was.
+    at: Option<u64>,
+    sum: f64,
+    weight: f64,
+}
+
+/// A write's place in line.
+#[derive(Debug)]
+pub struct Turn {
+    /// The bytes before it, of all that ever stood in line.
+    place: u64,
+    bytes: u64,
 }
 
 impl Pacer {
@@ -103,406 +127,477 @@ impl Pacer {
         Pacer::default()
     }
 
-    /// The bytes per second being admitted, if pacing.
-    pub fn rate(&self) -> Option<f64> {
-        // Acquire: whoever sees that pacing started sees where `next` starts.
-        match self.rate.load(Ordering::Acquire) {
-            0 => None,
-            bits => Some(f64::from_bits(bits)),
-        }
-    }
-
     /// Admit a write of `bytes` at time `now` (nanoseconds, from any fixed
-    /// origin), given the engine's debt. Returns how many nanoseconds the
-    /// write must wait before it goes ahead, or `None` if that would be more
-    /// than `max_wait`: then the write is refused and nothing is reserved
-    /// for it. Admitted writes are spaced in the order they are admitted.
-    pub fn admit(&self, now: u64, bytes: u64, debt: Debt, max_wait: u64) -> Option<u64> {
-        let pressure = debt.pressure();
-        let behind = pressure >= 1.0;
-        if behind != self.rate().is_some() || now >= self.due.load(Ordering::Relaxed) {
-            match self.control.try_lock() {
-                Ok(mut c) => self.adjust(&mut c, now, pressure),
+    /// origin), given the engine's debt. It goes ahead at once, or takes a
+    /// place in line. If it would wait there for more than `max_wait`, as far as
+    /// can be told, it is refused with that time.
+    pub fn admit(
+        &self,
+        now: u64,
+        bytes: u64,
+        debt: Debt,
+        max_wait: u64,
+    ) -> Result<Option<Turn>, u64> {
+        if now >= self.due.load(Ordering::Relaxed) {
+            match self.measured.try_lock() {
+                Ok(mut avg) => self.measure(&mut avg, now),
                 // Another write is at it: this one goes by the rate it finds.
                 Err(TryLockError::WouldBlock) => {}
                 // Invariant: no code panics while holding this lock.
                 Err(TryLockError::Poisoned(_)) => panic!("pacer lock poisoned"),
             }
         }
-        let wait = match self.rate() {
-            Some(rate) if behind => self.take_turn(now, bytes, rate, max_wait)?,
-            _ => 0,
+        let mut turn = None;
+        if let Some(rate) = self.move_up(now, debt) {
+            // One that fails means another write took its place meanwhile.
+            let place = self
+                .taken
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                    (self.until(taken, rate) <= max_wait).then_some(taken + bytes)
+                })
+                .map_err(|taken| self.until(taken, rate))?;
+            turn = (self.until(place, rate) > 0).then_some(Turn { place, bytes });
+        }
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(turn)
+    }
+
+    /// How long until this turn comes if the debt stays as it is now, in
+    /// nanoseconds; 0 once it has.
+    pub fn wait(&self, now: u64, turn: &Turn, debt: Debt) -> u64 {
+        let rate = self.move_up(now, debt);
+        rate.map_or(0, |rate| self.until(turn.place, rate))
+    }
+
+    /// Leave the line. The others move up by as much, also those before it, who
+    /// have less time to wait then. Its bytes count for no rate.
+    pub fn give_up(&self, turn: Turn) {
+        self.gone.fetch_add(turn.bytes, Ordering::Relaxed);
+        let less = |bytes: u64| bytes.saturating_sub(turn.bytes);
+        self.bytes
+            .update(Ordering::Relaxed, Ordering::Relaxed, less);
+    }
+
+    /// The bytes per second to let through at `debt`, unless there is no need
+    /// to hold writes back or no rate to go by yet.
+    fn rate(&self, debt: Debt) -> Option<f64> {
+        let used = debt.pressure();
+        let recent = f64::from_bits(self.recent.load(Ordering::Relaxed));
+        (used > 0.0 && recent > 0.0).then(|| (recent * (1.0 - used) / used).max(MIN_RATE))
+    }
+
+    /// Let through what may go ahead by `now`, and return the rate, if any.
+    fn move_up(&self, now: u64, debt: Debt) -> Option<f64> {
+        let Some(rate) = self.rate(debt) else {
+            let all = self.taken.load(Ordering::Relaxed);
+            self.gone.fetch_max(all, Ordering::Relaxed);
+            return None;
         };
-        self.window_bytes.fetch_add(bytes, Ordering::Relaxed);
-        Some(wait)
-    }
-
-    /// Start or stop pacing, or change the rate, as the debt and the time
-    /// ask for.
-    fn adjust(&self, c: &mut Control, now: u64, pressure: f64) {
-        let elapsed = now.saturating_sub(c.window_start);
-        if elapsed >= PERIOD_NS {
-            let bytes = self.window_bytes.swap(0, Ordering::Relaxed);
-            // A window much longer than a period spans an idle gap, whose
-            // average says nothing about the current rate.
-            c.arrived = (elapsed < 2 * PERIOD_NS).then(|| bytes as f64 * 1e9 / elapsed as f64);
-            c.window_start = now;
+        // What nobody took is kept for those who come together, but no more than
+        // for a short time at the present rate, however fast it was before.
+        let most = (rate * AHEAD_NS / 1e9) as u64;
+        let since = self.counted.load(Ordering::Relaxed);
+        let bytes = (now.saturating_sub(since) as f64 * rate / 1e9) as u64;
+        if bytes == 0 {
+            return Some(rate);
         }
-        let rate = if pressure < 1.0 {
-            None
-        } else if let Some(r) = self.rate() {
-            Some(if now.saturating_sub(c.adjusted) < PERIOD_NS {
-                r
-            } else {
-                let factor = if pressure > c.pressure {
-                    SLOWER
-                } else if pressure < c.pressure {
-                    FASTER
-                } else {
-                    1.0
-                };
-                c.adjusted = now;
-                c.pressure = pressure;
-                r * factor
-            })
-        } else {
-            // Start below the measured rate. With none (just started, or
-            // after a pause), use what this window has seen once it is long
-            // enough to say; until then admit writes unpaced, as the
-            // engine's hard limits still bound the debt.
-            let so_far = now.saturating_sub(c.window_start);
-            let seen = self.window_bytes.load(Ordering::Relaxed);
-            let measured = c.arrived.or_else(|| {
-                (so_far >= MIN_SAMPLE_NS && seen > 0).then(|| seen as f64 * 1e9 / so_far as f64)
-            });
-            measured.map(|arrived| {
-                c.adjusted = now;
-                c.pressure = pressure;
-                self.next.store(now, Ordering::Relaxed);
-                arrived * START
-            })
+        // Only the time of whole bytes is over, or many short times would add up to
+        // less than they are.
+        let until = match bytes < most {
+            true => since + (bytes as f64 * 1e9 / rate) as u64,
+            false => now,
         };
-        let mut due = c.window_start.saturating_add(PERIOD_NS);
-        if rate.is_some() {
-            due = due.min(c.adjusted.saturating_add(PERIOD_NS));
+        // Whoever moves the time on also counts its bytes, so none count twice.
+        let counted =
+            self.counted
+                .compare_exchange(since, until, Ordering::Relaxed, Ordering::Relaxed);
+        if counted.is_ok() {
+            let end = self.taken.load(Ordering::Relaxed) + most;
+            let go = |gone: u64| (gone + bytes.min(most)).min(end);
+            self.gone.update(Ordering::Relaxed, Ordering::Relaxed, go);
         }
-        self.due.store(due, Ordering::Relaxed);
-        // Never 0, which means not pacing: the floor is above it.
-        let bits = rate.map_or(0, |r| r.max(MIN_RATE).to_bits());
-        self.rate.store(bits, Ordering::Release);
+        Some(rate)
     }
 
-    /// Reserve the next `bytes` at `rate`, unless their turn is more than
-    /// `max_wait` away. Returns how long until it comes.
-    fn take_turn(&self, now: u64, bytes: u64, rate: f64, max_wait: u64) -> Option<u64> {
-        let cost = (bytes as f64 * 1e9 / rate) as u64;
-        // One that fails means another write took its turn meanwhile.
-        let taken = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                let start = next.max(now);
-                (start - now <= max_wait).then(|| start.saturating_add(cost))
-            });
-        taken.ok().map(|next| next.saturating_sub(now))
+    /// How long until the bytes before `place` have gone ahead at `rate`.
+    fn until(&self, place: u64, rate: f64) -> u64 {
+        let before = place.saturating_sub(self.gone.load(Ordering::Relaxed));
+        (before as f64 * 1e9 / rate).ceil() as u64
     }
 
-    /// How long a write arriving at `now` would wait, in nanoseconds: the
-    /// retry hint for one refused (R-LAT-2).
-    pub fn backlog(&self, now: u64) -> u64 {
-        match self.rate() {
-            Some(_) => self.next.load(Ordering::Relaxed).saturating_sub(now),
-            None => 0,
+    /// Bring the recent rate up to `now`.
+    fn measure(&self, avg: &mut Average, now: u64) {
+        let since = avg.at.map(|at| now.saturating_sub(at));
+        if since.is_some_and(|t| t < PERIOD_NS) {
+            return;
         }
+        avg.at = Some(now);
+        self.due
+            .store(now.saturating_add(PERIOD_NS), Ordering::Relaxed);
+        let bytes = self.bytes.swap(0, Ordering::Relaxed) as f64;
+        // The first only says when to start counting.
+        let Some(t) = since else { return };
+        let keep = RECENT_NS / (RECENT_NS + t as f64);
+        avg.sum = avg.sum * keep + bytes * 1e9 / t as f64 * (1.0 - keep);
+        avg.weight = avg.weight * keep + (1.0 - keep);
+        let recent = avg.sum / avg.weight;
+        self.recent.store(recent.to_bits(), Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsm::{L0_RUNS, L0_STALL};
 
     const MS: u64 = 1_000_000;
 
-    /// A debt whose pressure is `eighths` / 8 (the tests were written when
-    /// pacing started at 8 level-0 runs).
-    fn debt(eighths: usize) -> Debt {
+    /// A debt so many quarters of the way to the hard limit.
+    fn debt(quarters: usize) -> Debt {
+        let runs = L0_RUNS + quarters * (L0_STALL - L0_RUNS) / 4;
         Debt {
-            frozen: 0,
             max_frozen: 4,
-            l0_runs: eighths * L0_SLOW / 8,
+            l0_runs: runs,
             ..Debt::default()
         }
     }
 
-    /// A refused write's hint is the wait it would have had.
-    // spec: R-LAT-2, R-LAT-4
-    #[test]
-    fn a_refusal_knows_the_wait() {
+    /// One that has seen `mb` MB/s for ten seconds, and the time.
+    fn after(mb: u64) -> (Pacer, u64) {
         let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 100_000, debt(4), 0);
-        }
-        let now = 200 * MS;
-        let mut refused = None;
         for i in 0..10_000 {
-            let t = now + i * 10_000;
-            if p.admit(t, 100_000, debt(8), 5 * MS).is_none() {
-                refused = Some(t);
-                break;
-            }
+            assert!(p.admit(i * MS, mb * 1000, debt(0), 0).unwrap().is_none());
         }
-        let t = refused.expect("a write was refused");
-        let wait = p.backlog(t);
-        assert!(wait > 5 * MS, "the hint {wait} ns exceeds the allowed wait");
-        assert_eq!(p.backlog(t + wait), 0, "the backlog drains by then");
+        (p, 10_000 * MS)
     }
 
+    /// Each kind of debt counts from where storage is behind to where writes
+    /// stop, and the worst decides.
     // spec: R-LAT-4
     #[test]
-    fn no_pacing_below_the_soft_limit() {
-        let p = Pacer::new();
-        for i in 0..1000 {
-            assert_eq!(p.admit(i * MS, 1 << 20, debt(7), 0), Some(0));
-        }
-        assert_eq!(p.rate(), None);
-    }
-
-    /// Past the soft limit, the rate starts below what was arriving, falls
-    /// while debt grows, holds while it holds, rises as it shrinks, and
-    /// pacing stops below the limit again.
-    // spec: R-LAT-4
-    #[test]
-    fn the_rate_follows_the_debt() {
-        let p = Pacer::new();
-        // 100 MB/s arriving: 100 KB every millisecond.
-        let mut t = 0;
-        let mut step = |p: &Pacer, l0| {
-            t += MS;
-            p.admit(t, 100_000, debt(l0), u64::MAX).expect("no limit")
-        };
-        for _ in 0..300 {
-            step(&p, 4);
-        }
-        step(&p, 8);
-        let start = p.rate().expect("pacing");
-        assert!((start - 80e6).abs() < 1e6, "{start}");
-        for l0 in 9..12 {
-            for _ in 0..100 {
-                step(&p, l0);
-            }
-        }
-        let lower = p.rate().unwrap();
-        assert!(lower < start * 0.6, "{start} -> {lower}");
-        for _ in 0..300 {
-            step(&p, 11);
-        }
-        assert_eq!(p.rate(), Some(lower));
-        for l0 in (8..11).rev() {
-            for _ in 0..100 {
-                step(&p, l0);
-            }
-        }
-        assert!(p.rate().unwrap() > lower);
-        step(&p, 7);
-        assert_eq!(p.rate(), None);
-    }
-
-    /// While pacing, writes are spaced so that the bytes admitted match the
-    /// rate, however fast they arrive.
-    // spec: R-LAT-4
-    #[test]
-    fn writes_are_spaced_at_the_rate() {
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 100_000, debt(4), 0);
-        }
-        let now = 200 * MS;
-        let mut last = 0;
-        for _ in 0..100 {
-            last = p.admit(now, 100_000, debt(8), u64::MAX).expect("no limit");
-        }
-        let rate = p.rate().unwrap();
-        let expected = (99.0 * 100_000.0 * 1e9 / rate) as u64;
-        assert!(last.abs_diff(expected) < MS, "{last} vs {expected}");
-    }
-
-    /// The rate never falls below a floor, so writes keep going however
-    /// long the debt grows.
-    // spec: R-LAT-4
-    #[test]
-    fn the_rate_has_a_floor() {
-        let p = Pacer::new();
-        for i in 0..10_000u64 {
-            p.admit(i * MS, 1000, debt(8 + i as usize / 100), u64::MAX);
-        }
-        assert_eq!(p.rate(), Some(MIN_RATE));
-    }
-
-    /// With `--ack memory`, a log whose fsyncs fall behind is debt: pacing
-    /// starts with it half its bound behind, well before the log writer
-    /// stops at the bound (E-0188).
-    // spec: R-LAT-4
-    #[test]
-    fn a_log_behind_its_fsyncs_is_debt() {
-        let lag = |n| Debt {
+    fn pressure_is_how_near_the_hard_limit_is() {
+        let none = Debt {
             max_frozen: 4,
-            log_unsynced: n,
             max_log_unsynced: 1024,
             ..Debt::default()
         };
-        assert_eq!(lag(0).pressure(), 0.0);
-        assert_eq!(lag(512).pressure(), 1.0);
-        assert_eq!(lag(1024).pressure(), 2.0);
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 1000, lag(800), u64::MAX);
-        }
-        assert!(p.rate().is_some(), "a log behind its fsyncs paces writes");
-        // Without the separate fsyncs there is no such debt.
-        assert_eq!(
+        let near = |d: Debt, p: f64| assert!((d.pressure() - p).abs() < 1e-9, "{d:?}");
+        near(none, 0.0);
+        near(
             Debt {
-                max_frozen: 4,
-                ..Debt::default()
-            }
-            .pressure(),
-            0.0
+                active_percent: 100,
+                ..none
+            },
+            0.0,
+        );
+        near(
+            Debt {
+                l0_runs: L0_RUNS,
+                ..none
+            },
+            0.0,
+        );
+        near(
+            Debt {
+                l0_runs: L0_STALL,
+                ..none
+            },
+            1.0,
+        );
+        // The memtable being written counts by how full it is, also past that.
+        near(
+            Debt {
+                frozen: 1,
+                active_percent: 50,
+                ..none
+            },
+            0.125,
+        );
+        near(
+            Debt {
+                frozen: 4,
+                active_percent: 100,
+                ..none
+            },
+            1.0,
+        );
+        near(
+            Debt {
+                frozen: 4,
+                active_percent: 300,
+                ..none
+            },
+            1.0,
+        );
+        let runs = Debt {
+            l0_runs: 22,
+            frozen: 1,
+            active_percent: 100,
+            ..none
+        };
+        near(runs, 0.5);
+        // With `--ack memory`, a log whose fsyncs fall behind (E-0188).
+        near(
+            Debt {
+                log_unsynced: 512,
+                ..none
+            },
+            0.0,
+        );
+        near(
+            Debt {
+                log_unsynced: 768,
+                ..none
+            },
+            0.5,
+        );
+        near(
+            Debt {
+                log_unsynced: 1024,
+                ..none
+            },
+            1.0,
+        );
+        near(
+            Debt {
+                log_unsynced: 9,
+                max_log_unsynced: 0,
+                ..none
+            },
+            0.0,
         );
     }
 
-    /// Frozen memtables at their limit count as debt too.
+    /// The more of the way to the limit is used, the fewer writes are let
+    /// through: at half, as many as lately.
     // spec: R-LAT-4
     #[test]
-    fn frozen_memtables_are_debt() {
-        let d = Debt {
-            frozen: 4,
+    fn the_rate_falls_as_the_limit_comes_nearer() {
+        let (p, _) = after(100);
+        let near = |rate: Option<f64>, mb: f64| {
+            let rate = rate.expect("paced") / 1e6;
+            assert!((rate - mb).abs() < mb / 100.0, "{rate} for {mb}");
+        };
+        assert_eq!(p.rate(debt(0)), None);
+        near(p.rate(debt(1)), 300.0);
+        near(p.rate(debt(2)), 100.0);
+        near(p.rate(debt(3)), 33.3);
+        // Never nothing, also past the limit.
+        assert_eq!(p.rate(debt(4)), Some(MIN_RATE));
+        assert_eq!(p.rate(debt(5)), Some(MIN_RATE));
+    }
+
+    /// The rate is that of the last ten seconds, not of one of them, and not of
+    /// what came long before.
+    // spec: R-LAT-4
+    #[test]
+    fn recent_is_about_ten_seconds() {
+        let (p, start) = after(100);
+        let mb = |p: &Pacer| p.rate(debt(2)).unwrap() / 1e6;
+        for i in 0..1000 {
+            p.admit(start + i * MS, 0, debt(0), 0).unwrap();
+        }
+        assert!((80.0..95.0).contains(&mb(&p)), "{}", mb(&p));
+        // A pause counts, although nobody asks meanwhile.
+        p.admit(start + 60_000 * MS, 0, debt(0), 0).unwrap();
+        assert!((5.0..20.0).contains(&mb(&p)), "{}", mb(&p));
+    }
+
+    /// How long a write of `bytes` waits at `now`, however long that is.
+    fn waits(p: &Pacer, now: u64, bytes: u64, debt: Debt) -> u64 {
+        let turn = p.admit(now, bytes, debt, u64::MAX).expect("no limit");
+        turn.map_or(0, |t| p.wait(now, &t, debt))
+    }
+
+    /// While pacing, the bytes that go ahead match the rate, however fast
+    /// writes arrive. A few that come together do not wait for each other.
+    // spec: R-LAT-4
+    #[test]
+    fn writes_are_spaced_at_the_rate() {
+        let (p, now) = after(100);
+        let mut last = 0;
+        for _ in 0..100 {
+            assert_eq!(last, 0, "all of them fit into what may go ahead");
+            last = waits(&p, now, 100_000, debt(2));
+        }
+        for _ in 0..100 {
+            last = waits(&p, now, 100_000, debt(2));
+        }
+        let due = 199.0 * 100_000.0 * 1e9 / p.rate(debt(2)).unwrap() - AHEAD_NS;
+        assert!(last.abs_diff(due as u64) < MS, "{last} vs {due}");
+    }
+
+    /// Asking often, or seldom, does not change how fast writes go ahead.
+    // spec: R-LAT-4
+    #[test]
+    fn turns_come_at_the_rate_however_often_one_asks() {
+        for step in [100, 7_919, 3 * MS, 50 * MS] {
+            let (p, now) = after(100);
+            waits(&p, now, 20_000_000, debt(2));
+            let turn = p.admit(now, 1, debt(2), u64::MAX).unwrap().unwrap();
+            let wait = p.wait(now, &turn, debt(2));
+            let mut asked = (0..).map(|i| i * step);
+            let came = asked.find(|t| p.wait(now + t, &turn, debt(2)) == 0);
+            let off = came.unwrap().abs_diff(wait);
+            assert!(
+                off < step + wait / 100,
+                "asked every {step} ns: {off} ns off"
+            );
+        }
+    }
+
+    /// Those in line go by the debt of the moment, not by that of when they
+    /// came: they slow down as storage falls further behind, and one bad
+    /// moment, or one large write, holds nobody back once it has caught up.
+    // spec: R-LAT-4
+    #[test]
+    fn those_in_line_follow_the_debt() {
+        let (p, now) = after(100);
+        waits(&p, now, 60_000_000, debt(2));
+        let turn = p.admit(now, 1, debt(2), u64::MAX).unwrap().unwrap();
+        let near = |wait: u64, ms: u64| assert!(wait.abs_diff(ms * MS) < 2 * MS, "{wait} for {ms}");
+        near(p.wait(now, &turn, debt(2)), 500);
+        near(p.wait(now + 100 * MS, &turn, debt(2)), 400);
+        near(p.wait(now + 100 * MS, &turn, debt(3)), 1200);
+        near(p.wait(now + 100 * MS, &turn, debt(1)), 133);
+        assert!(p.wait(now + 100 * MS, &turn, debt(4)) > 30_000 * MS);
+        assert_eq!(p.wait(now + 100 * MS, &turn, debt(0)), 0);
+        assert_eq!(waits(&p, now + 100 * MS, 1, debt(2)), 0, "nobody is left");
+    }
+
+    /// What may go ahead of the rate is counted at the present one, however
+    /// much there was while storage was hardly behind.
+    // spec: R-LAT-4
+    #[test]
+    fn nothing_is_saved_up_for_worse_times() {
+        let (p, now) = after(100);
+        let slightly = Debt {
+            frozen: 1,
+            active_percent: 1,
             max_frozen: 4,
-            l0_runs: 0,
             ..Debt::default()
         };
-        assert_eq!(d.pressure(), 1.0);
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 1000, d, u64::MAX);
+        for i in 0..1000 {
+            assert_eq!(waits(&p, now + i * MS, 1, slightly), 0);
         }
-        assert!(p.rate().is_some());
+        let later = now + 1000 * MS;
+        let through = (0..1000).filter(|_| waits(&p, later, 100_000, debt(2)) == 0);
+        // A tenth of a second of 91 MB/s, the recent rate by now.
+        let through = through.count();
+        assert!((85..105).contains(&through), "{through} went ahead at once");
     }
 
-    /// A refused write reserves nothing: under overload, the writes that
-    /// fit keep being admitted at the rate, however many are refused.
+    /// A refused write is told how long the wait would have been.
+    // spec: R-LAT-2, R-LAT-4
+    #[test]
+    fn a_refusal_knows_the_wait() {
+        let (p, now) = after(100);
+        let refused = (0..10_000)
+            .map(|i| now + i * 10_000)
+            .find_map(|t| Some((t, p.admit(t, 100_000, debt(2), 5 * MS).err()?)));
+        let (t, wait) = refused.expect("a write was refused");
+        assert!(wait > 5 * MS, "the hint {wait} ns exceeds the allowed wait");
+        assert_eq!(
+            waits(&p, t + wait, 1, debt(2)),
+            0,
+            "the line is gone by then"
+        );
+    }
+
+    /// A refused write takes no place, and one that gives up leaves its own:
+    /// under overload, the writes that fit keep going ahead at the rate, however
+    /// many are refused.
     // spec: R-LAT-4, R-LAT-2
     #[test]
-    fn refused_writes_reserve_nothing() {
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 100_000, debt(4), 0);
-        }
-        let now = 200 * MS;
-        assert_eq!(p.admit(now, 100_000, debt(8), 0), Some(0));
-        let rate = p.rate().unwrap();
-        let gap = (100_000.0 * 1e9 / rate) as u64;
-        // Ten times the rate arrives; each write may wait up to 5 gaps.
-        let (mut admitted, mut refused) = (0u64, 0u64);
-        let mut t = now;
-        for _ in 0..10_000 {
-            t += gap / 10;
-            match p.admit(t, 100_000, debt(8), 5 * gap) {
-                Some(w) => {
-                    assert!(w <= 5 * gap);
-                    admitted += 1;
+    fn refused_writes_take_no_place() {
+        for giving_up in [false, true] {
+            let (p, now) = after(100);
+            // What may go ahead is taken.
+            while waits(&p, now, 100_000, debt(2)) == 0 {}
+            // Ten times the rate arrives; each write may wait up to 5 ms.
+            let (mut ahead, mut refused) = (0u64, 0u64);
+            let mut line = std::collections::VecDeque::new();
+            for i in 1..=10_000 {
+                let t = now + i * MS / 10;
+                match p.admit(t, 100_000, debt(2), 5 * MS) {
+                    Ok(None) => ahead += 1,
+                    // Every other one goes away again.
+                    Ok(Some(turn)) if giving_up && i % 2 == 0 => p.give_up(turn),
+                    Ok(Some(turn)) => line.push_back(turn),
+                    Err(_) => refused += 1,
                 }
-                None => refused += 1,
+                while line.front().is_some_and(|w| p.wait(t, w, debt(2)) == 0) {
+                    line.pop_front();
+                    ahead += 1;
+                }
             }
+            // 100 MB/s for a second, as before.
+            assert!((980..=1020).contains(&ahead), "{ahead} went ahead");
+            assert!(refused > 7_500, "{refused} refused");
         }
-        // Over 1000 gaps, about 1000 writes fit (the rate may rise or fall
-        // a little between adjustments; the debt here holds still).
-        assert!((990..=1010).contains(&admitted), "{admitted} admitted");
-        assert_eq!(admitted + refused, 10_000);
     }
 
-    /// Starting past the soft limit (a restart with level-0 runs on disk)
-    /// or after an idle gap does not drop the rate to the floor: pacing
-    /// starts from the writes it sees.
+    /// A node that starts with level-0 runs on disk goes by the writes it
+    /// sees, from the first measurement on, instead of by the floor.
     // spec: R-LAT-4
     #[test]
     fn a_cold_start_paces_from_what_arrives() {
-        for start in [0, 10_000 * MS] {
-            let p = Pacer::new();
-            if start > 0 {
-                // Busy, then idle for ten seconds.
-                for i in 0..200 {
-                    p.admit(i * MS, 100_000, debt(4), 0);
-                }
-            }
-            // 100 MB/s arriving, already past the soft limit.
-            for i in 0..50 {
-                p.admit(start + i * MS, 100_000, debt(8), u64::MAX);
-            }
-            let r = p.rate().expect("pacing");
-            assert!((60e6..=100e6).contains(&r), "start {start}: rate {r}");
+        let p = Pacer::new();
+        for i in 0..100 {
+            assert_eq!(waits(&p, i * MS, 100_000, debt(2)), 0);
         }
+        waits(&p, 100 * MS, 100_000, debt(2));
+        let r = p.rate(debt(2)).expect("pacing");
+        assert!((95e6..=105e6).contains(&r), "{r}");
     }
 
-    /// A write never waits for another in the pacer: while one adjusts the
-    /// rate, however long it takes, others are admitted at the rate they
-    /// find, and what they should have adjusted is caught up later.
+    /// A write never waits for another in the pacer: while one measures,
+    /// however long it takes, others are admitted at the rate they find.
     // spec: R-LAT-4, R-EXEC-1
     #[test]
-    fn a_busy_adjustment_holds_nobody_up() {
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 100_000, debt(4), 0);
-        }
+    fn a_busy_measurement_holds_nobody_up() {
+        let (p, now) = after(100);
+        let rate = p.rate(debt(2)).unwrap();
+        let later = now + 5_000 * MS;
         {
-            let _busy = p.control.lock().unwrap();
-            assert_eq!(p.admit(200 * MS, 100_000, debt(8), 0), Some(0));
-            assert_eq!(p.rate(), None, "nobody could start pacing");
+            let _busy = p.measured.lock().unwrap();
+            assert_eq!(waits(&p, later, 20_000_000, debt(2)), 0);
+            let wait = waits(&p, later, 1_000_000, debt(2));
+            let due = 20e6 * 1e9 / rate - AHEAD_NS;
+            assert!(wait.abs_diff(due as u64) < MS, "{wait}");
+            assert_eq!(waits(&p, later, 100_000, debt(0)), 0);
         }
-        assert_eq!(p.admit(200 * MS, 100_000, debt(8), 0), Some(0));
-        let rate = p.rate().expect("pacing");
-        {
-            let _busy = p.control.lock().unwrap();
-            // Overdue, and the debt grew: still the old rate, and spaced.
-            let now = 400 * MS;
-            assert_eq!(p.admit(now, 100_000, debt(9), 0), Some(0));
-            let gap = p.admit(now, 100_000, debt(9), u64::MAX).unwrap();
-            assert_eq!(gap, (100_000.0 * 1e9 / rate) as u64);
-            // Below the limit nothing waits, even before pacing is stopped.
-            assert_eq!(p.admit(now, 100_000, debt(7), 0), Some(0));
-        }
-        p.admit(401 * MS, 100_000, debt(9), u64::MAX);
-        assert!(p.rate().unwrap() < rate);
-        p.admit(402 * MS, 100_000, debt(7), 0);
-        assert_eq!(p.rate(), None);
+        waits(&p, later, 0, debt(0));
+        assert!(p.rate(debt(2)).unwrap() < rate, "caught up");
     }
 
-    /// Writes admitted at once from several threads each get a turn of their
+    /// Writes admitted at once from several threads each get a place of their
     /// own, none lost and none given twice, and refused ones take none.
     // spec: R-LAT-4, R-EXEC-1
     #[test]
     fn threads_share_the_rate_exactly() {
         const THREADS: u64 = 4;
         const EACH: u64 = 2000;
-        let p = Pacer::new();
-        for i in 0..200 {
-            p.admit(i * MS, 100_000, debt(4), 0);
-        }
-        let now = 200 * MS;
-        assert_eq!(p.admit(now, 1000, debt(8), 0), Some(0));
-        let gap = (1000.0 * 1e9 / p.rate().unwrap()) as u64;
-        // Turns for half of the writes.
+        let (p, now) = after(100);
+        // Take all that may go ahead at once.
+        waits(&p, now, 100_000_000, debt(2));
+        let first = p.taken.load(Ordering::Relaxed);
+        // Places for half of the writes.
         let most = THREADS * EACH / 2;
-        let mut waits: Vec<u64> = std::thread::scope(|s| {
+        let last = p.until(first + (most - 1) * 1000, p.rate(debt(2)).unwrap());
+        let mut places: Vec<u64> = std::thread::scope(|s| {
             let admit = || {
                 (0..EACH)
-                    .filter_map(|_| p.admit(now, 1000, debt(8), most * gap))
+                    .filter_map(|_| p.admit(now, 1000, debt(2), last).ok()?)
+                    .map(|turn| turn.place)
                     .collect::<Vec<_>>()
             };
             let threads: Vec<_> = (0..THREADS).map(|_| s.spawn(admit)).collect();
             let done = threads.into_iter().flat_map(|t| t.join().unwrap());
             done.collect()
         });
-        waits.sort_unstable();
-        let turns: Vec<u64> = (1..=most).map(|i| i * gap).collect();
-        assert_eq!(waits, turns);
-        assert_eq!(p.backlog(now), (most + 1) * gap);
+        places.sort_unstable();
+        let all: Vec<u64> = (0..most).map(|i| first + i * 1000).collect();
+        assert_eq!(places, all);
     }
 }

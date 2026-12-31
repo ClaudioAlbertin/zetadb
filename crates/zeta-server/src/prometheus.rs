@@ -626,8 +626,8 @@ fn storage(ctx: &Ctx, page: &mut Page) {
     let debt = ctx.storage_debt();
     page.gauge(
         "zeta_storage_debt_pressure",
-        "How far storage is behind, as write pacing sees it: from 1 on, writes are held \
-         back (R-LAT-4).",
+        "How far storage is behind, from 0 while it keeps up to 1 where writes stop. The \
+         nearer to 1, the more they are held back (R-LAT-4).",
         debt.pressure(),
     );
     page.gauge(
@@ -687,7 +687,7 @@ fn storage(ctx: &Ctx, page: &mut Page) {
     page.counter(
         "zeta_storage_write_stalls_total",
         "Log entries that had to wait for a flush or a compaction before they were applied. \
-         Write pacing (R-LAT-4) should keep it at 0.",
+         Write pacing (R-LAT-4) should keep it at or near 0.",
         stats.write_stalls,
     );
     let (_, blob_bytes, blob_live) = engine.blob_stats();
