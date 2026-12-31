@@ -300,11 +300,10 @@ fn snapshot_conf(data: &[u8]) -> Option<(u64, u64)> {
         u64::from_le_bytes(placed.try_into().ok()?),
     ))
 }
-/// A fetch request unanswered for this many ticks is sent again, and a
-/// fetch that made no progress in this many retries is abandoned (the
-/// leader sends the snapshot message again).
+/// A fetch request unanswered for this many ticks, and longer if chunks take long, is
+/// sent again ([`chunks::Pace::patience`]). A fetch that then makes no progress is
+/// abandoned (the leader sends the snapshot message again).
 const FETCH_RETRY_TICKS: u64 = 5;
-const FETCH_MAX_RETRIES: u32 = 10;
 /// A forgetful replica with [`Ack::Memory`] votes again after
 /// this many election timeouts without hearing from a leader.
 const RECOVERY_TICKS: u64 = 10;
@@ -316,6 +315,7 @@ const CATCH_UP_RETRY_TICKS: u64 = 2;
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
 
+pub(crate) mod chunks;
 mod moves;
 
 /// How far an idle group's last commit may fall behind its leader's clock
@@ -326,8 +326,8 @@ const ADVANCE_AFTER_MS: u64 = 1_000;
 /// ([`Replica::want_fresh`], E-0154).
 const ADVANCE_WANTED_MS: u64 = 200;
 /// Snapshot chunks this replica serves per tick, at most (R-LAT-3): about
-/// 8 MiB, 80 MB/s at the server's 100 ms tick. Requests beyond it wait for
-/// the next tick, the latest one per peer.
+/// 8 MiB, 80 MB/s at the server's 100 ms tick. What is beyond it waits for
+/// the next tick.
 const CHUNKS_PER_TICK: u32 = 8;
 
 /// A snapshot being fetched in chunks.
@@ -338,6 +338,10 @@ struct Fetch {
     /// When the last request was sent, and retries since the last chunk.
     asked: u64,
     retries: u32,
+    /// How many chunks may be on their way.
+    pace: chunks::Pace,
+    /// One was missing, and was asked for again.
+    missing: bool,
 }
 
 enum Waiting {
@@ -541,10 +545,11 @@ pub struct Replica {
     /// As leader: the voter it was last asked to remove, when it was asked
     /// first, and when last.
     removing: Option<(u64, u64, u64)>,
-    /// Chunks still to serve this tick, and requests waiting for the next
-    /// (one per peer).
+    /// Chunks still to serve this tick, the replicas that fetch this one's
+    /// state, and what the node's groups together have on its way.
     chunk_budget: u32,
-    deferred_fetches: BTreeMap<u64, (u64, ipb::SnapshotFetch)>,
+    serving: BTreeMap<u64, chunks::Serving>,
+    links: Arc<chunks::Links>,
     applied: u64,
     conf_changes: u64,
     applied_bytes: u64,
@@ -849,7 +854,8 @@ impl Replica {
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
             removing: None,
-            deferred_fetches: BTreeMap::new(),
+            serving: BTreeMap::new(),
+            links: Arc::default(),
             applied,
             conf_changes: 0,
             applied_bytes: 0,
@@ -984,7 +990,7 @@ impl Replica {
         self.snapshots_sent.clear();
         self.heard.clear();
         self.removing = None;
-        self.deferred_fetches.clear();
+        self.serving.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
         self.catch_up = CatchUp::default();
         self.confirmed = (0, 0);
@@ -1218,22 +1224,20 @@ impl Replica {
         self.advance_if_idle();
         self.try_install();
         if let Some(f) = &mut self.fetch
-            && self.ticks >= f.asked + FETCH_RETRY_TICKS
+            && self.ticks >= f.asked + f.pace.patience(f.retries)
         {
-            if f.retries >= FETCH_MAX_RETRIES {
+            if f.retries >= chunks::MAX_RETRIES {
                 self.fetch_ended();
             } else {
                 f.retries += 1;
-                self.ask_for_chunk();
+                f.pace.lost();
+                self.ask_for_chunks(true);
             }
         }
         if self.ticks > self.pin_used + PIN_IDLE_TICKS && self.db.pinned_snapshot().is_some() {
             self.db.unpin_snapshot();
         }
-        self.chunk_budget = CHUNKS_PER_TICK;
-        for (from, (index, f)) in std::mem::take(&mut self.deferred_fetches) {
-            self.serve_chunk(from, index, f);
-        }
+        self.tick_chunks();
     }
 
     /// As leader: the storage debt of the followers a commit waits for.
@@ -1272,49 +1276,6 @@ impl Replica {
             return None;
         }
         self.db.pinned_snapshot()
-    }
-
-    /// Answer a chunk request, within this tick's budget; past it, the
-    /// request waits for the next tick.
-    fn serve_chunk(&mut self, from: u64, index: u64, f: ipb::SnapshotFetch) {
-        if self.chunk_budget == 0 {
-            self.deferred_fetches.insert(from, (index, f));
-            return;
-        }
-        self.chunk_budget -= 1;
-        self.pin_used = self.ticks;
-        let chunk = self
-            .db
-            .snapshot_chunk(
-                index,
-                f.after.as_deref().map(|k| (k, f.after_ts)),
-                self.tuning.snapshot_chunk_bytes,
-            )
-            .ok()
-            .flatten();
-        let reply = match chunk {
-            Some(c) => ipb::SnapshotChunk {
-                after: f.after,
-                after_ts: f.after_ts,
-                data: c.data.into(),
-                last_ts: c.last.as_ref().map_or(0, |l| l.1),
-                last: c.last.map(|l| l.0.into()),
-                done: c.done,
-                gone: false,
-            },
-            None => ipb::SnapshotChunk {
-                after: f.after,
-                after_ts: f.after_ts,
-                gone: true,
-                ..Default::default()
-            },
-        };
-        self.out.peer_messages.push(ipb::PeerMessage {
-            from: self.node.raft.id,
-            to: from,
-            index,
-            kind: Some(ipb::peer_message::Kind::Chunk(reply)),
-        });
     }
 
     /// Whether this replica may serve a strong read locally right now.
@@ -1646,8 +1607,10 @@ impl Replica {
             stage,
             asked: 0,
             retries: 0,
+            pace: chunks::Pace::new(),
+            missing: false,
         });
-        self.ask_for_chunk();
+        self.ask_for_chunks(true);
     }
 
     /// Drop a snapshot that is being fetched, or waits to be installed, once
@@ -1677,20 +1640,6 @@ impl Replica {
         }
     }
 
-    fn ask_for_chunk(&mut self) {
-        let Some(f) = &mut self.fetch else { return };
-        f.asked = self.ticks;
-        self.out.peer_messages.push(ipb::PeerMessage {
-            from: self.node.raft.id,
-            to: f.msg.from,
-            index: f.stage.index(),
-            kind: Some(ipb::peer_message::Kind::Fetch(ipb::SnapshotFetch {
-                after: f.stage.after().map(|a| a.0.to_vec().into()),
-                after_ts: f.stage.after().map_or(0, |a| a.1),
-            })),
-        });
-    }
-
     /// A snapshot fetch message from another replica: a request for a
     /// chunk of this replica's pinned state, or a chunk of the state this
     /// replica is fetching.
@@ -1699,16 +1648,22 @@ impl Replica {
             return;
         }
         match m.kind {
-            Some(ipb::peer_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
+            Some(ipb::peer_message::Kind::Fetch(f)) => self.serve(m.from, m.index, f),
             Some(ipb::peer_message::Kind::Chunk(c)) => {
                 let db = &self.db;
                 let Some(f) = &mut self.fetch else { return };
-                // Only the answer to the request outstanding counts: others
-                // are duplicates or stale.
-                if f.msg.from != m.from
-                    || f.stage.index() != m.index
-                    || f.stage.after() != c.after.as_deref().map(|k| (k, c.after_ts))
-                {
+                if f.msg.from != m.from || f.stage.index() != m.index {
+                    return;
+                }
+                // Only the one that comes next counts. Others are duplicates or stale,
+                // or one before them is missing: that is asked for again, once.
+                let has = f.stage.after().map(|(k, ts)| (k.to_vec(), ts));
+                let after = c.after.as_deref().map(|k| (k.to_vec(), c.after_ts));
+                if has != after {
+                    if chunks::order(&after) > chunks::order(&has) && !f.missing {
+                        f.missing = true;
+                        self.ask_for_chunks(true);
+                    }
                     return;
                 }
                 if c.gone
@@ -1733,9 +1688,11 @@ impl Replica {
                     self.ask_if_lost();
                     return;
                 }
-                f.retries = 0;
+                (f.retries, f.missing) = (0, false);
+                f.pace.came(self.ticks, c.asked_at);
+                // After the last one too: then the sender knows that it is done.
+                self.ask_for_chunks(false);
                 if !c.done {
-                    self.ask_for_chunk();
                     return;
                 }
                 let f = self.fetch.take().expect("matched above");

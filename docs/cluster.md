@@ -147,8 +147,6 @@ Zones decide where replicas go (see
 reported in `zeta nodes`; to correct a wrong one, set the variable to the right
 one. With both variables set, a node does not ask Kubernetes. [Regions](#regions)
 decide where groups are led and where replicas go, and scans stay in one if they can.
-Zeta is not ready for clusters over several regions yet: copying a group's data to
-another region is slow, for example.
 
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its

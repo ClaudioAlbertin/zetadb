@@ -74,6 +74,8 @@ struct Groups {
     open: RwLock<Arc<[u32]>>,
     /// What each opens with, but for its id, members and seed.
     cfg: ReplicaConfig,
+    /// The snapshots that they send.
+    links: Arc<crate::replica::chunks::Links>,
 }
 
 impl Groups {
@@ -110,7 +112,8 @@ impl Groups {
         c.id = members.held_by(r, c.id);
         c.members = members.clone();
         c.seed ^= u64::from(r) << 32;
-        let x = Replica::open_group(c, r, engine.clone(), log.clone())?;
+        let mut x = Replica::open_group(c, r, engine.clone(), log.clone())?;
+        x.share_links(self.links.clone());
         let mut open = self.open.write().expect("groups lock poisoned");
         // Nobody else opened it: whoever does holds the lock of the freezes.
         let _ = place.set(Box::new(Mutex::new(x)));
@@ -158,6 +161,7 @@ impl Store {
             all: (0..MAX_GROUPS).map(|_| OnceLock::new()).collect(),
             open: RwLock::new(Arc::new([])),
             cfg: cfg.clone(),
+            links: Arc::default(),
         };
         for (r, members) in groups {
             all.begin(*r, members, &engine, &log)?;

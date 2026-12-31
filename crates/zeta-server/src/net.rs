@@ -49,6 +49,14 @@ pub(crate) enum PeerMsg {
     Part(u32, Message, std::time::Instant),
 }
 
+impl PeerMsg {
+    /// Whether it is a part of a snapshot.
+    fn is_chunk(&self) -> bool {
+        use ipb::peer_message::Kind::Chunk;
+        matches!(self, PeerMsg::Peer(_, m) if matches!(m.kind, Some(Chunk(_))))
+    }
+}
+
 pub(crate) fn node_frame(body: Body) -> ipb::NodeFrame {
     ipb::NodeFrame { body: Some(body) }
 }
@@ -150,6 +158,9 @@ async fn open_link(addr: &str, hello: &[u8]) -> std::io::Result<TcpStream> {
 #[derive(Clone)]
 pub(crate) struct Peer {
     tx: mpsc::Sender<PeerMsg>,
+    /// Chunks of snapshots, which nothing else that is queued waits for. The replicas
+    /// see to it that few are on their way.
+    chunks: mpsc::Sender<PeerMsg>,
     gauges: Arc<Gauges>,
     /// Whether it is connected.
     pub(crate) up: Arc<AtomicBool>,
@@ -159,7 +170,8 @@ impl Peer {
     /// Queue a message, or drop it if too many wait: Raft sends again what
     /// it still needs.
     pub(crate) fn send(&self, m: PeerMsg) {
-        if self.tx.try_send(m).is_err() {
+        let to = if m.is_chunk() { &self.chunks } else { &self.tx };
+        if to.try_send(m).is_err() {
             self.gauges.dropped(Dropped::SendQueue);
         }
     }
@@ -179,9 +191,11 @@ pub(crate) fn spawn_peer(
     announced: Arc<Announced>,
 ) -> Peer {
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(4096);
+    let (chunks, mut chunks_rx) = mpsc::channel::<PeerMsg>(4096);
     let up = Arc::new(AtomicBool::new(false));
     let peer = Peer {
         tx,
+        chunks,
         gauges: gauges.clone(),
         up: up.clone(),
     };
@@ -200,7 +214,7 @@ pub(crate) fn spawn_peer(
                 Err(e) => {
                     log.failed(&e);
                     // Drop what queued up while unreachable: it is stale.
-                    while rx.try_recv().is_ok() {
+                    while rx.try_recv().or_else(|_| chunks_rx.try_recv()).is_ok() {
                         gauges.dropped(Dropped::Unreachable);
                     }
                     // The node has another address by now.
@@ -222,14 +236,20 @@ pub(crate) fn spawn_peer(
             tokio::pin!(settled);
             loop {
                 tokio::select! {
-                    m = rx.recv() => {
+                    m = next_to_send(&mut rx, &mut chunks_rx) => {
                         let Some(m) = m else { return };
+                        let chunk = m.is_chunk();
                         encode_peer(&mut buf, m, hlc.peek());
                         while buf.len() < (1 << 20) {
                             match rx.try_recv() {
                                 Ok(m) => encode_peer(&mut buf, m, hlc.peek()),
                                 Err(_) => break,
                             }
+                        }
+                        // One at a time, for heartbeats not to wait behind many, but one
+                        // each time, however busy the link is.
+                        if !chunk && let Ok(m) = chunks_rx.try_recv() {
+                            encode_peer(&mut buf, m, hlc.peek());
                         }
                         if wr.write_all(&buf).await.is_err() {
                             wire::clear_buffer(&mut buf, PEER_BUFFER);
@@ -263,6 +283,18 @@ pub(crate) fn spawn_peer(
         }
     });
     peer
+}
+
+/// A chunk of a snapshot only if nothing else waits. `None` once nothing more comes.
+async fn next_to_send(
+    rx: &mut mpsc::Receiver<PeerMsg>,
+    chunks: &mut mpsc::Receiver<PeerMsg>,
+) -> Option<PeerMsg> {
+    tokio::select! {
+        biased;
+        m = rx.recv() => m,
+        m = chunks.recv() => m,
+    }
 }
 
 /// Log a peer's timestamp refused for being `ahead` ms ahead of this

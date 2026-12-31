@@ -309,6 +309,8 @@ Within a region the target of 2 s (R-HA-3) is just about met; the two kills meas
 
 **Two waits should follow the distance:**
 
+*Both built, and clients leave a silent node (#276). SPEC R-HA-7 and ARCHITECTURE, "Snapshots", have how. The rest describes how it was before.*
+
 - A node with a scan waits up to 0.2 s to catch up with the leader. It should wait that long beyond the time the leader's answer took, or at 150 ms it gives up when it is nearly there.
 - **Copying a group to a distant node is slow, and can fail for good** **[code]**. One piece of 1 MiB is under way at a time, so each costs a round trip: 100 GB take at least 0.6 hours at 22 ms and 1.8 hours at 68 ms. The leader keeps at most 2 GiB of log meanwhile. If the group writes more than about 300 KiB a second at 68 ms (1 MiB at 22 ms), the copy is too old when it arrives, and starts again. Until that is built, a larger `--follower-log-size` helps. **Several pieces have to be under way at once.** Without this, a lost node in a distant region might never be replaced.
 

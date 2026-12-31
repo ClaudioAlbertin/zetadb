@@ -2404,7 +2404,7 @@ fn ordered_groups_on_some_of_the_nodes() {
 // spec: R-PART-5, R-PART-9, R-HA-2, R-TXN-6, R-CONS-1, R-CONS-3, R-VER-2, R-VER-3
 #[test]
 fn ordered_groups_whose_leaders_go_elsewhere() {
-    let stats = run_with(40, 3, false, |s| {
+    let stats = run_with(60, 3, false, |s| {
         s.balance = Some(SimRng::new(s.seed ^ 0x6c65_6164));
     });
     met(

@@ -1546,7 +1546,8 @@ The system tolerates, with no data loss:
     the state there is final. The scan takes effect when the leader answers.
   - The leader then logs at once what outcomes it has not logged yet, as the
     replica waits for them.
-  - One that has not caught up within two ticks, has less history than that,
+  - One that has not caught up within two ticks beyond the time that the
+    leader's answer took, has less history than that,
     or gets no read point within an election timeout, or within half of the
     scan's time if that is less, sends the scan on to the leader. While it has
     not applied what it last missed, it does so at once.

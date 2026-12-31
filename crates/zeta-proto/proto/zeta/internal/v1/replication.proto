@@ -280,8 +280,8 @@ message PeerProbeReply {
 
 // What Zeta's replicas exchange besides Raft's own messages. A snapshot is
 // fetched in chunks: the Raft snapshot message names only the log index;
-// the receiver then asks the sender for the state as of that index, one
-// chunk at a time (ARCHITECTURE §3.3, item 7).
+// the receiver then asks the sender for the state as of that index, a few
+// chunks at a time (ARCHITECTURE §3.3, item 7).
 message PeerMessage {
   uint64 from = 1;
   uint64 to = 2;
@@ -312,6 +312,13 @@ message NodeDebt {
 message SnapshotFetch {
   optional bytes after = 1;
   uint64 after_ts = 2;
+  // How many chunks may be on their way at once. More are sent without being
+  // asked for as these arrive, which the next requests say.
+  uint32 window = 3;
+  // Begin from there: whatever is on its way may be lost.
+  bool again = 4;
+  // The receiver's own time, which chunks bring back (`asked_at`).
+  uint64 at = 5;
 }
 
 // The answer to a fetch: the entries after `after` (as asked), the last one's
@@ -325,6 +332,8 @@ message SnapshotChunk {
   bool gone = 5;
   uint64 after_ts = 6;
   uint64 last_ts = 7;
+  // The `at` of the last request that the sender had when it sent this.
+  uint64 asked_at = 8;
 }
 
 // What an ordered group logs (zeta_replica::order).

@@ -219,8 +219,11 @@ pub(crate) async fn follow(
     let Some(pb::response::Result::ReadPoint(point)) = asked.result else {
         return None;
     };
+    // What the leader sent this replica meanwhile is on its way for as long as the
+    // answer was, at most.
+    let away = start.elapsed();
     let start = Instant::now();
-    let until = deadline.min(start + ctx.cfg.tick * CATCH_UP_TICKS);
+    let until = deadline.min(start + away + ctx.cfg.tick * CATCH_UP_TICKS);
     let (tx, rx) = oneshot::channel();
     submit(ctx, Input::CatchUp(group, asked.ts, point.index, tx)).ok()?;
     let caught_up = tokio::time::timeout_at(until.into(), rx).await;
@@ -232,7 +235,8 @@ pub(crate) async fn follow(
     db.as_of(asked.ts).ok()
 }
 
-/// How long a replica tries to catch up before the leader serves the scan:
+/// How long a replica tries to catch up before the leader serves the scan, beyond the
+/// time that the leader took to answer:
 /// far longer than one that keeps up needs, and little next to a deadline.
 const CATCH_UP_TICKS: u32 = 2;
 

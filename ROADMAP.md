@@ -132,7 +132,7 @@ Not done, carried forward:
   (T-086), the p99 of 4-thread point reads (27 µs against 17), and the
   worst write with 128 B values (T-076).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
-  1 MiB with one in flight, from a pinned read view, written into runs
+  1 MiB, from a pinned read view, written into runs
   as they arrive and installed in one commit (E-0077).
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
@@ -361,7 +361,7 @@ Still to do:
   3. copies by region, also for the meta group: done;
   4. scans go to a copy in the client's region (#272): done;
   5. strong reads do not wait for writes nobody was told of (#277): done;
-  6. snapshots over long distances (#75);
+  6. snapshots over long distances (#75): done;
   7. a report of where requests come from, and an alert for leaders that are
      away from home;
   8. one cluster over several Kubernetes clusters: *waits*;

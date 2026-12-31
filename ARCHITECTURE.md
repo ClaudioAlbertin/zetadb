@@ -152,7 +152,7 @@ the snapshot is fresh enough (§3.4).
 | storage threads | Three `zeta-storage` threads flush memtables and compact runs (§3.5). Without work they sleep until a freeze, or another one's work, wakes them, at most 100 ms. |
 | disk-read threads | At most 64 of the runtime's threads for blocking work. A read that needs the disk waits on one (§3.4). |
 | apply threads | Half as many `zeta-apply` threads as cores, and none with a single core (`cores.rs`). They help a replica thread with a large batch of an ordered group (§3.5), at most three for one group at a time. The replica thread does itself what none of them has begun, so one that wakes late holds nothing up. |
-| peer tasks | One outgoing connection per peer, with a bounded queue (4096). A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
+| peer tasks | One outgoing connection per peer, with a bounded queue (4096), and one more for chunks of snapshots. A full queue drops messages; Raft retransmits, and leaders announce themselves again. |
 | `Store` | Holds one `Replica` per group (§3.2). |
 | `Replica` | The raft-rs `RawNode` for one group, plus Zeta's read lease, proposal bookkeeping and apply. |
 | `RaftLog` | One group's handle on the node's segmented, CRC-checked log (`raft-*.log` on a `Vfs`). The log is the node's only fsynced write-ahead log. |
@@ -281,7 +281,7 @@ Arrows point from a crate to what it depends on.
 |---|---|---|
 | `zeta-core` | Tuple encoding, data model, engine (`Db`: applying entries of the meta group in `db/write.rs`, one operation in `db/ops.rs`, a batch of an ordered group on several cores in `db/batch.rs`, what else ordering needs in `db/order.rs`, shards that change hands in `db/shard.rs`, reads in `db/read.rs`, their filters in `db/filter.rs`, snapshots in `db/snapshot.rs`, change feed entries in `db/changes.rs`, expiry in `db/expiry.rs`, the directory in `db/meta.rs`, the node list in `db/nodes.rs`, the table of placements in `db/placement.rs`, where each kind of key lies in `layout.rs`), the log-structured storage engine (`lsm/`: the engine in `mod.rs`, what readers and writers see in `view.rs`, memtables in `memtable.rs`, runs in `run.rs`, merging in `merge.rs`, `compaction.rs`, `manifest.rs`), reference model, HLC (`hlc.rs`), change feeds and their purge (`feed.rs`), splitting a transaction over groups (`coord.rs`), what runs work on several cores (`workers.rs`, a trait: this crate starts no threads), the one hash map and set that the whole server uses (`map.rs`: a fast hash, the same in every run), the catalog and client sessions, `Vfs` and simulated disk, CRC32C, deterministic PRNG. No async runtime and no direct I/O except through what is handed to it, so it runs under simulation (R-EXEC-3). | — |
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
-| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), which places are best for both by region and zone (`sites.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
+| `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), which places are best for both by region and zone (`sites.rs`), shards that pass from group to group (`replica/moves.rs`), a group's state on its way to another node (`replica/chunks.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
 | `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); scans, and reads that need not be strong, from any live node, or those in the client's zone or region (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone or a region, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), list and move shards and report what they are used for (R-PART-8, R-OBS-7), change the number of groups (R-PART-5), through any node. Shipped in the server image. | zeta-client, tokio |
@@ -973,11 +973,13 @@ sequenceDiagram
   Note over L: pin a read view at its applied index
   L->>F: Raft MsgSnapshot (index, term, no data)
   Note over F: held back from Raft
-  F->>L: SnapshotFetch (index, after = none)
+  F->>L: SnapshotFetch (index, after = none, window 1)
   L->>F: SnapshotChunk (entries, last key)
   Note over F: check it, write it into new runs
-  F->>L: SnapshotFetch (after = last key)
-  Note over L,F: one chunk in flight at a time
+  F->>L: SnapshotFetch (after = last key, window 2)
+  L->>F: SnapshotChunk
+  L->>F: SnapshotChunk
+  Note over L,F: up to 16 on their way at once
   L->>F: SnapshotChunk (done)
   Note over F: step MsgSnapshot into Raft,<br/>write its members to the log, durably
   Note over F: install: one manifest commit<br/>swaps the runs in as level 1
@@ -993,12 +995,28 @@ sequenceDiagram
 - **Chunks.** A chunk is the entries after the requested one, about
   1 MiB (`Tuning::snapshot_chunk_bytes`). It may end between two versions of
   a key, as an ordered group can have many that are not settled. It is read from the pinned view on the
-  replica thread, at most 8 chunks per tick; requests past that wait for
+  replica thread, at most 8 chunks per tick; what is past that waits for
   the next tick.
-- **Flow control.** The follower asks for the next chunk only once the
-  last arrived, asks again after 5 ticks without an answer, and gives up
-  after 10 tries; the leader then sends the Raft message again. A chunk
-  out of order, malformed or answered `gone` ends the fetch.
+- **Flow control** (`replica/chunks.rs`). The follower says after each chunk up to
+  where it has the state and how many may be on their way: one at first, one
+  more with each that arrives, 16 at most. The leader keeps sending up to that many, so a
+  round trip of up to two ticks slows a transfer down by nothing. The groups of a node that send
+  to another node share 32 on their way to it, but each may have one.
+  - **One after another.** A group begins to send to a node only once each of the others that
+    do may have more than one chunk on its way (`Links`). If a hundred began at once on a slow
+    link, their first chunks alone would take longer than a follower waits, and be sent
+    again and again.
+  - **Slow links.** The follower measures how long chunks take. If one takes more than two ticks
+    longer than the fastest did, they queue, and it lets half as many be on
+    their way. So few chunks are ahead of heartbeats, which take the
+    same connection.
+  - **Loss.** If a chunk is missing, or none comes for 5 ticks and twice as long as the last one
+    took, the follower asks again from where it is, in the latter case for one at a time again.
+    It waits twice as long each time, 50 ticks at most, gives up after 3 tries, and the leader
+    sends the Raft message again. A chunk that is malformed or answered `gone` ends the
+    fetch.
+  - **On a link,** chunks have a queue of their own, and go once nothing else is queued,
+    or one with each write of other messages (`next_to_send` in `net.rs`).
 - **Follower side.** The follower writes each chunk straight into new
   runs (`RunSink`), replacing the applied index and the snapshot marker
   with the snapshot's own as their keys come by. Memory stays bounded,
@@ -1142,7 +1160,7 @@ The index is the log entry whose transactions the leader last let run
 command's, such as one by which a shard leaves. The leader logs outcomes
 at each tick only, so a read point makes it log those it still has
 (`Group::tell`): the follower would wait for them. A follower that takes more
-than two ticks, whose history begins later, or that gets no answer in an
+than two ticks beyond the time that the leader's answer took, whose history begins later, or that gets no answer in an
 election timeout sends the scan to the leader, and goes on doing so until it
 has applied what it missed (`GroupStatus::missed`). A later page asks nobody if the replica has resolved the cursor's
 timestamp. `zeta_follower_scans_total` counts both kinds of pages.
@@ -2371,8 +2389,8 @@ refuses or delays work instead of running out of memory.
 | Log-writer queue | 1024 jobs, at most 256 per fsync | the replica thread blocks |
 | Log acknowledged but not fsynced (`--ack memory` only) | the queue's 1024 jobs plus one batch; pacing starts at 512 | the replica thread blocks on the full queue |
 | Queued client request bytes | 256 MiB per node (`--max-waiting-size`), or two of the largest requests if that is more, in the input queue or waiting in the pacer | `Overloaded` |
-| Peer send queue | 4096 messages | dropped; Raft retransmits |
-| Snapshot transfer | one pinned state per node; one fetch per follower, one chunk (~1 MiB) in flight; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; extra requests wait a tick |
+| Peer send queue | 4096 messages, and as many chunks of snapshots, of which far fewer are on their way (next row) | dropped; Raft retransmits |
+| Snapshot transfer | one pinned state per group; one fetch per follower, up to 16 chunks (~1 MiB) on their way, and 32 from all groups of a node that send to another node, but one for each of these, which begin one after another; 8 chunks served per tick | pinned state reused or replaced; a lost chunk is asked for again; what is beyond waits |
 | Raft in flight | 256 appends, 256 MiB uncommitted, or two of the largest requests if that is more | proposals rejected |
 | Log size | 1 GiB per node (`--follower-log-size`), and what was written since the last checkpoint; up to twice that for each group that sends a snapshot | leader compacts even if a follower then needs a snapshot |
 | Request deadline | set by every request (`timeout_ms`), else `InvalidArgument`; clients default to 5 s | `DeadlineExceeded`; expired writes are never applied. A write that was sent on to another node before may have been, so its outcome is unknown |
@@ -2433,7 +2451,7 @@ flowchart LR
 | Order between groups, on Raft | `zeta-replica/tests/order_raft_sim.rs` | the same on real Raft logs and the real engine, which a node's groups share: three groups on three nodes, on some of five, or on six nodes whose replicas move and which lose their disks (`tests/moving`, shared with the group simulation); keyspaces and indexes created as they run, shards moved between the groups, also on other nodes, groups that begin and are emptied, sessions that send again, strong reads, strong scans at followers, reads at any replica, change feeds, snapshots, crashes with power loss, slow logs, nodes cut off and leaders handing over; the agreed logs are run one by one on the model in the order of places |
 | Ordered groups in the engine | `zeta-core/tests/ordered.rs` | what that simulation does not reach: more expired records than one step deletes, a late reply after a newer one, snapshots with versions that have not settled or older than what they replace, transactions stored as they were checked, a batch against its transactions one by one, and reads while a batch is stored |
 | Shards in the engine | `zeta-core/tests/shards.rs` | a shard passes from one group of a node to another, whose replicas are not equally far, with crashes between the steps; the replies to retries wherever they are, in memory, set aside or stored |
-| Replicas that leave and return | `zeta-replica/tests/moves.rs` | a node deletes a replica, crashes halfway, and takes up another one of the same group |
+| Replicas that leave and return | `zeta-replica/tests/moves.rs` | a node deletes a replica, crashes halfway, and takes up another one of the same group; a distant node, or one behind a slow link, gets the group's state |
 | Planning placements | `zeta-replica/src/placement/tests.rs` | which replicas and shards are to move next, for random clusters |
 | Group simulation | `zeta-replica/tests/groups_sim.rs` | see below |
 | Replication simulation | `zeta-replica/tests/sim.rs` | see below |
