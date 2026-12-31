@@ -305,7 +305,7 @@ Every call takes `timeout`, except scans, subscriptions and the calls of
 handle's timeout, `get_many`, `delete_range` and the reads of a batch have it
 for each request: see [bulk operations](#bulk-operations).
 
-`with_timeout`, `with_read_mode`, `with_zone` and `with_trace` return new handles
+`with_timeout`, `with_read_mode`, `with_zone`, `with_region` and `with_trace` return new handles
 that share the original's connections and session; they are cheap.
 
 `with_trace` makes requests part of a trace of the application's. If it is
@@ -869,7 +869,8 @@ millisecond: `Timestamp::at(system_time)` makes one of a `SystemTime`, and
 history is kept for about 30 seconds, unless the operator sets another time
 ([`--history`](cluster.md)); an `AsOf` read further back fails with `SnapshotExpired`.
 
-### Reading from your own zone
+<a id="reading-from-your-own-zone"></a>
+### Reading from your own zone or region
 
 Scans, and reads that are not strong, are spread over the live nodes that hold
 the data. To send
@@ -884,18 +885,28 @@ env:
     valueFrom:
       fieldRef:
         fieldPath: metadata.labels['topology.kubernetes.io/zone']
+  - name: ZETA_REGION
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['topology.kubernetes.io/region']
 ```
+
+`ZETA_REGION` counts in a cluster over several [regions](cluster.md#regions). Such reads
+then stay in your region while a node there has the data, though not in your zone. A
+strong scan still asks the leader once up to where it has to read, but the records come from
+nearby. If your region has no copy, or you leave it out, reads go to the region that the
+group is led in.
 
 Or name the zone in the code, which goes before the variable:
 
 ```rust
-let db = db.with_zone("eu-west-1a");
+let db = db.with_zone("eu-west-1a").with_region("eu-west-1");
 ```
 
 The client follows the cluster: while it sends such reads, it lists the nodes
 again every 10 seconds, so a node that joins, leaves or fails is noticed
-within about that time. With an empty zone, or while no live node in it holds
-the data, reads go to any live node that does. Strong reads of single records
+within about that time. If the nodes name no regions, reads go to any live node that
+has the data while none in your zone does. Strong reads of single records
 always go to the leader.
 
 ### The one anomaly across groups

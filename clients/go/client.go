@@ -53,16 +53,16 @@ const (
 
 // Client is a handle to a Zeta cluster. Any number of goroutines can use it
 // at once. Handles made from it with [Client.WithTimeout],
-// [Client.WithReadMode], [Client.WithZone] and [Client.WithTrace] share its
-// connections and session.
+// [Client.WithReadMode], [Client.WithZone], [Client.WithRegion] and
+// [Client.WithTrace] share its connections and session.
 type Client struct {
 	shared *shared
 	// timeout is nil unless WithTimeout set it.
 	timeout *time.Duration
 	mode    ReadMode
-	// zone is where the client runs, as ZETA_ZONE or WithZone said; empty:
-	// neither did.
-	zone string
+	// zone and region are where the client runs, as ZETA_ZONE and ZETA_REGION or
+	// WithZone and WithRegion said; empty: neither did.
+	zone, region string
 	// trace is what its requests are part of, or empty.
 	trace []byte
 }
@@ -83,6 +83,9 @@ type shared struct {
 	// reads that need not be strong go; none until they have been. listDue is
 	// when to list them again.
 	live []Node
+	// leads is the address of the node that leads each group, for its region;
+	// empty where nobody could tell.
+	leads []string
 	// holders are the nodes that hold each group; empty if unknown.
 	holders []*pb.Holders
 	listDue time.Time
@@ -111,7 +114,8 @@ func Connect(ctx context.Context, seeds ...string) (*Client, error) {
 		return nil, invalid("no seed addresses")
 	}
 	c := &Client{
-		zone: os.Getenv("ZETA_ZONE"),
+		zone:   os.Getenv("ZETA_ZONE"),
+		region: os.Getenv("ZETA_REGION"),
 		shared: &shared{
 			seeds:       append([]string(nil), seeds...),
 			closed:      make(chan struct{}),
@@ -165,12 +169,23 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 
 // WithZone returns a handle whose scans, and reads in every mode but strong, go
 // to the live nodes in zone, the zone this client runs in, which are nearest. While
-// none there holds the data, or if the zone is empty, they go to any live node
-// that does. A client that is told no zone takes it from the environment
-// variable ZETA_ZONE, if set.
+// none there holds the data, they go to those in its region ([Client.WithRegion]),
+// and otherwise to those in the region of the leader. In a cluster within one region those
+// are all that hold it. A client that is told no zone takes it from the
+// environment variable ZETA_ZONE, if set. An empty zone is none.
 func (c *Client) WithZone(zone string) *Client {
 	h := *c
 	h.zone = zone
+	return &h
+}
+
+// WithRegion returns a handle that knows its region, so that its scans, and reads
+// in every mode but strong, stay there while a live node in it holds the data
+// ([Client.WithZone]). A client that is told no region takes it from the
+// environment variable ZETA_REGION, if set. An empty region is none.
+func (c *Client) WithRegion(region string) *Client {
+	h := *c
+	h.region = region
 	return &h
 }
 

@@ -569,9 +569,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
   - [PROPOSED] **Nearest** (E-0155). A client sends scans, and reads in every
     mode but `strong`, to the live nodes, as the meta group's leader lists them
-    (R-K8S-3), that hold the group (R-WIRE-2), in turn. One told the zone it
-    runs in, by the application or else by the environment variable
-    `ZETA_ZONE`, sends them to those in that zone, while there are any. While no
+    (R-K8S-3), that hold the group (R-WIRE-2), in turn: to those in its zone;
+    if there are none, to those in its region; if there are none either, to those in
+    the leader's region, or to all where nodes name no region. So a strong scan
+    crosses between regions as often as if it went to the leader, but for a replica
+    that has not caught up (R-HA-7). The application or else the environment variables
+    `ZETA_ZONE` and `ZETA_REGION` say where the client runs. While no
     live node is known to hold the group, any will do. It lists the nodes
     again every 10 s while it sends such reads, and uses its seeds until it
     has the first list. One it cannot reach gets none until it lists them
@@ -721,8 +724,8 @@ keeps the guarantee of R-CONS-1.
     then goes on with that group. In a batch, this concerns single writes.
   - A node also tells clients which nodes hold each group, as the leaders
     announce it (E-0258). A client sends what any replica may serve (scans,
-    reads that need not be strong, change feeds) to a live one of those, in its
-    own zone if it can. One that knows less sends it to any live node,
+    reads that need not be strong, change feeds) to a live one of those, near
+    it if it can (R-CONS-3). One that knows less sends it to any live node,
     which serves it or passes it on.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,
@@ -1735,8 +1738,8 @@ The system tolerates, with no data loss:
     (R-REPL-4b), so that an evacuation finds a zone's nodes even while they are
     down. What a node cannot tell stays as it last
     reported it, but no region stays with another zone.
-  - [PROPOSED] Leaders and replicas go by region (R-PART-9). Scans do not yet
-    (`proposals/regions.md`).
+  - [PROPOSED] Leaders and replicas go by region (R-PART-9), and so do scans
+    (R-CONS-3).
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md. Limits that applications run into are

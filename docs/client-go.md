@@ -116,7 +116,7 @@ which holds beside the context's:
 quick := db.WithTimeout(500 * time.Millisecond)
 ```
 
-`WithTimeout`, `WithReadMode`, `WithZone` and `WithTrace` return new handles that
+`WithTimeout`, `WithReadMode`, `WithZone`, `WithRegion` and `WithTrace` return new handles that
 share the original's connections and session; they are cheap.
 
 `WithTrace` makes requests part of a trace of the application's. If it is sampled
@@ -384,9 +384,10 @@ each guarantees.
   tell the age of a read from it.
 - `db.WithZone(zone)` returns a handle that sends scans, and reads that are not strong, to
   the nodes in the application's own zone, while a live one there holds the
-  data. Without it, the environment variable `ZETA_ZONE` names the zone, if set
-  when the client connects. See
-  [reading from your own zone](client-rust.md#reading-from-your-own-zone).
+  data. `db.WithRegion(region)` does the same for its region, for when none in the zone
+  does. Without them, the environment variables `ZETA_ZONE` and `ZETA_REGION` count, if
+  set when the client connects. See
+  [reading from your own zone or region](client-rust.md#reading-from-your-own-zone-or-region).
 
 ## Change feeds
 

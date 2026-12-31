@@ -81,8 +81,16 @@ pub struct Client {
     /// Where the client runs, if the environment variable `ZETA_ZONE` or the
     /// application said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
+    /// Its region, from `ZETA_REGION` or [`Client::with_region`].
+    region: Option<Arc<str>>,
     /// What its requests are part of ([`Client::with_trace`]).
     trace: Bytes,
+}
+
+/// What the environment variable `name` says, if anything.
+fn said(name: &str) -> Option<Arc<str>> {
+    let said = std::env::var(name).ok().filter(|v| !v.is_empty());
+    said.map(Into::into)
 }
 
 /// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
@@ -227,6 +235,9 @@ struct Shared {
 /// The cluster's live nodes, as last listed; none until they have been.
 struct LiveNodes {
     list: Vec<Node>,
+    /// The address of the node that leads each group, for its region; empty where
+    /// nobody could tell.
+    leaders: Vec<String>,
     /// The slots of the nodes holding each group; empty if unknown.
     holders: Vec<pb::Holders>,
     /// When to list them again.
@@ -261,6 +272,7 @@ impl Client {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
                 nodes: Mutex::new(LiveNodes {
+                    leaders: Vec::new(),
                     list: Vec::new(),
                     holders: Vec::new(),
                     due: Instant::now(),
@@ -278,10 +290,8 @@ impl Client {
             one_call: false,
             ends: None,
             read_mode: ReadMode::Strong,
-            zone: std::env::var("ZETA_ZONE")
-                .ok()
-                .filter(|z| !z.is_empty())
-                .map(Into::into),
+            zone: said("ZETA_ZONE"),
+            region: said("ZETA_REGION"),
             trace: Bytes::new(),
         };
         // Learn the groups, and fail fast if no seed is reachable at all.
@@ -393,11 +403,20 @@ impl Client {
     }
 
     /// A handle whose scans, and reads in every mode but `Strong`, go to the
-    /// live nodes in `zone` that hold the data, while there are any (R-CONS-3);
-    /// with an empty zone, to any that do. Without it, `ZETA_ZONE` names one.
+    /// live nodes in `zone` that hold the data, while there are any (R-CONS-3).
+    /// Without it, `ZETA_ZONE` names one. An empty zone is none.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             zone: (!zone.is_empty()).then(|| zone.into()),
+            ..self.clone()
+        }
+    }
+
+    /// The same for the region, for when there are none in the zone. If there are
+    /// none in the region either, they go to those in the leader's.
+    pub fn with_region(&self, region: &str) -> Client {
+        Client {
+            region: (!region.is_empty()).then(|| region.into()),
             ..self.clone()
         }
     }
@@ -1685,8 +1704,8 @@ pub(crate) mod tests {
         assert!(matches!(out[2], Err(Error::UnknownOutcome(_))), "{out:?}");
     }
 
-    /// A client that is told no zone takes the one in its environment. A process
-    /// has one environment for all its tests, so this one runs itself again.
+    /// A client that is told no zone or region takes those in its environment. A
+    /// process has one environment for all its tests, so this one runs itself again.
     // spec: R-CONS-3
     #[tokio::test]
     async fn the_zone_comes_from_the_environment() {
@@ -1695,6 +1714,7 @@ pub(crate) mod tests {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME])
                 .env("ZETA_ZONE", "test-zone")
+                .env("ZETA_REGION", "test-region")
                 .output()
                 .unwrap();
             let said = String::from_utf8_lossy(&out.stdout);
@@ -1706,6 +1726,9 @@ pub(crate) mod tests {
         assert_eq!(c.zone.as_deref(), Some("test-zone"));
         assert_eq!(c.with_zone("b").zone.as_deref(), Some("b"));
         assert_eq!(c.with_zone("").zone, None);
+        assert_eq!(c.region.as_deref(), Some("test-region"));
+        assert_eq!(c.with_region("r").region.as_deref(), Some("r"));
+        assert_eq!(c.with_region("").region, None);
     }
 
     /// Reads that need not be strong go to every live node, not only to the
@@ -1716,9 +1739,11 @@ pub(crate) mod tests {
     async fn relaxed_reads_follow_the_live_nodes() {
         let list = Arc::new(Mutex::new(Vec::<pb::Node>::new()));
         let holders = Arc::new(Mutex::new([Vec::<u64>::new(), Vec::new()]));
+        let leader = Arc::new(Mutex::new(None::<String>));
         let gets: [Arc<AtomicU32>; 3] = Default::default();
         let mut addrs = Vec::new();
         for (i, zone) in ["a", "b", "b"].into_iter().enumerate() {
+            let led = leader.clone();
             let (nodes, count, holders) = (list.clone(), gets[i].clone(), holders.clone());
             let addr = fake_node(
                 move |op| {
@@ -1740,6 +1765,9 @@ pub(crate) mod tests {
                 move |t| {
                     let now = holders.lock().unwrap().clone();
                     t.holders = now.map(|slots| pb::Holders { slots }).into();
+                    if let Some(l) = &*led.lock().unwrap() {
+                        t.leaders = vec![l.clone(); 2];
+                    }
                     true
                 },
             )
@@ -1755,6 +1783,7 @@ pub(crate) mod tests {
         }
         let c = Client::connect(addrs[0]).await.unwrap();
         let c = c.with_read_mode(ReadMode::Session).with_zone("");
+        let c = c.with_region("");
         // The nodes that 30 reads of a keyspace reach, once the list has come.
         let reached_for = async |c: &Client, ks: &str| {
             c.shared.nodes.lock().unwrap().due = Instant::now();
@@ -1804,6 +1833,30 @@ pub(crate) mod tests {
         assert_eq!(reached(&near).await, [30, 0, 0], "holding it before near");
         list.lock().unwrap()[0].live = false;
         assert_eq!(reached(&near).await, [0, 15, 15], "no holder: any near one");
+
+        // Zone a of region x, zone b there, and zone b of region y.
+        for (n, region) in list.lock().unwrap().iter_mut().zip(["x", "x", "y"]) {
+            (n.live, n.region) = (true, region.into());
+        }
+        *holders.lock().unwrap() = [vec![1, 2, 3], vec![]];
+        let led_by = |slot: usize| {
+            *leader.lock().unwrap() = Some(addrs[slot - 1].to_string());
+        };
+        led_by(1);
+        let (x, y) = (c.with_region("x"), c.with_region("y"));
+        assert_eq!(reached(&x.with_zone("b")).await, [0, 30, 0], "in the zone");
+        assert_eq!(reached(&x.with_zone("c")).await, [15, 15, 0], "the region");
+        assert_eq!(reached(&y).await, [0, 0, 30]);
+        assert_eq!(reached(&y.with_zone("a")).await, [0, 0, 30], "another a");
+        // In none of them: where the leader is.
+        let z = c.with_region("z").with_zone("c");
+        assert_eq!(reached(&z).await, [15, 15, 0]);
+        assert_eq!(reached(&c).await, [15, 15, 0], "it did not say where it is");
+        led_by(3);
+        assert_eq!(reached(&z).await, [0, 0, 30], "it follows the leader");
+        assert_eq!(reached(&x).await, [15, 15, 0]);
+        *holders.lock().unwrap() = [vec![3], vec![]];
+        assert_eq!(reached(&x).await, [0, 0, 30], "none in the region");
     }
 
     /// Strong scans go to every node in turn, all pages of one to the same, and

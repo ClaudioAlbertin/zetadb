@@ -146,8 +146,9 @@ Zones decide where replicas go (see
 [more nodes than replicas](#more-nodes-than-replicas)). A node that cannot tell its zone or region keeps the one it last
 reported in `zeta nodes`; to correct a wrong one, set the variable to the right
 one. With both variables set, a node does not ask Kubernetes. [Regions](#regions)
-decide where groups are led and where replicas go. Zeta is not ready for clusters over
-several regions yet: scans, for example, still go to any of them.
+decide where groups are led and where replicas go, and scans stay in one if they can.
+Zeta is not ready for clusters over several regions yet: copying a group's data to
+another region is slow, for example.
 
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
@@ -600,6 +601,8 @@ zeta --server zeta-0.zeta-peers:7400 home eu-west-1 eu-central-1
 - `zeta nodes` says which groups would stop with which region, and which nodes did not
   say their region. Those get no replicas until they do. If one that has some says none,
   replicas do not go by region at all.
+- Tell applications their region, so that their
+  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy.
 - To lead some keyspaces elsewhere, give one group a list of its own,
   `zeta home --group 2 us-east-1 us-east-2`. Keyspaces go there that name `us-east-1` when
   they are created, and others with `zeta shards move`. One group always keeps the

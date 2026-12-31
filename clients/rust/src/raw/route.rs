@@ -9,7 +9,7 @@ use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
 use super::conn::{CONNECT_TIMEOUT, CallError, Conn};
-use super::{Client, ReadMode};
+use super::{Client, Node, ReadMode};
 
 impl Client {
     /// Ask the next seed how many groups the cluster has, and who leads
@@ -37,7 +37,7 @@ impl Client {
             .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
             .collect();
         *self.shared.leaders.lock().expect("client lock") = leaders;
-        self.learn_holders(t.holders);
+        self.learn_places(t.leaders, t.holders);
         self.shared.groups.store(t.groups, Ordering::Relaxed);
         Ok(())
     }
@@ -361,9 +361,10 @@ impl Client {
     }
 
     /// A node for a read that any replica of `group` may serve, by slot and
-    /// address: a live one holding it in the client's zone, else any live one
-    /// holding it, in turn. If none is known to hold it, any live node, which
-    /// passes the read on; a seed, whose slot is not known and given as 0, until
+    /// address: of the live ones holding it, those in the client's zone in turn, or
+    /// if there are none, those in its region, those in the leader's region, or
+    /// all. A replica elsewhere has to ask the leader, far away. If none is known to
+    /// hold it, any live node, chosen in the same way, which passes the read on; a seed, whose slot is not known and given as 0, until
     /// they have been listed. Lists them again now and then, while there are
     /// such reads. It is the node with slot `again` while that is live.
     fn pick_node(&self, group: u32, again: Option<u64>) -> (u64, String) {
@@ -378,18 +379,36 @@ impl Client {
             return (n.slot, n.addr.clone());
         }
         let holders = nodes.holders.get(group as usize).map(|h| &h.slots);
-        // The best nodes there are: holding the group and near, only holding
-        // it, only near, any.
-        let mut kinds: [Vec<(u64, &String)>; 4] = Default::default();
-        for n in &nodes.list {
+        let leader = nodes.leaders.get(group as usize);
+        let leads = nodes.list.iter().find(|n| Some(&n.addr) == leader);
+        let (zone, region) = (self.zone.as_deref(), self.region.as_deref());
+        let rank = |n: &Node| {
             let holds = holders.is_some_and(|h| h.contains(&n.slot));
-            let near = self.zone.as_deref().is_none_or(|z| n.zone == z);
-            kinds[usize::from(!holds) * 2 + usize::from(!near)].push((n.slot, &n.addr));
+            // Two regions may have zones of the same name.
+            let other = region.is_some_and(|r| !n.region.is_empty() && n.region != r);
+            let far = if zone.is_some_and(|z| n.zone == z) && !other {
+                0
+            } else if region.is_some_and(|r| n.region == r) {
+                1
+            } else if leads.is_some_and(|l| !l.region.is_empty() && l.region == n.region) {
+                2
+            } else {
+                3
+            };
+            (!holds, far)
+        };
+        let ranks = nodes.list.iter().map(|n| (rank(n), (n.slot, &n.addr)));
+        let ranks: Vec<_> = ranks.collect();
+        let best = ranks.iter().map(|(rank, _)| *rank).min();
+        let mut from: Vec<(u64, &String)> = ranks
+            .into_iter()
+            .filter(|(rank, _)| Some(*rank) == best)
+            .map(|(_, n)| n)
+            .collect();
+        if from.is_empty() {
+            // At least one seed.
+            from = self.shared.seeds.iter().map(|addr| (0, addr)).collect();
         }
-        let best = kinds.into_iter().find(|k| !k.is_empty());
-        let seeds = || self.shared.seeds.iter().map(|addr| (0, addr));
-        // At least one seed, if nothing else.
-        let from = best.unwrap_or_else(|| seeds().collect());
         let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
         let (slot, addr) = from[i % from.len()];
         (slot, addr.clone())
@@ -408,14 +427,20 @@ impl Client {
             .collect();
         self.shared.nodes.lock().expect("client lock").list = live;
         if let Ok(t) = self.ask_topology(vec![], deadline).await {
-            self.learn_holders(t.holders);
+            self.learn_places(t.leaders, t.holders);
         }
     }
 
-    /// Take in which nodes hold each group. Of a group the node asked could
-    /// not tell, what was known stands.
-    fn learn_holders(&self, mut holders: Vec<pb::Holders>) {
+    /// Take in which node leads each group and which hold it. Of a group the node
+    /// asked could not tell, what was known stands.
+    fn learn_places(&self, mut leaders: Vec<String>, mut holders: Vec<pb::Holders>) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
+        for (new, old) in leaders.iter_mut().zip(&mut nodes.leaders) {
+            if new.is_empty() {
+                std::mem::swap(new, old);
+            }
+        }
+        nodes.leaders = leaders;
         for (new, old) in holders.iter_mut().zip(&mut nodes.holders) {
             if new.slots.is_empty() {
                 std::mem::swap(new, old);

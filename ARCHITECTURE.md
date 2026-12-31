@@ -24,7 +24,7 @@
   coordinates 1024 at once; the others wait their turn.
 - Reads come in four modes: strong, session, bounded and as of. Any
   replica that is fresh enough serves the last three, and scans in all of
-  them (R-HA-7), and clients prefer replicas in their own zone if they know it. Scans hold their snapshot across
+  them (R-HA-7), and clients prefer replicas in their own zone or region if they know it. Scans hold their snapshot across
   pages, and can filter on further keys (R-API-12). Bulk reads, writes
   and range deletes exist (R-API-8).
 - Records can be given a time to live, after which no read or write finds
@@ -169,7 +169,7 @@ flowchart TD
   REQ["client request"] --> MAP["map the keyspace to its group<br/>(cached, topology request on a miss)"]
   MAP --> KIND{"kind of request?"}
   KIND -->|"write, transaction, strong read<br/>but for a scan, schema change"| LDR["send to the group's leader<br/>(the client's leader hint)"]
-  KIND -->|"scan, session, bounded or as_of<br/>read, change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone if<br/>one there does"]
+  KIND -->|"scan, session, bounded or as_of<br/>read, change feed page"| ANY["send to the next live node holding<br/>the group, in the client's zone, else its<br/>region, else the leader's region"]
   LDR --> SRV{"does this node<br/>lead the group?"}
   SRV -->|"yes"| RUN["serve it"]
   SRV -->|"no, no_forward set"| NL["answer NOT_LEADER<br/>with the leader's address"]
@@ -188,7 +188,9 @@ timestamp (R-CONS-6). It follows `NOT_LEADER` redirects, retries what is safe to
 retry, and turns change feed pages into subscriptions (R-CDC-1). Which
 nodes hold a group it learns from the topology answer, on connecting and
 with its list of live nodes (E-0258). Reads
-from the client's zone, which the application or `ZETA_ZONE` names, are E-0155. A node it cannot connect to gets no such
+from the client's zone, which the application or `ZETA_ZONE` names, are E-0155.
+Without a node there, its region (`ZETA_REGION`) and then the leader's are next
+(`pick_node`, `pickNode`). A node it cannot connect to gets no such
 read until the next list. Once it has a list, a scan sends all its pages to
 the node that got the first, because that node holds the scan's snapshot (E-0152): the client puts
 its slot before the server's cursor.
@@ -274,7 +276,7 @@ Arrows point from a crate to what it depends on.
 | `zeta-proto` | The `.proto` schemas: the published API (`zeta.v1`) and the internal replication commands and node frames (`zeta.internal.v1`); framing; conversions. | zeta-core, prost, bytes |
 | `zeta-replica` | One Raft replica as a deterministic state machine: the durable log (`log.rs`), `Replica` (`replica.rs`), which wraps raft-rs and applies committed commands to a `Db`, the `Store` of several groups (`store.rs`), the membership planner (`membership.rs`), the planner for replicas and shards (`placement.rs`, `placement/shards.rs`), which places are best for both by region and zone (`sites.rs`), shards that pass from group to group (`replica/moves.rs`) and a write's way to its replica thread and back (`intake.rs`: admission, pacing, the deadline), as futures that need no runtime. `order.rs`, `order/line.rs`, `order/reads.rs` and `order/store.rs` are the order of transactions within and across groups (E-0308, E-0309, E-0312, E-0317), which every group but the meta group has. `Db::begin_order` in zeta-core (`db/order.rs`) serves only it. What a part would write is kept from when it is checked until it is decided (up to 16 MiB in each group, else it is worked out again), and is then stored in one commit with others that are ready. No threads, no clock, no sockets: what needs time is given it. | zeta-core, zeta-proto, raft, prost |
 | `zeta-server` | The network shell: client and peer connections on one port, replica threads, the log-writer thread (`logwriter.rs`), storage threads, deadlines, bounded queues, the real-directory `Vfs`. Also the pieces below this table. | zeta-replica, tokio, tikv-jemallocator, tracing, tracing-subscriber, tracing-appender, ureq, serde_json, opentelemetry (with its sdk, otlp and http crates), rustix (Linux: `posix_fadvise`), nix (macOS: `F_RDAHEAD`) |
-| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); scans, and reads that need not be strong, from any live node, or those in the client's zone (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
+| `zeta-client` | Rust client, in two layers (E-0231). The API, with calls as builders, and types of its own but for keys and conditions, which are those of `zeta-core`: `lib.rs`, `writes.rs`, `reads.rs`, `batch.rs`, `schema.rs`, `subscribe.rs` (change feeds), `admin.rs`, `types.rs`, `error.rs`. Beneath it `raw`, hidden from the documentation, in the terms of `zeta-core`: the calls in `raw.rs`, connections in `raw/conn.rs`, routing and retries in `raw/route.rs`, sessions in `raw/session.rs`. The server's tests use `raw`. Together: multiplexed requests over one connection per node; redirects and retries (R-API-5); read modes, the session timestamp and, on request, that of each read (R-CONS-3, R-CONS-4, R-CONS-6); change feed subscriptions (R-CDC-1); scans, and reads that need not be strong, from any live node, or those in the client's zone or region (E-0155, E-0233); bulk `batch`, `get_many`, `delete_range` (R-API-8). | zeta-core, zeta-proto, prost, bytes, tokio |
 | `zeta-cli` | The `zeta` command: list, remove and admit nodes, evacuate a zone or a region, change the replication factor (R-REPL-4b, R-HA-5, R-HA-1), list and move shards and report what they are used for (R-PART-8, R-OBS-7), change the number of groups (R-PART-5), through any node. Shipped in the server image. | zeta-client, tokio |
 | `zeta-bench` | Load generator for W1–W9 (and W7z) against Zeta, Postgres, MariaDB (InnoDB), Redis, TiKV, FoundationDB and ScyllaDB: one module per database behind a `Target` trait (`src/target/`), offering load as a closed loop, or for tests of Zeta alone at a fixed rate (R-PERF-5, E-0306). It counts its TCP connections during a run (on Linux). `zeta-bench report` turns results into tables: the median and range of the rounds. The FoundationDB target is behind the `fdb` feature, because it links `libfdb_c` (`scripts/build-linux.sh` takes it from the server image). | zeta-client, tokio-postgres, mysql_async, redis, tikv-client, scylla, foundationdb (optional), hdrhistogram, serde_json |
 

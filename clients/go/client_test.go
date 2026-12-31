@@ -1143,10 +1143,11 @@ func TestMalformedWriteFailsAlone(t *testing.T) {
 	require.EqualValues(t, 2, out[3].Version)
 }
 
-// A client that is told no zone takes the one in its environment.
+// A client that is told no zone or region takes those in its environment.
 // spec: R-CONS-3
 func TestTheZoneComesFromTheEnvironment(t *testing.T) {
 	t.Setenv("ZETA_ZONE", "test-zone")
+	t.Setenv("ZETA_REGION", "test-region")
 	addr, _ := fakeNode(t, func(*pb.Request) *pb.Response { return nil },
 		func(*pb.TopologyResponse) bool { return true })
 	c, err := Connect(t.Context(), addr)
@@ -1155,6 +1156,9 @@ func TestTheZoneComesFromTheEnvironment(t *testing.T) {
 	assert.Equal(t, "test-zone", c.zone)
 	assert.Equal(t, "b", c.WithZone("b").zone)
 	assert.Empty(t, c.WithZone("").zone)
+	assert.Equal(t, "test-region", c.region)
+	assert.Equal(t, "r", c.WithRegion("r").region)
+	assert.Empty(t, c.WithRegion("").region)
 }
 
 // Reads that need not be strong go to every live node, not only to the seeds,
@@ -1165,6 +1169,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	var mu sync.Mutex
 	var list []*pb.Node
 	var holders [2][]uint64
+	leader := ""
 	var gets [3]int
 	for i, zone := range []string{"a", "b", "b"} {
 		addr, _ := fakeNode(t, func(r *pb.Request) *pb.Response {
@@ -1183,6 +1188,9 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			top.Holders = []*pb.Holders{{Slots: slices.Clone(holders[0])}, {Slots: slices.Clone(holders[1])}}
+			if leader != "" {
+				top.Leaders = []string{leader, leader}
+			}
 			return true
 		})
 		mu.Lock()
@@ -1192,7 +1200,7 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	c, err := Connect(t.Context(), list[0].Addr)
 	require.NoError(t, err)
 	t.Cleanup(c.Close)
-	c = c.WithReadMode(ReadSession()).WithZone("")
+	c = c.WithReadMode(ReadSession()).WithZone("").WithRegion("")
 	// The nodes that 30 reads of a keyspace reach, once the list has come.
 	reachedFor := func(c *Client, ks string, want [3]int) {
 		t.Helper()
@@ -1255,6 +1263,29 @@ func TestRelaxedReadsFollowTheLiveNodes(t *testing.T) {
 	reached(near, [3]int{30, 0, 0}) // Holding it before near.
 	change(func() { list[0].Live = false })
 	reached(near, [3]int{0, 15, 15}) // No holder: any near one.
+
+	// Zone a of region x, zone b there, and zone b of region y.
+	change(func() {
+		for i, region := range []string{"x", "x", "y"} {
+			list[i].Live, list[i].Region = true, region
+		}
+		holders = [2][]uint64{{1, 2, 3}, {}}
+		leader = list[0].Addr
+	})
+	x, y := c.WithRegion("x"), c.WithRegion("y")
+	reached(x.WithZone("b"), [3]int{0, 30, 0})  // In the zone.
+	reached(x.WithZone("c"), [3]int{15, 15, 0}) // The region.
+	reached(y, [3]int{0, 0, 30})
+	reached(y.WithZone("a"), [3]int{0, 0, 30}) // Another a.
+	// In none of them: where the leader is.
+	z := c.WithRegion("z").WithZone("c")
+	reached(z, [3]int{15, 15, 0})
+	reached(c, [3]int{15, 15, 0}) // It did not say where it is.
+	change(func() { leader = list[2].Addr })
+	reached(z, [3]int{0, 0, 30}) // It follows the leader.
+	reached(x, [3]int{15, 15, 0})
+	change(func() { holders = [2][]uint64{{3}, {}} })
+	reached(x, [3]int{0, 0, 30}) // None in the region.
 }
 
 // Strong scans go to every node in turn, all pages of one to the same, and none

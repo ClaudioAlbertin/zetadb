@@ -46,7 +46,7 @@ func (c *Client) topology(ctx context.Context, deadline time.Time) error {
 	c.shared.mu.Lock()
 	defer c.shared.mu.Unlock()
 	c.shared.leaders = leaders
-	c.shared.learnHolders(t.GetHolders())
+	c.shared.learnPlaces(t.GetLeaders(), t.GetHolders())
 	return nil
 }
 
@@ -415,9 +415,10 @@ func (c *Client) sendScan(ctx context.Context, scan *pb.ScanRequest) (*pb.Respon
 }
 
 // pickNode returns a node for a read any replica of group group may serve, by
-// slot and address: a live one holding it in the client's zone, else any live
-// one holding it, in turn. If none is known to hold it, any live node, which
-// passes the read on; a seed, whose slot is not known and given as 0, until
+// slot and address: of the live ones holding it, those in the client's zone in
+// turn, or if there are none, those in its region, those in the leader's region, or
+// all. A replica elsewhere has to ask the leader, far away. If none is known to
+// hold it, any live node, chosen in the same way, which passes the read on; a seed, whose slot is not known and given as 0, until
 // they have been listed. It lists them again now and then, while there are such
 // reads. It is the node with slot again, if given, while that is live.
 func (c *Client) pickNode(group uint32, again *uint64) (uint64, string) {
@@ -439,16 +440,30 @@ func (c *Client) pickNode(group uint32, again *uint64) (uint64, string) {
 	if int(group) < len(s.holders) {
 		holders = s.holders[group].GetSlots()
 	}
-	// The best nodes there are: holding the group and near, only holding it,
-	// only near, any.
-	var kinds [4][]Node
-	for _, n := range s.live {
-		kind := 0
-		if !slices.Contains(holders, n.Slot) {
-			kind += 2
+	leads := ""
+	if int(group) < len(s.leads) {
+		for _, n := range s.live {
+			if n.Addr == s.leads[group] {
+				leads = n.Region
+			}
 		}
-		if c.zone != "" && n.Zone != c.zone {
-			kind++
+	}
+	// The best nodes there are: first those that hold the group.
+	var kinds [8][]Node
+	for _, n := range s.live {
+		// Two regions may have zones of the same name.
+		other := c.region != "" && n.Region != "" && n.Region != c.region
+		kind := 3
+		switch {
+		case c.zone != "" && n.Zone == c.zone && !other:
+			kind = 0
+		case c.region != "" && n.Region == c.region:
+			kind = 1
+		case leads != "" && n.Region == leads:
+			kind = 2
+		}
+		if !slices.Contains(holders, n.Slot) {
+			kind += 4
 		}
 		kinds[kind] = append(kinds[kind], n)
 	}
@@ -481,12 +496,19 @@ func (c *Client) listNodes() {
 	}
 	c.shared.mu.Lock()
 	defer c.shared.mu.Unlock()
-	c.shared.learnHolders(t.GetHolders())
+	c.shared.learnPlaces(t.GetLeaders(), t.GetHolders())
 }
 
-// learnHolders takes in which nodes hold each group. Of a group the node asked
-// could not tell, what was known stands. The caller holds the lock.
-func (s *shared) learnHolders(holders []*pb.Holders) {
+// learnPlaces takes in which node leads each group and which hold it. Of a group
+// the node asked could not tell, what was known stands. The caller holds the lock.
+func (s *shared) learnPlaces(leads []string, holders []*pb.Holders) {
+	leads = slices.Clone(leads)
+	for r := range min(len(leads), len(s.leads)) {
+		if leads[r] == "" {
+			leads[r] = s.leads[r]
+		}
+	}
+	s.leads = leads
 	for r := range min(len(holders), len(s.holders)) {
 		if len(holders[r].GetSlots()) == 0 {
 			holders[r] = s.holders[r]

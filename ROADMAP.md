@@ -359,7 +359,7 @@ Still to do:
   1. nodes know their region, and clients their zone: done;
   2. homes: an operator names regions, and leaders go there and return: done;
   3. copies by region, also for the meta group: done;
-  4. scans go to a copy in the client's region (#272);
+  4. scans go to a copy in the client's region (#272): done;
   5. strong reads do not wait for writes nobody was told of (#277);
   6. snapshots over long distances (#75);
   7. a report of where requests come from, and an alert for leaders that are
