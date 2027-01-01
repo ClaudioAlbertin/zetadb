@@ -111,4 +111,5 @@ Design proposals built on these notes live in
 | [sqlite.md](sqlite.md) | SQLite, its testing, and its replicated variants | 2026-12-17 |
 | [redis-family.md](redis-family.md) | Redis, Valkey, Dragonfly and KeyDB | 2026-12-17 |
 | [durability-modes.md](durability-modes.md) | Trading durability for latency through replication: Postgres, MongoDB, Kafka, Redpanda, etcd, TiKV, CockroachDB, Cassandra | 2026-12-21 |
+| [multi-region.md](multi-region.md) | Zones and regions: how CockroachDB, Spanner, YugabyteDB, TiDB and FoundationDB place copies and leaders, what happens when a region fails, distances between regions | 2026-12-30 |
 | [benchmark-hosting.md](benchmark-hosting.md) | Hosting for remote multi-node benchmarks: Hetzner Cloud, Better Stack Cloud, AWS EC2 | 2026-12-21 |

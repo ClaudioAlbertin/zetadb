@@ -164,13 +164,11 @@ fn main() {
         cfg.peers = peers;
     }
     let log = init_logs(log_level);
-    cfg.zone = match zeta_server::zone::detect() {
-        Ok(z) => z,
-        Err(e) => {
-            tracing::warn!(error = %e, "running without a zone");
-            None
-        }
-    };
+    let (place, warnings) = zeta_server::zone::detect();
+    for w in warnings {
+        tracing::warn!("{w}");
+    }
+    (cfg.zone, cfg.region) = (place.zone, place.region);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -189,6 +187,7 @@ fn main() {
             data = %cfg.data.display(),
             node = cfg.id,
             zone = cfg.zone,
+            region = cfg.region,
             groups = server.groups(),
             replication_factor = cfg.replication_factor,
             version = env!("CARGO_PKG_VERSION"),

@@ -21,13 +21,15 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
+use zeta_core::db::Nodes;
 use zeta_core::lsm::Lsm;
 use zeta_core::vfs::Vfs;
 use zeta_core::{Error, Placement};
 
 use crate::log::{LogStore, LogWriter, SharedLog};
-use crate::membership::{Members, preferred_leader};
+use crate::membership::{Members, slot_of};
 use crate::order::MAX_GROUPS;
+use crate::placement::leaders;
 use crate::replica::{Replica, ReplicaConfig};
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -72,6 +74,8 @@ struct Groups {
     open: RwLock<Arc<[u32]>>,
     /// What each opens with, but for its id, members and seed.
     cfg: ReplicaConfig,
+    /// The snapshots that they send.
+    links: Arc<crate::replica::chunks::Links>,
 }
 
 impl Groups {
@@ -108,7 +112,8 @@ impl Groups {
         c.id = members.held_by(r, c.id);
         c.members = members.clone();
         c.seed ^= u64::from(r) << 32;
-        let x = Replica::open_group(c, r, engine.clone(), log.clone())?;
+        let mut x = Replica::open_group(c, r, engine.clone(), log.clone())?;
+        x.share_links(self.links.clone());
         let mut open = self.open.write().expect("groups lock poisoned");
         // Nobody else opened it: whoever does holds the lock of the freezes.
         let _ = place.set(Box::new(Mutex::new(x)));
@@ -156,6 +161,7 @@ impl Store {
             all: (0..MAX_GROUPS).map(|_| OnceLock::new()).collect(),
             open: RwLock::new(Arc::new([])),
             cfg: cfg.clone(),
+            links: Arc::default(),
         };
         for (r, members) in groups {
             all.begin(*r, members, &engine, &log)?;
@@ -241,23 +247,28 @@ impl Store {
         own.filter_map(move |r| Some((*r, lock(all.get(*r)?))))
     }
 
-    /// Hand each group this node leads to its preferred leader once that
-    /// is safe ([`Replica::balance`]), so that leaders spread evenly over the
-    /// cluster's nodes, `nodes`, given in the order of their slots
-    /// (R-PART-3): the first replica that the table of placements names for
-    /// the group and that votes, or without an entry [`preferred_leader`].
+    /// Hand each group this node leads to one that is to lead it rather
+    /// ([`leaders`]), once that is safe ([`Replica::balance`]). `nodes` are the
+    /// cluster's, in the order of their slots, `table` and `known` this node's
+    /// copies of the tables of placements and of nodes. Not to a node for which
+    /// `newer(slot)` says that its copy is newer: it may hand the group back.
     /// Cheap; call it once per pass. Returns the number of transfers started.
-    pub fn balance(&mut self, nodes: &[u64], table: &Placement) -> usize {
+    pub fn balance(
+        &mut self,
+        nodes: &[u64],
+        table: &Placement,
+        known: &Nodes,
+        newer: impl Fn(u64) -> bool,
+    ) -> usize {
         self.replicas_mut()
-            .filter_map(|(r, mut x)| {
-                let preferred = |voters: &[u64]| match table.groups.get(&r) {
-                    Some(p) => {
-                        let mut named = p.replicas.iter().map(|r| r.id);
-                        named.find(|id| voters.contains(id))
-                    }
-                    None => preferred_leader(r, voters, nodes),
+            .filter_map(|(group, mut x)| {
+                let me = x.id();
+                let order = |voters: &[u64]| {
+                    let mut all = leaders(group, voters, nodes, table, known);
+                    all.retain(|id| *id == me || !newer(slot_of(*id)));
+                    all
                 };
-                x.balance(preferred).then_some(())
+                x.balance(order).then_some(())
             })
             .count()
     }

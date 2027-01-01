@@ -10,11 +10,13 @@
 //! replicas announce themselves; announcements may be stale, and leaders
 //! may hear different ones, so removing a member never depends on them.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use zeta_core::layout::META_GROUP;
 
 use crate::MemberChange;
+use crate::sites::{Sites, Want};
 
 pub use zeta_core::SLOT_BITS;
 
@@ -120,7 +122,11 @@ pub fn founding_members(group: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
 ///   of the leader's last index, unless another replica is announced for its
 ///   slot; and only if a voter of its slot is there to replace, or fewer
 ///   nodes vote than are to ([`META_VOTERS`]). It takes the place of one it
-///   replaces that is not active, in one step;
+///   replaces that is not active, in one step. If fewer vote than are to, the
+///   learner in the best region and zone is first, by the cluster's home
+///   ([`Sites`]); one that has yet to say its region while the voters did waits;
+/// - once as many vote as are to, a learner in a better region or zone and a
+///   voter change places, both up and caught up, but never the leader;
 /// - a voter is removed once another voter of its slot is active and it is
 ///   not: the one that replaced it votes already, so the number of live
 ///   voters never drops, and a stale announcement cannot remove a live one;
@@ -133,13 +139,16 @@ pub fn founding_members(group: u32, slots: &BTreeSet<u64>, factor: usize) -> Mem
 ///   ([`must_hand_off`]).
 ///
 /// `announced` holds each slot's newest replica among recent
-/// announcements; `factor` is the replication factor; `removed` the slots
+/// announcements; `factor` is the replication factor; `sites` says where the
+/// nodes are, for the replicas that vote, and `home` is the cluster's; `removed` the slots
 /// removed from the cluster; `leader` the planning leader's id;
 /// `matched(id)` is how much of the log a member holds, if the leader heard
 /// from it recently.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_member_change(
     factor: usize,
+    sites: &Sites,
+    home: &[String],
     voters: &[u64],
     learners: &[u64],
     announced: &BTreeMap<u64, u64>,
@@ -165,7 +174,8 @@ pub fn plan_member_change(
     let slots = |ids: &mut dyn Iterator<Item = &u64>| -> BTreeSet<u64> {
         ids.map(|&id| slot_of(id)).collect()
     };
-    let on = slots(&mut voters.iter().chain(learners));
+    let mut on = slots(&mut voters.iter().chain(learners));
+    on.retain(|s| sites.takes(*s) || removed.contains(s));
     let size = size(META_GROUP, on.len(), factor);
     if let Some((_, &id)) = announced.iter().find(|&(&slot, id)| {
         slot_of(*id) == slot
@@ -177,11 +187,25 @@ pub fn plan_member_change(
         return Some(MemberChange::AddLearner(id));
     }
     let voting = slots(&mut voters.iter());
-    if let Some(&id) = learners.iter().find(|&&l| {
-        announced.get(&slot_of(l)).is_none_or(|a| *a == l)
-            && (voting.contains(&slot_of(l)) || voting.len() < size.voters)
-            && matched(l).is_some_and(|m| caught_up(m, last))
-    }) {
+    let want = Want {
+        home,
+        replicas: size.voters,
+    };
+    let ready = |l: &u64| {
+        announced.get(&slot_of(*l)).is_none_or(|a| a == l)
+            && matched(*l).is_some_and(|m| caught_up(m, last))
+    };
+    let replaces = |l: &&u64| voting.contains(&slot_of(**l)) && ready(l);
+    let new = |l: &&u64| {
+        !voting.contains(&slot_of(**l)) && sites.takes(slot_of(**l)) && !gone(**l) && ready(l)
+    };
+    let others = |but: u64| -> Vec<u64> { voting.iter().copied().filter(|s| *s != but).collect() };
+    let best = || {
+        let new = learners.iter().filter(new);
+        let new = new.filter(|_| voting.len() < size.voters);
+        new.min_by_key(|l| (sites.crowd(want, &others(0), slot_of(**l)), **l))
+    };
+    if let Some(&id) = learners.iter().find(replaces).or_else(best) {
         let old = voters
             .iter()
             .find(|&&v| slot_of(v) == slot_of(id) && !live(v));
@@ -203,20 +227,47 @@ pub fn plan_member_change(
     }) {
         return Some(MemberChange::Remove(id));
     }
-    None
+    // Everything is as it is to be but for where the voters are. While one is
+    // down, the others are all needed.
+    let all_live = voters.iter().all(|v| live(*v));
+    if voting.len() < size.voters || voting.len() != voters.len() || !all_live {
+        return None;
+    }
+    // More vote after the factor was lowered.
+    let want = Want {
+        replicas: voting.len(),
+        ..want
+    };
+    let stays = |v: &&u64| **v == leader || gone(**v);
+    let pairs = voters.iter().filter(|v| !stays(v)).flat_map(|v| {
+        let new = learners.iter().filter(new);
+        new.map(move |l| (*l, *v))
+    });
+    let gain = |&(l, v): &(u64, u64)| {
+        let (from, to) = (slot_of(v), slot_of(l));
+        sites.gain(want, &others(from), from, to)
+    };
+    let better = pairs.map(|p| (gain(&p), p)).filter(|(g, _)| {
+        let region = g.region();
+        region.is_gt() || region.is_eq() && g.zone > 0
+    });
+    let best = better.max_by_key(|(g, (l, v))| (*g, Reverse((*l, *v))));
+    best.map(|(_, (l, v))| MemberChange::Exchange(l, v))
 }
 
-/// The voter that is to lead `group` in a cluster of the nodes `nodes`, in
-/// the order of their slots (R-PART-3): the first at or after the node at
-/// place `group`, counted round. A group is founded on the nodes from there on
-/// ([`founding_members`]), so each leads about as many as the others.
-pub fn preferred_leader(group: u32, voters: &[u64], nodes: &[u64]) -> Option<u64> {
+/// The voters of `group` in the order in which they are to lead it, in a
+/// cluster of the nodes `nodes`, in the order of their slots (R-PART-3): from
+/// the node at place `group` on, counted round. A group is founded on the nodes
+/// from there on ([`founding_members`]), so each leads about as many as the
+/// others.
+pub fn preferred_leaders(group: u32, voters: &[u64], nodes: &[u64]) -> Vec<u64> {
     let first = match nodes {
         [] => 0,
         n => n[group as usize % n.len()],
     };
-    let after = |v: u64| (slot_of(v) < first, slot_of(v), v);
-    voters.iter().copied().min_by_key(|&v| after(v))
+    let mut all = voters.to_vec();
+    all.sort_unstable_by_key(|&v| (slot_of(v) < first, slot_of(v), v));
+    all
 }
 
 /// Whether a leader must hand its leadership to another voter before its
@@ -243,7 +294,19 @@ mod tests {
         let behind = |id: u64| (id != 3).then_some(10);
         let plan =
             |v: &[u64], l: &[u64], a: &BTreeMap<u64, u64>, m: &dyn Fn(u64) -> Option<u64>| {
-                plan_member_change(9, v, l, a, &BTreeSet::new(), 1, reach, m, 100)
+                plan_member_change(
+                    9,
+                    &Sites::default(),
+                    &[],
+                    v,
+                    l,
+                    a,
+                    &BTreeSet::new(),
+                    1,
+                    reach,
+                    m,
+                    100,
+                )
             };
         let none = BTreeMap::new();
         assert_eq!(plan(&[1, 2, 3], &[], &none, &alive), None);
@@ -308,7 +371,19 @@ mod tests {
         let plan = |v: &[u64], l: &[u64], gone: &[u64], leader, m: &dyn Fn(u64) -> Option<u64>| {
             let a: BTreeMap<u64, u64> = [(5, 5 | 9 << SLOT_BITS)].into();
             let removed: BTreeSet<u64> = gone.iter().copied().collect();
-            plan_member_change(9, v, l, &a, &removed, leader, |_| true, m, 100)
+            plan_member_change(
+                9,
+                &Sites::default(),
+                &[],
+                v,
+                l,
+                &a,
+                &removed,
+                leader,
+                |_| true,
+                m,
+                100,
+            )
         };
         let new5 = 5 | 9 << SLOT_BITS;
         // Not removed: slot 5's announced replica would be added.
@@ -390,7 +465,7 @@ mod tests {
             let mut leads: BTreeMap<u64, usize> = all.iter().map(|&n| (n, 0)).collect();
             for r in 1..=24 {
                 let voters = founding_members(r, &slots, 3).voters;
-                let to = preferred_leader(r, &voters, &all).unwrap();
+                let to = preferred_leaders(r, &voters, &all)[0];
                 assert!(voters.contains(&to));
                 *leads.get_mut(&to).unwrap() += 1;
             }
@@ -401,12 +476,80 @@ mod tests {
         // the one meant to has no vote, or is gone.
         let new = |s: u64| s | 7 << SLOT_BITS;
         assert_eq!(
-            preferred_leader(1, &[1, 3, new(2)], &[1, 2, 3]),
+            preferred_leaders(1, &[1, 3, new(2)], &[1, 2, 3])
+                .first()
+                .copied(),
             Some(new(2))
         );
-        assert_eq!(preferred_leader(1, &[1, 3], &[1, 2, 3]), Some(3));
-        assert_eq!(preferred_leader(3, &[1, 2], &[1, 2, 3, 4]), Some(1));
-        assert_eq!(preferred_leader(5, &[4, 6], &[]), Some(4));
+        assert_eq!(preferred_leaders(1, &[1, 3], &[1, 2, 3]), [3, 1]);
+        assert_eq!(preferred_leaders(3, &[1, 2], &[1, 2, 3, 4]), [1, 2]);
+        assert_eq!(preferred_leaders(5, &[4, 6], &[]), [4, 6]);
+    }
+
+    /// Votes in the meta group go to the regions of the home, as many as can be
+    /// lost with one, and to different zones there. A vote passes from a node that
+    /// is up to another, never from the leader.
+    // spec: R-PART-9, R-PART-6
+    #[test]
+    fn votes_go_to_the_regions_of_the_home() {
+        let at = |slot: u64| match slot {
+            1 | 2 => ("a", "x"),
+            3 => ("a", "y"),
+            4 | 5 => ("b", "x"),
+            6 => ("b", "y"),
+            7 | 8 => ("c", "x"),
+            10 => ("a", "z"),
+            _ => ("", ""),
+        };
+        let home = ["b".to_string(), "a".to_string()];
+        let none = BTreeSet::new();
+        let next = |v: &[u64], l: &[u64], leader: u64, dead: &[u64]| {
+            let all = v.iter().chain(l).map(|&s| (s, at(s).0, at(s).1));
+            let sites = Sites::new(all, &v.iter().copied().collect());
+            let heard = |i: u64| (!dead.contains(&i)).then_some(100);
+            let known = BTreeMap::new();
+            plan_member_change(
+                3,
+                &sites,
+                &home,
+                v,
+                l,
+                &known,
+                &none,
+                leader,
+                |_| true,
+                heard,
+                100,
+            )
+        };
+        // All that vote are in one place, and end up as 2 + 2 + 1.
+        let (mut v, mut l) = (vec![1, 2, 3, 7, 8], vec![4, 5, 6]);
+        while let Some(change) = next(&v, &l, 1, &[]) {
+            let Exchange(new, old) = change else {
+                panic!("{change:?}");
+            };
+            assert_ne!(old, 1);
+            v.retain(|id| *id != old);
+            l.retain(|id| *id != new);
+            v.push(new);
+            l.push(old);
+        }
+        v.sort_unstable();
+        // The leader has zone x, and one of the two in c stays.
+        assert_eq!((&v[..2], v[3]), (&[1, 3][..], 6), "{v:?}");
+        assert!(v[2] == 4 || v[2] == 5, "{v:?}");
+        // Nothing moves to one that is down, nor away from one (R-HA-5).
+        assert_eq!(next(&[1, 2, 3, 4, 7], &[6], 1, &[6]), None);
+        assert_eq!(next(&[1, 2, 3, 4, 7], &[6], 1, &[3]), None);
+        let swap = next(&[1, 2, 3, 4, 7], &[6], 1, &[]);
+        assert!(matches!(swap, Some(Exchange(6, _))), "{swap:?}");
+        // More vote than are to: 4 + 1 + 2 of seven, and then 3 + 2 + 2.
+        let swap = next(&[1, 2, 3, 10, 4, 7, 8], &[6], 1, &[]);
+        assert!(matches!(swap, Some(Exchange(6, _))), "{swap:?}");
+        // If more are to vote, the best comes first, and not one that did not
+        // say where it is.
+        assert_eq!(next(&[1, 3, 4], &[2, 7, 6, 9], 1, &[]), Some(Promote(6)));
+        assert_eq!(next(&[1, 3, 4], &[9], 1, &[]), None);
     }
 
     /// Every node joins the meta group, and up to five vote.
@@ -418,7 +561,19 @@ mod tests {
             let announced = joined.iter().map(|&i| (slot_of(i), i)).collect();
             let matched = |i: u64| (!dead.contains(&i)).then_some(100);
             let none = BTreeSet::new();
-            plan_member_change(3, v, l, &announced, &none, 1, |_| true, matched, 100)
+            plan_member_change(
+                3,
+                &Sites::default(),
+                &[],
+                v,
+                l,
+                &announced,
+                &none,
+                1,
+                |_| true,
+                matched,
+                100,
+            )
         };
         // The fourth does not
         // vote; the fifth makes both of them voters.

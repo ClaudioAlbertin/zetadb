@@ -1,7 +1,9 @@
 //! Which node leads each group. A replica learns it from Raft; so that a
 //! node without one knows too, each leader tells every node which groups
-//! it leads, on each change and once a second (R-WIRE-2, E-0256).
+//! it leads, on each change and once a second (R-WIRE-2, E-0256). Every node
+//! also tells how new its table of placements is.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +26,8 @@ const ANNOUNCED_FOR: Duration = Duration::from_secs(3);
 pub(crate) struct Announced {
     /// And when it was heard.
     groups: Vec<Mutex<Option<(ipb::Led, Instant)>>>,
+    /// The version of each node's table of placements, by slot.
+    tables: Mutex<BTreeMap<u64, u64>>,
     /// This node leads another group, a group it leads installed keyspaces
     /// or carried out its placement, or a link to a node came up: announce
     /// now.
@@ -34,12 +38,18 @@ impl Announced {
     pub(crate) fn new() -> Announced {
         Announced {
             groups: (0..MAX_GROUPS).map(|_| Mutex::default()).collect(),
+            tables: Mutex::default(),
             changed: Notify::new(),
         }
     }
 
     /// Take in what a leader announced, unless one of a later term did.
     pub(crate) fn hear(&self, leads: ipb::Leads) {
+        // Invariant: no code panics while holding this lock.
+        let mut tables = self.tables.lock().expect("tables lock poisoned");
+        // It only goes back on a node that lost its data.
+        tables.insert(leads.node, leads.table);
+        drop(tables);
         for mut led in leads.groups {
             let Some(last) = self.groups.get(led.group as usize) else {
                 continue;
@@ -93,6 +103,14 @@ impl Announced {
     /// announced; empty if none did.
     pub(crate) fn holders(&self, group: u32) -> Vec<u64> {
         self.read(group, |led, _| led.holders.clone())
+    }
+
+    /// The version of the table of placements that the node at `slot` has, as
+    /// it last said; 0 if it did not.
+    pub(crate) fn table_of(&self, slot: u64) -> u64 {
+        // Invariant: no code panics while holding this lock.
+        let tables = self.tables.lock().expect("tables lock poisoned");
+        tables.get(&slot).copied().unwrap_or(0)
     }
 
     /// The version of its placement that the group has carried out, as its
@@ -155,7 +173,8 @@ impl Ctx {
     }
 }
 
-/// Tell every other node which groups this node leads.
+/// Tell every other node which groups this node leads, and how new its table of
+/// placements is.
 pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
     loop {
         let groups: Vec<ipb::Led> = (0..ctx.dbs.count())
@@ -171,16 +190,19 @@ pub(crate) async fn announce_leads(ctx: Arc<Ctx>) {
             // Still leading: or the term may be its successor's.
             .filter(|l| ctx.leads(l.group))
             .collect();
-        if !groups.is_empty() {
-            let leads = ipb::Leads { groups };
-            // Here too: once another leads, no earlier leader counts.
-            ctx.announced.hear(leads.clone());
-            for p in ctx.peers.values() {
-                p.send(PeerMsg::Leads(leads.clone()));
-            }
-            for (_, p) in ctx.book.snapshot().into_values() {
-                p.send(PeerMsg::Leads(leads.clone()));
-            }
+        let meta = &ctx.dbs[zeta_core::layout::META_GROUP as usize];
+        let leads = ipb::Leads {
+            groups,
+            node: ctx.cfg.id,
+            table: meta.placement().version,
+        };
+        // Here too: once another leads, no earlier leader counts.
+        ctx.announced.hear(leads.clone());
+        for p in ctx.peers.values() {
+            p.send(PeerMsg::Leads(leads.clone()));
+        }
+        for (_, p) in ctx.book.snapshot().into_values() {
+            p.send(PeerMsg::Leads(leads.clone()));
         }
         // Whether it changed or the time was up.
         let _ = tokio::time::timeout(ANNOUNCE_EVERY, ctx.announced.changed.notified()).await;
@@ -226,6 +248,8 @@ mod tests {
                 holders: vec![node],
                 placed: term,
             }],
+            node,
+            table: term,
         }
     }
 

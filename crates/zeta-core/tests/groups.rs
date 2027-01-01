@@ -379,29 +379,31 @@ fn the_meta_group_places_keyspaces_and_groups_install_them() {
     // Only the meta group takes schema changes.
     assert!(
         other
-            .define_keyspace_at("a", &[], true, 3, Some(1))
+            .define_keyspace_at("a", &[], true, "", 3, Some(1))
             .is_err()
     );
     // Fewest keyspaces first, lowest group on a tie, never the meta group.
     let a = meta
-        .define_keyspace_at("a", &idx, true, 3, Some(1))
+        .define_keyspace_at("a", &idx, true, "", 3, Some(1))
         .unwrap();
     let b = meta
-        .define_keyspace_at("b", &[], false, 3, Some(2))
+        .define_keyspace_at("b", &[], false, "", 3, Some(2))
         .unwrap();
-    let c = meta.define_keyspace_at("c", &[], true, 3, Some(3)).unwrap();
+    let c = meta
+        .define_keyspace_at("c", &[], true, "", 3, Some(3))
+        .unwrap();
     assert_eq!([a.group, b.group, c.group], [1, 2, 1]);
     // Numbers say nothing about the group.
     let first = layout::FIRST_SHARD;
     assert_eq!([a.id, b.id, c.id], [first, first + 1, first + 2]);
     // Idempotent for the same definition, refused for another.
     assert_eq!(
-        meta.define_keyspace_at("b", &[], false, 3, Some(4))
+        meta.define_keyspace_at("b", &[], false, "", 3, Some(4))
             .unwrap(),
         b
     );
     assert!(matches!(
-        meta.define_keyspace_at("b", &idx, false, 3, Some(5)),
+        meta.define_keyspace_at("b", &idx, false, "", 3, Some(5)),
         Err(Error::AlreadyExists(_))
     ));
     let dir = meta.directory();

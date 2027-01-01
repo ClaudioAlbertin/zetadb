@@ -1,6 +1,6 @@
 //! Client requests, from a decoded frame to its response.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicUsize,
@@ -18,6 +18,7 @@ use zeta_core::{
 use zeta_proto::ipb::node_frame::Body;
 use zeta_proto::{self as wire, pb};
 use zeta_replica::membership::slot_of;
+use zeta_replica::sites::Sites;
 
 use crate::ctx::Ctx;
 use crate::metrics::Refused;
@@ -696,7 +697,15 @@ impl Call<'_> {
     /// As of when another replica of the group may serve a strong scan, and what
     /// it has to have applied for that (R-HA-7).
     async fn read_point(self, r: pb::ReadPointRequest) -> Result<pb::Response, Error> {
-        let ts = order::read_ts(self.ctx, self.group, Records::All, r.at, self.deadline).await?;
+        let ts = order::read_ts(
+            self.ctx,
+            self.db,
+            self.group,
+            Records::All(&r.keyspace),
+            r.at,
+            self.deadline,
+        )
+        .await?;
         let status = &self.ctx.status[self.group as usize];
         // Invariant: only a group that has them gives a read its timestamp.
         let reads = status.order_reads.get().expect("an ordered group");
@@ -738,15 +747,23 @@ impl Call<'_> {
             Fresh::Strong | Fresh::Elsewhere if self.scan && !self.leads() => {
                 let stale = self.mode.is_some() && exact.is_none();
                 let (ctx, group) = (self.ctx, self.group);
-                match follow(ctx, self.db, group, exact, stale, self.deadline).await {
+                let (Records::All(keyspace) | Records::Of(keyspace, _) | Records::By(keyspace, ..)) =
+                    records(&asked);
+                match follow(ctx, self.db, group, keyspace, exact, stale, self.deadline).await {
                     Some(snapshot) => snapshot,
                     None => return Box::pin(self.redirect()).await,
                 }
             }
             Fresh::Strong => {
-                let ts =
-                    order::read_ts(self.ctx, self.group, records(&asked), exact, self.deadline)
-                        .await?;
+                let ts = order::read_ts(
+                    self.ctx,
+                    self.db,
+                    self.group,
+                    records(&asked),
+                    exact,
+                    self.deadline,
+                )
+                .await?;
                 self.db.as_of(ts)?
             }
             Fresh::Elsewhere => return Box::pin(self.redirect()).await,
@@ -845,7 +862,7 @@ impl Call<'_> {
         self.read(
             cursor,
             req,
-            |_| Records::All,
+            |req| Records::All(&req.keyspace),
             async |ctx, req, at| {
                 let ts = at.ts();
                 let page = move |req: &ScanRequest| {
@@ -959,7 +976,15 @@ impl Call<'_> {
         };
         // As a strong read: a new leader that has not yet applied
         // every acknowledged write must not miss its records.
-        let ts = order::read_ts(self.ctx, self.group, Records::All, None, self.deadline).await?;
+        let ts = order::read_ts(
+            self.ctx,
+            self.db,
+            self.group,
+            Records::All(&d.keyspace),
+            None,
+            self.deadline,
+        )
+        .await?;
         let at = self.db.as_of(ts)?;
         let page = from_disk(self.ctx, self.deadline, req, move |req| at.scan(req)).await?;
         // The next step starts at the last key, not after it: under a
@@ -1005,7 +1030,7 @@ impl Call<'_> {
         // every replica (R-CDC-5).
         let changes = c.changes.unwrap_or(self.ctx.cfg.changes);
         let group = self.group;
-        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, tx);
+        let input = |tx| Input::CreateKeyspace(group, c.name, indexes, changes, c.home, tx);
         ask(self.ctx, self.deadline, input).await?;
         wait_installed(self.ctx, &name, self.deadline).await?;
         Ok(self.done())
@@ -1122,6 +1147,20 @@ impl Call<'_> {
         let dir = self.db.directory();
         let table = self.db.placement();
         let groups: Vec<u32> = (1..=table.in_use).collect();
+        let known = self.db.nodes();
+        let site = |g| {
+            let led_by = known.get(&slot_of(self.ctx.leader(g)));
+            let site = crate::usage::Site {
+                led_in: led_by.map(|n| n.region.clone()).unwrap_or_default(),
+                home: table.home_of(g).first().cloned(),
+            };
+            (g, site)
+        };
+        let sites = (0..self.ctx.dbs.count()).map(site).collect();
+        let from: Vec<_> = counted
+            .iter_mut()
+            .flat_map(|c| std::mem::take(&mut c.from))
+            .collect();
         // Away from the network threads: there may be thousands of keyspaces.
         let work = move || {
             let all = dir.keyspaces.by_name.values();
@@ -1130,7 +1169,10 @@ impl Call<'_> {
                 moving: d.moving.is_some() || d.goal.is_some(),
             };
             let place = all.map(|d| (d.name.clone(), at(d))).collect();
-            crate::usage::report(counted, &place, &groups)
+            let alike = |a, b| table.home_of(a) == table.home_of(b);
+            let report = crate::usage::report(counted, &place, &groups, alike);
+            let from = crate::usage::from_where(from, &place, &report.groups, &sites);
+            pb::ShardReport { from, ..report }
         };
         let report = tokio::task::spawn_blocking(work)
             .await
@@ -1176,7 +1218,7 @@ impl Call<'_> {
     /// Run a write or a transaction.
     async fn write(self, p: Prepared, origin: Option<Origin>) -> Result<pb::Response, Error> {
         // One across groups runs on any node, but a client that follows
-        // leaders is better served by the first one's.
+        // leaders chose this one for a group that it should lead.
         let runs = self.leads() || (p.parts.len() > 1 && !self.no_forward);
         if let Some(over) = p.too_large(self.ctx) {
             return Err(match runs {
@@ -1389,6 +1431,7 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
                 slot,
                 addr: ctx.peer_addr(slot).unwrap_or_default(),
                 zone: info.map(|n| n.zone.clone()).unwrap_or_default(),
+                region: info.map(|n| n.region.clone()).unwrap_or_default(),
                 removed: info.is_some_and(|n| n.removed),
                 member: members.iter().any(|&v| slot_of(v) == slot),
                 // This node is live: it is answering.
@@ -1399,9 +1442,44 @@ fn node_list(ctx: &Ctx) -> pb::NodesResponse {
         .collect();
     pb::NodesResponse {
         nodes,
+        risks: risks(ctx),
         replication_factor: placement.factor,
         groups: placement.in_use,
+        homes: (placement.homes.iter())
+            .map(|(group, regions)| pb::Home {
+                group: *group,
+                regions: regions.clone(),
+            })
+            .collect(),
     }
+}
+
+/// The regions whose loss would stop groups in use, as the meta group's leader
+/// sees it.
+fn risks(ctx: &Ctx) -> Vec<pb::RegionRisk> {
+    let meta = &ctx.dbs[layout::META_GROUP as usize];
+    let (known, table) = (meta.nodes(), meta.placement());
+    let s = &ctx.status[layout::META_GROUP as usize];
+    // Invariant: no code panics while holding these locks.
+    let voters = s.members.lock().expect("members lock poisoned").0.clone();
+    let live = s.live.lock().expect("live lock poisoned").clone();
+    let live: BTreeSet<u64> = live.into_iter().map(slot_of).collect();
+    let used = table.groups.range(..=table.in_use);
+    let used = used.map(|(g, p)| (*g, p.holding().iter().map(|r| r.id).collect()));
+    let mut all: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for (group, on) in std::iter::once((layout::META_GROUP, voters)).chain(used) {
+        let sites = Sites::of(&known, on.iter().copied());
+        let up: Vec<u64> = on.iter().map(|id| slot_of(*id)).collect();
+        let up: Vec<u64> = up.into_iter().filter(|s| live.contains(s)).collect();
+        for region in sites.fatal(on.len(), &up) {
+            all.entry(region).or_default().push(group);
+        }
+    }
+    let risk = |(region, groups): (&str, _)| pb::RegionRisk {
+        region: region.into(),
+        groups,
+    };
+    all.into_iter().map(risk).collect()
 }
 
 #[cfg(test)]

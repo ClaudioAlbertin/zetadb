@@ -8,7 +8,7 @@ mod conn;
 mod route;
 mod session;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,6 +42,8 @@ pub struct Node {
     pub addr: String,
     /// The zone it reported; empty if none.
     pub zone: String,
+    /// The region it reported; empty if none.
+    pub region: String,
     /// Removed from the cluster: it is leaving while it has `replicas` or is
     /// a `member`, and out after.
     pub removed: bool,
@@ -76,10 +78,19 @@ pub struct Client {
     /// When that one call ends, once it has begun.
     ends: Option<Instant>,
     read_mode: ReadMode,
-    /// Where the client runs, if it said ([`Client::with_zone`]).
+    /// Where the client runs, if the environment variable `ZETA_ZONE` or the
+    /// application said ([`Client::with_zone`]).
     zone: Option<Arc<str>>,
+    /// Its region, from `ZETA_REGION` or [`Client::with_region`].
+    region: Option<Arc<str>>,
     /// What its requests are part of ([`Client::with_trace`]).
     trace: Bytes,
+}
+
+/// What the environment variable `name` says, if anything.
+fn said(name: &str) -> Option<Arc<str>> {
+    let said = std::env::var(name).ok().filter(|v| !v.is_empty());
+    said.map(Into::into)
 }
 
 /// How fresh a read must be (R-CONS-3). Every mode but `Strong` may be
@@ -97,6 +108,27 @@ pub enum ReadMode {
     Bounded(Duration),
     /// A consistent snapshot at exactly this timestamp.
     AsOf(u64),
+}
+
+/// The regions that groups are led in, the best first: the first with a node
+/// that is up and has what the others have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Homes {
+    /// Of every group that has none of its own. Empty if it does not matter
+    /// where they are led: then leaders are spread over all nodes.
+    pub cluster: Vec<String>,
+    /// Of the groups that have one of their own.
+    pub groups: BTreeMap<u32, Vec<String>>,
+}
+
+/// A region whose loss would stop groups ([`Client::region_risks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RegionRisk {
+    pub region: String,
+    /// Group 0 is the one without which nothing can be created or repaired.
+    pub groups: Vec<u32>,
 }
 
 /// A keyspace's shard: all that is in it.
@@ -130,6 +162,28 @@ pub struct ShardReport {
     pub other: f64,
     /// The nodes that did not say what they counted, by slot.
     pub silent: Vec<u64>,
+    /// Where requests come from that only a group's leader can answer, of clients that
+    /// know their region ([`Client::with_region`]): the keyspaces used most first,
+    /// 100 at most.
+    pub from: Vec<KeyspaceUse>,
+}
+
+/// Where a keyspace is used, and where it is led.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct KeyspaceUse {
+    pub keyspace: String,
+    pub group: u32,
+    /// The region of the node that leads the group; empty if unknown.
+    pub led_in: String,
+    /// Requests per second from each region, the most first.
+    pub regions: Vec<(String, f64)>,
+    /// If more come from another region than from the one it is led in: a group
+    /// whose home begins with that region. That is its own one if only that is led
+    /// elsewhere for now.
+    pub nearer: Option<u32>,
+    /// It is on its way to another group: `nearer` says nothing.
+    pub moving: bool,
 }
 
 /// Keyspaces that transactions use together.
@@ -203,8 +257,14 @@ struct Shared {
 /// The cluster's live nodes, as last listed; none until they have been.
 struct LiveNodes {
     list: Vec<Node>,
+    /// The address of the node that leads each group, for its region; empty where
+    /// nobody could tell.
+    leaders: Vec<String>,
     /// The slots of the nodes holding each group; empty if unknown.
     holders: Vec<pb::Holders>,
+    /// The group of each keyspace that a transaction across several named; none until
+    /// the nodes are listed the next time.
+    groups: HashMap<String, Option<u32>>,
     /// When to list them again.
     due: Instant,
 }
@@ -237,8 +297,10 @@ impl Client {
                 seeds: seeds.to_vec(),
                 next_seed: AtomicUsize::new(0),
                 nodes: Mutex::new(LiveNodes {
+                    leaders: Vec::new(),
                     list: Vec::new(),
                     holders: Vec::new(),
+                    groups: HashMap::new(),
                     due: Instant::now(),
                 }),
                 session_ts: AtomicU64::new(0),
@@ -254,7 +316,8 @@ impl Client {
             one_call: false,
             ends: None,
             read_mode: ReadMode::Strong,
-            zone: None,
+            zone: said("ZETA_ZONE"),
+            region: said("ZETA_REGION"),
             trace: Bytes::new(),
         };
         // Learn the groups, and fail fast if no seed is reachable at all.
@@ -329,21 +392,25 @@ impl Client {
     /// Create a keyspace; whether it keeps a change feed is the cluster's
     /// default (R-CDC-5).
     pub async fn create_keyspace(&self, name: &str, indexes: &[IndexDef]) -> Result<(), Error> {
-        self.create_keyspace_with(name, indexes, None).await
+        self.create_keyspace_with(name, indexes, None, "").await
     }
 
     /// Create a keyspace that keeps a change feed or not, as `changes` says,
-    /// or as the cluster's default if `None` (R-CDC-5).
+    /// or as the cluster's default if `None` (R-CDC-5). It goes to a group whose
+    /// home begins with region `home`, or if that is empty, to one with the
+    /// cluster's home (R-PART-9).
     pub async fn create_keyspace_with(
         &self,
         name: &str,
         indexes: &[IndexDef],
         changes: Option<bool>,
+        home: &str,
     ) -> Result<(), Error> {
         self.call(pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: name.into(),
             indexes: wire::index_defs_to_pb(indexes),
             changes,
+            home: home.into(),
         }))
         .await
         .map(|_| ())
@@ -361,12 +428,22 @@ impl Client {
         .map(|_| ())
     }
 
-    /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone` that hold the data, while there are any (R-CONS-3); with an
-    /// empty zone, to any that do.
+    /// A handle whose scans, and reads in every mode but `Strong`, go to the
+    /// live nodes in `zone` that hold the data, while there are any (R-CONS-3).
+    /// Without it, `ZETA_ZONE` names one. An empty zone is none.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             zone: (!zone.is_empty()).then(|| zone.into()),
+            ..self.clone()
+        }
+    }
+
+    /// The same for the region, for when there are none in the zone. If there are
+    /// none in the region either, they go to those in the leader's. A transaction
+    /// across groups goes to a leader in the region, if there is one.
+    pub fn with_region(&self, region: &str) -> Client {
+        Client {
+            region: (!region.is_empty()).then(|| region.into()),
             ..self.clone()
         }
     }
@@ -440,6 +517,56 @@ impl Client {
         let req = pb::NodesRequest {
             action: pb::nodes_request::Action::Groups as i32,
             groups,
+            ..Default::default()
+        };
+        self.nodes_request(req).await.map(drop)
+    }
+
+    /// Remove every node that reported region `region`, as
+    /// [`Client::remove_nodes`] does.
+    pub async fn evacuate_region(&self, region: &str) -> Result<Vec<Node>, Error> {
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Evacuate as i32,
+            region: region.into(),
+            ..Default::default()
+        };
+        self.changed_nodes(req).await
+    }
+
+    /// The regions whose loss would stop groups, by where their replicas are and
+    /// which are up. None if the nodes are not in several regions.
+    pub async fn region_risks(&self) -> Result<Vec<RegionRisk>, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        let risk = |r: pb::RegionRisk| RegionRisk {
+            region: r.region,
+            groups: r.groups,
+        };
+        Ok(list.risks.into_iter().map(risk).collect())
+    }
+
+    /// In which regions groups are led (R-PART-9).
+    pub async fn homes(&self) -> Result<Homes, Error> {
+        let list = self.nodes_request(pb::NodesRequest::default()).await?;
+        let all = list.homes.into_iter().map(|h| (h.group, h.regions));
+        let mut groups: BTreeMap<u32, Vec<String>> = all.collect();
+        Ok(Homes {
+            cluster: groups.remove(&0).unwrap_or_default(),
+            groups,
+        })
+    }
+
+    /// Change in which regions groups are led, the best first, or with `None`
+    /// for `group` all that have no home of their own (R-PART-9). No region
+    /// takes the home away. Returns once it is decided; leaders then go there.
+    pub async fn set_home(&self, group: Option<u32>, regions: &[&str]) -> Result<(), Error> {
+        if group == Some(0) {
+            let what = "group 0 is the meta group, which has the cluster's home";
+            return Err(Error::InvalidArgument(what.into()));
+        }
+        let req = pb::NodesRequest {
+            action: pb::nodes_request::Action::Home as i32,
+            home: regions.iter().map(|r| r.to_string()).collect(),
+            group: group.unwrap_or(0),
             ..Default::default()
         };
         self.nodes_request(req).await.map(drop)
@@ -519,6 +646,22 @@ impl Client {
                 .collect(),
             other: r.other,
             silent: r.silent,
+            from: r
+                .from
+                .into_iter()
+                .map(|u| KeyspaceUse {
+                    keyspace: u.keyspace,
+                    group: u.group,
+                    led_in: u.led_in,
+                    regions: u
+                        .regions
+                        .into_iter()
+                        .map(|r| (r.region, r.requests))
+                        .collect(),
+                    nearer: u.nearer,
+                    moving: u.moving,
+                })
+                .collect(),
         })
     }
 
@@ -550,6 +693,10 @@ impl Client {
             zone: zone.into(),
             ..Default::default()
         };
+        self.changed_nodes(req).await
+    }
+
+    async fn changed_nodes(&self, req: pb::NodesRequest) -> Result<Vec<Node>, Error> {
         let list = self.nodes_request(req).await?;
         Ok(list
             .nodes
@@ -558,6 +705,7 @@ impl Client {
                 slot: n.slot,
                 addr: n.addr,
                 zone: n.zone,
+                region: n.region,
                 removed: n.removed,
                 member: n.member,
                 live: n.live,
@@ -1599,6 +1747,33 @@ pub(crate) mod tests {
         assert!(matches!(out[2], Err(Error::UnknownOutcome(_))), "{out:?}");
     }
 
+    /// A client that is told no zone or region takes those in its environment. A
+    /// process has one environment for all its tests, so this one runs itself again.
+    // spec: R-CONS-3
+    #[tokio::test]
+    async fn the_zone_comes_from_the_environment() {
+        const NAME: &str = "raw::tests::the_zone_comes_from_the_environment";
+        if std::env::var("ZETA_ZONE").as_deref() != Ok("test-zone") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("ZETA_ZONE", "test-zone")
+                .env("ZETA_REGION", "test-region")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let addr = fake_node(|_| None, |_| true).await;
+        let c = Client::connect(addr).await.unwrap();
+        assert_eq!(c.zone.as_deref(), Some("test-zone"));
+        assert_eq!(c.with_zone("b").zone.as_deref(), Some("b"));
+        assert_eq!(c.with_zone("").zone, None);
+        assert_eq!(c.region.as_deref(), Some("test-region"));
+        assert_eq!(c.with_region("r").region.as_deref(), Some("r"));
+        assert_eq!(c.with_region("").region, None);
+    }
+
     /// Reads that need not be strong go to every live node, not only to the
     /// seeds, and with a zone to those in it; but to one holding the group
     /// before any other. All follow the cluster.
@@ -1607,9 +1782,11 @@ pub(crate) mod tests {
     async fn relaxed_reads_follow_the_live_nodes() {
         let list = Arc::new(Mutex::new(Vec::<pb::Node>::new()));
         let holders = Arc::new(Mutex::new([Vec::<u64>::new(), Vec::new()]));
+        let leader = Arc::new(Mutex::new(None::<String>));
         let gets: [Arc<AtomicU32>; 3] = Default::default();
         let mut addrs = Vec::new();
         for (i, zone) in ["a", "b", "b"].into_iter().enumerate() {
+            let led = leader.clone();
             let (nodes, count, holders) = (list.clone(), gets[i].clone(), holders.clone());
             let addr = fake_node(
                 move |op| {
@@ -1619,6 +1796,7 @@ pub(crate) mod tests {
                                 nodes: nodes.lock().unwrap().clone(),
                                 replication_factor: 3,
                                 groups: 1,
+                                ..Default::default()
                             })
                         }
                         _ => {
@@ -1630,6 +1808,9 @@ pub(crate) mod tests {
                 move |t| {
                     let now = holders.lock().unwrap().clone();
                     t.holders = now.map(|slots| pb::Holders { slots }).into();
+                    if let Some(l) = &*led.lock().unwrap() {
+                        t.leaders = vec![l.clone(); 2];
+                    }
                     true
                 },
             )
@@ -1644,7 +1825,8 @@ pub(crate) mod tests {
             });
         }
         let c = Client::connect(addrs[0]).await.unwrap();
-        let c = c.with_read_mode(ReadMode::Session);
+        let c = c.with_read_mode(ReadMode::Session).with_zone("");
+        let c = c.with_region("");
         // The nodes that 30 reads of a keyspace reach, once the list has come.
         let reached_for = async |c: &Client, ks: &str| {
             c.shared.nodes.lock().unwrap().due = Instant::now();
@@ -1694,6 +1876,30 @@ pub(crate) mod tests {
         assert_eq!(reached(&near).await, [30, 0, 0], "holding it before near");
         list.lock().unwrap()[0].live = false;
         assert_eq!(reached(&near).await, [0, 15, 15], "no holder: any near one");
+
+        // Zone a of region x, zone b there, and zone b of region y.
+        for (n, region) in list.lock().unwrap().iter_mut().zip(["x", "x", "y"]) {
+            (n.live, n.region) = (true, region.into());
+        }
+        *holders.lock().unwrap() = [vec![1, 2, 3], vec![]];
+        let led_by = |slot: usize| {
+            *leader.lock().unwrap() = Some(addrs[slot - 1].to_string());
+        };
+        led_by(1);
+        let (x, y) = (c.with_region("x"), c.with_region("y"));
+        assert_eq!(reached(&x.with_zone("b")).await, [0, 30, 0], "in the zone");
+        assert_eq!(reached(&x.with_zone("c")).await, [15, 15, 0], "the region");
+        assert_eq!(reached(&y).await, [0, 0, 30]);
+        assert_eq!(reached(&y.with_zone("a")).await, [0, 0, 30], "another a");
+        // In none of them: where the leader is.
+        let z = c.with_region("z").with_zone("c");
+        assert_eq!(reached(&z).await, [15, 15, 0]);
+        assert_eq!(reached(&c).await, [15, 15, 0], "it did not say where it is");
+        led_by(3);
+        assert_eq!(reached(&z).await, [0, 0, 30], "it follows the leader");
+        assert_eq!(reached(&x).await, [15, 15, 0]);
+        *holders.lock().unwrap() = [vec![3], vec![]];
+        assert_eq!(reached(&x).await, [0, 0, 30], "none in the region");
     }
 
     /// Strong scans go to every node in turn, all pages of one to the same, and
@@ -1715,6 +1921,7 @@ pub(crate) mod tests {
                                 nodes: nodes.lock().unwrap().clone(),
                                 replication_factor: 3,
                                 groups: 1,
+                                ..Default::default()
                             })
                         }
                         pb::request::Op::Scan(s) => {
@@ -1785,11 +1992,16 @@ pub(crate) mod tests {
         assert!(matches!(refused, Error::InvalidArgument(_)), "{refused}");
     }
 
-    /// A connection that brings no answers is given up on, though every call
+    /// A connection that brings nothing is given up on, though every call
     /// on it ends before its own deadline because its caller drops it.
     #[tokio::test]
     async fn silent_connection_is_replaced() {
-        let addr = fake_node(|_| None, |_| true).await;
+        let mut asked = 0;
+        let connects_only = move |_: &mut pb::TopologyResponse| {
+            asked += 1;
+            asked == 1
+        };
+        let addr = fake_node(|_| None, connects_only).await;
         let c = Client::connect(addr).await.unwrap();
         let open = |c: &Client| c.shared.conns.lock().unwrap().values().next().cloned();
         let first = open(&c).expect("connected");
@@ -1801,6 +2013,41 @@ pub(crate) mod tests {
         }
         let last = open(&c.raw);
         assert!(!last.is_some_and(|l| l.is_same(&first)), "still on it");
+    }
+
+    /// A node that takes long to answer is waited for, as it still says that it is
+    /// there. Once it falls silent, as if its machine were gone, a call goes to
+    /// another node soon after a second, long before its deadline.
+    // spec: R-HA-3, R-API-5
+    #[tokio::test]
+    async fn a_node_that_falls_silent_is_left_at_once() {
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = silent.clone();
+        let slow = fake_node(|_| None, move |_| !s.load(Ordering::Relaxed)).await;
+        let found = || pb::response::Result::Get(pb::GetResponse { record: None });
+        let other = fake_server(move |_| found()).await;
+        let seeds = [slow.to_string(), other.to_string()];
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        // The first seed says that it leads.
+        let get = async |timeout| {
+            let start = Instant::now();
+            let r = c.with_timeout(timeout).get("k", &tuple![1]).await;
+            (r, start.elapsed())
+        };
+        let (r, took) = get(Duration::from_secs(3)).await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(took >= Duration::from_secs(3), "given up after {took:?}");
+
+        c.set_leader(0, Some(slow.to_string()));
+        let (r, took) = tokio::join!(get(Duration::from_secs(20)), async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            silent.store(true, Ordering::Relaxed);
+        })
+        .0;
+        assert_eq!(r, Ok(None));
+        // It may be asked once more, over a new connection.
+        let some = Duration::from_secs(1)..Duration::from_secs(5);
+        assert!(some.contains(&took), "{took:?}");
     }
 
     /// Scans go on past pages that are short or empty, to their limit.

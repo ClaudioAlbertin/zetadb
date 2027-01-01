@@ -39,7 +39,7 @@ func Index(name string) IndexDef { return IndexDef{name: name} }
 // keys find a record in [Client.Get].
 func UniqueIndex(name string) IndexDef { return IndexDef{name: name, unique: true} }
 
-// KeyspaceOption is an [IndexDef], [ChangeFeed] or [NoChangeFeed].
+// KeyspaceOption is an [IndexDef], [ChangeFeed], [NoChangeFeed] or [Home].
 type KeyspaceOption interface {
 	applyKeyspace(*pb.CreateKeyspaceRequest)
 }
@@ -60,6 +60,17 @@ func ChangeFeed() KeyspaceOption { return changeFeed(true) }
 
 // NoChangeFeed has a keyspace keep no change feed.
 func NoChangeFeed() KeyspaceOption { return changeFeed(false) }
+
+type home string
+
+func (h home) applyKeyspace(r *pb.CreateKeyspaceRequest) { r.Home = string(h) }
+
+// Home names the region that a keyspace is mostly used in: it is led there, by
+// a group whose home begins with that region ([Admin.SetHome]), and creating it
+// fails if there is none. Without it, the keyspace goes to a group with the
+// cluster's home. For a keyspace that exists already this says nothing:
+// [Admin.MoveShard] moves it.
+func Home(region string) KeyspaceOption { return home(region) }
 
 // ReadMode is how fresh a read must be. Every mode but strong may be served
 // by any replica that is fresh enough, and otherwise by the leader: a read

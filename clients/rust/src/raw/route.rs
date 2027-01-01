@@ -1,6 +1,8 @@
 //! Where a request goes: the group that holds its keyspace, the node that
 //! leads it, and trying again elsewhere.
 
+use std::cell::Cell;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,48 @@ use zeta_core::Error;
 use zeta_proto::{self as wire, pb};
 
 use super::conn::{CONNECT_TIMEOUT, CallError, Conn};
-use super::{Client, ReadMode};
+use super::{Client, LiveNodes, Node, ReadMode};
+
+impl LiveNodes {
+    /// A leader in `region` for a transaction across groups whose first group is led
+    /// elsewhere (R-WIRE-2). It sends each group its part at once, so this saves the
+    /// way to the first one's leader. None if no group is led in the region, or that is
+    /// not known. A keyspace named for the first time is looked up when the nodes are listed
+    /// next: no transaction waits for that.
+    fn near_leader<'a>(
+        &mut self,
+        keyspaces: impl Iterator<Item = &'a str>,
+        region: &str,
+    ) -> Option<String> {
+        let (mut groups, mut known, mut before) = (Vec::new(), true, "");
+        for k in keyspaces.filter(|k| *k != std::mem::replace(&mut before, k)) {
+            match self.groups.get(k) {
+                Some(Some(g)) if groups.contains(g) => {}
+                Some(Some(g)) => groups.push(*g),
+                Some(None) => known = false,
+                None => {
+                    if self.groups.len() >= MAX_PLACEMENTS {
+                        self.groups.clear();
+                    }
+                    self.groups.insert(k.into(), None);
+                    known = false;
+                }
+            }
+        }
+        if !known || groups.len() < 2 {
+            return None;
+        }
+        let near = |g: &u32| {
+            let leader = self.leaders.get(*g as usize)?;
+            let mut list = self.list.iter();
+            list.find(|n| n.addr == *leader && n.region == region)
+        };
+        if near(&groups[0]).is_some() {
+            return None;
+        }
+        groups.iter().find_map(near).map(|n| n.addr.clone())
+    }
+}
 
 impl Client {
     /// Ask the next seed how many groups the cluster has, and who leads
@@ -17,7 +60,10 @@ impl Client {
     pub(super) async fn topology(&self) -> Result<(), Error> {
         let c = self.conn(0, None, Instant::now() + CONNECT_TIMEOUT).await?;
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
-        let t = match c.call(op, None, None, Bytes::new(), self.timeout).await {
+        let t = match c
+            .call(op, None, None, Bytes::new(), String::new(), self.timeout)
+            .await
+        {
             Ok((pb::response::Result::Topology(t), _)) => t,
             Ok(_) => return Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -37,7 +83,7 @@ impl Client {
             .map(|r| t.leaders.get(r).filter(|a| !a.is_empty()).cloned())
             .collect();
         *self.shared.leaders.lock().expect("client lock") = leaders;
-        self.learn_holders(t.holders);
+        self.learn_places(t.leaders, t.holders);
         self.shared.groups.store(t.groups, Ordering::Relaxed);
         Ok(())
     }
@@ -139,7 +185,10 @@ impl Client {
             return Err(Error::DeadlineExceeded);
         }
         let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces });
-        match c.call(op, None, None, Bytes::new(), left).await {
+        match c
+            .call(op, None, None, Bytes::new(), String::new(), left)
+            .await
+        {
             Ok((pb::response::Result::Topology(t), _)) => Ok(t),
             Ok(_) => Err(unavailable("unexpected response to a topology request")),
             Err(e) => {
@@ -155,12 +204,6 @@ impl Client {
     /// group's known leader, else to any node already connected, else to
     /// the next seed.
     async fn conn(&self, group: u32, to: Option<String>, deadline: Instant) -> Result<Conn, Error> {
-        // Of a connection given up on: forget the node, as after any failure.
-        let silent: Vec<Conn> = {
-            let conns = self.shared.conns.lock().expect("client lock");
-            conns.values().filter(|c| c.is_silent()).cloned().collect()
-        };
-        silent.iter().for_each(|c| self.forget(c));
         let addr = to.or_else(|| {
             self.shared
                 .leaders
@@ -216,6 +259,23 @@ impl Client {
     fn forget(&self, c: &Conn) {
         self.drop_conn(c);
         self.forget_leader(&c.addr);
+    }
+
+    /// The client's region, if it knows it, for one of [`wire::REGION_ONE_IN`] requests, and
+    /// for the others nothing: the nodes report where requests come from (R-OBS-7).
+    fn region_now_and_then(&self) -> String {
+        // By chance, so that clients with few requests are counted too.
+        thread_local!(static SEEN: Cell<u32> = Cell::new(RandomState::new().hash_one(0) as u32));
+        let Some(region) = &self.region else {
+            return String::new();
+        };
+        let n = SEEN.get().wrapping_add(1);
+        SEEN.set(n);
+        // Evenly spread, but in no rhythm that requests could have too.
+        match n.wrapping_mul(0x9E37_79B1) < u32::MAX / wire::REGION_ONE_IN {
+            true => region.to_string(),
+            false => String::new(),
+        }
     }
 
     /// Close a connection: the next request to its node opens another.
@@ -361,38 +421,86 @@ impl Client {
     }
 
     /// A node for a read that any replica of `group` may serve, by slot and
-    /// address: a live one holding it in the client's zone, else any live one
-    /// holding it, in turn. If none is known to hold it, any live node, which
-    /// passes the read on; a seed, whose slot is not known and given as 0, until
+    /// address: of the live ones holding it, those in the client's zone in turn, or
+    /// if there are none, those in its region, those in the leader's region, or
+    /// all. A replica elsewhere has to ask the leader, far away. If none is known to
+    /// hold it, any live node, chosen in the same way, which passes the read on; a seed, whose slot is not known and given as 0, until
     /// they have been listed. Lists them again now and then, while there are
     /// such reads. It is the node with slot `again` while that is live.
     fn pick_node(&self, group: u32, again: Option<u64>) -> (u64, String) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
+        self.keep_listed(&mut nodes);
+        if let Some(n) = nodes.list.iter().find(|n| Some(n.slot) == again) {
+            return (n.slot, n.addr.clone());
+        }
+        let holders = nodes.holders.get(group as usize).map(|h| &h.slots);
+        let leader = nodes.leaders.get(group as usize);
+        let leads = nodes.list.iter().find(|n| Some(&n.addr) == leader);
+        let (zone, region) = (self.zone.as_deref(), self.region.as_deref());
+        let rank = |n: &Node| {
+            let holds = holders.is_some_and(|h| h.contains(&n.slot));
+            // Two regions may have zones of the same name.
+            let other = region.is_some_and(|r| !n.region.is_empty() && n.region != r);
+            let far = if zone.is_some_and(|z| n.zone == z) && !other {
+                0
+            } else if region.is_some_and(|r| n.region == r) {
+                1
+            } else if leads.is_some_and(|l| !l.region.is_empty() && l.region == n.region) {
+                2
+            } else {
+                3
+            };
+            (!holds, far)
+        };
+        let ranks = nodes.list.iter().map(|n| (rank(n), (n.slot, &n.addr)));
+        let ranks: Vec<_> = ranks.collect();
+        let best = ranks.iter().map(|(rank, _)| *rank).min();
+        let mut from: Vec<(u64, &String)> = ranks
+            .into_iter()
+            .filter(|(rank, _)| Some(*rank) == best)
+            .map(|(_, n)| n)
+            .collect();
+        if from.is_empty() {
+            // At least one seed.
+            from = self.shared.seeds.iter().map(|addr| (0, addr)).collect();
+        }
+        let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
+        let (slot, addr) = from[i % from.len()];
+        (slot, addr.clone())
+    }
+
+    /// The node that a transaction goes to instead of the leader of its first group:
+    /// see [`LiveNodes::near_leader`].
+    pub(super) fn near_leader(&self, op: &pb::request::Op) -> Option<String> {
+        let region = self.region.as_deref()?;
+        let pb::request::Op::Txn(t) = op else {
+            return None;
+        };
+        let first = wire::txn_keyspaces(t).next()?;
+        if wire::txn_keyspaces(t).all(|k| k == first) {
+            return None;
+        }
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        let near = nodes.near_leader(wire::txn_keyspaces(t), region);
+        self.keep_listed(&mut nodes);
+        near
+    }
+
+    /// A transaction sent to a near leader failed, maybe as that one is cut off from
+    /// the others: they all go to the first group's until the nodes are listed again.
+    pub(super) fn near_leader_failed(&self) {
+        let mut nodes = self.shared.nodes.lock().expect("client lock");
+        nodes.groups.values_mut().for_each(|g| *g = None);
+    }
+
+    /// List the nodes again if that is due.
+    fn keep_listed(&self, nodes: &mut LiveNodes) {
         let now = Instant::now();
         if nodes.due <= now {
             nodes.due = now + LIST_NODES_EVERY;
             let c = self.with_timeout(LIST_NODES_EVERY);
             tokio::spawn(async move { c.list_nodes().await });
         }
-        if let Some(n) = nodes.list.iter().find(|n| Some(n.slot) == again) {
-            return (n.slot, n.addr.clone());
-        }
-        let holders = nodes.holders.get(group as usize).map(|h| &h.slots);
-        // The best nodes there are: holding the group and near, only holding
-        // it, only near, any.
-        let mut kinds: [Vec<(u64, &String)>; 4] = Default::default();
-        for n in &nodes.list {
-            let holds = holders.is_some_and(|h| h.contains(&n.slot));
-            let near = self.zone.as_deref().is_none_or(|z| n.zone == z);
-            kinds[usize::from(!holds) * 2 + usize::from(!near)].push((n.slot, &n.addr));
-        }
-        let best = kinds.into_iter().find(|k| !k.is_empty());
-        let seeds = || self.shared.seeds.iter().map(|addr| (0, addr));
-        // At least one seed, if nothing else.
-        let from = best.unwrap_or_else(|| seeds().collect());
-        let i = self.shared.next_seed.fetch_add(1, Ordering::Relaxed);
-        let (slot, addr) = from[i % from.len()];
-        (slot, addr.clone())
     }
 
     /// Learn which nodes are live, and what they hold. After an error, what
@@ -407,15 +515,38 @@ impl Client {
             .filter(|n| n.live && !n.removed && !n.addr.is_empty())
             .collect();
         self.shared.nodes.lock().expect("client lock").list = live;
-        if let Ok(t) = self.ask_topology(vec![], deadline).await {
-            self.learn_holders(t.holders);
+        let named: Vec<String> = {
+            let nodes = self.shared.nodes.lock().expect("client lock");
+            nodes.groups.keys().cloned().collect()
+        };
+        let mut named = named.into_iter();
+        loop {
+            let some: Vec<String> = named.by_ref().take(ASKED_AT_ONCE).collect();
+            let last = some.len() < ASKED_AT_ONCE;
+            let Ok(t) = self.ask_topology(some, deadline).await else {
+                return;
+            };
+            self.learn_places(t.leaders, t.holders);
+            let mut nodes = self.shared.nodes.lock().expect("client lock");
+            for p in t.placements.into_iter().filter(|p| p.group.is_some()) {
+                nodes.groups.insert(p.keyspace, p.group);
+            }
+            if last {
+                return;
+            }
         }
     }
 
-    /// Take in which nodes hold each group. Of a group the node asked could
-    /// not tell, what was known stands.
-    fn learn_holders(&self, mut holders: Vec<pb::Holders>) {
+    /// Take in which node leads each group and which hold it. Of a group the node
+    /// asked could not tell, what was known stands.
+    fn learn_places(&self, mut leaders: Vec<String>, mut holders: Vec<pb::Holders>) {
         let mut nodes = self.shared.nodes.lock().expect("client lock");
+        for (new, old) in leaders.iter_mut().zip(&mut nodes.leaders) {
+            if new.is_empty() {
+                std::mem::swap(new, old);
+            }
+        }
+        nodes.leaders = leaders;
         for (new, old) in holders.iter_mut().zip(&mut nodes.holders) {
             if new.slots.is_empty() {
                 std::mem::swap(new, old);
@@ -425,7 +556,7 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_to(
+    pub(super) async fn send_to(
         &self,
         op: pb::request::Op,
         mut group: u32,
@@ -457,7 +588,7 @@ impl Client {
                     | Op::Shards(_)
             );
         // With room for what a request holds besides its operation.
-        let size = op.encoded_len() + 128;
+        let size = op.encoded_len() + 128 + self.region.as_ref().map_or(0, |r| r.len());
         let mut hint: Option<String> = to;
         let gave_up = |maybe_executed: bool| {
             if maybe_executed && !read {
@@ -489,7 +620,8 @@ impl Client {
                     if left.is_zero() {
                         return Err(gave_up(*maybe_executed));
                     }
-                    c.call(op.clone(), origin.clone(), mode, self.trace.clone(), left)
+                    let (trace, region) = (self.trace.clone(), self.region_now_and_then());
+                    c.call(op.clone(), origin.clone(), mode, trace, region, left)
                         .await
                 }
                 Err(e) => Err(e),
@@ -581,6 +713,9 @@ impl Client {
 
 /// How often a client lists the live nodes, at most.
 const LIST_NODES_EVERY: Duration = Duration::from_secs(10);
+
+/// Keyspaces in one topology request: as many as a node takes.
+const ASKED_AT_ONCE: usize = 64;
 
 /// Keyspace placements a client remembers at most.
 const MAX_PLACEMENTS: usize = 1 << 16;
@@ -843,5 +978,53 @@ mod tests {
                 Err(e) => assert!(!ok && matches!(e, Error::Unavailable(_)), "{groups}: {e}"),
             }
         }
+    }
+
+    // spec: R-WIRE-2, R-PART-9
+    #[test]
+    fn a_transaction_goes_to_a_near_leader() {
+        let node = |slot: u64, region: &str| Node {
+            slot,
+            addr: format!("n{slot}"),
+            region: region.into(),
+            zone: String::new(),
+            removed: false,
+            member: true,
+            live: true,
+            replicas: 1,
+        };
+        let mut nodes = LiveNodes {
+            list: vec![node(1, "x"), node(2, "y"), node(3, "z")],
+            leaders: vec![String::new(), "n1".into(), "n2".into()],
+            holders: Vec::new(),
+            groups: Default::default(),
+            due: Instant::now(),
+        };
+        let near =
+            |n: &mut LiveNodes, all: &[&str], region| n.near_leader(all.iter().copied(), region);
+        // Not looked up yet.
+        assert_eq!(near(&mut nodes, &["k", "far", "k"], "y"), None);
+        assert_eq!(
+            nodes.groups,
+            [("k".into(), None), ("far".into(), None)].into()
+        );
+        let at = |k: &str, g| (k.to_string(), Some(g));
+        nodes.groups = [at("k", 1), at("k2", 1), at("far", 2)].into();
+        let y = Some("n2".to_string());
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), y);
+        assert_eq!(near(&mut nodes, &["k", "k2", "far"], "y"), y);
+        // The first group's leader is near: as any other request.
+        assert_eq!(near(&mut nodes, &["k", "far"], "x"), None);
+        assert_eq!(near(&mut nodes, &["k", "far"], "z"), None); // None is led there.
+        assert_eq!(near(&mut nodes, &["k", "k2"], "y"), None); // One group.
+        assert_eq!(near(&mut nodes, &["k", "far", "new"], "y"), None);
+        nodes.groups.insert("far".into(), Some(1)); // It moved.
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
+        nodes.groups.insert("far".into(), Some(2));
+        nodes.leaders[2].clear();
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
+        nodes.leaders[2] = "n2".into();
+        nodes.list.remove(1); // It could not be reached.
+        assert_eq!(near(&mut nodes, &["k", "far"], "y"), None);
     }
 }

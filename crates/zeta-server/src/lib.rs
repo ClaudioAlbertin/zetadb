@@ -87,7 +87,7 @@ use crate::leads::{Announced, announce_leads};
 use crate::logs::Limiter;
 use crate::net::{accept_connections, spawn_peer};
 use crate::queue::{Input, RAFT_HEADROOM, Router, Wakers};
-use crate::tasks::{check_removed, limit_deletions, report_zone};
+use crate::tasks::{check_removed, limit_deletions, report_location};
 
 pub use config::{Config, parse_duration, parse_size, stateful_set_peers};
 pub use zeta_replica::membership::{SLOT_BITS, slot_of};
@@ -108,7 +108,7 @@ pub struct Server {
     ctx: Arc<Ctx>,
     id: u64,
     announce: Option<tokio::task::JoinHandle<()>>,
-    zone_report: Option<tokio::task::JoinHandle<()>>,
+    location_report: Option<tokio::task::JoinHandle<()>>,
     removal_check: Option<tokio::task::JoinHandle<()>>,
     leads: tokio::task::JoinHandle<()>,
     debt_report: tokio::task::JoinHandle<()>,
@@ -282,7 +282,7 @@ impl Server {
         let collector = cfg.trace_collector.as_deref();
         let collector = collector.and_then(|c| export::endpoint(c).ok());
         let exporter = collector
-            .map(|c| Exporter::start(&c, cfg.id, cfg.zone.as_deref()))
+            .map(|c| Exporter::start(&c, &cfg))
             .transpose()
             .map_err(|e| Error::InvalidArgument(format!("cannot export traces: {e}")))?
             .map(Arc::new);
@@ -345,11 +345,8 @@ impl Server {
         let debt_report = tokio::spawn(report_debt(ctx.clone()));
         let deletions = tokio::spawn(limit_deletions(ctx.clone()));
         let order_watch = tokio::spawn(order::watch(ctx.clone()));
-        let zone_report = ctx
-            .cfg
-            .zone
-            .clone()
-            .map(|z| tokio::spawn(report_zone(ctx.clone(), z)));
+        let located = ctx.cfg.zone.is_some() || ctx.cfg.region.is_some();
+        let location_report = located.then(|| tokio::spawn(report_location(ctx.clone())));
         let admin = match ctx.cfg.admin {
             Some(addr) => admin::listen(addr, ctx.clone()).await,
             None => None,
@@ -373,7 +370,7 @@ impl Server {
             _wake: wake_tx,
             id,
             announce,
-            zone_report,
+            location_report,
             removal_check,
             leads,
             debt_report,
@@ -441,7 +438,7 @@ impl Server {
         let optional = [
             &self.admin,
             &self.announce,
-            &self.zone_report,
+            &self.location_report,
             &self.removal_check,
         ];
         for task in [

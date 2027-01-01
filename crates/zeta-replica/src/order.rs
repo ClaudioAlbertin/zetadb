@@ -752,6 +752,11 @@ pub struct Queue<S> {
 }
 
 impl<S: State> Queue<S> {
+    /// Whether every later leader begins after this timestamp.
+    fn passed(&self, ts: u64) -> bool {
+        self.reserved.max(self.top).max(self.closed) >= ts
+    }
+
     pub fn new(group: u32, state: S) -> Queue<S> {
         assert!(group < MAX_GROUPS, "too many groups");
         Queue {
@@ -1508,6 +1513,7 @@ impl<S: State> Group<S> {
             w.busy = Busy::new(&self.reads, &w.named);
         }
         let q = &self.queue;
+        // As [`Queue::passed`] says.
         self.reads.raise(q.top.max(q.closed).max(q.reserved));
         self.reads.reserve(q.reserved);
         // Also those whose reply is yet to be logged.
@@ -2493,6 +2499,43 @@ impl<S: State> Group<S> {
         Some(ts)
     }
 
+    /// A timestamp for a strong read that has `ts` from [`Group::read_at`] and
+    /// would have to wait: an earlier one, if that shows all that anybody can have
+    /// seen. The group has taken in everything that a majority had in its log when the
+    /// read came.
+    ///
+    /// Whatever anybody was told of or has read is in the log of a majority, so its
+    /// place is not after the last one there. Of what is open, only that up to there
+    /// is waited for: it may have been told by another group, or it stands
+    /// behind such a one on its records.
+    ///
+    /// Not one so far back that a scan could not go on at it (R-CONS-2), as after a
+    /// time without a leader.
+    pub fn earlier(&self, now_ms: u64, ts: u64, names: Option<&Names>) -> u64 {
+        let Some(l) = &self.leader else { return ts };
+        let q = &self.queue;
+        // Somebody may have read when a record was gone already (R-API-9).
+        if q.state.expires_by(now_ms.max(hlc::millis(l.reads.clock()))) {
+            return ts;
+        }
+        let open = match names {
+            None => {
+                let logging = l.logging.values().flatten().map(|m| m.place);
+                let first = [l.earliest.keys().next(), q.waiting.keys().next()];
+                logging.chain(first.into_iter().flatten().copied()).min()
+            }
+            Some(names) => {
+                let keys = keys(names);
+                let lines = [&l.reserved_line, &l.logging_line, &q.line];
+                lines.iter().filter_map(|line| line.first(&keys)).min()
+            }
+        };
+        let before = open.map_or(ts, |p| p.ts - 1).min(q.reserved);
+        let earlier = ts.min(before.max(q.top).max(q.closed));
+        let kept = hlc::from_millis(zeta_core::db::PIN_MARGIN_MS);
+        if ts - earlier > kept { ts } else { earlier }
+    }
+
     /// Whether a time behind the clock on the wall is as good as one that
     /// is not, for what comes in now. An idle group's clock stops at what the
     /// log has reserved, and nobody can tell, unless a record expires
@@ -2531,9 +2574,7 @@ impl<S: State> Group<S> {
             let logging = l.logging.values().flatten().map(|m| &m.place);
             let first = [l.earliest.keys().next(), self.queue.waiting.keys().next()];
             let mut open = first.into_iter().flatten().chain(logging);
-            return self.queue.reserved >= ts
-                && !open.any(|p| *p < end)
-                && self.queue.state.sound();
+            return self.queue.passed(ts) && !open.any(|p| *p < end) && self.queue.state.sound();
         };
         let settled = |names: &Names| {
             let keys = keys(names);
@@ -2541,7 +2582,7 @@ impl<S: State> Group<S> {
             !lines.iter().any(|line| line.any_before(&keys, end))
         };
         let state = &self.queue.state;
-        let known = self.queue.reserved >= ts && settled(names);
+        let known = self.queue.passed(ts) && settled(names);
         known && settled(&state.found(end, names)) && state.sound()
     }
 }

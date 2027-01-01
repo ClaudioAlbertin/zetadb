@@ -38,7 +38,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-pub use admin::{Admin, GroupUse, Node, Shard, ShardAdvice, ShardReport, Together};
+pub use admin::{
+    Admin, GroupUse, Homes, KeyspaceUse, Node, RegionRisk, Shard, ShardAdvice, ShardReport,
+    Together,
+};
 pub use batch::{Batch, BatchOp, BatchOutcome};
 pub use error::{DeleteError, Error, TxnFailure, TxnPart};
 pub use reads::{Get, GetMany, Scan, ScanCursor, ScanItem, ScanPage, Span, WithTs};
@@ -78,8 +81,8 @@ pub(crate) use timeout;
 
 /// A handle to a Zeta cluster. It is cheap to clone, and any number of tasks
 /// can use it at once: clones, and handles made with [`Client::with_timeout`],
-/// [`Client::with_read_mode`], [`Client::with_zone`] and
-/// [`Client::with_trace`], share its connections and session. The
+/// [`Client::with_read_mode`], [`Client::with_zone`],
+/// [`Client::with_region`] and [`Client::with_trace`], share its connections and session. The
 /// connections close with the last of them.
 ///
 /// Every call ends after the client's timeout, 5 seconds unless
@@ -128,13 +131,29 @@ impl Client {
         self.raw.session_ts().into()
     }
 
-    /// A handle whose reads in every mode but `Strong` go to the live nodes
-    /// in `zone`, the zone this client runs in, which are nearest. While none
-    /// there holds the data, or if the zone is empty, they go to any live
-    /// node that does.
+    /// A handle whose scans, and reads in every mode but `Strong`, go to the
+    /// live nodes in `zone`, the zone this client runs in, which are nearest. While none
+    /// there holds the data, they go to those in its region
+    /// ([`Client::with_region`]), and otherwise to those in the region of the leader. In a
+    /// cluster within one region those are all that hold it. A client that is told no
+    /// zone takes it from the environment variable `ZETA_ZONE`, if set. An
+    /// empty zone is none.
     pub fn with_zone(&self, zone: &str) -> Client {
         Client {
             raw: self.raw.with_zone(zone),
+        }
+    }
+
+    /// A handle that knows its region, so that its scans, and reads in every mode
+    /// but `Strong`, stay there while a live node in it holds the data
+    /// ([`Client::with_zone`]). A client that is told no region takes it from the
+    /// environment variable `ZETA_REGION`, if set. An empty region is none. A transaction
+    /// across groups that are led in several regions goes to a leader in this one. The nodes
+    /// also report from which regions a keyspace is used
+    /// ([`Admin::shard_report`](crate::admin::Admin::shard_report)).
+    pub fn with_region(&self, region: &str) -> Client {
+        Client {
+            raw: self.raw.with_region(region),
         }
     }
 

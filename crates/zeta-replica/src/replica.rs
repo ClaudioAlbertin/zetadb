@@ -31,7 +31,8 @@
 //!   stall can never stretch a lease.
 //! - No lease in a term in which a leadership transfer was started: a
 //!   delayed `TimeoutNow` lets its target win an election at once, even
-//!   after the transfer was abandoned.
+//!   after the transfer was abandoned. A leader that stays after all begins
+//!   a new term for one ([`Replica::balance`]).
 //! - Without a valid lease a read waits for its own ReadIndex round, which
 //!   is correct without any clock assumption. The leader renews the lease
 //!   ahead of expiry, so reads normally take the local path.
@@ -176,6 +177,8 @@ pub enum MemberChange {
     Remove(u64),
     /// Make this learner a voter in the place of that voter, in one step.
     Swap(u64, u64),
+    /// The same, but the voter stays as a learner: they change places.
+    Exchange(u64, u64),
     /// No change of the members: the configuration only records which version
     /// of the group's placement it follows.
     Record,
@@ -187,8 +190,9 @@ pub enum Proposal {
     /// its own; a transaction is all or nothing (R-TXN-1, R-TXN-3).
     Write(Vec<(Token, Prepared)>),
     /// A keyspace, in the meta group: name, indexes, whether it keeps a change feed,
-    /// and the cluster's group count to place it in (R-PART-6).
-    CreateKeyspace(Token, String, Vec<IndexDef>, bool, u32),
+    /// the region it is to be led in, if it matters (R-PART-9), and the
+    /// cluster's group count to place it in (R-PART-6).
+    CreateKeyspace(Token, String, Vec<IndexDef>, bool, String, u32),
     CreateIndex(Token, String, IndexDef),
     /// Register a client session of a shard (R-API-6); answered with
     /// `Reply::Ok`.
@@ -277,7 +281,7 @@ pub struct Output {
 }
 
 /// Election timeouts a leader holds a group before it hands the group to
-/// its preferred leader ([`Replica::balance`]).
+/// one that is to lead it rather ([`Replica::balance`]).
 const BALANCE_AFTER_ELECTIONS: u64 = 3;
 /// What a Raft snapshot message carries: only a marker. The state itself is
 /// fetched from the sender in chunks ([`Replica::step_peer`]).
@@ -296,11 +300,10 @@ fn snapshot_conf(data: &[u8]) -> Option<(u64, u64)> {
         u64::from_le_bytes(placed.try_into().ok()?),
     ))
 }
-/// A fetch request unanswered for this many ticks is sent again, and a
-/// fetch that made no progress in this many retries is abandoned (the
-/// leader sends the snapshot message again).
+/// A fetch request unanswered for this many ticks, and longer if chunks take long, is
+/// sent again ([`chunks::Pace::patience`]). A fetch that then makes no progress is
+/// abandoned (the leader sends the snapshot message again).
 const FETCH_RETRY_TICKS: u64 = 5;
-const FETCH_MAX_RETRIES: u32 = 10;
 /// A forgetful replica with [`Ack::Memory`] votes again after
 /// this many election timeouts without hearing from a leader.
 const RECOVERY_TICKS: u64 = 10;
@@ -312,6 +315,7 @@ const CATCH_UP_RETRY_TICKS: u64 = 2;
 /// one fetching it.
 const PIN_IDLE_TICKS: u64 = 100;
 
+pub(crate) mod chunks;
 mod moves;
 
 /// How far an idle group's last commit may fall behind its leader's clock
@@ -322,8 +326,8 @@ const ADVANCE_AFTER_MS: u64 = 1_000;
 /// ([`Replica::want_fresh`], E-0154).
 const ADVANCE_WANTED_MS: u64 = 200;
 /// Snapshot chunks this replica serves per tick, at most (R-LAT-3): about
-/// 8 MiB, 80 MB/s at the server's 100 ms tick. Requests beyond it wait for
-/// the next tick, the latest one per peer.
+/// 8 MiB, 80 MB/s at the server's 100 ms tick. What is beyond it waits for
+/// the next tick.
 const CHUNKS_PER_TICK: u32 = 8;
 
 /// A snapshot being fetched in chunks.
@@ -334,6 +338,10 @@ struct Fetch {
     /// When the last request was sent, and retries since the last chunk.
     asked: u64,
     retries: u32,
+    /// How many chunks may be on their way.
+    pace: chunks::Pace,
+    /// One was missing, and was asked for again.
+    missing: bool,
 }
 
 enum Waiting {
@@ -460,6 +468,14 @@ pub struct Replica {
     ticks: u64,
     /// Ticks since this replica last became leader, 0 when it is not.
     led_ticks: u64,
+    /// While it leads: the log's last index at a heartbeat, and when that was;
+    /// and that of the heartbeat before it, 0 if there was none yet.
+    beat: (u64, u64),
+    beat_before: u64,
+    /// When [`Replica::balance`] last looked.
+    balanced: u64,
+    /// From when on another transfer may be tried after the last one.
+    rests_until: u64,
     lease: Lease,
     /// The lease as readers on other threads see it.
     gate: Arc<ReadGate>,
@@ -529,10 +545,11 @@ pub struct Replica {
     /// As leader: the voter it was last asked to remove, when it was asked
     /// first, and when last.
     removing: Option<(u64, u64, u64)>,
-    /// Chunks still to serve this tick, and requests waiting for the next
-    /// (one per peer).
+    /// Chunks still to serve this tick, the replicas that fetch this one's
+    /// state, and what the node's groups together have on its way.
     chunk_budget: u32,
-    deferred_fetches: BTreeMap<u64, (u64, ipb::SnapshotFetch)>,
+    serving: BTreeMap<u64, chunks::Serving>,
+    links: Arc<chunks::Links>,
     applied: u64,
     conf_changes: u64,
     applied_bytes: u64,
@@ -801,6 +818,10 @@ impl Replica {
             read_rounds: BTreeMap::new(),
             ticks: 0,
             led_ticks: 0,
+            beat: (0, 0),
+            beat_before: 0,
+            balanced: 0,
+            rests_until: 0,
             lease: Lease::default(),
             gate: Arc::new(ReadGate::default()),
             transfer_term: 0,
@@ -833,7 +854,8 @@ impl Replica {
             chunk_budget: CHUNKS_PER_TICK,
             heard: BTreeMap::new(),
             removing: None,
-            deferred_fetches: BTreeMap::new(),
+            serving: BTreeMap::new(),
+            links: Arc::default(),
             applied,
             conf_changes: 0,
             applied_bytes: 0,
@@ -968,7 +990,7 @@ impl Replica {
         self.snapshots_sent.clear();
         self.heard.clear();
         self.removing = None;
-        self.deferred_fetches.clear();
+        self.serving.clear();
         (self.fetch, self.installing, self.fetched) = (None, None, None);
         self.catch_up = CatchUp::default();
         self.confirmed = (0, 0);
@@ -1170,6 +1192,12 @@ impl Replica {
         } else {
             0
         };
+        if !self.is_leader() {
+            (self.beat, self.beat_before) = ((0, 0), 0);
+        } else if self.ticks >= self.beat.1 + self.tuning.heartbeat_ticks as u64 {
+            self.beat_before = self.beat.0;
+            self.beat = (self.last_index(), self.ticks);
+        }
         let (now, lately) = (self.ticks, self.tuning.election_ticks as u64);
         self.heard.retain(|_, at| now <= *at + lately);
         self.check_recovered();
@@ -1196,22 +1224,20 @@ impl Replica {
         self.advance_if_idle();
         self.try_install();
         if let Some(f) = &mut self.fetch
-            && self.ticks >= f.asked + FETCH_RETRY_TICKS
+            && self.ticks >= f.asked + f.pace.patience(f.retries)
         {
-            if f.retries >= FETCH_MAX_RETRIES {
+            if f.retries >= chunks::MAX_RETRIES {
                 self.fetch_ended();
             } else {
                 f.retries += 1;
-                self.ask_for_chunk();
+                f.pace.lost();
+                self.ask_for_chunks(true);
             }
         }
         if self.ticks > self.pin_used + PIN_IDLE_TICKS && self.db.pinned_snapshot().is_some() {
             self.db.unpin_snapshot();
         }
-        self.chunk_budget = CHUNKS_PER_TICK;
-        for (from, (index, f)) in std::mem::take(&mut self.deferred_fetches) {
-            self.serve_chunk(from, index, f);
-        }
+        self.tick_chunks();
     }
 
     /// As leader: the storage debt of the followers a commit waits for.
@@ -1252,49 +1278,6 @@ impl Replica {
         self.db.pinned_snapshot()
     }
 
-    /// Answer a chunk request, within this tick's budget; past it, the
-    /// request waits for the next tick.
-    fn serve_chunk(&mut self, from: u64, index: u64, f: ipb::SnapshotFetch) {
-        if self.chunk_budget == 0 {
-            self.deferred_fetches.insert(from, (index, f));
-            return;
-        }
-        self.chunk_budget -= 1;
-        self.pin_used = self.ticks;
-        let chunk = self
-            .db
-            .snapshot_chunk(
-                index,
-                f.after.as_deref().map(|k| (k, f.after_ts)),
-                self.tuning.snapshot_chunk_bytes,
-            )
-            .ok()
-            .flatten();
-        let reply = match chunk {
-            Some(c) => ipb::SnapshotChunk {
-                after: f.after,
-                after_ts: f.after_ts,
-                data: c.data.into(),
-                last_ts: c.last.as_ref().map_or(0, |l| l.1),
-                last: c.last.map(|l| l.0.into()),
-                done: c.done,
-                gone: false,
-            },
-            None => ipb::SnapshotChunk {
-                after: f.after,
-                after_ts: f.after_ts,
-                gone: true,
-                ..Default::default()
-            },
-        };
-        self.out.peer_messages.push(ipb::PeerMessage {
-            from: self.node.raft.id,
-            to: from,
-            index,
-            kind: Some(ipb::peer_message::Kind::Chunk(reply)),
-        });
-    }
-
     /// Whether this replica may serve a strong read locally right now.
     pub fn has_lease(&self) -> bool {
         self.is_leader()
@@ -1304,11 +1287,17 @@ impl Replica {
             && self.node.raft.lead_transferee.is_none()
     }
 
-    /// The best voter to hand leadership to: the most caught-up one that
-    /// has been active recently, and that no swap is taking out.
-    pub fn transfer_target(&self) -> Option<u64> {
+    /// The best voter to hand leadership to now, whatever comes of it: of those
+    /// that `order` returns, given all, the first that can take over at once, or
+    /// else the most caught-up one that has been active recently. None that a
+    /// swap is taking out.
+    pub fn transfer_target(&self, order: impl FnOnce(&[u64]) -> Vec<u64>) -> Option<u64> {
         let me = self.id();
-        let voters = self.node.raft.prs().conf().to_conf_state().voters;
+        let voters = order(&self.node.raft.prs().conf().to_conf_state().voters);
+        let ready = |id: &u64| *id != me && self.can_take_over(*id);
+        if let Some(id) = voters.iter().copied().find(ready) {
+            return Some(id);
+        }
         self.node
             .raft
             .prs()
@@ -1319,6 +1308,28 @@ impl Replica {
             })
             .max_by_key(|(id, pr)| (pr.matched, std::cmp::Reverse(**id)))
             .map(|(id, _)| *id)
+    }
+
+    /// Whether the group would hardly pause if voter `id` led it: it answered
+    /// the last heartbeats, and has all that the log held at the one before
+    /// them. It gets the rest during the transfer, while nothing is added.
+    /// Having the whole log now would be too much to ask: under constant
+    /// writes, a voter far away never does. False for the first two heartbeats of
+    /// a leader, which does not know yet.
+    fn can_take_over(&self, id: u64) -> bool {
+        let lately = 2 * self.tuning.heartbeat_ticks as u64;
+        let answers = self
+            .heard
+            .get(&id)
+            .is_some_and(|at| self.ticks <= at + lately);
+        answers
+            && self.beat_before > 0
+            && self.node.raft.prs().get(id).is_some_and(|pr| {
+                pr.recent_active
+                    && pr.pending_request_snapshot == 0
+                    && pr.state == raft::ProgressState::Replicate
+                    && pr.matched >= self.beat_before
+            })
     }
 
     pub fn step(&mut self, mut msg: Message) {
@@ -1596,8 +1607,10 @@ impl Replica {
             stage,
             asked: 0,
             retries: 0,
+            pace: chunks::Pace::new(),
+            missing: false,
         });
-        self.ask_for_chunk();
+        self.ask_for_chunks(true);
     }
 
     /// Drop a snapshot that is being fetched, or waits to be installed, once
@@ -1627,20 +1640,6 @@ impl Replica {
         }
     }
 
-    fn ask_for_chunk(&mut self) {
-        let Some(f) = &mut self.fetch else { return };
-        f.asked = self.ticks;
-        self.out.peer_messages.push(ipb::PeerMessage {
-            from: self.node.raft.id,
-            to: f.msg.from,
-            index: f.stage.index(),
-            kind: Some(ipb::peer_message::Kind::Fetch(ipb::SnapshotFetch {
-                after: f.stage.after().map(|a| a.0.to_vec().into()),
-                after_ts: f.stage.after().map_or(0, |a| a.1),
-            })),
-        });
-    }
-
     /// A snapshot fetch message from another replica: a request for a
     /// chunk of this replica's pinned state, or a chunk of the state this
     /// replica is fetching.
@@ -1649,16 +1648,22 @@ impl Replica {
             return;
         }
         match m.kind {
-            Some(ipb::peer_message::Kind::Fetch(f)) => self.serve_chunk(m.from, m.index, f),
+            Some(ipb::peer_message::Kind::Fetch(f)) => self.serve(m.from, m.index, f),
             Some(ipb::peer_message::Kind::Chunk(c)) => {
                 let db = &self.db;
                 let Some(f) = &mut self.fetch else { return };
-                // Only the answer to the request outstanding counts: others
-                // are duplicates or stale.
-                if f.msg.from != m.from
-                    || f.stage.index() != m.index
-                    || f.stage.after() != c.after.as_deref().map(|k| (k, c.after_ts))
-                {
+                if f.msg.from != m.from || f.stage.index() != m.index {
+                    return;
+                }
+                // Only the one that comes next counts. Others are duplicates or stale,
+                // or one before them is missing: that is asked for again, once.
+                let has = f.stage.after().map(|(k, ts)| (k.to_vec(), ts));
+                let after = c.after.as_deref().map(|k| (k.to_vec(), c.after_ts));
+                if has != after {
+                    if chunks::order(&after) > chunks::order(&has) && !f.missing {
+                        f.missing = true;
+                        self.ask_for_chunks(true);
+                    }
                     return;
                 }
                 if c.gone
@@ -1683,9 +1688,11 @@ impl Replica {
                     self.ask_if_lost();
                     return;
                 }
-                f.retries = 0;
+                (f.retries, f.missing) = (0, false);
+                f.pace.came(self.ticks, c.asked_at);
+                // After the last one too: then the sender knows that it is done.
+                self.ask_for_chunks(false);
                 if !c.done {
-                    self.ask_for_chunk();
                     return;
                 }
                 let f = self.fetch.take().expect("matched above");
@@ -1885,34 +1892,66 @@ impl Replica {
         self.fix_election_timeout();
     }
 
-    /// Hand leadership to the one of the voters that `preferred` names, so that
-    /// leaders spread evenly over nodes (R-PART-3). Nodes that know the same
-    /// compute the same choice, so leadership does not move back and forth.
-    /// Only a leader of some standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), and
-    /// only to a voter that is active and holds the whole log: one that
-    /// just stopped has stopped counting as active by then, and a
-    /// caught-up one takes over at once, so writes pause only briefly.
-    /// Returns whether a transfer started.
-    pub fn balance(&mut self, preferred: impl FnOnce(&[u64]) -> Option<u64>) -> bool {
-        if !self.is_leader()
-            || self.transferring()
-            || self.led_ticks < BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
-        {
+    /// Hand leadership to the first of the voters, in the order in which
+    /// `order` returns them, that can take over at once and comes before this
+    /// one (R-PART-3, R-PART-9). Nodes that know the same compute the same
+    /// order, so leadership does not move back and forth. Only a leader of some
+    /// standing does it (`BALANCE_AFTER_ELECTIONS` election timeouts), counted
+    /// anew after a transfer that failed: each holds writes up for as long as
+    /// an election timeout.
+    ///
+    /// After one that failed, this leader first begins a new term, as it can
+    /// have no lease in this one. Looks once a tick. Returns whether a transfer
+    /// started.
+    pub fn balance(&mut self, order: impl FnOnce(&[u64]) -> Vec<u64>) -> bool {
+        if !self.is_leader() || self.transferring() || self.balanced == self.ticks {
+            return false;
+        }
+        self.balanced = self.ticks;
+        if self.transfer_term == self.term() {
+            self.renew_term();
+            return false;
+        }
+        // A transfer would fail while members change: the target may not stand
+        // for election, and raft-rs gives up if it is the one to go.
+        let changes = self.node.raft.has_pending_conf() || self.is_joint();
+        if self.led_ticks < self.standing() || self.rests() || changes {
             return false;
         }
         let voters: Vec<u64> = self.node.raft.prs().conf().voters().ids().iter().collect();
-        let Some(to) = preferred(&voters) else {
-            return false;
-        };
-        let last = self.node.raft.raft_log.last_index();
-        let ready = self.node.raft.prs().get(to).is_some_and(|pr| {
-            pr.recent_active && pr.matched == last && pr.pending_request_snapshot == 0
-        });
-        if to == self.id() || !ready {
-            return false;
+        let me = self.id();
+        let before = order(&voters).into_iter().take_while(|id| *id != me);
+        let ready = before.into_iter().find(|id| self.can_take_over(*id));
+        if let Some(to) = ready {
+            self.transfer_leader(to);
         }
-        self.transfer_leader(to);
-        true
+        ready.is_some()
+    }
+
+    /// As leader: be elected again, for a term in which no transfer was
+    /// started. The others vote for it although they hear from a leader, as
+    /// they do for the target of a transfer. Not while too few of them could
+    /// lead themselves, or a change of members is on its way, as it might lose.
+    /// The only voter needs no lease, and raft-rs has it campaign only once its
+    /// log is durable.
+    fn renew_term(&mut self) {
+        let raft = &self.node.raft;
+        let voters = raft.prs().conf().voters().ids();
+        let answers = |v: &u64| *v == self.id() || self.can_take_over(*v);
+        let most = voters.iter().filter(answers).count() * 2 > voters.len();
+        let changes = raft.has_pending_conf() || self.is_joint() || self.members_outdated();
+        if voters.len() == 1 || !most || changes {
+            return;
+        }
+        self.hand_over_order();
+        let (me, term) = (self.id(), self.term());
+        self.node.raft.become_follower(term, raft::INVALID_ID);
+        let mut now = Message::default();
+        now.set_msg_type(MessageType::MsgTimeoutNow);
+        (now.from, now.to, now.term) = (me, me, term);
+        let _ = self.node.step(now);
+        self.led_ticks = 0;
+        self.fix_election_timeout();
     }
 
     /// The group's voters and learners, each sorted. During a swap both the
@@ -1963,10 +2002,12 @@ impl Replica {
 
     /// As leader, with no configuration change in progress: propose one
     /// change to the group's members (R-REPL-4): add a learner, make a
-    /// learner a voter, remove a member, or swap one for another. Returns
+    /// learner a voter, remove a member, or swap one for another, which goes or
+    /// becomes a learner. Returns
     /// whether it was proposed; it then takes effect once applied. To remove a
-    /// voter takes asking again every tick: it waits until a majority of those
-    /// that stay has answered since it was first asked.
+    /// voter that is up, or to have it change places with a learner, takes asking
+    /// again every tick: it waits until a majority of those that vote then has
+    /// answered since it was first asked.
     ///
     /// A swap changes two voters, so it takes a joint configuration: until the
     /// leader ends it ([`Replica::tick`]), whatever needs a majority needs one
@@ -1991,9 +2032,16 @@ impl Replica {
                 (ConfChangeType::AddLearnerNode, id)
             }
             MemberChange::Promote(id) if learners.contains(&id) => (ConfChangeType::AddNode, id),
-            MemberChange::Swap(id, old)
+            MemberChange::Swap(id, old) | MemberChange::Exchange(id, old)
                 if learners.contains(&id) && voters.contains(&old) && old != self.id() =>
             {
+                if matches!(change, MemberChange::Exchange(..)) {
+                    let mut then = voters.clone();
+                    then.push(id);
+                    if !self.others_answer(old, &then) {
+                        return false;
+                    }
+                }
                 (ConfChangeType::AddNode, id)
             }
             // Never the leader itself, and never the last voter.
@@ -2021,8 +2069,13 @@ impl Replica {
         // The default transition with one change is a simple change; any other
         // enters a joint configuration. raft-rs would leave that by itself, but
         // not if the leader changes at the wrong moment, so the leader does.
-        if let MemberChange::Swap(_, old) = change {
-            push(ConfChangeType::RemoveNode, old);
+        let out = match change {
+            MemberChange::Swap(_, old) => Some((ConfChangeType::RemoveNode, old)),
+            MemberChange::Exchange(_, old) => Some((ConfChangeType::AddLearnerNode, old)),
+            _ => None,
+        };
+        if let Some((kind, old)) = out {
+            push(kind, old);
             cc.set_transition(ConfChangeTransition::Explicit);
         }
         self.propose_members(cc, placed)
@@ -2097,10 +2150,32 @@ impl Replica {
         self.node.raft.lead_transferee.is_some()
     }
 
+    /// How long a leader leads before it hands over to a better one, and how
+    /// long it waits after a transfer that failed.
+    fn standing(&self) -> u64 {
+        BALANCE_AFTER_ELECTIONS * self.tuning.election_ticks as u64
+    }
+
+    /// Whether a transfer was tried so lately that another has to wait: each that
+    /// fails holds writes up for an election timeout.
+    pub fn rests(&self) -> bool {
+        self.ticks < self.rests_until
+    }
+
     /// Hand leadership to `to` (graceful shutdown, R-HA-4).
     pub fn transfer_leader(&mut self, to: u64) {
+        self.led_ticks = 0;
+        self.rests_until = self.ticks + self.standing();
         self.revoke_lease_for_transfer();
         // Raft takes no proposal once a transfer is under way.
+        self.hand_over_order();
+        self.node.transfer_leader(to);
+        self.fix_election_timeout();
+    }
+
+    /// Before another term: log what lets its leader go on in the group's order
+    /// without a gap.
+    fn hand_over_order(&mut self) {
         if let Some((e, entries)) = self.order.as_mut().and_then(Ordered::hand_over) {
             let _ = self.log_order(e, entries);
             let last = self.last_index();
@@ -2108,8 +2183,6 @@ impl Replica {
                 o.dropped(last, &[]);
             }
         }
-        self.node.transfer_leader(to);
-        self.fix_election_timeout();
     }
 
     fn revoke_lease_for_transfer(&mut self) {
@@ -2137,11 +2210,12 @@ impl Replica {
                 self.propose_data(data, Waiting::Write(tokens), Some(batch));
                 return;
             }
-            Proposal::CreateKeyspace(t, name, idx, changes, n) => (
+            Proposal::CreateKeyspace(t, name, idx, changes, home, n) => (
                 ipb::command::Cmd::CreateKeyspace(wire::pb::CreateKeyspaceRequest {
                     name,
                     indexes: wire::index_defs_to_pb(&idx),
                     changes: Some(changes),
+                    home,
                 }),
                 Waiting::Admin(t),
                 n,
@@ -2389,6 +2463,32 @@ impl Replica {
     pub fn caught_up(&self, ts: u64, index: u64) -> bool {
         let has_all = |o: &order::Ordered| o.group.has_all(ts);
         !self.order_paused() && self.applied >= index && self.order.as_ref().is_some_and(has_all)
+    }
+
+    /// Whether this replica, which leads an ordered group under a lease, has all
+    /// that a strong read needs. `ts` is what [`order::Group::read_at`] gave it.
+    /// `came` is [`Replica::committed`] as of then, or none if it has to be at
+    /// that timestamp. Else it may get an earlier one, once ([`order::Group::earlier`]).
+    pub fn may_read(
+        &mut self,
+        now_ms: u64,
+        ts: &mut u64,
+        came: &mut Option<u64>,
+        names: Option<&order::Names>,
+    ) -> bool {
+        let applied = self.applied;
+        let Some(o) = self.ordered() else {
+            return false;
+        };
+        if o.readable(*ts, names) {
+            return true;
+        }
+        // Another replica may have applied more than this one, and shown it.
+        if came.take_if(|index| *index <= applied).is_none() {
+            return false;
+        }
+        *ts = o.earlier(now_ms, *ts, names);
+        o.readable(*ts, names)
     }
 
     /// What the node's clock last gave out or saw (R-TXN-7).
@@ -3140,7 +3240,7 @@ impl Replica {
                 let changes = c.changes.unwrap_or(true);
                 let r = self
                     .db
-                    .define_keyspace_at(&c.name, &idx, changes, cmd.groups, at)
+                    .define_keyspace_at(&c.name, &idx, changes, &c.home, cmd.groups, at)
                     .map(drop);
                 if let Err(e) = &r
                     && fatal(e)
@@ -3541,7 +3641,14 @@ mod tests {
             m.set_msg_type(MessageType::MsgAppendResponse);
             (m.from, m.to, m.term, m.index) = (2, 1, r.term(), r.last_index());
             r.step(m);
-            r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+            r.propose(Proposal::CreateKeyspace(
+                1,
+                "k".into(),
+                vec![],
+                true,
+                String::new(),
+                1,
+            ));
             r.handle_ready_with(Some(&mut |m| sent.extend(m)), None)
                 .unwrap();
             sent.extend(r.take_output().messages);
@@ -3582,7 +3689,14 @@ mod tests {
             settle(&mut r);
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         settle(&mut r);
         let put = |pk: u64, v: u8| WriteOp::Put {
             keyspace: "k".into(),
@@ -3912,7 +4026,14 @@ mod tests {
             }
         }
         assert!(r.is_leader());
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         for _ in 0..5 {
             r.handle_ready().unwrap();
         }
@@ -3962,7 +4083,14 @@ mod tests {
         while !r.is_leader() {
             step(&mut r);
         }
-        r.propose(Proposal::CreateKeyspace(1, "k".into(), vec![], true, 1));
+        r.propose(Proposal::CreateKeyspace(
+            1,
+            "k".into(),
+            vec![],
+            true,
+            String::new(),
+            1,
+        ));
         for _ in 0..5 {
             step(&mut r);
         }

@@ -71,7 +71,8 @@ pub const META_INDEX: u16 = 1;
 /// the group that owns it.
 pub const DIRECTORY_INDEX: u16 = 11;
 /// The cluster's nodes (R-REPL-4b): in group [`META_GROUP`]'s system
-/// keyspace, each node's slot → whether it was removed, and its zone.
+/// keyspace, each node's slot → whether it was removed, its zone
+/// and its region.
 pub const NODES_INDEX: u16 = 12;
 /// Where each group's replicas are to be (R-PART-7): in group
 /// [`META_GROUP`]'s system keyspace, group (u32 BE) → its replicas; under

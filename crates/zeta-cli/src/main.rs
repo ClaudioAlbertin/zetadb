@@ -1,8 +1,9 @@
 //! The `zeta` command: operate a Zeta cluster through any of its nodes
 //! (R-REPL-4b, R-HA-5).
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
-use zeta_client::{Client, Node, Shard, ShardReport};
+use zeta_client::{Client, Homes, KeyspaceUse, Node, RegionRisk, Shard, ShardReport};
 
 const USAGE: &str = "\
 usage: zeta [--server ADDR]... COMMAND
@@ -18,6 +19,12 @@ Commands:
                                 as there are nodes. New groups begin empty: see
                                 `shards report` for what to move there. What is
                                 in groups after the Nth goes to the others
+  home                          in which regions the groups are led
+  home REGION...                lead them there, the best first: in the first
+                                that is up; name two if there are three or more
+  home --clear                  lead them anywhere, spread over all nodes
+  home --group G ...            the same for one group, which has the cluster's
+                                home again with --clear
   shards                        which group has each keyspace
   shards report                 what they are used for, which are used together
                                 in transactions, and which moves would help
@@ -27,6 +34,7 @@ Commands:
                                 remove every node of a lost zone; the
                                 surviving nodes, or new nodes started in
                                 NEW-ZONE, hold its replicas
+  region evacuate REGION        remove every node of a region lost for good
 
 Options:
   --server ADDR   a node's client address (host:port); repeat for several.
@@ -37,10 +45,13 @@ enum Command {
     Remove(Vec<u64>),
     Admit(Vec<u64>),
     Evacuate(String),
+    EvacuateRegion(String),
     Replication,
     Replicate(u32),
     Groups,
     SetGroups(u32),
+    Homes,
+    SetHome(Option<u32>, Vec<String>),
     Shards,
     ShardReport,
     MoveShard(String, u32),
@@ -69,7 +80,20 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
             .collect()
     };
     let number = |n: &str| n.parse().map_err(|_| format!("not a number: {n}"));
+    let home = |group: Option<u32>, regions: &[&str]| match regions {
+        ["--clear"] => Ok(Command::SetHome(group, Vec::new())),
+        all if all.is_empty() || all.iter().any(|r| r.starts_with('-')) => {
+            Err("name the regions of the home, the best first, or --clear".to_string())
+        }
+        all => Ok(Command::SetHome(
+            group,
+            all.iter().map(|r| r.to_string()).collect(),
+        )),
+    };
     let cmd = match rest.as_slice() {
+        ["home"] => Command::Homes,
+        ["home", "--group", g, regions @ ..] => home(Some(number(g)?), regions)?,
+        ["home", regions @ ..] => home(None, regions)?,
         ["nodes"] | ["nodes", "list"] => Command::List,
         ["nodes", "remove", s @ ..] => Command::Remove(slots(s)?),
         ["nodes", "admit", s @ ..] => Command::Admit(slots(s)?),
@@ -86,6 +110,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
         ["replication", n] => Command::Replicate(number(n)?),
         ["groups"] => Command::Groups,
         ["groups", n] => Command::SetGroups(number(n)?),
+        ["region", "evacuate", region] => Command::EvacuateRegion((*region).into()),
         ["zone", "evacuate", ..] => {
             return Err("zone evacuate needs --surviving or --to NEW-ZONE".into());
         }
@@ -96,8 +121,8 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Command), String> {
 
 fn print(nodes: &[Node]) {
     println!(
-        "{:>4}  {:<28}  {:<16}  {:>8}  STATE",
-        "SLOT", "ADDRESS", "ZONE", "REPLICAS"
+        "{:>4}  {:<28}  {:<16}  {:<16}  {:>8}  STATE",
+        "SLOT", "ADDRESS", "REGION", "ZONE", "REPLICAS"
     );
     for n in nodes {
         let state = match (n.removed, n.member, n.live) {
@@ -116,13 +141,66 @@ fn print(nodes: &[Node]) {
             }
         };
         println!(
-            "{:>4}  {:<28}  {:<16}  {:>8}  {state}",
+            "{:>4}  {:<28}  {:<16}  {:<16}  {:>8}  {state}",
             n.slot,
             or(&n.addr),
+            or(&n.region),
             or(&n.zone),
             n.replicas
         );
     }
+}
+
+fn print_homes(homes: &Homes) {
+    if homes.cluster.is_empty() && homes.groups.is_empty() {
+        println!("none: leaders are spread over all nodes");
+        return;
+    }
+    let print = |of: &str, regions: &[String]| match regions {
+        [] => println!("{of:<10}  anywhere"),
+        r => println!("{of:<10}  {}", r.join(", ")),
+    };
+    print("cluster", &homes.cluster);
+    for (group, regions) in &homes.groups {
+        print(&format!("group {group}"), regions);
+    }
+}
+
+/// What is not as it should be, in a cluster over several regions.
+fn warnings(nodes: &[Node], homes: &Homes, risks: &[RegionRisk]) -> Vec<String> {
+    let stay = || nodes.iter().filter(|n| !n.removed);
+    let named = stay().filter(|n| !n.region.is_empty());
+    let regions: BTreeSet<&str> = named.map(|n| n.region.as_str()).collect();
+    if regions.len() < 2 {
+        return Vec::new();
+    }
+    let list = |all: &mut dyn Iterator<Item = u64>| -> String {
+        let all: Vec<String> = all.map(|n| n.to_string()).collect();
+        all.join(", ")
+    };
+    let mut out = Vec::new();
+    let silent = list(&mut stay().filter(|n| n.region.is_empty()).map(|n| n.slot));
+    if !silent.is_empty() {
+        out.push(format!(
+            "Nodes that did not say their region: {silent}. Until they do, they get no \
+             replicas, or if they have some, replicas do not go by region. Set ZETA_REGION."
+        ));
+    }
+    if homes.cluster.is_empty() {
+        out.push(
+            "The cluster has no home, so groups are led in any region, and requests cross \
+             regions. Name the regions to lead them in, the best first: zeta home REGION..."
+                .into(),
+        );
+    }
+    for r in risks {
+        let groups = list(&mut r.groups.iter().map(|g| u64::from(*g)));
+        out.push(format!(
+            "Losing region {} would stop groups {groups}.",
+            r.region
+        ));
+    }
+    out
 }
 
 fn print_shards(shards: &[Shard]) {
@@ -131,6 +209,64 @@ fn print_shards(shards: &[Shard]) {
         let to = s.moving_to.map(|g| format!("  (on its way to {g})"));
         println!("{:>5}  {}{}", s.group, s.keyspace, to.unwrap_or_default());
     }
+}
+
+/// Where requests come from, and what would lead a keyspace nearer to them.
+fn from(uses: &[KeyspaceUse]) -> String {
+    use std::fmt::Write;
+    if uses.is_empty() {
+        return String::new();
+    }
+    let or = |s: &str| if s.is_empty() { "-" } else { s }.to_string();
+    let widest = |of: fn(&KeyspaceUse) -> &str, title: &str| {
+        let all = uses.iter().map(|u| of(u).chars().count());
+        all.chain([title.len()]).max().unwrap_or(0)
+    };
+    let (k, l) = (
+        widest(|u| &u.keyspace, "KEYSPACE"),
+        widest(|u| &u.led_in, "LED IN"),
+    );
+    let mut s = format!(
+        "\nWhere requests come from:\n\n{:<k$}  {:<l$}  FROM\n",
+        "KEYSPACE", "LED IN"
+    );
+    let mut advice = String::new();
+    // Writing to a string does not fail.
+    for u in uses {
+        let all: f64 = u.regions.iter().map(|(_, n)| n).sum();
+        let part = |(region, n): &(String, f64)| format!("{region} {:.0} %", n / all * 100.0);
+        let parts: Vec<_> = u.regions.iter().map(part).collect();
+        let (name, led_in) = (&u.keyspace, or(&u.led_in));
+        let _ = writeln!(s, "{name:<k$}  {led_in:<l$}  {}", parts.join(", "));
+        let there = u.regions.iter().find(|(r, _)| *r == u.led_in);
+        let there = there.map_or(0.0, |(_, n)| *n);
+        let Some((region, _)) = u.regions.first().filter(|(_, n)| *n > there) else {
+            continue;
+        };
+        if u.led_in.is_empty() {
+            continue;
+        }
+        let _ = write!(advice, "\n{name} is used mostly in {region}. ");
+        let _ = match u.nearer {
+            _ if u.moving => writeln!(advice, "It is on its way to another group."),
+            Some(g) if g == u.group => {
+                writeln!(
+                    advice,
+                    "Its group {g} has its home there, but is led elsewhere now."
+                )
+            }
+            Some(g) => writeln!(
+                advice,
+                "Group {g} has its home there:\n  zeta shards move {name} {g}"
+            ),
+            None => writeln!(
+                advice,
+                "No group has its home there. To give one a home, and then move it there:\n  \
+                 zeta home --group N {region} SECOND-REGION"
+            ),
+        };
+    }
+    s + &advice
 }
 
 /// Rates are estimates from a sample, so without digits after the point.
@@ -174,6 +310,7 @@ fn report(r: &ShardReport) -> String {
             r.other
         );
     }
+    s += &from(&r.from);
     s += match r.moves.is_empty() {
         true => "\nNo single move would help much.\n",
         false => "\nMoves that would help, each on its own:\n",
@@ -224,10 +361,29 @@ async fn main() -> ExitCode {
     };
     let c = c.admin();
     let r = match cmd {
-        Command::List => c.nodes().await.map(|n| print(&n)),
+        Command::List => {
+            async {
+                let nodes = c.nodes().await?;
+                print(&nodes);
+                for w in warnings(&nodes, &c.homes().await?, &c.region_risks().await?) {
+                    eprintln!("\n{w}");
+                }
+                Ok(())
+            }
+            .await
+        }
+        Command::Homes => c.homes().await.map(|h| print_homes(&h)),
+        Command::SetHome(group, regions) => {
+            let regions: Vec<&str> = regions.iter().map(String::as_str).collect();
+            match group {
+                Some(g) => c.set_group_home(g, &regions).await,
+                None => c.set_home(&regions).await,
+            }
+        }
         Command::Remove(s) => c.remove_nodes(&s).await.map(|n| print(&n)),
         Command::Admit(s) => c.admit_nodes(&s).await.map(|n| print(&n)),
         Command::Evacuate(z) => c.evacuate_zone(&z).await.map(|n| print(&n)),
+        Command::EvacuateRegion(r) => c.evacuate_region(&r).await.map(|n| print(&n)),
         Command::Replication => c.replication_factor().await.map(|n| println!("{n}")),
         Command::Replicate(n) => c.set_replication_factor(n).await,
         Command::Groups => c.groups().await.map(|n| println!("{n}")),
@@ -290,9 +446,75 @@ mod tests {
             Command::SetGroups(6)
         ));
         assert!(parse(&args("groups x")).is_err());
+        let home = |s: &str| match parse(&args(s)).map(|c| c.1) {
+            Ok(Command::SetHome(group, regions)) => Some((group, regions.join(" "))),
+            _ => None,
+        };
+        assert!(matches!(parse(&args("home")).unwrap().1, Command::Homes));
+        assert_eq!(home("home a b"), Some((None, "a b".into())));
+        assert_eq!(home("home --group 2 b a"), Some((Some(2), "b a".into())));
+        assert_eq!(home("home --clear"), Some((None, String::new())));
+        assert_eq!(
+            home("home --group 2 --clear"),
+            Some((Some(2), String::new()))
+        );
+        for bad in [
+            "home --group 2",
+            "home --group",
+            "home --group x a",
+            "home a --clear",
+        ] {
+            assert_eq!(home(bad), None, "{bad}");
+        }
         assert!(parse(&args("zone evacuate b")).is_err());
+        assert!(matches!(
+            parse(&args("region evacuate r")).unwrap().1,
+            Command::EvacuateRegion(r) if r == "r"
+        ));
+        assert!(parse(&args("region evacuate")).is_err());
         assert!(parse(&args("nodes remove")).is_err());
         assert!(parse(&args("nodes remove x")).is_err());
         assert!(parse(&args("frobnicate")).is_err());
+    }
+
+    // spec: R-OBS-7
+    #[test]
+    fn says_where_requests_come_from() {
+        assert_eq!(from(&[]), "");
+        let of = |name: &str, regions: &[(&str, f64)]| {
+            let mut u = KeyspaceUse::default();
+            (u.keyspace, u.group, u.led_in) = (name.into(), 1, "eu".into());
+            u.regions = regions.iter().map(|(r, n)| (r.to_string(), *n)).collect();
+            u
+        };
+        let away = &[("us", 91.0), ("eu", 9.0)][..];
+        let mut uses = ["orders", "stock", "bids", "carts"].map(|k| of(k, away));
+        (uses[0].nearer, uses[1].nearer) = (Some(2), Some(1));
+        uses[3].moving = true;
+        let mut lost = of("lost", away);
+        lost.led_in = String::new();
+        let uses = [&uses[..], &[of("accounts", &[("eu", 5.0)]), lost]].concat();
+        let want = "
+Where requests come from:
+
+KEYSPACE  LED IN  FROM
+orders    eu      us 91 %, eu 9 %
+stock     eu      us 91 %, eu 9 %
+bids      eu      us 91 %, eu 9 %
+carts     eu      us 91 %, eu 9 %
+accounts  eu      eu 100 %
+lost      -       us 91 %, eu 9 %
+
+orders is used mostly in us. Group 2 has its home there:
+  zeta shards move orders 2
+
+stock is used mostly in us. Its group 1 has its home there, but is led elsewhere now.
+
+bids is used mostly in us. No group has its home there. To give one a home, and then move it there:
+  zeta home --group N us SECOND-REGION
+
+carts is used mostly in us. It is on its way to another group.
+";
+        assert_eq!(from(&uses), want);
     }
 }

@@ -1758,3 +1758,26 @@ An experiment without leaders did twice as many scans, as all three nodes ran th
 - **An index with the timestamp.** In an idle group a follower learns only once a second that nothing comes before a timestamp.
 - **The cursor names the node,** which holds the snapshot. A hash of the scan sent all scans of one shape to one node.
 - **Given up:** a strong scan whose pages a load balancer spreads has only the history window, unless the leader served its first page.
+
+## E-0349 · 2026-12-31 · Decision · Regions: one home for all leaders, and a region for each node
+
+The owner approved [proposals/regions.md](proposals/regions.md), which has what was rejected and why: over three regions, all leaders beside the application, and copies as 2+2+1, or 1+1+1 in three near regions as the affordable start.
+
+- **New settings,** `ZETA_REGION` for nodes and `ZETA_ZONE` for clients, as only the platform knows them. Kubernetes fills them in. A region cannot be told from a zone's name, as each cloud has names of its own.
+- **Learned:** the simulator's ticks are ten times as fast as real ones, so its usual delays are already round trips of 20 to 300 ms.
+
+## E-0350 · 2026-12-31 · Decision · Homes, and leaders that return under load
+
+Groups are led in the first region of a list that has a node which can take over (R-PART-9). The owner approved this with E-0349. Rejected: a home worked out from measured distances, which do not say where the application runs, and a zone as the home.
+
+- **The table of placements carries the order,** so nodes need no rule about regions, and two nodes that disagree can see whose table is older.
+- **Asking for the whole log kept leaders away for good.** In the simulation, under constant writes and with 3 to 7 ms between regions, they never returned. With what the log held one heartbeat ago they were home in about a third of a simulated second, ten times that in real time.
+- **A failed transfer cost the lease for the rest of the term.** The leader now has itself elected anew. Without that, it needed over 50 more rounds for its reads in the test.
+
+## E-0351 · 2026-12-31 · Decision · A strong read leaves out what nobody can have seen
+
+A strong read took the present time and waited for every open write before it, about one commit on a busy group. Over regions that is 22 ms or more. Now, if it would have to wait, it reads just before the first open write (R-TXN-7), as the owner approved with [proposals/regions.md](proposals/regions.md).
+
+- **"In the log of a majority" is the test,** not "applied by the leader": a follower can apply a write and show it before the leader does.
+- **Found by a test and a review:** how far back such a time lies needs a limit. After a group was without a leader, its last place is older than the history, so a scan failed at its second page.
+- **A group must have the shard before the read gets its time.** Otherwise it could be from before the shard's last writes in its former group.

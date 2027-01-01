@@ -210,6 +210,8 @@ struct Read {
     started: u64,
     /// It scans the shard too.
     all: bool,
+    /// See [`Replica::may_read`].
+    came: Option<u64>,
 }
 
 /// A consumer of a shard's change feed, and the records it has.
@@ -247,6 +249,9 @@ struct Sim {
     place: Vec<u32>,
     /// If replicas move.
     mover: Option<Mover>,
+    /// If leaders go to other nodes by themselves: what decides which of their
+    /// transfers fail.
+    balance: Option<SimRng>,
     limits: Limits,
     /// The node that nobody hears, until when.
     cut: Option<(usize, u64)>,
@@ -264,6 +269,8 @@ struct Sim {
     reads: Vec<(Read, Option<Record>)>,
     /// What a shard's records are said to be at a timestamp, and by whom.
     states: Vec<(u32, u64, Vec<Record>, &'static str)>,
+    /// When somebody saw a shard's records, all or one, as of which timestamp.
+    seen: Vec<(u64, u32, Option<Name>, u64)>,
     consumers: Vec<Consumer>,
     /// Each shard's records when its first group began to order.
     first: Vec<Option<(u64, Vec<Record>)>>,
@@ -368,6 +375,7 @@ impl Sim {
             busy: None,
             calm: true,
             late_at,
+            balance: None,
             logs: vec![BTreeMap::new(); ALL as usize],
             txns: BTreeMap::new(),
             sessions,
@@ -375,6 +383,7 @@ impl Sim {
             following: Vec::new(),
             reads: Vec::new(),
             states: Vec::new(),
+            seen: Vec::new(),
             consumers: (0..SHARDS).map(|_| Consumer::default()).collect(),
             first: vec![None; SHARDS as usize],
             stats: Stats::new(),
@@ -622,6 +631,14 @@ impl Sim {
             return;
         }
         for m in out.messages {
+            let transfer =
+                !self.calm && m.get_msg_type() == raft::eraftpb::MessageType::MsgTimeoutNow;
+            if let Some(rng) = self.balance.as_mut().filter(|_| transfer)
+                && rng.chance(1, 2)
+            {
+                self.stat("lost transfers");
+                continue;
+            }
             if let Some(ms) = self.delay() {
                 self.after(ms, Event::Raft(node, g, m, clock));
             }
@@ -681,8 +698,24 @@ impl Sim {
             }
             for g in 0..ALL {
                 let runs = tick && !self.busy(i, g);
+                // Another node is to lead each group every few seconds.
+                let first = (self.now / 1_500 + u64::from(g)) % self.nodes.len() as u64;
+                let order = |voters: &[u64]| {
+                    let mut all = voters.to_vec();
+                    all.sort_by_key(|id| (slot_of(*id) <= first, *id));
+                    all
+                };
+                let (mut went, mut again) = (false, false);
                 if let Some(mut r) = self.replica(i, g).filter(|_| runs) {
                     r.tick();
+                    let term = r.term();
+                    went = self.balance.is_some() && r.balance(order);
+                    again = r.term() > term;
+                }
+                for (what, did) in [("went to a better node", went), ("terms renewed", again)] {
+                    if did {
+                        self.stat(what);
+                    }
                 }
                 self.ready(i, g);
             }
@@ -704,6 +737,7 @@ impl Sim {
         let Some(mut m) = self.mover.take() else {
             // All of them stay as they are.
             let node = |n: &Node| placement::Node {
+                region: String::new(),
                 id: n.id,
                 zone: String::new(),
                 removed: false,
@@ -838,7 +872,7 @@ impl Sim {
             let g = self.rng.range(0, MOST.into()) as u32;
             let Some(i) = self.leader(g) else { return };
             let mut r = self.replica(i, g).unwrap();
-            if let Some(to) = r.transfer_target() {
+            if let Some(to) = r.transfer_target(<[u64]>::to_vec) {
                 r.transfer_leader(to);
                 drop(r);
                 self.stat("transfers");
@@ -1243,7 +1277,7 @@ impl Sim {
             let Some(mut r) = self.replica(node, group) else {
                 return;
             };
-            let term = r.term();
+            let (term, came) = (r.term(), r.committed());
             let Some(at) = r.ordered().and_then(|o| o.read_at(now, None)) else {
                 return;
             };
@@ -1261,11 +1295,14 @@ impl Sim {
                 },
                 started,
                 all: false,
+                came: Some(came),
             });
         }
+        let one = reads.len() == 1;
         for r in &mut reads {
             r.ts = ts;
             r.all = self.rng.chance(1, 3);
+            r.came = r.came.filter(|_| one);
         }
         let ms = self.rng.range(1, 9);
         self.after(ms, Event::Reads(reads));
@@ -1324,6 +1361,7 @@ impl Sim {
             name,
             started,
             all,
+            came: None,
         };
         if all {
             let records = scan(&at, shard);
@@ -1335,12 +1373,18 @@ impl Sim {
             self.stat("aside by a unique key");
         }
         self.stat("aside");
+        self.saw(r, saw);
+    }
+
+    fn saw(&mut self, r: Read, saw: Option<Record>) {
+        let name = (!r.all).then(|| r.name.clone());
+        self.seen.push((self.now, r.shard, name, r.ts));
         self.reads.push((r, saw));
     }
 
     fn try_reads(&mut self) {
         let now = self.now;
-        for r in std::mem::take(&mut self.waiting_reads) {
+        for mut r in std::mem::take(&mut self.waiting_reads) {
             let Some(mut l) = self.replica(r.node, r.group) else {
                 continue;
             };
@@ -1349,22 +1393,37 @@ impl Sim {
             }
             let names = Names::from([r.name.clone()]);
             let lease = l.has_lease();
-            let Some(o) = l.ordered() else { continue };
-            if !o.leads() {
+            if !l.orders() {
                 continue;
             }
             if !lease && r.started + 1_000 < now {
                 // A leader that began to hand over gets none in this term.
                 continue;
             }
-            if !lease || !o.readable(r.ts, (!r.all).then_some(&names)) {
-                drop(l);
+            let clock = now + self.nodes[r.node].skew;
+            let (ts, came) = (r.ts, r.came);
+            let wanted = (!r.all).then_some(&names);
+            if came.is_some() {
+                // Had it come when more was committed than is applied, another
+                // replica could have shown that already.
+                let (mut at, mut more) = (ts, Some(l.applied() + 1));
+                l.may_read(clock, &mut at, &mut more, wanted);
+                assert_eq!((at, more), (ts, Some(l.applied() + 1)));
+            }
+            let ready = lease && l.may_read(clock, &mut r.ts, &mut r.came, wanted);
+            let index = l.order_reads().index();
+            let db = l.db().clone();
+            drop(l);
+            if came != r.came {
+                self.stat(match ready {
+                    true if r.ts < ts => "reads just before what is open",
+                    _ => "reads that wait on",
+                });
+            }
+            if !ready {
                 self.waiting_reads.push(r);
                 continue;
             }
-            let index = o.reads().index();
-            let db = l.db().clone();
-            drop(l);
             if r.all {
                 self.follow(&r, index);
             }
@@ -1381,7 +1440,7 @@ impl Sim {
                 None => at.get(&r.name.keyspace, &r.name.key),
                 Some(i) => at.get_by(&r.name.keyspace, i, &r.name.key),
             };
-            self.reads.push((r, saw.unwrap()));
+            self.saw(r, saw.unwrap());
         }
     }
 
@@ -1450,7 +1509,8 @@ impl Sim {
             let all = scan(&at, r.shard);
             self.states
                 .push((r.shard, r.ts, all, "scans at a follower"));
-            self.reads.push((r.clone(), saw.unwrap()));
+            let r = r.clone();
+            self.saw(r, saw.unwrap());
             // The next page, some time later.
             if self.rng.chance(1, 3) {
                 let ms = self.rng.range(1, 50);
@@ -1479,6 +1539,8 @@ impl Sim {
         let (first, _) = self.first[s as usize].as_ref().unwrap();
         if let Some(seen) = records(&db, s, ts).filter(|_| ts >= *first) {
             self.states.push((s, ts, seen, "a read at a replica"));
+            // It could have been shown all that it has.
+            self.seen.push((self.now, s, None, ts + back));
         }
     }
 
@@ -1572,7 +1634,14 @@ impl Sim {
                     // In this order, so that each group's is in its group.
                     let mut r = self.replica(l, META).unwrap();
                     let p = (u64::MAX, keyspace(g), indexes().to_vec(), true, GROUPS + 1);
-                    r.propose(Proposal::CreateKeyspace(p.0, p.1, p.2, p.3, p.4));
+                    r.propose(Proposal::CreateKeyspace(
+                        p.0,
+                        p.1,
+                        p.2,
+                        p.3,
+                        String::new(),
+                        p.4,
+                    ));
                     drop(r);
                     self.ready(l, META);
                 }
@@ -1894,12 +1963,20 @@ impl Sim {
         for (r, saw) in &self.reads {
             *self.stats.entry("strong reads").or_default() += 1;
             let m = at(r.shard, r.ts);
-            let is = match &r.name.index {
-                None => m.get(&r.name.keyspace, &r.name.key).unwrap(),
-                Some(i) => m.get_by(&r.name.keyspace, i, &r.name.key).unwrap(),
-            };
+            let is = see(&m, &r.name);
             let is = is.map(|r| placed_record(r, &places));
             assert_eq!(*saw, is, "read at {} of {:?}", r.ts, r.name);
+            // Not older than what anybody saw before it began.
+            let same = |n: &Option<Name>| n.as_ref().is_none_or(|n| *n == r.name);
+            let before = self
+                .seen
+                .iter()
+                .filter(|(at, s, n, _)| *at < r.started && *s == r.shard && same(n));
+            if let Some(ts) = before.map(|(.., ts)| *ts).max().filter(|ts| *ts > r.ts) {
+                let is = see(&at(r.shard, ts), &r.name);
+                let is = is.map(|r| placed_record(r, &places));
+                assert_eq!(*saw, is, "read at {}, behind {ts}", r.ts);
+            }
         }
         for i in 0..self.nodes.len() {
             for g in (0..MOST).filter(|g| self.holds(i, *g)).collect::<Vec<_>>() {
@@ -2102,6 +2179,13 @@ impl Sim {
     }
 }
 
+fn see(m: &Model, name: &Name) -> Option<Record> {
+    match &name.index {
+        None => m.get(&name.keyspace, &name.key).unwrap(),
+        Some(i) => m.get_by(&name.keyspace, i, &name.key).unwrap(),
+    }
+}
+
 /// What the agreed logs say.
 #[derive(Default)]
 struct Logged {
@@ -2277,6 +2361,8 @@ fn ordered_groups_run_on_raft_and_the_engine() {
             ("named a late index", 20),
             ("failed before a late index", 5),
             ("strong reads", 200),
+            ("reads just before what is open", 20),
+            ("reads that wait on", 20),
             ("scans", 50),
             ("aside", 100),
             ("scans aside", 20),
@@ -2309,6 +2395,27 @@ fn ordered_groups_on_some_of_the_nodes() {
             ("happened in several groups", 40),
             ("crashes", 25),
             ("strong reads", 100),
+        ],
+    );
+}
+
+/// The same while leaders go to the nodes that are to lead, and half of their
+/// transfers fail.
+// spec: R-PART-5, R-PART-9, R-HA-2, R-TXN-6, R-CONS-1, R-CONS-3, R-VER-2, R-VER-3
+#[test]
+fn ordered_groups_whose_leaders_go_elsewhere() {
+    let stats = run_with(60, 3, false, |s| {
+        s.balance = Some(SimRng::new(s.seed ^ 0x6c65_6164));
+    });
+    met(
+        &stats,
+        &[
+            ("happened", 500),
+            ("happened in several groups", 40),
+            ("strong reads", 100),
+            ("went to a better node", 100),
+            ("lost transfers", 50),
+            ("terms renewed", 30),
         ],
     );
 }
@@ -2359,9 +2466,17 @@ fn shards_move_while_replicas_do() {
 }
 
 fn run(count: u64, nodes: usize, moves: bool) -> Stats {
+    run_with(count, nodes, moves, |_| {})
+}
+
+fn run_with(count: u64, nodes: usize, moves: bool, set: fn(&mut Sim)) -> Stats {
     let mut stats = Stats::new();
     for seed in seeds(count) {
-        let run = std::panic::catch_unwind(|| Sim::new(seed, nodes, moves).run());
+        let run = std::panic::catch_unwind(|| {
+            let mut sim = Sim::new(seed, nodes, moves);
+            set(&mut sim);
+            sim.run()
+        });
         match run {
             Ok(s) => {
                 for (k, n) in s {

@@ -156,6 +156,7 @@ impl NetMsg {
 // were wiped as its incarnation ([`slot_of`]). A wiped node comes back as
 // a new replica that joins the group (E-0113), as the server's nodes do.
 use zeta_replica::membership::{Members, SLOT_BITS, must_hand_off, plan_member_change, slot_of};
+use zeta_replica::sites::Sites;
 
 /// Seeds that run with `Ack::Memory` (E-0185).
 fn acks_memory(seed: u64) -> bool {
@@ -1356,6 +1357,8 @@ impl Sim {
         }
         let change = plan_member_change(
             NODES as usize,
+            &Sites::default(),
+            &[],
             &voters,
             &learners,
             view,
@@ -2221,6 +2224,7 @@ impl Sim {
                             KS.into(),
                             vec![IndexDef::new(UNIQ, true)],
                             true,
+                            String::new(),
                             // One group, the meta group: placed there.
                             1,
                         ));
@@ -3442,7 +3446,14 @@ fn lone_voter_run(seed: u64) -> (u64, u64) {
             if i == 0 && r.is_leader() && faults && rng.chance(1, 3) {
                 token += 1;
                 if token == 1 || r.db().catalog_version() == 0 {
-                    r.propose(Proposal::CreateKeyspace(token, KS.into(), vec![], true, 1));
+                    r.propose(Proposal::CreateKeyspace(
+                        token,
+                        KS.into(),
+                        vec![],
+                        true,
+                        String::new(),
+                        1,
+                    ));
                 } else {
                     // No two writes are the same.
                     let op = BatchOp::Write(WriteOp::Put {

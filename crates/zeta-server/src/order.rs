@@ -481,8 +481,8 @@ pub(crate) enum Records<'a> {
     Of(&'a str, &'a [Tuple]),
     /// The one that a unique index has under a key.
     By(&'a str, &'a str, &'a Tuple),
-    /// Any.
-    All,
+    /// Any of a keyspace.
+    All(&'a str),
 }
 
 impl Records<'_> {
@@ -495,7 +495,7 @@ impl Records<'_> {
         match self {
             Records::Of(ks, keys) => Some(keys.iter().map(|k| name(ks, None, k)).collect()),
             Records::By(ks, index, k) => Some([name(ks, Some(index), k)].into()),
-            Records::All => None,
+            Records::All(_) => None,
         }
     }
 }
@@ -855,7 +855,7 @@ fn read_aside(ctx: &Ctx, group: u32, records: Records<'_>) -> Option<u64> {
             let all: Vec<u64> = all.iter().map(|k| key(ks, None, k)).collect();
             reads.read_at(wall, Some(&all))
         }
-        Records::By(..) | Records::All => reads.read_at(wall, None),
+        Records::By(..) | Records::All(_) => reads.read_at(wall, None),
     }?;
     gate.held(ticket, now()).then_some(ts)
 }
@@ -865,11 +865,24 @@ fn read_aside(ctx: &Ctx, group: u32, records: Records<'_>) -> Option<u64> {
 /// one goes on with.
 pub(crate) async fn read_ts(
     ctx: &Ctx,
+    db: &zeta_core::Db,
     group: u32,
     records: Records<'_>,
     at: Option<u64>,
     deadline: Instant,
 ) -> Result<u64, Error> {
+    // If the group is only about to get the shard, the timestamp could be from
+    // before the last writes that it had in its former group (R-PART-8).
+    let (Records::Of(ks, _) | Records::By(ks, ..) | Records::All(ks)) = records;
+    if let Err(missing) = db.catalog().get(ks) {
+        // A node without a replica never gets it: whoever asked has to go elsewhere.
+        return Err(match ctx.leads(group) {
+            true => missing,
+            false => Error::NotLeader {
+                leader: ctx.leader_addr(group),
+            },
+        });
+    }
     if at.is_none()
         && let Some(ts) = read_aside(ctx, group, records)
     {

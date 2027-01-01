@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,9 +35,18 @@ const (
 	// replySlack is how long past the deadline it sent to wait for the
 	// server's answer, for the trip back.
 	replySlack = 250 * time.Millisecond
-	// maxSilence is how long a connection with requests on it may bring
-	// nothing before a call given up by its context counts it as broken.
+	// maxSilence is how long a connection with requests on it may bring nothing
+	// before it counts as broken: a machine that vanishes does not close it.
+	// After half of that, the node is asked something that it answers at
+	// once, as a request may well take longer.
 	maxSilence = time.Second
+	// What this machine sends may wait in its buffers behind up to about
+	// buffered bytes, and get away as slowly as slowest of them in a second.
+	buffered = 4 << 20
+	slowest  = 1 << 20
+	// writeChunk is the most that is written at once, so that a slow write shows
+	// that it goes on.
+	writeChunk = 64 << 10
 	// sendQueue is how many frames wait for a connection's writer at most.
 	sendQueue = 4096
 )
@@ -46,7 +56,7 @@ const (
 type conn struct {
 	addr   string
 	nc     net.Conn
-	frames chan []byte
+	frames chan frame
 	// done is closed with the connection.
 	done chan struct{}
 	// maxRequest is the largest request the node takes; 0 until asked. It is
@@ -60,9 +70,28 @@ type conn struct {
 	nextID  uint64
 	// retired: closes once nothing is pending.
 	retired bool
-	// silentSince is when the first request was sent since the last
-	// answer; zero if none was.
+	// silentSince is since when the node owes an answer without having sent
+	// anything; zero if it owes none.
 	silentSince time.Time
+	// asked is when the node was asked for a sign of life, and answerBy, once
+	// that is on its way, by when there has to be one; zero if it was not.
+	asked, answerBy time.Time
+	// unheard is how many bytes were sent since the node was last heard.
+	unheard int
+	// due is when watch was to run.
+	due time.Time
+	// wrote is when some of a write that goes on was last taken.
+	wrote time.Time
+	// watched fires when the connection is to be looked at next; nil until the
+	// node first owes something. watching says whether it is set.
+	watched  *time.Timer
+	watching bool
+}
+
+// frame is a request on its way to the writer. asks is one for a sign of life.
+type frame struct {
+	bytes []byte
+	asks  bool
 }
 
 // callError is a request's failure on one connection.
@@ -86,7 +115,7 @@ func openConn(addr string) (*conn, error) {
 	c := &conn{
 		addr:    addr,
 		nc:      nc,
-		frames:  make(chan []byte, sendQueue),
+		frames:  make(chan frame, sendQueue),
 		done:    make(chan struct{}),
 		pending: make(map[uint64]chan *pb.Response),
 	}
@@ -99,41 +128,173 @@ func (c *conn) write() {
 	defer c.close()
 	w := bufio.NewWriterSize(c.nc, 64<<10)
 	for {
+		var f frame
 		select {
-		case f := <-c.frames:
-			if _, err := w.Write(f); err != nil {
-				return
-			}
+		case f = <-c.frames:
 		case <-c.done:
 			return
 		}
+		for chunk := range slices.Chunk(f.bytes, writeChunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			c.mu.Lock()
+			c.unheard += len(chunk)
+			if len(f.bytes) > writeChunk {
+				c.wrote = time.Now()
+			}
+			c.mu.Unlock()
+		}
 		// Flush once no more frames wait.
-		if len(c.frames) == 0 {
+		if len(c.frames) == 0 || f.asks {
 			if err := w.Flush(); err != nil {
 				return
 			}
+		}
+		if f.asks {
+			c.mu.Lock()
+			c.askedOutLocked()
+			c.mu.Unlock()
 		}
 	}
 }
 
 func (c *conn) read() {
 	defer c.close()
-	r := bufio.NewReaderSize(c.nc, 64<<10)
+	r := bufio.NewReaderSize(heard{c}, 64<<10)
 	for {
 		resp, err := readResponse(r)
 		if err != nil {
 			return
 		}
 		c.mu.Lock()
-		c.silentSince = time.Time{}
 		// Before removing it, which may close the connection. It has room:
 		// each request gets one answer.
 		if reply := c.pending[resp.GetId()]; reply != nil {
 			reply <- resp
 			c.removeLocked(resp.GetId())
 		}
+		c.heardLocked()
 		c.mu.Unlock()
 	}
+}
+
+// heard is what a connection reads from, which notes that something came: an
+// answer may be long, and take its time.
+type heard struct{ c *conn }
+
+func (h heard) Read(p []byte) (int, error) {
+	n, err := h.c.nc.Read(p)
+	if n > 0 {
+		h.c.mu.Lock()
+		h.c.heardLocked()
+		h.c.mu.Unlock()
+	}
+	return n, err
+}
+
+// heardLocked notes that something came from the node.
+func (c *conn) heardLocked() {
+	c.asked, c.answerBy, c.silentSince = time.Time{}, time.Time{}, time.Time{}
+	c.unheard = 0
+	if len(c.pending) > 0 {
+		c.owesLocked()
+	}
+}
+
+// owesLocked notes that the node owes an answer from now on.
+func (c *conn) owesLocked() {
+	c.silentSince = time.Now()
+	if c.watching {
+		return
+	}
+	c.watching = true
+	c.due = c.silentSince.Add(maxSilence / 2)
+	if c.watched == nil {
+		c.watched = time.AfterFunc(maxSilence/2, c.watch)
+	} else {
+		c.watched.Reset(maxSilence / 2)
+	}
+}
+
+// askedOutLocked notes that the request for a sign of life was sent, behind all
+// else.
+func (c *conn) askedOutLocked() {
+	if c.asked.IsZero() {
+		return
+	}
+	ahead := time.Duration(min(c.unheard, buffered))
+	c.answerBy = time.Now().Add(maxSilence/2 + ahead*time.Second/slowest)
+}
+
+// watch asks the node for a sign of life if it owes an answer and is silent, and
+// gives the connection up if there is none. Its calls then end as on one that
+// was closed.
+func (c *conn) watch() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watching = false
+	if c.pending == nil || c.silentSince.IsZero() {
+		return // owesLocked starts it again.
+	}
+	now := time.Now()
+	next := c.nextLocked()
+	if !now.Before(next) {
+		switch {
+		case c.asked.IsZero():
+			c.askLocked()
+			next = c.nextLocked()
+		case now.After(c.due.Add(maxSilence / 4)):
+			// This process did not run, so it may have an answer it has yet to
+			// see.
+			next = now.Add(maxSilence / 4)
+		default:
+			c.closeLocked()
+			return
+		}
+	}
+	c.watching = true
+	c.due = next
+	c.watched.Reset(next.Sub(now))
+}
+
+// askLocked asks the node for a sign of life.
+func (c *conn) askLocked() {
+	// No call has this id, so nobody gets the answer.
+	ask := &pb.Request{
+		NoForward: true,
+		TimeoutMs: millis32(maxSilence, 1),
+		Op:        &pb.Request_Topology{Topology: &pb.TopologyRequest{}},
+	}
+	// Invariant: such a request can be encoded.
+	if b, err := encodeFrame(ask); err == nil {
+		select {
+		case c.frames <- frame{bytes: b, asks: true}:
+		default: // If so many wait to be sent, what is written now tells.
+		}
+	}
+	c.asked = time.Now()
+}
+
+// nextLocked returns when to look at the connection next, as the node owes an
+// answer: when to ask it, or when to give it up.
+func (c *conn) nextLocked() time.Time {
+	if c.asked.IsZero() {
+		return c.silentSince.Add(maxSilence / 2)
+	}
+	end := c.answerBy
+	if end.IsZero() {
+		// Behind a write that takes long, that has to go on.
+		end = c.asked
+		if c.wrote.After(end) {
+			end = c.wrote
+		}
+		end = end.Add(maxSilence)
+	}
+	if least := c.silentSince.Add(maxSilence); least.After(end) {
+		return least
+	}
+	return end
 }
 
 // readResponse reads the next frame, which must hold a response. An error
@@ -196,6 +357,9 @@ func (c *conn) close() {
 func (c *conn) closeLocked() {
 	if c.pending != nil {
 		c.pending = nil
+		if c.watched != nil {
+			c.watched.Stop()
+		}
 		close(c.done)
 		c.nc.Close()
 	}
@@ -263,6 +427,9 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	c.nextID++
 	id := c.nextID
 	c.pending[id] = reply
+	if c.silentSince.IsZero() {
+		c.owesLocked()
+	}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -274,27 +441,21 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	// This client follows leaders itself: redirect it, never forward.
 	req.NoForward = true
 	req.TimeoutMs = millis32(timeout, 1)
-	frame, err := encodeFrame(req)
+	encoded, err := encodeFrame(req)
 	if err != nil {
 		return nil, &callError{err: err, healthy: true}
 	}
 	timer := time.NewTimer(timeout + replySlack)
 	defer timer.Stop()
 	select {
-	case c.frames <- frame:
+	case c.frames <- frame{bytes: encoded}:
 	case <-c.done:
 		return nil, &callError{err: unavailable("connection closed")}
 	case <-ctx.Done():
-		return nil, &callError{err: unavailable("not sent in time"), healthy: !c.silent()}
+		return nil, &callError{err: unavailable("not sent in time"), healthy: true}
 	case <-timer.C:
 		return nil, &callError{err: unavailable("not sent in time")}
 	}
-	c.mu.Lock()
-	if c.silentSince.IsZero() && len(reply) == 0 {
-		c.silentSince = time.Now()
-	}
-	c.mu.Unlock()
-
 	var resp *pb.Response
 	select {
 	case resp = <-reply:
@@ -309,7 +470,7 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 	// unknown, never "not executed" (R-API-5).
 	case <-ctx.Done():
 		return nil, &callError{err: unavailable("no response before the context ended"),
-			sent: true, healthy: !c.silent(),
+			sent: true, healthy: true,
 		}
 	case <-timer.C:
 		return nil, &callError{err: unavailable("no response within the deadline"), sent: true}
@@ -321,14 +482,6 @@ func (c *conn) call(ctx context.Context, req *pb.Request, timeout time.Duration)
 		return nil, &callError{err: errorFromPB(r.Error), sent: true, healthy: true, group: r.Error.Group}
 	}
 	return resp, nil
-}
-
-// silent reports whether the connection has left requests without any
-// answer for so long that it is probably broken.
-func (c *conn) silent() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return !c.silentSince.IsZero() && time.Since(c.silentSince) >= maxSilence
 }
 
 // millis32 returns d in milliseconds, at least `least` and at most what 32

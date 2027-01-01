@@ -132,7 +132,7 @@ Not done, carried forward:
   (T-086), the p99 of 4-thread point reads (27 µs against 17), and the
   worst write with 128 B values (T-076).
 - ~~**Snapshots** are one message, ≤ 256 MiB~~: fetched in chunks of about
-  1 MiB with one in flight, from a pinned read view, written into runs
+  1 MiB, from a pinned read view, written into runs
   as they arrive and installed in one commit (E-0077).
 - ~~A **linearizability checker** (R-VER-3)~~: done for the simulator
   (E-0074), black-box. Still to do: record histories from real clusters
@@ -271,9 +271,9 @@ Still to do:
     and checked in every mode by both simulators under faults, in the
     single-group one by the linearizability checker too (E-0283);
     idle groups, when read at followers are advanced every 200 ms (E-0154);
-    reads go to the client's zone once it names it (E-0155).
-    Left out: the client does not find its own zone, and does not report
-    the timestamps of a batch's reads.
+    reads go to the client's zone, which it or `ZETA_ZONE` names (E-0155,
+    E-0349). Left out: the client does not report the timestamps of a
+    batch's reads.
   - ~~Consistent multi-page scans (R-CONS-2)~~: done, every page reads
     at the first page's timestamp (E-0128).
   - ~~Filters on scans (R-API-12)~~: done (E-0344). Left, if they are needed:
@@ -310,7 +310,7 @@ Still to do:
   - Graceful drains.
 - **Interfaces.** Metrics, the status endpoint and the gRPC gateway (R-OBS-*,
   R-WIRE-3, R-WIRE-5). Begun (E-0108): the admin endpoint serves
-  health, readiness, Prometheus metrics (including the node's zone) and
+  health, readiness, Prometheus metrics (including the node's zone and region) and
   a status page; logs are JSON lines on stderr (R-OBS-2, E-0147).
   Requests are measured by stage, and slow ones explained across nodes by a
   trace id (R-OBS-4, R-OBS-5, E-0242), and traces are exported to an
@@ -353,10 +353,28 @@ Still to do:
 - **Bulk operations.** Done: batched gets and writes, and range deletes in
   bounded steps (R-API-8, E-0157).
 
-- **Regions (R-HA-6, Q-24).** Replicas spread over regions need little
-  beyond placement and timeouts derived from measured round trips. Standby
-  regions with asynchronous replication need their own design: what is
-  shipped, how lag is bounded and reported, and how failover is decided.
+- **Regions (R-HA-6).** Three regions, with all leaders beside the
+  application ([proposals/regions.md](proposals/regions.md), approved
+  2026-12-31). To do, each a pull request, numbered as there:
+  1. nodes know their region, and clients their zone: done;
+  2. homes: an operator names regions, and leaders go there and return: done;
+  3. copies by region, also for the meta group: done;
+  4. scans go to a copy in the client's region (#272): done;
+  5. strong reads do not wait for writes nobody was told of (#277): done;
+  6. snapshots over long distances (#75): done;
+  7. a report of where requests come from, and a metric for leaders that are
+     away from home: done;
+  8. one cluster over several Kubernetes clusters: *waits*;
+  9. the near leader coordinates transactions between regions: done;
+  10. clients give up silent connections at once (#276): done.
+
+  What several regions need before they can be recommended to users, 1 to 4, 6 and 10,
+  is built. How fast they are is calculated, not measured.
+
+- **A standby region (Q-24),** for those who can have only two regions. It may
+  fall behind a little, and a person switches to it. Needs its own design: how
+  the delay is reported, how all groups go back to one moment, and how the old
+  region is kept out when it returns.
 
 - **Deferred indexes (Q-25).** Indexes declared as filled in after the
   write is acknowledged, for queries that tolerate a short lag, such as

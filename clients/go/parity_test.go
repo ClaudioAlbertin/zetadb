@@ -108,6 +108,7 @@ func TestSameLimitsAsRust(t *testing.T) {
 		{"crates/zeta-core/src/hlc.rs", "LOGICAL_BITS", logicalBits},
 		{"crates/zeta-proto/src/lib.rs", "DEFAULT_REQUEST_BYTES", defaultRequestBytes},
 		{"crates/zeta-proto/src/lib.rs", "FRAME_TAG", frameTag},
+		{"crates/zeta-proto/src/lib.rs", "REGION_ONE_IN", regionOneIn},
 		{"clients/rust/src/subscribe.rs", "SUBSCRIPTION_CURSOR", subscriptionCursor},
 	} {
 		m := regexp.MustCompile(`const ` + l.name + `: \w+ = ([\w]+)(?: << (\d+))?;`).FindStringSubmatch(repo(t, l.file))
@@ -143,7 +144,7 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"Bound":                 "unbounded included excluded",
 		"IndexKey":              "index key",
 		"IndexDef":              "name unique",
-		"CreateKeyspaceRequest": "name indexes changes",
+		"CreateKeyspaceRequest": "name indexes changes home",
 		"CreateIndexRequest":    "keyspace index",
 		"PutRequest":            "keyspace pk value replace_keys keys cond ttl_ms",
 		"IncrementRequest":      "keyspace pk cond delta min max ttl_ms",
@@ -166,9 +167,9 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"ChangeEvent":           "pk ts record cursor",
 		"ChangesResponse":       "changes watermark cursor resolved",
 		"ReadMode":              "session bounded_ms as_of",
-		"ReadPointRequest":      "group at stale", // Between nodes only, as its answer.
+		"ReadPointRequest":      "group at stale keyspace", // Between nodes only, as its answer.
 		"ReadPointResponse":     "index",
-		"Request": "timeout_ms origin read id no_forward trace want_spans create_keyspace create_index put add_keys " +
+		"Request": "timeout_ms origin read id no_forward trace want_spans region create_keyspace create_index put add_keys " +
 			"remove_keys delete get get_by scan txn register_session increment topology changes nodes " +
 			"get_many batch delete_range set_ttl shards " +
 			"read_point", // Between nodes only.
@@ -176,14 +177,18 @@ func TestEveryFieldIsHandled(t *testing.T) {
 		"TopologyResponse":       "groups leaders placements max_request_bytes leads holders",
 		"Holders":                "slots",
 		"Placement":              "keyspace group",
-		"NodesRequest":           "action slots zone replication_factor groups",
-		"NodesResponse":          "nodes replication_factor groups",
-		"Node":                   "slot addr zone removed member live replicas",
+		"NodesRequest":           "action slots zone region replication_factor groups home group",
+		"NodesResponse":          "nodes replication_factor groups homes risks",
+		"RegionRisk":             "region groups",
+		"Home":                   "group regions",
+		"Node":                   "slot addr zone removed member live replicas region",
 		"ShardsRequest":          "move after use",
 		"MoveShard":              "keyspace group",
 		"ShardsResponse":         "shards more report",
 		"Shard":                  "keyspace group moving_to",
-		"ShardReport":            "over_ms together groups moves other silent",
+		"ShardReport":            "over_ms together groups moves other silent from",
+		"KeyspaceUse":            "keyspace group led_in regions nearer moving",
+		"RegionUse":              "region requests",
 		"Together":               "keyspaces reads writes groups",
 		"GroupUse":               "group reads writes crossing work",
 		"ShardAdvice":            "keyspace from to crossing crossing_after work_after busiest busiest_after",

@@ -98,7 +98,7 @@ node):
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--groups N` | as many as nodes | How many groups keyspaces are spread over, each with its own leader. One for each node is best for most: every node leads one, and more would only make more transactions cross groups. It counts when the cluster is created, so tell all nodes that found it the same, or none of them; after that, [`zeta groups N`](#routine-operations) changes it. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. At most 1,022. |
+| `--groups N` | as many as nodes | How many groups keyspaces are spread over, each with its own leader. One for each node is best for most: every node leads one, and more would only make more transactions cross groups. With a [home](#regions), one for each node in its first region is enough. It counts when the cluster is created, so tell all nodes that found it the same, or none of them; after that, [`zeta groups N`](#routine-operations) changes it. Each new keyspace goes whole to the group holding the fewest, and [`zeta shards move`](#routine-operations) moves it to another. At most 1,022. |
 | `--replication-factor N` | 3 | On how many nodes each group is kept, or on all of them if there are fewer. It counts when the cluster is created; after that, [`zeta replication N`](#routine-operations) changes it. With 3, any one node may be lost; with 5, any two. More nodes than that spread the groups between them: see [more nodes than replicas](#more-nodes-than-replicas). |
 | `--changes on\|off` | on | Whether a keyspace created without saying keeps a change feed. |
 | `--cdc-retention DURATION` | 24h | How long change feeds keep deletions, e.g. `90m`, `7d`; at least `1m`. A consumer away longer gets `CursorExpired` and reads the whole state again. |
@@ -138,9 +138,16 @@ clusters; nodes may differ while you change them with a rolling restart:
 Sizes are written `512B`, `512KiB`, `64MiB`, `2GiB`, and durations `30s`, `5m`,
 `1h`, `7d`.
 
-A node learns its zone from the environment variable `ZETA_ZONE`, or
-under Kubernetes from its node's `topology.kubernetes.io/zone` label. It
-shows the zone on `/status` and as a label of `zeta_node_info` in its metrics.
+A node learns its zone and its region from the environment variables `ZETA_ZONE`
+and `ZETA_REGION`, or under Kubernetes from its node's labels
+`topology.kubernetes.io/zone` and `topology.kubernetes.io/region`. It
+shows both on `/status` and as labels of `zeta_node_info` in its metrics.
+Zones decide where replicas go (see
+[more nodes than replicas](#more-nodes-than-replicas)). A node that cannot tell its zone
+or region keeps the one it last reported in `zeta nodes`, but one that reports another
+zone and no region has none from then on. To correct a wrong one, set the variable to the
+right one. With both variables set, a node does not ask Kubernetes. [Regions](#regions)
+decide where groups are led and where replicas go, and scans stay in one if they can.
 
 Run the process under a supervisor that restarts it (systemd, for
 example). It stops gracefully on SIGTERM: it hands leadership of its
@@ -200,7 +207,7 @@ The chart sets up:
 - **topology spread**: pods spread evenly over zones, and at most one per
   node;
 - a **ServiceAccount** allowed to read nodes and nothing else, so each
-  pod can read its node's zone label;
+  pod can read its node's zone and region labels;
 - **probes** on the admin endpoint (below).
 
 Values:
@@ -249,13 +256,15 @@ for each group on each node.
 | `zeta_group_has_leader{group}` | 1 if this node's replica of the group follows a leader, or leads it. A group without one for more than a few seconds takes no writes. |
 | `zeta_group_is_leader{group}` | 1 on the node that leads the group. |
 | `zeta_group_voters{group}`, `zeta_group_live_voters{group}` | On the node that leads the group: how many replicas vote, and how many of them it hears from. While one replica takes another's place, both count for a moment. Fewer live than voting means a replica is down or cut off; with only a bare majority left, the next failure stops the group. |
+| `zeta_group_survives_region{group}` | On the node that leads the group, in a cluster over several [regions](#regions): 0 if losing one of them would stop the group, by where its replicas are and which are up. |
+| `zeta_group_away{group}` | On the node that leads the group, if the group has a [home](#regions): 1 if that node is not in the first region of it. That is as it should be while the nodes there are down. If it lasts, none there can catch up, or none has a copy. |
 | `zeta_group_term{group}` | Rises with each election. One that keeps rising means nodes lose touch with each other, or are held up for a second at a time. |
 | `zeta_group_commit_index{group}`, `zeta_group_applied_index{group}`, `zeta_group_last_index{group}` | The last log entry that a majority is known to hold, that this node has applied, and that it holds. |
 | `zeta_group_resolved_lag_seconds{group}` | How far the group's resolved timestamp trails the clock, and so how stale a change feed or a follower read of it can be. Normally about a second; growing values mean the group cannot advance, for example because it has no leader. Absent until the group's first commit reached the node. |
 | `zeta_peer_connected{peer}` | 1 while this node is connected to that other node, by its id. A node that was [removed](#routine-operations) has none. |
 | `zeta_recovering_groups` | With `--ack memory`, how many of this node's groups are still recovering from an unclean stop. The node is not ready until it is 0; one that stays above 0 means a group cannot reach its leader. |
 | `zeta_moving_groups` | How many groups are still moving a replica to another node, as this node last heard. 0 but for a while after nodes come or go, or the replication factor changes; one that stays above 0 means a move that cannot finish, usually because a node is down. |
-| `zeta_node_info{node,zone}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
+| `zeta_node_info{node,zone,region}`, `zeta_build_info{version}` | Always 1: which node this is, and what it runs. |
 | `process_start_time_seconds` | When the server started. A change is a restart. |
 
 A follower is behind by the entries between its leader's commit index and
@@ -486,13 +495,14 @@ zeta --server zeta-0.zeta-peers:7400 nodes remove 5 4
 
 Their replicas move to other nodes, one after the other, and every group keeps
 as many as it had; if there are too few nodes for that, it is on fewer.
-`zeta nodes` lists the nodes with their zones, replicas and states: `joining`,
+`zeta nodes` lists the nodes with their regions, zones, replicas and states: `joining`,
 `member`, `leaving` or `removed`, and `down` if the cluster does not hear from
 it. While a node
 is `leaving` it still serves, and `zeta nodes admit SLOT` keeps it. Once it is
-`removed`, stop it. A node that stays at `leaving` waits for one of two things.
-Either another node that is down is the only one left to take a replica over:
-bring that one back, remove it too, or add a node. Or a group has lost most of
+`removed`, stop it. A node that stays at `leaving` waits for one of three things.
+Another node that is down is the only one left to take a replica over:
+bring that one back, remove it too, or add a node. Or the only one left did not say its
+[region](#regions), while the others did: set `ZETA_REGION` there. Or a group has lost most of
 its nodes, and the ones that are down have data that no other has: bring one of
 them back.
 
@@ -512,7 +522,8 @@ keyspace, and `zeta shards move orders 2` moves one, while it is used. A transac
 one that crosses groups, so keyspaces that are often used together do
 well in one; a busy one may do better in a group of its own, as each
 group has one leader. Zeta moves none by itself: what a transaction costs
-changes only when you decide so.
+changes only when you decide so. In a cluster over several [regions](#regions), a move to
+a group with another home also changes where the keyspace is led.
 
 `zeta shards report` helps to decide. It says how much each group has to do, which
 keyspaces are used together in transactions, and which moves would help:
@@ -540,6 +551,26 @@ each of its groups. Every move is judged alone, so after one, ask again: keyspac
 groups take two moves. A move that gathers much in one group saves work, but that group's
 leader then does what is left: look at both numbers.
 
+In a cluster over several [regions](#regions), the report also says where requests come
+from, as far as applications [know their region](client-rust.md#reading-from-your-own-zone-or-region):
+
+```
+Where requests come from:
+
+KEYSPACE  LED IN     FROM
+orders    eu-west-1  us-east-1 91 %, eu-west-1 9 %
+accounts  eu-west-1  eu-west-1 97 %, us-east-1 3 %
+
+orders is used mostly in us-east-1. Group 2 has its home there:
+  zeta shards move orders 2
+```
+
+That counts writes, transactions and strong reads by key, which go to the
+group's leader. Scans and other reads are served nearby, so where it is led hardly matters to them.
+It lists the 100 keyspaces used most.
+
+A few things to know about moves:
+
 - If both groups are on the same nodes, as they always are when there are no more nodes than
   the replication factor, nothing is copied and it takes milliseconds. Otherwise
   the data is copied to the other nodes first, which takes as long as
@@ -562,6 +593,47 @@ each group is kept, and `zeta replication 5` changes it. The groups then get
 replicas, or give them up, one after the other; `zeta nodes` shows how many each
 node has. A higher factor than there are nodes takes effect as nodes are added.
 
+<a id="regions"></a>
+**Regions.** If the nodes are in several regions, name those in which groups are to be led,
+the one with the application first:
+
+```bash
+zeta --server zeta-0.zeta-peers:7400 home eu-west-1 eu-central-1
+```
+
+- Every group is then led in the first of them that has a node which is up and has the
+  data. If all nodes there are lost, leaders go to the second region, and return by
+  themselves, some seconds after a node is back and has caught up. For each group requests
+  wait for a moment then, as when a node restarts.
+- Every write waits for a second region, so with three regions or more you have to name two:
+  the second should be the one nearest to the first.
+- `zeta home` shows the list, and `zeta home --clear` spreads leaders over all nodes again.
+  That is also how it is without a home: then most requests cross regions, and `zeta nodes`
+  says so.
+- The nodes elsewhere lead nothing meanwhile: they hold copies and take over. So the
+  nodes at home need the processors, and one group for each of them is enough.
+- Replicas are spread so that no region has more of a group than it can lose: one of
+  three, or two of five. Regions on the list get theirs first. This takes nodes in three
+  regions. With two, the first has most of the replicas, and nothing goes on without it.
+- The Helm chart does not yet run one Zeta cluster over several Kubernetes clusters.
+  Unless yours spans the regions, run the nodes yourself and give each the full list of
+  `--peers`.
+- Five replicas over three regions, with two nodes in each of the first two and one in
+  the third, are better than three: when a node of the first region restarts, the other one
+  there takes over, and leaders stay near the application (`zeta replication 5`).
+- `zeta nodes` says which groups would stop with which region, and which nodes did not
+  say their region. Those get no replicas until they do. If one that has some says none,
+  replicas do not go by region at all.
+- Tell applications their region, so that their
+  [scans](client-rust.md#reading-from-your-own-zone-or-region) stay in it if it has a copy, transactions across regions save a trip,
+  and `zeta shards report` says what is used mostly in another region than it is led in.
+- `zeta_group_away` is for an alert if groups are led away from home for long.
+- To lead some keyspaces elsewhere, give one group a list of its own,
+  `zeta home --group 2 us-east-1 us-east-2`. Keyspaces go there that name `us-east-1` when
+  they are created, and others with `zeta shards move`. One group always keeps the
+  cluster's list. When the number of groups is lowered, keyspaces go to a group
+  with the same list, and the command is refused if there is none.
+
 **A lost zone.** The cluster keeps running on the other zones while
 they hold a majority, and the zone's nodes catch up when it returns. If
 it will not return, remove its nodes:
@@ -574,6 +646,11 @@ This is the same as removing the nodes one by one: the zone's replicas are made
 again on the nodes of the other zones. Add nodes there if those lack the room
 (`--to NEW-ZONE` in place of `--surviving` does the same: replicas go to nodes
 you start there as to any other).
+
+**A lost region.** The same goes for a region: the cluster goes on in the others, and
+the nodes catch up when it returns. If it will not return, `zeta region evacuate
+us-east-1` removes its nodes. To be able to lose another region after that, add nodes in a
+new one.
 
 **A lost disk.** A node whose data is gone (a failed disk, a deleted
 volume) is restarted with the same id and an empty data directory. It

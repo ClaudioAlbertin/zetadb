@@ -288,6 +288,9 @@ Behind the handle, the client:
 - sends each request to the node that leads the part of the cluster
   (the group) holding its keyspace, and follows the cluster through
   failovers by itself;
+- gives a node up once that owes it an answer and has been silent for about a
+  second, as when its machine is gone, and goes on with the others. A node that
+  merely takes long still says that it is there;
 - retries reads, and retries writes safely, so that a retry after a lost
   answer is never applied twice; what cannot be sent again safely is not
   (see [Retries](#retries-sessions-and-unknown-outcomes)).
@@ -305,7 +308,7 @@ Every call takes `timeout`, except scans, subscriptions and the calls of
 handle's timeout, `get_many`, `delete_range` and the reads of a batch have it
 for each request: see [bulk operations](#bulk-operations).
 
-`with_timeout`, `with_read_mode`, `with_zone` and `with_trace` return new handles
+`with_timeout`, `with_read_mode`, `with_zone`, `with_region` and `with_trace` return new handles
 that share the original's connections and session; they are cheap.
 
 `with_trace` makes requests part of a trace of the application's. If it is
@@ -376,6 +379,19 @@ db.create_keyspace("sessions").change_feed(false).await?;
 
 Without `change_feed`, the cluster's default decides, which is on. The choice
 is fixed when the keyspace is created.
+
+In a cluster over several regions, a keyspace that is mostly used in one of them can be led
+there, so that its reads and writes are fast from there:
+
+```rust
+db.create_keyspace("orders_us").home("us-east-1").await?;
+```
+
+This needs a group whose home begins with that region, which an operator sets up
+([regions](cluster.md#regions)), and fails with `InvalidArgument` without one. Leave `home` out and the
+keyspace is led where the cluster's operator wants most to be. It says nothing about a
+keyspace that exists already. A transaction over keyspaces with different homes has to wait
+for both regions.
 
 ## Writing
 
@@ -767,7 +783,8 @@ same account then never conflict.
 Cost: a transaction within one group costs about as much as a single
 write. One across groups takes an extra round of messages between the
 groups.
-Keyspaces are placed in groups by the cluster; you do not choose. A cluster has as
+Keyspaces are placed in groups by the cluster; you choose at most the
+[region](#keyspaces-and-indexes). A cluster has as
 many groups as it was created with nodes unless told otherwise, so with three nodes
 two keyspaces are often in different ones. An operator can bring them together
 ([running a Zeta cluster](cluster.md#routine-operations)).
@@ -809,7 +826,7 @@ unaffected.
 flowchart LR
     App["Your application"]
     Leader["Group leader"]
-    Replica["A replica<br/>(in your zone, with with_zone)"]
+    Replica["A replica<br/>(in your zone or region, if the client knows it)"]
     App -- "Strong get" --> Leader
     App -- "Session, Bounded, AsOf, and all scans" --> Replica
     Replica -- "fresh enough: answers" --> App
@@ -845,8 +862,9 @@ let price = then.get("prices", key!["widget"]).await?;
 ```
 
 What was read is at most as old as `ts.time()` says, give or take the
-difference between the clocks. A strong read has about the time at which it ran.
-So has a `Bounded` one that the leader had to serve. The reads of a
+difference between the clocks. A strong read has about the time at which it
+ran, and so has a `Bounded` one that the leader had to serve. It can be up to 5 s earlier
+if nothing that it could have seen changed in between. The reads of a
 [batch](#bulk-operations) do not report theirs.
 
 A `Timestamp` is a wall-clock time in milliseconds with a counter within the
@@ -855,21 +873,46 @@ millisecond: `Timestamp::at(system_time)` makes one of a `SystemTime`, and
 history is kept for about 30 seconds, unless the operator sets another time
 ([`--history`](cluster.md)); an `AsOf` read further back fails with `SnapshotExpired`.
 
-### Reading from your own zone
+<a id="reading-from-your-own-zone"></a>
+### Reading from your own zone or region
 
 Scans, and reads that are not strong, are spread over the live nodes that hold
 the data. To send
 them to those in the zone your application runs in instead, which is cheaper and
-faster in most clouds, name the zone:
+faster in most clouds, set the environment variable `ZETA_ZONE` to that zone.
+The client reads it when it connects. Kubernetes 1.35 and later can fill it in, in
+the manifest of your application:
 
-```rust
-let db = db.with_zone(&std::env::var("ZETA_ZONE").unwrap_or_default());
+```yaml
+env:
+  - name: ZETA_ZONE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['topology.kubernetes.io/zone']
+  - name: ZETA_REGION
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['topology.kubernetes.io/region']
 ```
 
-The client follows the cluster: while it sends such reads, it lists the nodes
+`ZETA_REGION` counts in a cluster over several [regions](cluster.md#regions). The nodes also
+use it to [report](cluster.md#routine-operations) which keyspaces are led far from where they are used. Such reads
+then stay in your region while a node there has the data, though not in your zone. A
+strong scan still asks the leader once up to where it has to read, but the records come from
+nearby. If your region has no copy, or you leave it out, reads go to the region that the
+group is led in. A transaction across groups that are led in several regions goes to the
+leader in yours, if there is one, which saves a trip between regions.
+
+Or name the zone in the code, which goes before the variable:
+
+```rust
+let db = db.with_zone("eu-west-1a").with_region("eu-west-1");
+```
+
+The client follows the cluster: while it sends such reads or transactions, it lists the nodes
 again every 10 seconds, so a node that joins, leaves or fails is noticed
-within about that time. With an empty zone, or while no live node in it holds
-the data, reads go to any live node that does. Strong reads of single records
+within about that time. If the nodes name no regions, reads go to any live node that
+has the data while none in your zone does. Strong reads of single records
 always go to the leader.
 
 ### The one anomaly across groups
@@ -1134,16 +1177,20 @@ into an `Op`, as in `Op::from(Op::delete("orders", key![1]))`, or into a
 
 | Call | What it does |
 |---|---|
-| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
+| `nodes()` | Lists the cluster's nodes: `slot`, `addr`, `zone`, `region`, how many `replicas` each has, and whether it is `removed`, a `member` and `live`. |
 | `remove_nodes(&[slot])` | Takes nodes out for good. Their replicas move to other nodes, one at a time; a node is out, and may be stopped, once it is no `member` any more. Refused if the nodes left would not hold a live majority of the cluster, or of the nodes that vote in the meta group. |
 | `admit_nodes(&[slot])` | Takes a removal back. A node that was out already returns with empty data, as a new replica. |
-| `evacuate_zone(zone)` | Removes every node of a zone. |
+| `evacuate_zone(zone)`, `evacuate_region(region)` | Removes every node of a zone, or of a region. |
+| `region_risks()` | In a cluster over several regions, those whose loss would stop groups: each `region` with the `groups`, where 0 is the group that manages the cluster. Empty if there are none, or if a node with replicas did not say its region. |
 | `replication_factor()` | On how many nodes each group is kept, or on all of them if there are fewer. |
 | `set_replication_factor(n)` | Changes that. Returns once it is decided; the groups then get replicas, or give them up, one after the other. |
 | `shards()` | Lists every `keyspace` with the `group` that has it, and the one it is `moving_to`, if any. |
-| `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, and which `moves` would help. |
+| `shard_report()` | Says what the keyspaces are used for: what each group has to do, which `together` in transactions, which `moves` would help, and `from` which regions each is used. |
 | `groups()` | In how many groups the keyspaces are, or are to be. |
 | `set_groups(n)` | Changes that. Returns once it is decided: groups that are missing then begin, empty, and the keyspaces of those after the `n`th go to the others. |
+| `homes()` | In which regions the groups are led: the `cluster`'s list, best first, and those of the `groups` that have one of their own. |
+| `set_home(&[region])` | Changes the cluster's list, or with none, spreads leaders over all nodes. Returns once it is decided; leaders then go there. See [regions](cluster.md#regions). |
+| `set_group_home(group, &[region])` | The same for one group, which with no region has the cluster's list again. |
 | `move_shard(keyspace, group)` | Moves a keyspace to another group, and returns once it is there. The keyspace stays in use. If the deadline comes first, it fails with `UnknownOutcome`, and the move goes on; `shards()` shows where the keyspace is. When that helps, and how long it takes, is in [running a Zeta cluster](cluster.md#routine-operations). |
 
 Those that change nodes return the list of nodes after the change. A change is not sent

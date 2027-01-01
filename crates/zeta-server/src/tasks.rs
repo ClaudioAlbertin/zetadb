@@ -133,29 +133,34 @@ pub(crate) async fn check_removed(ctx: Arc<Ctx>) {
     }
 }
 
-/// How often a node checks that the table of nodes has its zone.
-const ZONE_REPORT_EVERY: Duration = Duration::from_secs(10);
+/// How often a node checks that the table of nodes says where it runs.
+const LOCATION_REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// Report this node's zone to the table of nodes (R-K8S-3, R-HA-5)
-/// whenever the table does not have it, so that a zone's nodes are known
-/// even once they are down.
-pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
+/// Report this node's zone and region, as far as it knows them, to the table
+/// of nodes (R-K8S-3, R-HA-5) whenever the table does not have them, so that a
+/// zone's nodes are known even once they are down.
+pub(crate) async fn report_location(ctx: Arc<Ctx>) {
+    let zone = ctx.cfg.zone.clone().unwrap_or_default();
+    let region = ctx.cfg.region.clone().unwrap_or_default();
     let mut pause = Duration::from_secs(1);
     loop {
         let held = ctx.dbs[layout::META_GROUP as usize]
             .nodes()
             .get(&ctx.cfg.id)
-            .map(|n| n.zone.clone());
-        if held.as_deref() == Some(zone.as_str()) {
-            pause = ZONE_REPORT_EVERY;
+            .cloned()
+            .unwrap_or_default();
+        let known = |mine: &String, held: &String| mine.is_empty() || mine == held;
+        if known(&zone, &held.zone) && known(&region, &held.region) {
+            pause = LOCATION_REPORT_EVERY;
         } else {
             let req = pb::Request {
                 id: 0,
                 no_forward: false,
                 op: Some(pb::request::Op::Nodes(pb::NodesRequest {
-                    action: pb::nodes_request::Action::Zone as i32,
+                    action: pb::nodes_request::Action::Located as i32,
                     slots: vec![ctx.cfg.id],
                     zone: zone.clone(),
+                    region: region.clone(),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -163,7 +168,7 @@ pub(crate) async fn report_zone(ctx: Arc<Ctx>, zone: String) {
             let deadline = Instant::now() + Duration::from_secs(5);
             // Until the cluster has formed, this fails: try again soon.
             if run(&ctx, req, false, deadline).await.is_ok() {
-                pause = ZONE_REPORT_EVERY;
+                pause = LOCATION_REPORT_EVERY;
             }
         }
         tokio::time::sleep(pause).await;

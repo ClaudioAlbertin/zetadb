@@ -187,9 +187,9 @@ func (c *Client) waitFor(ctx context.Context, ch <-chan struct{}, deadline time.
 }
 
 // callInSession sends a write or a transaction in the client session of
-// keyspace, the first that it names (R-API-6): retried until it is answered or the deadline passes, and executed at most
-// once.
-func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Request, deadline time.Time) (*pb.Response, error) {
+// keyspace, the first that it names (R-API-6), to the node at `to` first if given:
+// retried until it is answered or the deadline passes, and executed at most once.
+func (c *Client) callInSession(ctx context.Context, keyspace, to string, req *pb.Request, deadline time.Time) (*pb.Response, error) {
 	group, err := c.groupOf(ctx, deadline, keyspace)
 	if err != nil {
 		return nil, err
@@ -202,9 +202,12 @@ func (c *Client) callInSession(ctx context.Context, keyspace string, req *pb.Req
 		}
 		req.Origin = h.origin()
 		maybeExecuted := false
-		resp, err := c.send(ctx, req, group, deadline, &maybeExecuted)
+		resp, err := c.sendTo(ctx, req, group, to, deadline, &maybeExecuted)
 		c.shared.release(h)
 		if !errors.Is(err, errSessionExpired) {
+			if to != "" && err != nil {
+				c.nearLeaderFailed(err)
+			}
 			return resp, err
 		}
 		c.shared.expire(h.s)

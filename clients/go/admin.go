@@ -21,6 +21,8 @@ type Node struct {
 	Addr string
 	// Zone is the zone it reported; empty if none.
 	Zone string
+	// Region is the region it reported; empty if none.
+	Region string
 	// Removed from the cluster: it is leaving while it has Replicas or is a
 	// Member, and out after.
 	Removed bool
@@ -106,6 +108,86 @@ func (a Admin) SetGroups(ctx context.Context, groups uint32) error {
 	return err
 }
 
+// EvacuateRegion removes every node of a region, as [Admin.RemoveNodes] does.
+func (a Admin) EvacuateRegion(ctx context.Context, region string) ([]Node, error) {
+	return a.nodes(ctx, &pb.NodesRequest{Action: pb.NodesRequest_EVACUATE, Region: region})
+}
+
+// RegionRisk is a region whose loss would stop groups.
+type RegionRisk struct {
+	Region string
+	// Groups are those it would stop. Group 0 is the one without which nothing
+	// can be created or repaired.
+	Groups []uint32
+}
+
+// RegionRisks returns the regions whose loss would stop groups, by where their
+// replicas are and which are up. None if the nodes are not in several regions.
+func (a Admin) RegionRisks(ctx context.Context) ([]RegionRisk, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return nil, err
+	}
+	var out []RegionRisk
+	for _, r := range list.GetRisks() {
+		out = append(out, RegionRisk{Region: r.GetRegion(), Groups: r.GetGroups()})
+	}
+	return out, nil
+}
+
+// Homes are the regions that groups are led in, the best first: the first with
+// a node that is up and has what the others have.
+type Homes struct {
+	// Cluster is that of every group that has none of its own. Empty if it
+	// does not matter where they are led: then leaders are spread over all
+	// nodes.
+	Cluster []string
+	// Groups has those of the groups that have one of their own.
+	Groups map[uint32][]string
+}
+
+// Homes returns in which regions the groups are led.
+func (a Admin) Homes(ctx context.Context) (Homes, error) {
+	list, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_LIST})
+	if err != nil {
+		return Homes{}, err
+	}
+	out := Homes{Groups: map[uint32][]string{}}
+	for _, h := range list.GetHomes() {
+		if h.GetGroup() == 0 {
+			out.Cluster = h.GetRegions()
+		} else {
+			out.Groups[h.GetGroup()] = h.GetRegions()
+		}
+	}
+	return out, nil
+}
+
+// SetHome has the groups led in these regions, the best first: in the first
+// that has a node which is up and has what the others have. With three regions
+// or more, name two, as every write waits for the second. No region at all
+// spreads leaders over all nodes again. Groups with a home of their own keep
+// it. It returns once that is decided; leaders then go there, within some
+// seconds each.
+func (a Admin) SetHome(ctx context.Context, regions ...string) error {
+	_, err := a.request(ctx, &pb.NodesRequest{Action: pb.NodesRequest_HOME, Home: regions})
+	return err
+}
+
+// SetGroupHome gives one group a home of its own, or with no region the
+// cluster's again. One group in use has to keep that of the cluster.
+func (a Admin) SetGroupHome(ctx context.Context, group uint32, regions ...string) error {
+	if group == 0 {
+		return invalid("group 0 is the meta group, which has the cluster's home")
+	}
+	_, err := a.request(ctx, &pb.NodesRequest{
+		Action: pb.NodesRequest_HOME,
+		Group:  group,
+		Home:   regions,
+	})
+	return err
+}
+
 // Shard is a keyspace's shard: all that is in it.
 type Shard struct {
 	Keyspace string
@@ -158,6 +240,32 @@ type ShardReport struct {
 	Other float64
 	// Silent are the nodes that did not say what they counted, by slot.
 	Silent []uint64
+	// From is where requests come from that only a group's leader can answer, of
+	// clients that know their region ([Client.WithRegion]): the keyspaces used
+	// most first, 100 at most.
+	From []KeyspaceUse
+}
+
+// KeyspaceUse is where a keyspace is used, and where it is led.
+type KeyspaceUse struct {
+	Keyspace string
+	Group    uint32
+	// LedIn is the region of the node that leads the group; empty if unknown.
+	LedIn string
+	// Regions has where requests come from, the most first.
+	Regions []RegionUse
+	// Nearer is set if more requests come from another region than from the one
+	// it is led in: a group whose home begins with that region. That is its own
+	// one if only that is led elsewhere for now.
+	Nearer *uint32
+	// Moving: it is on its way to another group, and Nearer says nothing.
+	Moving bool
+}
+
+// RegionUse is how many requests per second come from a region.
+type RegionUse struct {
+	Region   string
+	Requests float64
 }
 
 // Together is keyspaces that transactions use together.
@@ -243,6 +351,19 @@ func (a Admin) ShardReport(ctx context.Context) (*ShardReport, error) {
 			BusiestAfter:  m.GetBusiestAfter(),
 		})
 	}
+	for _, u := range r.GetFrom() {
+		use := KeyspaceUse{
+			Keyspace: u.GetKeyspace(),
+			Group:    u.GetGroup(),
+			LedIn:    u.GetLedIn(),
+			Nearer:   u.Nearer,
+			Moving:   u.GetMoving(),
+		}
+		for _, r := range u.GetRegions() {
+			use.Regions = append(use.Regions, RegionUse{Region: r.GetRegion(), Requests: r.GetRequests()})
+		}
+		out.From = append(out.From, use)
+	}
 	return out, nil
 }
 
@@ -271,7 +392,7 @@ func (a Admin) nodes(ctx context.Context, req *pb.NodesRequest) ([]Node, error) 
 	var out []Node
 	for _, n := range list.GetNodes() {
 		out = append(out, Node{Slot: n.GetSlot(), Addr: n.GetAddr(), Zone: n.GetZone(),
-			Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
+			Region: n.GetRegion(), Removed: n.GetRemoved(), Member: n.GetMember(), Live: n.GetLive(),
 			Replicas: n.GetReplicas(),
 		})
 	}

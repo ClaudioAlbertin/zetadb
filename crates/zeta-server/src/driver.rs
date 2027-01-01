@@ -21,6 +21,7 @@ use zeta_replica::placement::{
     self, Node, ShardSteps, Step, first_placement, plan_placement, plan_shards,
 };
 use zeta_replica::raft::prelude::Message as RaftMessage;
+use zeta_replica::sites::Sites;
 use zeta_replica::store::Store;
 use zeta_replica::{MemberChange, Proposal, Replica, Reply, Token};
 
@@ -189,6 +190,7 @@ impl Placing {
             let node = Node {
                 id,
                 zone: known.map(|n| n.zone.clone()).unwrap_or_default(),
+                region: known.map(|n| n.region.clone()).unwrap_or_default(),
                 removed: known.is_some_and(|n| n.removed),
                 live,
                 lost: now.duration_since(last) >= LOST_AFTER,
@@ -261,7 +263,14 @@ type AskedRead = (
     oneshot::Sender<Result<u64, Error>>,
 );
 
-type OrderRead = (u32, u64, Option<Names>, oneshot::Sender<Result<u64, Error>>);
+/// A strong read that has a timestamp, and what [`Replica::may_read`] needs.
+struct OrderRead {
+    group: u32,
+    ts: u64,
+    came: Option<u64>,
+    names: Option<Names>,
+    reply: oneshot::Sender<Result<u64, Error>>,
+}
 
 /// Send what ordered groups say to where it goes, each destination's in one.
 fn send_order(
@@ -577,8 +586,11 @@ impl Driver {
             if shutdown.is_some() {
                 self.hand_off();
             } else {
-                // Spread group leaders over the nodes (R-PART-3).
-                self.store.balance(&self.nodes, &self.meta.placement());
+                // Groups are led where they are to be (R-PART-3, R-PART-9).
+                let table = self.meta.placement();
+                let newer = |slot| self.announced.table_of(slot) > table.version;
+                self.store
+                    .balance(&self.nodes, &table, &self.meta.nodes(), newer);
                 self.reconcile();
                 self.install_catalogs();
             }
@@ -745,14 +757,15 @@ impl Driver {
             // A leader on a removed node hands its leadership on first: it
             // never removes itself.
             if must_hand_off(me, &removed) {
+                let order = |v: &[u64]| {
+                    let known = self.meta.nodes();
+                    let mut all = placement::leaders(group, v, &self.nodes, &table, &known);
+                    all.retain(|v| !removed.contains(&slot_of(*v)));
+                    all
+                };
                 if !x.transferring()
-                    && let Some(to) = voters
-                        .iter()
-                        .copied()
-                        .filter(|&v| {
-                            v != me && !removed.contains(&slot_of(v)) && matched(&x, v).is_some()
-                        })
-                        .max_by_key(|&v| matched(&x, v))
+                    && !x.rests()
+                    && let Some(to) = x.transfer_target(order)
                 {
                     x.transfer_leader(to);
                     tracing::info!(group, to, "handing leadership away from a removed node");
@@ -809,8 +822,12 @@ impl Driver {
                 }
             }
             let last = x.last_index();
+            let known = self.meta.nodes();
+            let sites = Sites::of(&known, voters.iter().copied());
             if let Some(c) = plan_member_change(
                 table.factor as usize,
+                &sites,
+                table.home_of(group),
                 &voters,
                 &learners,
                 &announced_ids,
@@ -1016,12 +1033,12 @@ impl Driver {
                     x.step_peer(m);
                 }
             }
-            Input::CreateKeyspace(group, name, idx, changes, reply) => {
+            Input::CreateKeyspace(group, name, idx, changes, home, reply) => {
                 let t = self.token(Waiter::Write(reply, Instant::now()));
                 let groups = self.groups.count();
                 self.propose(
                     group,
-                    Proposal::CreateKeyspace(t, name, idx, changes, groups),
+                    Proposal::CreateKeyspace(t, name, idx, changes, home, groups),
                 );
             }
             Input::CreateIndex(group, ks, idx, reply) => {
@@ -1033,9 +1050,12 @@ impl Driver {
                 self.propose(group, Proposal::RegisterSession(t, shard, id));
             }
             Input::Nodes(group, req, reply)
-                if matches!(req.action(), Action::Replicate | Action::Groups) =>
+                if matches!(
+                    req.action(),
+                    Action::Replicate | Action::Groups | Action::Home
+                ) =>
             {
-                match self.new_table(&req) {
+                match self.new_table(req) {
                     Ok(c) => {
                         let t = self.token(Waiter::Write(reply, Instant::now()));
                         self.propose(group, Proposal::Placement(t, c));
@@ -1132,9 +1152,16 @@ impl Driver {
             }
             false => Err(Error::NotLeader { leader: None }),
         };
+        let came = at.is_none().then(|| x.committed());
         drop(x);
         match ts {
-            Ok(ts) => self.order_reads.push((group, ts, names, reply)),
+            Ok(ts) => self.order_reads.push(OrderRead {
+                group,
+                ts,
+                came,
+                names,
+                reply,
+            }),
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
@@ -1180,31 +1207,35 @@ impl Driver {
         }
     }
 
-    /// Hand each group this node leads to its most caught-up live
-    /// follower; Raft completes a transfer once the follower has
-    /// everything. Called on every pass while stopping, so a transfer Raft
+    /// Hand each group this node leads to the first that is to lead it of those
+    /// that can at once, or else to its most caught-up live follower
+    /// (R-PART-9); Raft completes a transfer once the follower has everything. Called on every pass while stopping, so a transfer Raft
     /// dropped (it gives up after an election timeout) is tried again.
     fn hand_off(&mut self) {
         if self.single {
             return;
         }
-        for (_, mut x) in self.store.replicas_mut() {
+        let (table, known) = (self.meta.placement(), self.meta.nodes());
+        for (group, mut x) in self.store.replicas_mut() {
+            let order = |v: &[u64]| placement::leaders(group, v, &self.nodes, &table, &known);
             if x.is_leader()
                 && !x.transferring()
-                && let Some(to) = x.transfer_target()
+                && let Some(to) = x.transfer_target(order)
             {
                 x.transfer_leader(to);
             }
         }
     }
 
-    /// The change that a request for another replication factor, or another
-    /// number of groups, asks for.
-    fn new_table(&self, req: &pb::NodesRequest) -> Result<PlacementChange, Error> {
-        let (factor, in_use) = match req.action() {
-            Action::Groups => (None, Some(req.groups)),
-            _ => (Some(req.replication_factor), None),
-        };
+    /// The change that a request for another replication factor, another
+    /// number of groups or another home asks for.
+    fn new_table(&self, req: pb::NodesRequest) -> Result<PlacementChange, Error> {
+        let (mut factor, mut in_use, mut home) = (None, None, None);
+        match req.action() {
+            Action::Groups => in_use = Some(req.groups),
+            Action::Home => home = Some((req.group, req.home)),
+            _ => factor = Some(req.replication_factor),
+        }
         if factor == Some(0) {
             return Err(Error::InvalidArgument(
                 "every group needs at least one replica".into(),
@@ -1226,6 +1257,7 @@ impl Driver {
             after: table.version,
             factor,
             in_use,
+            home,
             groups: Vec::new(),
         })
     }
@@ -1253,15 +1285,22 @@ impl Driver {
         let me = x.id();
         let action = req.action();
         let remove = match action {
-            Action::List | Action::Replicate | Action::Groups => {
+            Action::List | Action::Replicate | Action::Groups | Action::Home => {
                 return Err(Error::InvalidArgument("that changes no node".into()));
             }
-            Action::Zone => {
+            Action::Located => {
+                let longest = req.zone.len().max(req.region.len());
+                let told = (1..=zeta_core::db::MAX_ZONE_BYTES).contains(&longest);
                 return match req.slots.as_slice() {
-                    [slot] if !req.zone.is_empty() => Ok(NodeChange::Zone(*slot, req.zone)),
-                    _ => Err(Error::InvalidArgument(
-                        "a zone report names one node and its zone".into(),
-                    )),
+                    [slot] if told => Ok(NodeChange::Located {
+                        slot: *slot,
+                        zone: req.zone,
+                        region: req.region,
+                    }),
+                    _ => Err(Error::InvalidArgument(format!(
+                        "say of one node in which zone or region it runs, in at most {} bytes each",
+                        zeta_core::db::MAX_ZONE_BYTES
+                    ))),
                 };
             }
             Action::Admit => {
@@ -1281,13 +1320,26 @@ impl Driver {
             Action::Evacuate => {
                 let slots: Vec<u64> = table
                     .iter()
-                    .filter(|(_, n)| n.zone == req.zone && !n.removed)
+                    .filter(|(_, n)| match (&*req.zone, &*req.region) {
+                        (zone, "") => n.zone == zone,
+                        ("", region) => n.region == region,
+                        _ => false,
+                    })
+                    .filter(|(_, n)| !n.removed)
                     .map(|(&s, _)| s)
                     .collect();
-                if req.zone.is_empty() || slots.is_empty() {
+                if req.zone.is_empty() == req.region.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "name the zone or the region to remove the nodes of".into(),
+                    ));
+                }
+                if slots.is_empty() {
+                    let (what, name) = match &*req.region {
+                        "" => ("zone", req.zone),
+                        r => ("region", r.into()),
+                    };
                     return Err(Error::InvalidArgument(format!(
-                        "no node that is not removed reported zone {:?}",
-                        req.zone
+                        "no node that is not removed reported {what} {name:?}"
                     )));
                 }
                 slots
@@ -1406,6 +1458,7 @@ impl Driver {
             cfg,
             wakers,
             order_reads,
+            hlc,
             behind,
             order_clients,
             unsent,
@@ -1527,19 +1580,22 @@ impl Driver {
             if x.is_ordered() && s.order_reads.get().is_none() {
                 let _ = s.order_reads.set(x.order_reads().clone());
             }
-            if order_reads.iter().any(|r| r.0 == group) {
+            if order_reads.iter().any(|r| r.group == group) {
                 let leads = x.orders();
-                order_reads.retain_mut(|(r, ts, names, reply)| {
-                    if *r != group || reply.is_closed() {
-                        return *r != group;
+                let now = zeta_core::hlc::millis(hlc.wall());
+                order_reads.retain_mut(|r| {
+                    if r.group != group || r.reply.is_closed() {
+                        return r.group != group;
                     }
-                    let done = match names {
-                        _ if !leads => Err(Error::NotLeader { leader: None }),
-                        n if x.ordered().is_some_and(|o| o.readable(*ts, n.as_ref())) => Ok(*ts),
-                        _ => return true,
+                    let done = match leads {
+                        false => Err(Error::NotLeader { leader: None }),
+                        true if x.may_read(now, &mut r.ts, &mut r.came, r.names.as_ref()) => {
+                            Ok(r.ts)
+                        }
+                        true => return true,
                     };
                     let (tx, _) = oneshot::channel();
-                    let _ = std::mem::replace(reply, tx).send(done);
+                    let _ = std::mem::replace(&mut r.reply, tx).send(done);
                     false
                 });
             }

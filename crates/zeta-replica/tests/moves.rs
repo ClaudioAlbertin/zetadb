@@ -73,6 +73,33 @@ struct Cluster {
     installed: bool,
     /// Changes or drops (`false`) a Raft message on its way.
     network: Box<dyn Fn(&mut Message) -> bool>,
+    /// A node that is so many ticks away from the others.
+    far: Option<(u64, u64)>,
+    /// How many ticks the link to it needs for each chunk of a snapshot. What is sent
+    /// later waits.
+    slow: u64,
+    busy_until: u64,
+    /// How many chunks were sent.
+    chunks: usize,
+    /// What is on its way to it or from it, by when it arrives.
+    on_way: BTreeMap<(u64, u64), (u32, Mail)>,
+    mails: u64,
+    ticks: u64,
+}
+
+enum Mail {
+    Raft(Message),
+    Peer(zeta_proto::ipb::PeerMessage),
+}
+
+impl Mail {
+    fn ends(&self) -> [u64; 2] {
+        let (from, to) = match self {
+            Mail::Raft(m) => (m.from, m.to),
+            Mail::Peer(m) => (m.from, m.to),
+        };
+        [from, to].map(membership::slot_of)
+    }
 }
 
 impl Cluster {
@@ -95,6 +122,13 @@ impl Cluster {
             fetched: false,
             installed: false,
             network: Box::new(|_| true),
+            far: None,
+            slow: 0,
+            busy_until: 0,
+            chunks: 0,
+            on_way: BTreeMap::new(),
+            mails: 0,
+            ticks: 0,
         };
         let l = c.leader();
         let id = zeta_core::layout::FIRST_SHARD;
@@ -114,10 +148,17 @@ impl Cluster {
 
     /// One tick on every node, and every message it leads to.
     fn step(&mut self) {
+        self.ticks += 1;
         for (_, s) in self.nodes.values_mut() {
             for (_, mut x) in s.replicas_mut() {
                 x.tick();
             }
+        }
+        while let Some(e) = self.on_way.first_entry()
+            && e.key().0 <= self.ticks
+        {
+            let (r, m) = e.remove();
+            self.deliver(r, m);
         }
         loop {
             let (mut raft, mut peer) = (vec![], vec![]);
@@ -150,17 +191,40 @@ impl Cluster {
                 if r == GROUP && !(self.network)(&mut m) {
                     continue;
                 }
-                if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
-                    s.replica_mut(r).unwrap().step(m);
-                }
+                self.mail(r, Mail::Raft(m));
             }
             for (r, m) in peer {
                 use zeta_proto::ipb::peer_message::Kind;
                 self.fetched |= matches!(&m.kind, Some(Kind::Chunk(c)) if c.done);
-                if let Some((_, s)) = self.nodes.get_mut(&membership::slot_of(m.to)) {
-                    s.replica_mut(r).unwrap().step_peer(m);
-                }
+                self.mail(r, Mail::Peer(m));
             }
+        }
+    }
+
+    fn mail(&mut self, r: u32, m: Mail) {
+        use zeta_proto::ipb::peer_message::Kind::Chunk;
+        let chunk = matches!(&m, Mail::Peer(m) if matches!(m.kind, Some(Chunk(_))));
+        self.chunks += usize::from(chunk);
+        let Some((far, ticks)) = self.far.filter(|(n, _)| m.ends().contains(n)) else {
+            return self.deliver(r, m);
+        };
+        let mut sent = self.ticks;
+        if m.ends()[1] == far {
+            sent = sent.max(self.busy_until) + if chunk { self.slow } else { 0 };
+            self.busy_until = sent;
+        }
+        self.mails += 1;
+        self.on_way.insert((sent + ticks, self.mails), (r, m));
+    }
+
+    fn deliver(&mut self, r: u32, m: Mail) {
+        let Some((_, s)) = self.nodes.get_mut(&m.ends()[1]) else {
+            return;
+        };
+        let mut x = s.replica_mut(r).unwrap();
+        match m {
+            Mail::Raft(m) => x.step(m),
+            Mail::Peer(m) => x.step_peer(m),
         }
     }
 
@@ -200,7 +264,9 @@ impl Cluster {
                 None,
             ),
         )]));
-        self.run(2);
+        // A leader far away waits for the others.
+        let away = self.far.filter(|(n, _)| *n == l);
+        self.run(2 + away.map_or(0, |(_, ticks)| 2 * ticks as usize));
         assert_eq!(self.read(l, pk), Some(v), "record {pk}");
     }
 
@@ -218,6 +284,7 @@ impl Cluster {
             let done = match c {
                 MemberChange::AddLearner(id) => learners.contains(&id),
                 MemberChange::Promote(id) => voters.contains(&id),
+                MemberChange::Exchange(id, old) => voters.contains(&id) && learners.contains(&old),
                 MemberChange::Swap(id, old) => voters.contains(&id) && !voters.contains(&old),
                 MemberChange::Remove(id) => !voters.contains(&id) && !learners.contains(&id),
                 MemberChange::Record => unreachable!("changes no member"),
@@ -226,7 +293,7 @@ impl Cluster {
                 return;
             }
             if c == MemberChange::Remove(self.at(l).id()) {
-                let to = self.at(l).transfer_target().unwrap();
+                let to = self.at(l).transfer_target(<[u64]>::to_vec).unwrap();
                 self.at(l).transfer_leader(to);
             }
             self.at(l).propose_conf_change(c, 0);
@@ -243,6 +310,116 @@ impl Cluster {
         let store = open(n, &vfs);
         self.nodes.insert(n, (vfs, store));
     }
+}
+
+/// A node far away gets a replica of a group that is being written to, and then leads
+/// it. The group writes more, in the time that its state takes with one round trip for each
+/// chunk, than the leader keeps of the log: with one chunk under way at a time, the copy
+/// would always come too late.
+// spec: R-REPL-3, R-LAT-3
+#[test]
+fn a_node_far_away_takes_over_a_group_that_is_written_to() {
+    let mut c = Cluster::with_spare(4);
+    for pk in 0..600 {
+        c.put(pk, 1);
+    }
+    // 200 ms each way.
+    c.far = Some((4, 2));
+    let new = 4 | 9 << SLOT_BITS;
+    assert!(c.at(4).assign(new).unwrap());
+    let l = c.leader();
+    c.at(l)
+        .propose_conf_change(MemberChange::AddLearner(new), 0);
+    let start = c.ticks;
+    let caught_up = |c: &mut Cluster| {
+        let (l, x) = (c.leader(), c.at(4));
+        let has = x.applied();
+        drop(x);
+        has > 0 && has + 30 > c.at(l).applied()
+    };
+    let mut pk = 0;
+    while !caught_up(&mut c) {
+        c.put(pk % 600, 2);
+        pk += 1;
+        assert!(c.ticks < start + 400, "it never catches up");
+    }
+    c.change(MemberChange::Promote(new));
+    let l = c.leader();
+    for _ in 0..50 {
+        if c.at(4).has_lease() {
+            break;
+        }
+        if c.at(l).has_lease() {
+            c.at(l).transfer_leader(new);
+        }
+        c.run(10);
+    }
+    assert!(c.at(4).has_lease(), "it does not lead");
+    c.put(1, 3);
+    for pk in 2..600 {
+        assert!(c.read(4, pk).is_some());
+    }
+}
+
+/// Behind a slow link, a copy takes as long as the link needs for it. Hardly a chunk is
+/// sent twice, and few are ahead of the heartbeats, so that the node knows its leader
+/// all the while.
+// spec: R-REPL-3, R-LAT-3
+#[test]
+fn a_slow_link_is_not_flooded_with_a_copy() {
+    // Two and a half times as long as before a chunk is asked for again.
+    for slow in [1, 2, 12] {
+        let mut c = Cluster::with_spare(4);
+        for pk in 0..400 {
+            c.put(pk, 1);
+        }
+        (c.far, c.slow) = (Some((4, 1)), slow);
+        let new = 4 | 9 << SLOT_BITS;
+        assert!(c.at(4).assign(new).unwrap());
+        let l = c.leader();
+        c.at(l)
+            .propose_conf_change(MemberChange::AddLearner(new), 0);
+        let (start, mut longest) = (c.ticks, 0);
+        while c.at(4).applied() == 0 {
+            c.step();
+            longest = longest.max(c.busy_until.saturating_sub(c.ticks));
+            assert!(c.ticks < start + 4_000, "it never catches up");
+        }
+        let (took, sent) = (c.ticks - start, c.chunks as u64);
+        // At least one waits, however slow the link is.
+        assert!(longest <= 4 + 3 * slow, "{longest} ticks behind chunks");
+        // 400 records of over 100 bytes, in chunks of 1 KiB.
+        assert!((40..70).contains(&sent), "{sent} chunks");
+        assert!(took <= 2 * sent * slow + 40, "{took} ticks for {sent}");
+    }
+}
+
+/// A learner is to change places with a voter, and is lost before the group's leader
+/// notices, as another voter is. The leader keeps the voter, or the group would be left
+/// without a majority until one of the two is back.
+// spec: R-REPL-4, R-PART-9
+#[test]
+fn no_vote_goes_to_a_learner_that_was_just_lost() {
+    let mut c = Cluster::with_spare(4);
+    let new = 4 | 9 << membership::SLOT_BITS;
+    assert!(c.at(4).assign(new).unwrap());
+    c.change(MemberChange::AddLearner(new));
+    c.put(1, 1);
+    c.run(10);
+    let l = c.leader();
+    let others: Vec<u64> = (1..=3).filter(|n| *n != l).collect();
+    let (lost, healthy) = (others[0], others[1]);
+    let swap = MemberChange::Exchange(new, healthy);
+    c.network = Box::new(move |m| ![m.from, m.to].iter().any(|n| *n == lost || *n == new));
+    for _ in 0..100 {
+        assert!(!c.at(l).propose_conf_change(swap, 0));
+        c.run(1);
+    }
+    c.put(2, 2);
+    // With both back, they change places.
+    c.network = Box::new(|_| true);
+    c.change(swap);
+    c.put(3, 3);
 }
 
 /// A node is lost, and before its group's leader notices, the group is to do

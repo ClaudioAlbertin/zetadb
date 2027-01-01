@@ -64,7 +64,8 @@ and gives the application explicit control over how each value can be found.
    When there is a trade-off, a stable p99.9 beats a better median.
 3. **Speed and scale.** Beat Postgres on equivalent hardware and durability
    (§4.1). Throughput scales horizontally, and every node serves traffic; there
-   is no single leader for the whole cluster.
+   is no single leader for the whole cluster. Over several regions, those nodes
+   lead that are near the application (R-PART-9).
 4. **Operational simplicity.** It deploys onto Kubernetes as one chart, with
    close to zero required configuration, and recovers from node and zone loss
    by itself.
@@ -460,7 +461,8 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     - for a write or transaction, across groups too, its commit timestamp;
     - for any read, the timestamp it reads at.
   - **Strong reads are up to date.** A `strong` read is at a timestamp no
-    earlier than the leader's clock (R-TXN-7), so once a record's expiry has
+    earlier than the leader's clock, unless no record of its group has expired
+    since (R-TXN-7), so once a record's expiry has
     passed there, no `strong` read that begins then returns it, and none
     ever returns it again, whichever node leads next. Clocks that disagree
     between nodes can shift an expiry by as much.
@@ -568,8 +570,12 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
 
   - [PROPOSED] **Nearest** (E-0155). A client sends scans, and reads in every
     mode but `strong`, to the live nodes, as the meta group's leader lists them
-    (R-K8S-3), that hold the group (R-WIRE-2), in turn. One told the zone it
-    runs in sends them to those in that zone, while there are any. While no
+    (R-K8S-3), that hold the group (R-WIRE-2), in turn: to those in its zone;
+    if there are none, to those in its region; if there are none either, to those in
+    the leader's region, or to all where nodes name no region. So a strong scan
+    crosses between regions as often as if it went to the leader, but for a replica
+    that has not caught up (R-HA-7). The application or else the environment variables
+    `ZETA_ZONE` and `ZETA_REGION` say where the client runs. While no
     live node is known to hold the group, any will do. It lists the nodes
     again every 10 s while it sends such reads, and uses its seeds until it
     has the first list. One it cannot reach gets none until it lists them
@@ -609,7 +615,7 @@ Resolved by R-DATA-7 and R-DATA-9 (E-0010).
     `batch`. An `as_of` read at it sees the same state. What was read is at
     most as old as its timestamp says, but for clock skew, and can be more
     recent: a leader that serves a read as a strong one reports the timestamp
-    it read at, which is about its clock's (R-TXN-7), and the data is current
+    it read at (R-TXN-7), which can be behind its clock, and the data is current
     until the read ends.
 
 ### 3.3 Transactions [PROPOSED]
@@ -662,7 +668,7 @@ keeps the guarantee of R-CONS-1.
     message, `Stream { repeated Frame frame = 1; }`: every frame is the
     byte 0x0A (field 1, length-delimited), its length as a varint, then
     one `Frame`, whose `oneof` holds a request or a response. A request carries its own `id`, which its response
-    echoes; frames are multiplexed and pipelined over one connection, and
+    echoes. The id 0 is for what nobody waits for: a client's question whether the node is there, and a node's word that it is (R-HA-3). Frames are multiplexed and pipelined over one connection, and
     responses may arrive out of order. A frame is refused from its
     length and its first byte (the tag of the field its `oneof` holds),
     before the rest of its body is read, by closing the connection: a
@@ -717,10 +723,15 @@ keeps the guarantee of R-CONS-1.
   - `NOT_LEADER` also names the group that the request is for. A keyspace
     may have moved since the client learned where it is (R-PART-8); the client
     then goes on with that group. In a batch, this concerns single writes.
+  - A transaction across groups may go to any node, which sends each group its
+    part. A client that knows its region sends it to a leader there if one of
+    the groups is led there, and otherwise to the first group's. That saves a trip between
+    regions. It goes by the last list of nodes, and no transaction waits for one. After
+    one that failed at such a leader, they go to the first group's until the next list.
   - A node also tells clients which nodes hold each group, as the leaders
     announce it (E-0258). A client sends what any replica may serve (scans,
-    reads that need not be strong, change feeds) to a live one of those, in its
-    own zone if it can. One that knows less sends it to any live node,
+    reads that need not be strong, change feeds) to a live one of those, near
+    it if it can (R-CONS-3). One that knows less sends it to any live node,
     which serves it or passes it on.
   - A forwarded request keeps its deadline and its origin (R-API-6). If
     the forwarding node loses its connection to the leader after sending,
@@ -1138,7 +1149,8 @@ The system tolerates, with no data loss:
     automatically. The design MUST NOT rule it out: whoever decides, the steps
     are the same.
 - **R-PART-3** **Every node is active.** Write coordination for groups is
-  spread evenly across nodes and zones. Losing one node affects only the
+  spread evenly across nodes and zones, or if they have a home, over the nodes
+  there (R-PART-9). Losing one node affects only the
   groups it coordinated, about 1/N of them. No component is a cluster-wide
   single leader or a throughput bottleneck. This includes metadata: the
   partition map is itself a replicated group that clients cache (R-WIRE-2).
@@ -1187,17 +1199,29 @@ The system tolerates, with no data loss:
     a topology request, and caches the keyspaces' groups.
   - **Transactions.** A transaction whose keyspaces lie in different
     groups goes to the group of its first condition or else of its first
-    operation, and the node that receives it coordinates
+    operation, or to a nearer leader of another one (R-WIRE-2), and the node that receives it coordinates
     it across the groups (R-TXN-6). It is sent in a session as any other
     (R-API-6).
   - **Versions** are commit timestamps (R-DATA-11), comparable across groups.
-  - **Leaders.** A group's preferred leader is the first replica that the
-    table of placements names for it and that votes, and the table makes every
-    node that of about as many groups (R-PART-3, R-PART-7). The meta group's is
-    the voter on the node with the lowest slot.
+  - **Leaders.** A group is to be led by the first of its voters that can take
+    over, in the order in which the table of placements names its replicas. The
+    table orders them by the group's home (R-PART-9) and makes every
+    node the first of about as many groups (R-PART-3, R-PART-7). The meta group's
+    come in the order of its home, and then of their slots.
     A leader that has held a group for three election timeouts hands it
-    to the preferred node once that node is active and has the whole
-    log. Zones are not considered for leaders yet.
+    to a voter before it on that list. A voter can take over if it answered
+    within the last two heartbeats and has all that the log held one heartbeat
+    before: it gets the rest during the transfer, while the group takes no
+    writes. Having the whole log would be too much to ask, as under constant
+    writes a distant voter never has it. A leader does not hand over to a node
+    whose table of placements is newer than its own, as that node may
+    hand the group back. A node that stops, or whose
+    replica is to go, hands over in the same order, but to the most caught-up
+    voter if none can take over at once. A transfer that failed is not tried
+    again for three election timeouts, unless the node is stopping, and the leader
+    first has itself elected for a new term, as it may have no lease in the old one
+    (R-HA-2a). Replicas on removed nodes are last on every list. Zones are not
+    considered for leaders.
 - **R-PART-6** [DECIDED by the owner, 2026-12-19, changed 2026-12-24]
   **The meta group** (step M3 of `proposals/multi-raft.md`, E-0144,
   E-0250). Group 0 is the meta group. It holds the **directory**: every
@@ -1209,11 +1233,14 @@ The system tolerates, with no data loss:
     five of them vote, or as many as the replication factor if that is more;
     the others are learners. A lower factor takes no vote away. One of those becomes a voter when there are too
     few, but none if that made an even number of three or more: it would
-    only make each majority larger. A removal can leave an even number.
+    only make each majority larger. A removal can leave an even number. Votes
+    are spread over regions and zones as replicas are (R-PART-9): the best placed
+    learner is first to get one, and once enough vote, one that is better placed
+    than a voter changes places with it, in one step, while both are up.
   - **Schema changes** go to the meta group, and nowhere else. Creating
     a keyspace places it in the group that holds the fewest keyspaces,
-    the lowest-numbered on a tie, and gives it the next number,
-    which no other ever gets.
+    the lowest-numbered on a tie, of those with the home it asks for
+    (R-PART-9), and gives it the next number, which no other ever gets.
   - **Installing.** Every other group installs the definitions of its own
     keyspaces from the directory, as a command in its own log, so that
     its replicas apply writes against the same definitions in the same
@@ -1264,8 +1291,11 @@ The system tolerates, with no data loss:
     or that lost its data; each group on as many nodes as the factor, or on all
     if there are fewer; the replicas of a group in different zones, as far as
     there are enough; every node with as many replicas as the others, give or
-    take one; every node the preferred leader of as many groups (R-PART-3). Spare groups do
-    not count for the last three.
+    take one; every node the preferred leader of as many groups, or of as many as the
+    others in its region if they have a home (R-PART-3, R-PART-9). In several
+    regions, R-PART-9 says how they are shared out first, and zones count within
+    each. Spare groups do not count for the last three. The order of a group's replicas follows its home
+    before all else, as that moves none, once none of its shards is on its way.
   - **What it leaves alone.** A node that is only down keeps its replicas
     (R-HA-5) and gets no new ones. A group moves one replica at a time, and a
     node takes up one at a time, except for those it lost with its data and
@@ -1300,6 +1330,40 @@ The system tolerates, with no data loss:
     group has the shard. What it had before that point is complete before
     the next group changes it, on every node, also one that lags, crashes, or
     goes on from a snapshot.
+- **R-PART-9** [PROPOSED] **Homes** (approved by the owner on 2026-12-31,
+  E-0350). Where nodes are far apart, requests are fast only if the leader is near
+  the application. An operator therefore names regions (R-K8S-3).
+  - **The home** is a list of regions, best first. The cluster has one for all its
+    groups, the meta group included, and a group can have its own instead.
+    `zeta home` shows and changes them. Without a home, leaders are spread over
+    all nodes, and a cluster in one region needs none.
+  - **What it says.** A group is led by a replica in the first region of its list
+    that has one which can take over. Regions that are not on the list come last.
+    Among replicas in one region, leaders are spread over the nodes, for each place
+    on the list on its own, so that they are also spread once a region is lost.
+  - **Leaders return** by themselves once a better place can lead again
+    (R-PART-5). To keep them where they are, an operator changes the list.
+  - **Copies by region.** No region holds more replicas of a group than it can
+    lose, one of three or two of five, if there are regions enough for that. So
+    no loss of one region stops a group. The regions on the group's list are filled
+    first, in their order, then the others by zone and load. With too few regions
+    the first ones on the list get more. The meta group's votes go the same way.
+  - **Nodes that did not say their region** (R-K8S-3) take no replica while those
+    that hold replicas all did, as nobody could tell what is lost with them. If one that
+    holds any did not, regions do not count until it does.
+  - **What a lost region would stop** is reported, by where the replicas are and which
+    are up: `zeta nodes` names the region and the groups, and
+    `zeta_group_survives_region` is for alerts.
+  - **What is refused:** a region that no node reported, a list that names one
+    twice, and a single region if the nodes are in three or more: the second one
+    decides how long writes take, so it is not guessed. Also what would leave no
+    group in use with the cluster's home.
+  - **Keyspaces.** One can name a region when it is created. It then goes to a group
+    whose list begins with that region, and creating it fails if there is none.
+    One that names none goes to a group with the cluster's home. Moving it to
+    another group changes its home (R-PART-8). If there are to be fewer groups, a
+    keyspace goes to one with the same home, and the change is refused if none
+    would be left.
 
 ### 6.3 Replication and transaction protocol [DECIDED: Multi-Raft]
 
@@ -1309,13 +1373,14 @@ The system tolerates, with no data loss:
   placements holds it, and the settings nodes are started with later do not
   count. Placed so that **every zone
   holds at most one replica** of each group, if there are as many zones
-  (R-PART-7). A write is acknowledged only after
+  (R-PART-7), and over several regions, so that none holds a majority
+  (R-PART-9). A write is acknowledged only after
   a majority of replicas has made it durable. Losing one zone therefore loses
   no acknowledged write: **RPO = 0**. (The opt-in relaxed durability of
   R-STOR-3 states its own loss window.)
 - **R-REPL-2** **Multi-Raft.** There are several Raft groups, each with its own log and leader. Pre-vote and
   check-quorum are enabled. Leaders are spread evenly across nodes and zones
-  (R-PART-3). Heartbeats are coalesced per node pair rather than sent per
+  (R-PART-3), or over the nodes of their home (R-PART-9). Heartbeats are coalesced per node pair rather than sent per
   group. All of a node's groups share one write-ahead log (R-STOR-5).
 - **R-REPL-3** [PROPOSED] **The configuration is data** (E-0110). A
   group's voters and learners are recorded in its log when the group is
@@ -1335,7 +1400,8 @@ The system tolerates, with no data loss:
   learner, making a learner a voter, removing a member, putting a learner
   in the place of a voter, or only recording
   the version of the table that the members follow. Putting one in the place
-  of another changes two voters, so it goes through a joint configuration
+  of another, or having a voter and a learner change places (R-PART-6), changes two
+  voters, so it goes through a joint configuration
   (E-0267): until the leader ends it, which it does at once, whatever needs a
   majority needs one of the voters before and one of those after. So a group
   that moves a replica survives what it survives at rest: with a voter more
@@ -1345,7 +1411,9 @@ The system tolerates, with no data loss:
   final change that it has not carried out neither stands for election nor starts
   another, though it votes (E-0269): otherwise the members from before could elect a second
   leader. A leader removes a voter only after a majority of those that stay has
-  answered it since it was to do so: one that answered shortly before may be lost
+  answered it since it was to do so, and has a voter and a learner change places
+  only while all voters are up and a majority of those that vote then has
+  answered in the same way: one that answered shortly before may be lost
   by now, and the group would be left without a majority for good.
   A learner becomes a voter only once it has nearly
   caught up with the leader's log, and never while it holds nothing, however
@@ -1394,7 +1462,7 @@ The system tolerates, with no data loss:
     groups come to a node, new or empty, by the table of placements.
   - **R-REPL-4b** [PROPOSED] **Removing nodes** (E-0150). The meta group
     keeps a table of nodes by slot: whether each was removed, and the
-    zone it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
+    zone and region it reported (R-K8S-3). `zeta nodes remove SLOT...` marks nodes
     removed; `zeta nodes admit SLOT...` lets them back in. A removed node's
     replicas move to other nodes first (R-PART-7), or if every other node has
     one, the group is on one node fewer. Only once no group has a replica there
@@ -1484,7 +1552,8 @@ The system tolerates, with no data loss:
     the state there is final. The scan takes effect when the leader answers.
   - The leader then logs at once what outcomes it has not logged yet, as the
     replica waits for them.
-  - One that has not caught up within two ticks, has less history than that,
+  - One that has not caught up within two ticks beyond the time that the
+    leader's answer took, has less history than that,
     or gets no read point within an election timeout, or within half of the
     scan's time if that is less, sends the scan on to the leader. While it has
     not applied what it last missed, it does so at once.
@@ -1517,8 +1586,8 @@ The system tolerates, with no data loss:
     those that may yet turn out to be earlier. One no decides it, but for the
     group that keeps the reply for a session (R-API-6): that one waits for all
     answers.
-  - **Reads.** A strong read takes a timestamp later than any place that may
-    have been acknowledged, and waits for the undecided transactions before it
+  - **Reads.** A strong read takes a timestamp at or after any place that may
+    have been acknowledged (R-TXN-7), and waits for the undecided transactions before it
     on the records it reads. It holds up nobody.
   - **Refusals.** A group that hears nothing from another one for too long,
     has too much waiting, or no longer has the keyspace (R-PART-8), refuses its part. That is logged as well, and
@@ -1562,6 +1631,14 @@ The system tolerates, with no data loss:
   - **Single-group strong reads.** The leaseholder serves the read at its
     current HLC or later, or a little earlier if nothing changed or expired since. It waits only for transactions on the keys being
     read whose place is at or below the read timestamp, or may turn out to be.
+    If it would have to wait there, it reads just before the first of those
+    instead, but no earlier than the last place in its log that a majority
+    has. Nobody can have been told of a later one, or have read it. So it waits only for what may have
+    been acknowledged through another group, what stands behind such a transaction
+    on the same keys, and what may yet get a place that early. It does not
+    do so if a record of the group has expired since, as somebody may have seen that,
+    nor if it would read more than 5 s back, whose history may soon be gone
+    (R-CONS-2).
   - **Multi-group strong reads**, such as scans across groups or `get`s of
     several keys:
     - **First round.** The coordinator picks a read timestamp `ts` from its
@@ -1623,6 +1700,15 @@ The system tolerates, with no data loss:
   groups whose leader was lost resume within **≤ 2 s *(tbd)*** of the failure,
   once a new leader is elected and the old lease expires. Other groups are not
   interrupted. Clients retry transparently within the request deadline.
+  - [PROPOSED] **A node that vanishes** closes no connection. A client therefore gives
+    one up once the node owes it an answer and has sent nothing for 1 s, whatever
+    deadline the calls on it have. They end as on a connection that was closed
+    (R-API-5), and are sent elsewhere if that is safe. A request may well
+    take longer than that: after half a second of silence, the client asks for the topology
+    (R-WIRE-2), which a node answers at once, and goes by that. It waits longer if that
+    may still be behind a large write, by the time that takes at 1 MiB/s, at most 4 s.
+    A node that reads no further from a connection, as that has as many requests in hand
+    as it may, sends a response with the id 0 and no result every quarter of a second.
 - **R-HA-4** Graceful shutdown (rolling upgrades, node drains) MUST **hand off
   coordination before stopping**. A planned restart MUST NOT cause an
   availability blip larger than one in-flight request retry.
@@ -1637,6 +1723,8 @@ The system tolerates, with no data loss:
   - [PROPOSED] An evacuation removes every node that reported the zone
     (R-REPL-4b), even nodes that are down. Both forms do the same: the
     replicas go to the nodes that are left, whatever their zone (R-PART-7).
+  - [PROPOSED] **A lost region** is the same: the cluster waits for it, and
+    `zeta region evacuate <region>` removes its nodes for good.
   - Evacuation runs on a priority budget that is higher than normal
     rebalancing but still bounded by R-LAT-3.
   - [OPEN] Also offer RF=5 across 3 zones (2-2-1), which survives a zone loss
@@ -1645,7 +1733,7 @@ The system tolerates, with no data loss:
   supported by the design from the start (§1.4 principle 11):
   - **Replicas spread over three or more regions:** ordinary Raft, RPO = 0
     even when a region is lost, at the cost of an inter-region round trip
-    on every write.
+    on every write. Leaders and replicas go by region (R-PART-9).
   - **A primary region and standby regions** that replicate asynchronously:
     writes keep in-region latency; losing the primary region loses at most
     **about 1 s *(tbd)*** of acknowledged writes, and the standby region
@@ -1663,15 +1751,20 @@ The system tolerates, with no data loss:
   headless Service's DNS. The cluster forms once the expected initial size (the
   StatefulSet's replica count) is visible. Bootstrap MUST be safe against races:
   a restart or a partial view MUST NOT produce two clusters.
-- **R-K8S-3** **Zone awareness.** Each node finds out its zone from the
-  `topology.kubernetes.io/zone` label of its Kubernetes node, which needs only
-  minimal RBAC. An environment-variable override exists for other platforms. The
+- **R-K8S-3** **Zone and region awareness.** Each node finds out its zone and
+  its region from the labels `topology.kubernetes.io/zone` and
+  `topology.kubernetes.io/region` of its Kubernetes node, which needs only
+  minimal RBAC. Environment variables override them, for other platforms. The
   chart uses `topologySpreadConstraints` to spread pods across zones.
   - [PROPOSED] The node reads its Node object from the API server once at
-    startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE`
-    overrides it. A node without a zone runs without one. Each node
-    records its zone in the meta group's table of nodes (R-REPL-4b), so
-    that an evacuation finds a zone's nodes even while they are down.
+    startup (`get` on nodes is the chart's only RBAC grant); `ZETA_ZONE` and
+    `ZETA_REGION` override it. A node that finds no zone or no region runs
+    without. Each node records both in the meta group's table of nodes
+    (R-REPL-4b), so that an evacuation finds a zone's nodes even while they are
+    down. What a node cannot tell stays as it last
+    reported it, but no region stays with another zone.
+  - [PROPOSED] Leaders and replicas go by region (R-PART-9), and so do scans
+    (R-CONS-3).
 - **R-K8S-4** The only required setting is the storage class and size. Every
   other setting has a safe default. Each new configuration knob needs a
   justification in EVOLUTION.md. Limits that applications run into are
@@ -1782,7 +1875,13 @@ The system tolerates, with no data loss:
   transactions use together and whether they cross groups, and which moves of a
   shard would save work or relieve the busiest group, each with what it changes.
   It is counted from a sample of the requests, over the last ten to twenty
-  minutes, in memory of limited size. It names nodes that did not answer. Zeta
+  minutes, in memory of limited size. It names nodes that did not answer, and no
+  move to a group with another home (R-PART-9). For clients that know their region
+  (R-CONS-3), and say it in one of 16 requests, it also says from where each keyspace is
+  used, in which region it is led, and if more requests come from another one, which group
+  has its home there. Only what a group's leader has to answer counts for that: writes, transactions and
+  strong reads by key. `zeta_group_away` says of each group whether it is led outside the first
+  region of its home. Zeta
   acts on none of it: a person does (R-PART-8).
 - **R-OBS-3** A built-in endpoint for cluster and partition status. No
   external tool is required for a basic diagnosis.

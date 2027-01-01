@@ -16,6 +16,8 @@ use prometheus_client::encoding::{DescriptorEncoder, NoLabelSet, prometheus_text
 use prometheus_client::metrics::MetricType::{self, Counter, Gauge};
 use prometheus_client::registry::Registry;
 use zeta_core::{hlc, layout};
+use zeta_replica::membership::slot_of;
+use zeta_replica::sites::Sites;
 
 use crate::admin::readiness;
 use crate::ctx::Ctx;
@@ -184,10 +186,12 @@ fn node(ctx: &Ctx, page: &mut Page) {
     page.family(
         "zeta_node_info",
         Gauge,
-        "This node's id, and the zone it runs in, empty if unknown (R-K8S-3).",
+        "This node's id, and the zone and region it runs in, empty if unknown (R-K8S-3).",
     );
     let zone = ctx.cfg.zone.as_deref().unwrap_or_default();
-    let labels: [(_, &dyn Display); 2] = [("node", &ctx.cfg.id), ("zone", &zone)];
+    let region = ctx.cfg.region.as_deref().unwrap_or_default();
+    let labels: [(_, &dyn Display); 3] =
+        [("node", &ctx.cfg.id), ("zone", &zone), ("region", &region)];
     page.sample(&labels, true);
     page.gauge(
         "zeta_ready",
@@ -468,7 +472,31 @@ fn groups(ctx: &Ctx, page: &mut Page) {
             known => Some(known),
         }
     };
-    let metrics: [GroupMetric<'_>; 13] = [
+    let known = ctx.dbs[layout::META_GROUP as usize].nodes();
+    let survives = |r: usize| {
+        let (voters, up) = led(r)?;
+        let s = &ctx.status[r];
+        // Invariant: as above.
+        let on = s.members.lock().expect("members lock poisoned").0.clone();
+        let live = s.live.lock().expect("live lock poisoned").clone();
+        let sites = Sites::of(&known, on.iter().copied());
+        let heard = on
+            .iter()
+            .filter(|v| live.contains(v) || up == 1 && voters == 1);
+        let heard: Vec<u64> = heard.map(|v| slot_of(*v)).collect();
+        sites
+            .by_region()
+            .then(|| Value::from(u64::from(sites.fatal(voters, &heard).is_empty())))
+    };
+    let table = ctx.dbs[layout::META_GROUP as usize].placement();
+    // As the group's leader is placed, by what this node last reported.
+    let region = known.get(&ctx.cfg.id).map(|n| &n.region);
+    let away = |r: usize| {
+        let home = table.home_of(r as u32).first()?;
+        let away = region != Some(home);
+        leads(r).then(|| Value::from(u64::from(away)))
+    };
+    let metrics: [GroupMetric<'_>; 15] = [
         (
             "zeta_group_has_leader",
             Gauge,
@@ -517,6 +545,20 @@ fn groups(ctx: &Ctx, page: &mut Page) {
             "How many of those the leader has heard from lately, itself included. Without a \
              majority the group takes no writes.",
             &|r| Some(led(r)?.1.into()),
+        ),
+        (
+            "zeta_group_survives_region",
+            Gauge,
+            "On the node that leads the group, in a cluster over several regions: 0 if losing \
+             one of them would stop the group, by where its voters are and which are up.",
+            &survives,
+        ),
+        (
+            "zeta_group_away",
+            Gauge,
+            "On the node that leads the group, if the group has a home: 1 if the node is not in \
+             the first region of it.",
+            &away,
         ),
         (
             "zeta_group_log_bytes",

@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::lsm::Lsm;
 
-use super::{Db, record_applied};
+use super::{Db, Directory, Nodes, record_applied};
 
 /// The low bits of a replica id that hold its node's slot.
 pub const SLOT_BITS: u32 = 16;
@@ -51,6 +51,17 @@ impl Placed {
         r.id >> SLOT_BITS > self.done
     }
 
+    /// The replicas that have the group's data for certain: until it has carried
+    /// this entry out, those it had before. While it begins, all.
+    pub fn holding(&self) -> Vec<PlacedReplica> {
+        let had = self.all().filter(|r| self.done > 0 && !self.is_new(r));
+        let had: Vec<_> = had.copied().collect();
+        if self.done == self.version || had.is_empty() {
+            return self.replicas.clone();
+        }
+        had
+    }
+
     /// The replicas that a group begins with, while it may not have carried
     /// out any entry: those of its first. Each founds it with all of them as
     /// members, as the nodes of a new cluster do with its first groups. None
@@ -83,6 +94,10 @@ pub struct Placement {
     pub in_use: u32,
     /// Every group but the meta group, which is on every node.
     pub groups: BTreeMap<u32, Placed>,
+    /// Where groups are to be led (R-PART-9): the regions of the cluster's
+    /// home, the best first, under the meta group's number, and those of each
+    /// group that has a home of its own.
+    pub homes: BTreeMap<u32, Vec<String>>,
 }
 
 impl Placement {
@@ -98,6 +113,35 @@ impl Placement {
     pub fn settled_on(&self, group: u32) -> Option<BTreeSet<u64>> {
         let p = self.groups.get(&group).filter(|p| p.done == p.version)?;
         Some(p.replicas.iter().map(|r| r.node).collect())
+    }
+
+    /// The regions that `group` is to be led in, the best first; none if that
+    /// does not matter.
+    pub fn home_of(&self, group: u32) -> &[String] {
+        let own = self.homes.get(&group);
+        let home = own.or_else(|| self.homes.get(&layout::META_GROUP));
+        home.map_or(&[], Vec::as_slice)
+    }
+
+    /// The place of `region` on the group's list; past its end if it is not
+    /// there.
+    pub fn rank(&self, group: u32, region: &str) -> usize {
+        let home = self.home_of(group);
+        let at = home.iter().position(|r| r == region);
+        at.unwrap_or(home.len())
+    }
+
+    /// Of the groups in use, those that a keyspace may go to whose home is to
+    /// be `region`, or the cluster's if that is empty.
+    pub fn at_home(&self, region: &str) -> impl Iterator<Item = u32> {
+        let cluster = self.home_of(layout::META_GROUP);
+        (1..=self.in_use).filter(move |g| {
+            let home = self.home_of(*g);
+            match region.is_empty() {
+                true => home == cluster,
+                false => home.first().is_some_and(|r| r == region),
+            }
+        })
     }
 
     /// Whether a new shard may go to the group.
@@ -132,6 +176,9 @@ pub struct PlacementChange {
     pub factor: Option<u32>,
     /// How many groups shards belong in, if that changes.
     pub in_use: Option<u32>,
+    /// The home of a group, or under the meta group's number that of the
+    /// cluster, if it changes. No region takes a group's own home away.
+    pub home: Option<(u32, Vec<String>)>,
     /// A group that the table does not have yet begins with the replicas
     /// named, all of them new.
     pub groups: Vec<(u32, Place)>,
@@ -226,10 +273,99 @@ impl Placed {
 }
 
 /// The table's own entry comes first, under the meta group's number: its
-/// version, the factor and how many groups are in use.
+/// version, the factor and how many groups are in use, then each home: its
+/// group, how many regions it has, and each of them after its length.
 fn encode_head(t: &Placement) -> Vec<u8> {
     let counts = [t.factor.to_be_bytes(), t.in_use.to_be_bytes()].concat();
-    [&t.version.to_be_bytes()[..], &counts].concat()
+    let mut v = [&t.version.to_be_bytes()[..], &counts].concat();
+    for (group, regions) in &t.homes {
+        v.extend_from_slice(&group.to_be_bytes());
+        v.extend_from_slice(&(regions.len() as u32).to_be_bytes());
+        for r in regions {
+            // Invariant: a node's region, which is not longer.
+            v.push(u8::try_from(r.len()).expect("at most MAX_ZONE_BYTES"));
+            v.extend_from_slice(r.as_bytes());
+        }
+    }
+    v
+}
+
+fn decode_head(v: &[u8], out: &mut Placement) -> Option<()> {
+    fn number(b: &[u8]) -> Option<(u32, &[u8])> {
+        let (n, b) = b.split_first_chunk::<4>()?;
+        Some((u32::from_be_bytes(*n), b))
+    }
+    let (version, rest) = v.split_first_chunk::<8>()?;
+    out.version = u64::from_be_bytes(*version);
+    let (factor, rest) = number(rest)?;
+    let (in_use, mut rest) = number(rest)?;
+    (out.factor, out.in_use) = (factor, in_use);
+    while !rest.is_empty() {
+        let (group, b) = number(rest)?;
+        let (count, mut b) = number(b)?;
+        let mut regions = Vec::new();
+        for _ in 0..count {
+            let (len, r) = b.split_first()?;
+            let (name, r) = r.split_at_checked(usize::from(*len))?;
+            regions.push(std::str::from_utf8(name).ok()?.to_owned());
+            b = r;
+        }
+        out.homes.insert(group, regions);
+        rest = b;
+    }
+    Some(())
+}
+
+/// Whether the homes in `next` can be, by the nodes and the shards there are.
+fn check_homes(
+    next: &Placement,
+    change: &PlacementChange,
+    nodes: &Nodes,
+    dir: &Directory,
+) -> Result<()> {
+    let bad = |what: String| Err(Error::InvalidArgument(what));
+    if let Some((group, regions)) = &change.home {
+        if *group > next.in_use {
+            return bad(format!("there is no group {group} in use"));
+        }
+        let there = nodes.values().filter(|n| !n.removed);
+        let there: BTreeSet<&str> = there.map(|n| n.region.as_str()).collect();
+        let there: Vec<&str> = there.into_iter().filter(|r| !r.is_empty()).collect();
+        for (i, r) in regions.iter().enumerate() {
+            if !there.contains(&r.as_str()) {
+                let known = match there.is_empty() {
+                    true => "no node has reported its region".into(),
+                    false => format!("the nodes are in {}", there.join(", ")),
+                };
+                return bad(format!("no node is in region {r:?}: {known}"));
+            }
+            if regions[..i].contains(r) {
+                return bad(format!("region {r:?} is named twice"));
+            }
+        }
+        if regions.len() == 1 && there.len() > 2 {
+            return bad(format!(
+                "name a second region, where leaders go if {:?} fails: every write waits for it",
+                regions[0]
+            ));
+        }
+    }
+    if next.at_home("").next().is_none() {
+        return bad("no group would have the cluster's home, and keyspaces go there".into());
+    }
+    if change.in_use.is_some() {
+        for d in dir.keyspaces.by_name.values() {
+            let home = next.home_of(d.home());
+            if d.home() > next.in_use && (1..=next.in_use).all(|g| next.home_of(g) != home) {
+                return bad(format!(
+                    "keyspace {:?} is in group {}, and no group left has the same home",
+                    d.name,
+                    d.home()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The table in `store`, if group `sys` is the meta group.
@@ -249,11 +385,7 @@ pub(super) fn load_placement(sys: u32, store: &Lsm) -> Result<Placement> {
             let group = k.get(p.len()..).and_then(|s| <[u8; 4]>::try_from(s).ok());
             let group = u32::from_be_bytes(group.ok_or_else(bad)?);
             if group == layout::META_GROUP {
-                let (version, rest) = v.split_first_chunk::<8>().ok_or_else(bad)?;
-                let (factor, in_use) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
-                out.version = u64::from_be_bytes(*version);
-                out.factor = u32::from_be_bytes(*factor);
-                out.in_use = u32::from_be_bytes(in_use.try_into().map_err(|_| bad())?);
+                decode_head(v, &mut out).ok_or_else(bad)?;
             } else {
                 out.groups.insert(group, Placed::decode(v)?);
             }
@@ -287,7 +419,8 @@ impl Db {
         let held = self.placement();
         let nodes = self.nodes();
         let founds = held.version == 0;
-        let busy = self.directory().busy();
+        let dir = self.directory();
+        let busy = dir.busy();
         if change.after != held.version && (founds || !change.groups.is_empty()) {
             return Err(Error::InvalidArgument(
                 "placement: planned against another version".into(),
@@ -299,7 +432,14 @@ impl Db {
             factor: change.factor.unwrap_or(held.factor),
             in_use: change.in_use.unwrap_or(held.in_use),
             groups: held.groups.clone(),
+            homes: held.homes.clone(),
         };
+        if let Some((group, regions)) = &change.home {
+            match regions.is_empty() {
+                true => next.homes.remove(group),
+                false => next.homes.insert(*group, regions.clone()),
+            };
+        }
         if next.factor == 0 {
             return Err(Error::InvalidArgument("placement: no factor".into()));
         }
@@ -348,6 +488,9 @@ impl Db {
                 next.in_use
             )));
         }
+        if change.home.is_some() || change.in_use.is_some() {
+            check_homes(&next, change, &nodes, &dir)?;
+        }
         let ts = w.next_ts();
         self.store.make_room()?;
         self.commit(ts, |tx| {
@@ -390,5 +533,30 @@ mod tests {
         let mut b = Placed::default().encode();
         b[19] = 1;
         assert!(Placed::decode(&b).is_err());
+    }
+
+    // spec: R-PART-9
+    #[test]
+    fn homes_round_trip() {
+        let mut t = Placement {
+            version: 7,
+            factor: 5,
+            in_use: 2,
+            ..Placement::default()
+        };
+        for homes in [
+            vec![],
+            vec![(0, vec!["eu", "us"])],
+            vec![(0, vec!["eu", "us"]), (2, vec!["us"])],
+        ] {
+            let all = homes.into_iter();
+            let all = all.map(|(g, r)| (g, r.into_iter().map(str::to_owned).collect()));
+            t.homes = all.collect();
+            let b = encode_head(&t);
+            let mut back = Placement::default();
+            decode_head(&b, &mut back).unwrap();
+            assert_eq!(back, t);
+            assert_eq!(decode_head(&b[..b.len() - 1], &mut back), None);
+        }
     }
 }

@@ -39,6 +39,8 @@ struct History {
     done: BTreeMap<Place, (Txn, Vec<WriteOutcome>, Model)>,
     /// Every record that was ever given a unique key: more than hold it.
     holders: BTreeMap<Name, Names>,
+    /// When the first record expires, for a test that says so.
+    expiry: u64,
 }
 
 fn record(keyspace: &str, key: &Tuple) -> Name {
@@ -93,6 +95,7 @@ impl History {
             start,
             done: BTreeMap::new(),
             holders: BTreeMap::new(),
+            expiry: u64::MAX,
         }
     }
 
@@ -126,6 +129,10 @@ impl History {
 }
 
 impl State for History {
+    fn expires_by(&self, now_ms: u64) -> bool {
+        self.expiry <= now_ms
+    }
+
     fn names(&self, part: &Txn) -> Names {
         let mut names = Names::new();
         for c in &part.conditions {
@@ -251,6 +258,8 @@ struct Read {
     name: Name,
     started: u64,
     epoch: u64,
+    /// It may get an earlier timestamp yet.
+    movable: bool,
 }
 
 enum Event {
@@ -275,6 +284,11 @@ struct Stats {
     /// Reads that did not go through a group.
     aside: usize,
     aside_by_key: usize,
+    /// Reads that got an earlier timestamp, those of them that had no need to
+    /// wait then, and those that waited on.
+    earlier: usize,
+    at_once: usize,
+    waited: usize,
     two_places: usize,
     returned: usize,
     unanswered: usize,
@@ -294,6 +308,9 @@ impl Stats {
         self.overloaded += o.overloaded;
         self.aside += o.aside;
         self.aside_by_key += o.aside_by_key;
+        self.earlier += o.earlier;
+        self.at_once += o.at_once;
+        self.waited += o.waited;
         self.two_places += o.two_places;
         self.returned += o.returned;
         self.unanswered += o.unanswered;
@@ -319,6 +336,9 @@ struct Sim {
     reads: Vec<(Read, Option<Record>)>,
     /// What a replica called final, by group and timestamp.
     snapshots: Vec<(u32, u64, Vec<Record>)>,
+    /// When somebody saw a group's state, all of it or a record's, as of which
+    /// timestamp.
+    seen: Vec<(u64, u32, Option<Name>, u64)>,
     stats: Stats,
 }
 
@@ -374,6 +394,7 @@ impl Sim {
             waiting_reads: Vec::new(),
             reads: Vec::new(),
             snapshots: Vec::new(),
+            seen: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -545,6 +566,7 @@ impl Sim {
             let l = &mut log.replicas[log.leader].group;
             ts = ts.max(l.read_at(now, None).unwrap());
         }
+        let movable = groups.len() == 1;
         let reads = groups.into_iter().map(|group| {
             let key = tuple![self.rng.range(0, 3)];
             let name = if self.rng.chance(1, 2) {
@@ -558,6 +580,7 @@ impl Sim {
                 name,
                 started: self.now,
                 epoch: self.logs[group as usize].epoch,
+                movable,
             }
         });
         let reads = reads.collect();
@@ -587,27 +610,45 @@ impl Sim {
             name,
             started: self.now,
             epoch: log.epoch,
+            movable: false,
         };
         let saw = see(&l.queue.state, &r);
         self.stats.aside += 1;
         self.stats.aside_by_key += usize::from(by);
+        self.saw(r, saw);
+    }
+
+    fn saw(&mut self, r: Read, saw: Option<Record>) {
+        self.seen
+            .push((self.now, r.group, Some(r.name.clone()), r.ts));
         self.reads.push((r, saw));
     }
 
     fn try_reads(&mut self) {
-        for r in std::mem::take(&mut self.waiting_reads) {
+        for mut r in std::mem::take(&mut self.waiting_reads) {
+            let now = self.clock(r.group);
             let log = &self.logs[r.group as usize];
             if log.epoch != r.epoch {
                 continue;
             }
             let l = &log.replicas[log.leader].group;
             let names = Names::from([r.name.clone()]);
-            if !l.readable(r.ts, Some(&names)) {
+            let mut done = l.readable(r.ts, Some(&names));
+            if !done && std::mem::take(&mut r.movable) {
+                let ts = l.earlier(now, r.ts, Some(&names));
+                assert!(ts <= r.ts);
+                self.stats.earlier += usize::from(ts < r.ts);
+                r.ts = ts;
+                done = l.readable(ts, Some(&names));
+                self.stats.at_once += usize::from(done);
+                self.stats.waited += usize::from(!done);
+            }
+            if !done {
                 self.waiting_reads.push(r);
                 continue;
             }
             let saw = see(&l.queue.state, &r);
-            self.reads.push((r, saw));
+            self.saw(r, saw);
         }
     }
 
@@ -695,6 +736,7 @@ impl Sim {
                 let ts = q.resolved();
                 let seen = dump(&q.state.at(ts), g);
                 self.snapshots.push((g, ts, seen));
+                self.seen.push((self.now, g, None, ts));
             }
         }
         // A replica that fell behind gets another's snapshot.
@@ -907,6 +949,16 @@ impl Sim {
             self.stats.reads += 1;
             let is = see(history(r.group), r);
             assert_eq!(*saw, is, "read at {} of {:?}", r.ts, r.name);
+            // Not older than what anybody saw before it began.
+            let same = |n: &Option<Name>| n.as_ref().is_none_or(|n| *n == r.name);
+            let before = self
+                .seen
+                .iter()
+                .filter(|(at, g, n, _)| *at < r.started && *g == r.group && same(n));
+            if let Some(ts) = before.map(|(.., ts)| *ts).max().filter(|ts| *ts > r.ts) {
+                let m = history(r.group).at(ts);
+                assert_eq!(*saw, see_in(&m, r), "read at {}, behind {ts}", r.ts);
+            }
         }
         assert!(self.waiting_reads.is_empty(), "a read waits for ever");
     }
@@ -940,7 +992,10 @@ impl Sim {
 
 /// What a read sees.
 fn see(h: &History, r: &Read) -> Option<Record> {
-    let m = h.at(r.ts);
+    see_in(&h.at(r.ts), r)
+}
+
+fn see_in(m: &Model, r: &Read) -> Option<Record> {
     match &r.name.index {
         None => m.get(&r.name.keyspace, &r.name.key).unwrap(),
         Some(i) => m.get_by(&r.name.keyspace, i, &r.name.key).unwrap(),
@@ -1030,6 +1085,75 @@ fn a_record_lives_as_long_as_asked_in_an_idle_group() {
     assert!(at >= now, "{at}, at {now}");
 }
 
+/// A strong read that comes while a write is on its way into the log reads as of just
+/// before it, and waits for nothing. Not if a record has expired since the last
+/// write: somebody may have seen that already.
+// spec: R-TXN-7, R-API-9, R-CONS-2
+#[test]
+fn a_strong_read_does_not_wait_for_what_nobody_can_have_seen() {
+    let mut g = Group::new(Queue::new(0, History::new(0)), Limits::default());
+    g.lead();
+    let now = 10_000;
+    g.tick(now);
+    commit(&mut g, now);
+    let put = |g: &mut Group<History>, nonce| {
+        let ops = vec![WriteOp::Put {
+            keyspace: keyspace(0),
+            pk: tuple![nonce],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        }];
+        let birth = hlc::from_millis(now);
+        let txn = Txn {
+            conditions: Vec::new(),
+            ops,
+        };
+        let part = Message::Part {
+            id: Id { birth, nonce },
+            groups: vec![0],
+            part: Arc::new(txn.into()),
+            origin: None,
+        };
+        g.receive(now, part);
+    };
+    put(&mut g, 1);
+    commit(&mut g, now);
+    put(&mut g, 2);
+    let open = g.take_entries();
+    assert!(!open.is_empty());
+
+    let ts = g.read_at(now, None).unwrap();
+    assert!(!g.readable(ts, None));
+    let earlier = g.earlier(now, ts, None);
+    assert!(earlier < ts && g.readable(earlier, None));
+    let key = |n: u64| Names::from([record(&keyspace(0), &tuple![n])]);
+    let one = g.earlier(now, ts, Some(&key(2)));
+    assert!(one < ts && g.readable(one, Some(&key(2))));
+    assert_eq!(
+        g.earlier(now, ts, Some(&key(1))),
+        ts,
+        "nothing is open on it"
+    );
+
+    let clock = hlc::millis(ts);
+    g.queue.state.expiry = clock;
+    assert_eq!(g.earlier(now, ts, None), ts);
+    g.queue.state.expiry = clock + 1;
+    assert_eq!(g.earlier(now, ts, None), earlier);
+    // A read may have been later than this node's clock is.
+    g.read_at(now, Some(hlc::from_millis(clock + 2))).unwrap();
+    assert_eq!(g.earlier(now, ts, None), ts);
+
+    g.queue.state.expiry = u64::MAX;
+    // Nor is it so far back that its history may soon be gone.
+    let late = g.read_at(now + 60_000, None).unwrap();
+    assert_eq!(g.earlier(now + 60_000, late, None), late);
+    g.committed(now, &open);
+    assert!(g.readable(ts, None));
+}
+
 /// Who sent a part that a leader has not logged when it hands over learns that
 /// nothing came of it, however often this replica begins again before it says
 /// so: it can send it again, instead of not knowing what came of it.
@@ -1087,6 +1211,7 @@ fn transactions_run_in_one_order() {
         );
         assert!(stats.aside > 500);
         assert!(stats.aside_by_key > 50);
+        assert!(stats.earlier > 50 && stats.at_once > 50 && stats.waited > 20);
         assert!(stats.restored > 50 && stats.overloaded > 0 && stats.two_places > 0);
     }
 }

@@ -68,6 +68,8 @@ pub struct Config {
     pub changes: bool,
     /// The zone this node runs in (R-K8S-3), if known: see [`zone`].
     pub zone: Option<String>,
+    /// The region this node runs in, likewise.
+    pub region: Option<String>,
     /// How long change feeds keep delete markers (R-CDC-5), and about how
     /// much all of them may take on the node: whichever is less. With
     /// neither, a day; with a size alone, no time. Each log entry carries
@@ -243,6 +245,7 @@ impl Default for Config {
             admin: None,
             changes: true,
             zone: None,
+            region: None,
             cdc_retention: None,
             cdc_retention_bytes: None,
             max_key_bytes: DEFAULT_MAX_KEY_BYTES,

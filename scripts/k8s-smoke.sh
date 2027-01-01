@@ -145,7 +145,7 @@ k rollout status statefulset zeta --timeout=5m >/dev/null || fail "rollout after
 # Three replicas of each of the two groups, on all four nodes.
 placed() {
   k exec zeta-0 -- zeta nodes 2>/dev/null |
-    awk 'NR > 1 && $5 == "member" {n++; r += $4; e += $4 == 0} END {print n + 0, r + 0, e + 0}'
+    awk 'NR > 1 && $6 == "member" {n++; r += $5; e += $5 == 0} END {print n + 0, r + 0, e + 0}'
 }
 for _ in $(seq 1 120); do
   [[ "$(placed)" == "4 6 0" ]] && break

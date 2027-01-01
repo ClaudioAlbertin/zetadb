@@ -722,12 +722,19 @@ async fn raw_request(
     req: &zeta_proto::pb::Request,
     no_forward: bool,
 ) -> zeta_proto::pb::Response {
-    use prost::Message;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use zeta_proto::{self as wire, pb};
+    use tokio::io::AsyncWriteExt;
     let mut out = bytes::BytesMut::new();
-    wire::request_frame(&mut out, 1, no_forward, req.clone());
+    zeta_proto::request_frame(&mut out, 1, no_forward, req.clone());
     s.write_all(&out).await.unwrap();
+    let r = raw_response(s).await;
+    assert_eq!(r.id, 1);
+    r
+}
+
+async fn raw_response(s: &mut tokio::net::TcpStream) -> zeta_proto::pb::Response {
+    use prost::Message;
+    use tokio::io::AsyncReadExt;
+    use zeta_proto::{self as wire, pb};
     // The frame's tag, its length as a varint, then the frame.
     let mut prefix = wire::FramePrefix::default();
     let len = loop {
@@ -738,12 +745,63 @@ async fn raw_request(
     let mut body = vec![0u8; len];
     s.read_exact(&mut body).await.unwrap();
     match pb::Frame::decode(&body[..]).unwrap().body {
-        Some(pb::frame::Body::Response(r)) => {
-            assert_eq!(r.id, 1);
-            r
-        }
+        Some(pb::frame::Body::Response(r)) => r,
         b => panic!("not a response: {b:?}"),
     }
+}
+
+/// While a connection has as many requests in hand as it may, the node reads
+/// nothing from it, so no question either. It says by itself that it is there.
+// spec: R-HA-3, R-WIRE-1
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_reads_no_further_says_that_it_is_there() {
+    use tokio::io::AsyncWriteExt;
+    use zeta_proto::{self as wire, pb};
+    let (peers, data) = three_peers();
+    let cfg = |id| Config {
+        max_inflight_per_conn: 1,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let leader = wait_for_settled_leader(&nodes).await;
+    let node = nodes.remove(&leader).unwrap();
+    let c = Client::connect(node.addr).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    // Alone it commits nothing, and writes wait until it is too late.
+    for (_, n) in nodes {
+        n.kill();
+    }
+    let mut s = tokio::net::TcpStream::connect(node.addr).await.unwrap();
+    let mut out = bytes::BytesMut::new();
+    for id in 1..=2u64 {
+        let put = wire::write_op_to_pb(&WriteOp::Put {
+            keyspace: "k".into(),
+            pk: tuple![id],
+            value: vec![1],
+            keys: None,
+            cond: None,
+            ttl_ms: None,
+        });
+        let req = pb::Request {
+            timeout_ms: 1500,
+            op: Some(put),
+            ..Default::default()
+        };
+        wire::request_frame(&mut out, id, false, req);
+    }
+    s.write_all(&out).await.unwrap();
+    let mut signs = 0;
+    loop {
+        let r = raw_response(&mut s).await;
+        if r.id > 0 {
+            break;
+        }
+        assert_eq!(r.result, None);
+        signs += 1;
+    }
+    // The first write has 1.5 s.
+    assert!((2..=6).contains(&signs), "{signs} signs of life");
+    node.kill();
 }
 
 /// A write sent twice in a session with the same sequence number, as a
@@ -1498,7 +1556,7 @@ async fn raw_call_retrying(
 /// The nodes holding each group, as the node says (R-WIRE-2).
 async fn holders(addr: std::net::SocketAddr) -> Vec<Vec<u64>> {
     use zeta_proto::pb;
-    let ask = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+    let ask = pb::request::Op::Topology(pb::TopologyRequest::default());
     let r = raw_call(addr, None, ask).await;
     let Some(pb::response::Result::Topology(t)) = r.result else {
         panic!("{r:?}");
@@ -1549,8 +1607,7 @@ async fn any_node_forwards_to_the_group_leader() {
         let other = (1..=3).find(|id| *id != leaders[group as usize]).unwrap();
         let op = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
             name: ks.clone(),
-            indexes: vec![],
-            changes: None,
+            ..Default::default()
         });
         let r = raw_call_retrying(addr(other), None, op).await;
         assert!(
@@ -1990,8 +2047,7 @@ async fn a_forwarded_retry_is_applied_once() {
     let ks = three_keyspaces_in_three_groups().swap_remove(1);
     let create = pb::request::Op::CreateKeyspace(pb::CreateKeyspaceRequest {
         name: ks.clone(),
-        indexes: vec![],
-        changes: None,
+        ..Default::default()
     });
     let r = raw_call_retrying(addr(1), None, create).await;
     assert!(
@@ -2426,9 +2482,9 @@ async fn metrics_are_well_formed_and_documented() {
 
 /// The labels metrics may have: none has a value for each key, keyspace,
 /// session or client.
-const METRIC_LABELS: [&str; 15] = [
-    "code", "dir", "le", "level", "link", "node", "op", "peer", "group", "reason", "stage",
-    "thread", "version", "work", "zone",
+const METRIC_LABELS: [&str; 16] = [
+    "code", "dir", "le", "level", "link", "node", "op", "peer", "group", "reason", "region",
+    "stage", "thread", "version", "work", "zone",
 ];
 
 /// A node that restarts behind is not ready until it has applied what its
@@ -2491,6 +2547,29 @@ async fn wait_ready(server: &Server, what: &str) -> String {
     }
     let (_, status) = admin_get(admin, "/status").await;
     panic!("{what} never became ready:\n{status}");
+}
+
+/// Wait until the server knows that each of the first `groups` groups has this
+/// many voters.
+async fn wait_for_votes(server: &Server, groups: usize, voters: usize) {
+    let mut status = String::new();
+    for _ in 0..3000 {
+        status = admin_get(server.admin_addr.unwrap(), "/status").await.1;
+        let members = status.split("group  voters  (learners)\n").nth(1).unwrap();
+        // A group's number, its voters, and its learners in brackets.
+        let vote = |l: &str| {
+            l.split_whitespace()
+                .skip(1)
+                .filter(|t| !t.starts_with('('))
+                .count()
+        };
+        let mut lines = members.lines().take(groups);
+        if lines.all(|l| vote(l) == voters) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not {voters} voters in each group:\n{status}");
 }
 
 async fn check_values(c: &Client, to: u64) {
@@ -3831,6 +3910,315 @@ async fn groups_follow_the_number_of_nodes() {
     }
 }
 
+/// Groups are led in the regions of their home, best first: as soon as one is
+/// set, through restarts of every node there, and again once they are back. A
+/// keyspace goes to a group with the home it names.
+// spec: R-PART-9, R-PART-6, R-HA-4
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_are_led_at_home() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=5)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let region = |id: u64| ["a", "a", "b", "b", "c"][id as usize - 1];
+    let cfg = |id| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(region(id).into()),
+        replication_factor: 5,
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=5).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 5 && n.iter().all(|n| !n.region.is_empty() && n.replicas == 2)
+    })
+    .await;
+    let homes = async || {
+        let h = c.homes().await.unwrap();
+        (h.cluster, h.groups)
+    };
+    assert_eq!(homes().await, (vec![], BTreeMap::new()));
+    for (group, regions) in [
+        (None, &["a"][..]),
+        (None, &["a", "x"]),
+        (Some(3), &["a", "b"]),
+        (Some(0), &["a", "b"]),
+    ] {
+        let r = c.set_home(group, regions).await;
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    }
+    c.set_home(None, &["a", "b"]).await.unwrap();
+    c.set_home(Some(2), &["b", "a"]).await.unwrap();
+    let own = BTreeMap::from([(2, vec!["b".to_string(), "a".into()])]);
+    assert_eq!(homes().await, (vec!["a".to_string(), "b".into()], own));
+
+    async fn wait_led(nodes: &BTreeMap<u64, Server>, region: fn(u64) -> &'static str, want: &str) {
+        let mut led = String::new();
+        for _ in 0..3000 {
+            led = group_leaders(nodes, 3)
+                .await
+                .into_iter()
+                .map(region)
+                .collect();
+            if led == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("led in {led}, not in {want}");
+    }
+    wait_led(&nodes, region, "aab").await;
+
+    c.create_keyspace_with("k", &[], None, "").await.unwrap();
+    c.create_keyspace_with("near", &[], None, "b")
+        .await
+        .unwrap();
+    assert_eq!(placed(nodes[&1].addr, "k").await, 1);
+    assert_eq!(placed(nodes[&1].addr, "near").await, 2);
+    let r = c.create_keyspace_with("far", &[], None, "c").await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    let r = c.set_groups(1).await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+
+    // Clients say where they are, and the report where each keyspace is used. It does
+    // so by a sample, but of this many there are always some.
+    for (region, n) in [("a", 300u64), ("b", 2700)] {
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        let c = c.with_region(region);
+        c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+        for _ in 0..n {
+            c.get("k", &tuple![1u64]).await.unwrap();
+        }
+    }
+    let used = async || {
+        let all = c.shard_report().await.unwrap().from;
+        all.into_iter().find(|u| u.keyspace == "k").unwrap()
+    };
+    let u = used().await;
+    assert_eq!((u.group, &*u.led_in, u.nearer), (1, "a", Some(2)), "{u:?}");
+    let of: Vec<_> = u.regions.iter().map(|(r, _)| &**r).collect();
+    assert_eq!(of, ["b", "a"], "{u:?}");
+    let away = async |n: &Server, group: u32| {
+        let (_, m) = admin_get(n.admin_addr.unwrap(), "/metrics").await;
+        metric(&m, &format!("zeta_group_away{{group=\"{group}\"}}"))
+    };
+    let leads = wait_for_leader_of(&nodes, 1).await;
+    assert_eq!(away(&nodes[&leads], 1).await, 0);
+
+    // A node that stops hands over to the other one at home.
+    let first = wait_for_leader_of(&nodes, 1).await;
+    nodes.remove(&first).unwrap().stop().await;
+    let other = 3 - first;
+    assert_eq!(wait_for_leader_of(&nodes, 1).await, other);
+    nodes.remove(&other).unwrap().stop().await;
+    wait_led(&nodes, region, "bbb").await;
+    let leads = wait_for_leader_of(&nodes, 1).await;
+    assert_eq!(away(&nodes[&leads], 1).await, 1);
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+    for id in [first, other] {
+        nodes.insert(id, start_again(|| cfg(id)).await);
+    }
+    wait_led(&nodes, region, "aab").await;
+    assert!(c.get("k", &tuple![1u64]).await.unwrap().is_some());
+
+    c.set_home(Some(2), &[]).await.unwrap();
+    wait_led(&nodes, region, "aaa").await;
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// A transaction across groups that are led in two regions goes to the leader in the
+/// client's region. So the only trips between the regions are those between the
+/// leaders: none of its requests goes to the other region.
+// spec: R-WIRE-2, R-PART-9, R-TXN-6
+#[tokio::test(flavor = "multi_thread")]
+async fn a_near_leader_coordinates_transactions_across_regions() {
+    let (peers, data) = three_peers();
+    let cfg = |id: u64| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(["a", "b", "c"][id as usize - 1].into()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=3).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 3 && n.iter().all(|n| !n.region.is_empty() && n.replicas == 2)
+    })
+    .await;
+    c.set_home(None, &["a", "b"]).await.unwrap();
+    c.set_home(Some(2), &["b", "a"]).await.unwrap();
+    for i in 0.. {
+        if group_leaders(&nodes, 3).await[1..] == [1, 2] {
+            break;
+        }
+        assert!(i < 3000, "not led at home");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    c.create_keyspace_with("here", &[], None, "").await.unwrap();
+    c.create_keyspace_with("there", &[], None, "b")
+        .await
+        .unwrap();
+    let put = |ks: &str, i: u64| WriteOp::Put {
+        keyspace: ks.into(),
+        pk: tuple![i],
+        value: vec![1],
+        keys: None,
+        cond: None,
+        ttl_ms: None,
+    };
+    // How many transactions each node was sent.
+    let sent = async |id: u64| {
+        let (_, m) = admin_get(nodes[&id].admin_addr.unwrap(), "/metrics").await;
+        let count = "zeta_request_duration_seconds_count{op=\"txn\"}";
+        // Not there before the first one.
+        if m.contains(count) {
+            metric(&m, count)
+        } else {
+            0
+        }
+    };
+    let mut near = None;
+    // Both ways: the first group that it names is the far one, or the near one.
+    // And with nothing led in its region, to the first one's.
+    for (region, node, other) in [("b", 2, 1), ("a", 1, 2), ("c", 1, 2)] {
+        let c = Client::connect_cluster(&seeds).await.unwrap();
+        let c = c.with_region(region);
+        let run = async |i: u64| {
+            let txn = Txn {
+                conditions: vec![],
+                ops: vec![put("here", i), put("there", i)],
+            };
+            let r = c.txn(&txn).await.unwrap();
+            assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+        };
+        run(0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // The nodes are listed.
+        let before = (sent(node).await, sent(other).await, sent(3).await);
+        for i in 1..=20 {
+            run(i).await;
+        }
+        let after = (sent(node).await, sent(other).await, sent(3).await);
+        assert_eq!(after, (before.0 + 20, before.1, before.2), "{region}");
+        if region == "b" {
+            // Without the near leader, another node coordinates.
+            near = Some(c);
+        }
+    }
+    nodes.remove(&2).unwrap().kill();
+    let txn = Txn {
+        conditions: vec![],
+        ops: vec![put("here", 1), put("there", 1)],
+    };
+    let r = near.unwrap().txn(&txn).await.unwrap();
+    assert!(matches!(r, TxnOutcome::Committed(_)), "{r:?}");
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+/// Over three regions, every group has a replica in each, so that none stops with
+/// one of them. The cluster says so, and what else would stop with a second loss.
+/// Once a region is evacuated, its replicas go to the others.
+// spec: R-PART-9, R-HA-1, R-HA-5, R-OBS-3
+#[tokio::test(flavor = "multi_thread")]
+async fn replicas_spread_over_the_regions() {
+    let data = temp_path();
+    let peers: BTreeMap<u64, String> = (1..=6)
+        .map(|id| (id, format!("127.0.0.1:{}", free_port())))
+        .collect();
+    let region = |id: u64| ["a", "a", "b", "b", "c", "c"][id as usize - 1];
+    let cfg = |id| Config {
+        groups: 2,
+        admin: Some("127.0.0.1:0".parse().unwrap()),
+        region: Some(region(id).into()),
+        ..node_config(id, &peers, &data)
+    };
+    let mut nodes = start_nodes((1..=6).map(|id| (id, cfg(id))).collect()).await;
+    let seeds: Vec<String> = peers.values().cloned().collect();
+    let c = Client::connect_cluster(&seeds).await.unwrap();
+    wait_nodes(&c, "all said where they are", |n| {
+        n.len() == 6 && n.iter().all(|n| !n.region.is_empty())
+    })
+    .await;
+    c.set_home(None, &["b", "a"]).await.unwrap();
+    c.create_keyspace("k", &[]).await.unwrap();
+    // Which regions would stop which groups.
+    let wait_risks = async |what: &str, want: &[(&str, &[u32])]| {
+        let want: Vec<(String, Vec<u32>)> = want
+            .iter()
+            .map(|(r, g)| (r.to_string(), g.to_vec()))
+            .collect();
+        let mut last = Vec::new();
+        for _ in 0..3000 {
+            if let Ok(risks) = c.region_risks().await {
+                last = risks.into_iter().map(|r| (r.region, r.groups)).collect();
+                if last == want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {last:?}");
+    };
+    wait_risks("three regions", &[]).await;
+    wait_nodes(&c, "one replica of each group in each region", |n| {
+        let of = |r: &str| -> u32 {
+            let there = n.iter().filter(|n| n.region == r);
+            there.map(|n| n.replicas).sum()
+        };
+        ["a", "b", "c"].iter().all(|r| of(r) == 2)
+    })
+    .await;
+    // What the group's leader says of it, which hears from the others by itself.
+    let shows = async |nodes: &BTreeMap<u64, Server>, want: &str| {
+        let mut last = None;
+        for _ in 0..1000 {
+            let leader = wait_for_leader_of(nodes, 1).await;
+            let (_, page) = admin_get(nodes[&leader].admin_addr.unwrap(), "/metrics").await;
+            let name = "zeta_group_survives_region{group=\"1\"} ";
+            last = page
+                .lines()
+                .find_map(|l| l.strip_prefix(name).map(str::to_string));
+            if last.as_deref() == Some(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{last:?} and not {want}");
+    };
+    shows(&nodes, "1").await;
+
+    for id in [5, 6] {
+        nodes.remove(&id).unwrap().kill();
+    }
+    c.put("k", tuple![1u64], b"v".to_vec()).await.unwrap();
+    // Of three replicas, two are up, one in each region.
+    wait_risks("without c", &[("a", &[0, 1, 2]), ("b", &[0, 1, 2])]).await;
+    shows(&nodes, "0").await;
+
+    let r = c.evacuate_region("x").await;
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    c.evacuate_region("c").await.unwrap();
+    // Two of the three are in the first region then.
+    wait_nodes(&c, "c is out", |n| {
+        n.iter()
+            .all(|n| n.region != "c" || !n.member && n.replicas == 0)
+            && n.iter()
+                .filter(|n| n.region == "b")
+                .all(|n| n.replicas == 2)
+    })
+    .await;
+    c.put("k", tuple![1u64], b"w".to_vec()).await.unwrap();
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
 /// The meta group places each new keyspace in the group with the fewest,
 /// whichever node the request reaches, and a keyspace or an index is in
 /// place in its group as soon as its creation is answered.
@@ -3929,24 +4317,28 @@ async fn the_meta_group_places_keyspaces_and_their_groups_install_them() {
     ));
 }
 
-/// A node reports the zone it was given on its status page and in its
-/// metrics; one without a zone says so.
+/// A node reports the zone and region it was given on its status page and in its
+/// metrics; one without them says so.
 // spec: R-K8S-3, R-OBS-3
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_reports_its_zone() {
     let server = Server::start(Config {
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some("eu-west-1b".into()),
+        region: Some("eu-west-1".into()),
         ..single_node_config()
     })
     .await
     .unwrap();
     let admin = server.admin_addr.unwrap();
     let (_, status) = admin_get(admin, "/status").await;
-    assert!(status.contains("zone eu-west-1b"), "{status}");
+    assert!(
+        status.contains("zone eu-west-1b · region eu-west-1 "),
+        "{status}"
+    );
     let (_, m) = admin_get(admin, "/metrics").await;
     assert!(
-        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\"} 1"),
+        m.contains("zeta_node_info{node=\"1\",zone=\"eu-west-1b\",region=\"eu-west-1\"} 1"),
         "{m}"
     );
     server.kill();
@@ -3958,9 +4350,9 @@ async fn a_node_reports_its_zone() {
     .unwrap();
     let admin = server.admin_addr.unwrap();
     let (_, status) = admin_get(admin, "/status").await;
-    assert!(status.contains("zone unknown"), "{status}");
+    assert!(status.contains("zone unknown · region unknown"), "{status}");
     let (_, m) = admin_get(admin, "/metrics").await;
-    assert!(m.contains(",zone=\"\"} 1"), "{m}");
+    assert!(m.contains(",zone=\"\",region=\"\"} 1"), "{m}");
 }
 
 /// Nodes report their zones; removing nodes is refused when the nodes
@@ -3980,6 +4372,8 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         groups: 2,
         admin: Some("127.0.0.1:0".parse().unwrap()),
         zone: Some(zone(id)),
+        // One cannot tell its region.
+        region: (id != 4).then(|| "r".to_string()),
         replication_factor: 4,
         ..node_config(id, &peers, &data)
     };
@@ -4007,6 +4401,10 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         n.len() == 4 && n.iter().all(|n| !n.zone.is_empty() && n.member && n.live)
     })
     .await;
+    assert_eq!(
+        n.iter().map(|n| n.region.as_str()).collect::<Vec<_>>(),
+        ["r", "r", "r", ""]
+    );
     assert_eq!(
         n.iter().map(|n| n.zone.as_str()).collect::<Vec<_>>(),
         ["a", "a", "b", "c"]
@@ -4194,7 +4592,10 @@ async fn nodes_are_removed_evacuated_and_admitted() {
         n.iter().any(|n| n.slot == 3 && n.member && !n.removed),
         "{n:?}"
     );
-    // Voters 1, 2 and 3's new replica: losing one leaves a quorum.
+    // Voters 1, 2 and 3's new replica, once each group took that in, which a
+    // node that is ready may still wait for: losing one leaves a quorum.
+    wait_for_votes(&nodes[&2], 3, 3).await;
+    wait_for_votes(&nodes[&3], 3, 3).await;
     nodes.remove(&1).unwrap().kill();
     write_range(&c, 400, 500).await;
     check_values(&c, 500).await;
@@ -4207,6 +4608,7 @@ async fn nodes_are_removed_evacuated_and_admitted() {
 // spec: R-REPL-4b, R-PART-7
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_admitted_late_is_in_or_out() {
+    use zeta_proto::pb;
     let data = temp_path();
     let peers: BTreeMap<u64, String> = (1..=5)
         .map(|id| (id, format!("127.0.0.1:{}", free_port())))
@@ -4228,6 +4630,20 @@ async fn a_node_admitted_late_is_in_or_out() {
     // One without a replica of the only group: it is out as soon as the removal
     // applies.
     let slot = n.iter().find(|n| n.replicas == 0).unwrap().slot;
+    // A strong read that comes to it is told at once where to go.
+    let mut s = tokio::net::TcpStream::connect(nodes[&slot].addr)
+        .await
+        .unwrap();
+    let get = pb::request::Op::Get(pb::GetRequest {
+        keyspace: "k".into(),
+        pk: Some(zeta_proto::tuple_to_pb(&tuple![1u64])),
+    });
+    let r = raw_call_flags(&mut s, None, get, true).await;
+    let Some(pb::response::Result::Error(e)) = r.result else {
+        panic!("{r:?}");
+    };
+    let e = zeta_proto::error_from_pb(e);
+    assert!(matches!(e, Error::NotLeader { leader: Some(_) }), "{e}");
     let (mut stayed, mut went) = (0, 0);
     for wait in [0, 20, 100, 2000] {
         let id = nodes[&slot].id();
@@ -5220,6 +5636,20 @@ async fn strong_scans_run_on_every_node() {
     for o in others {
         o.await.unwrap();
     }
+    // A leader names no time for a keyspace that its group does not have, or not yet:
+    // it could be from before writes in the group that had it (R-PART-8).
+    let point = async |keyspace: &str| {
+        use zeta_proto::pb::{ReadPointRequest, request::Op, response::Result};
+        let ask = ReadPointRequest {
+            group: 1,
+            keyspace: keyspace.into(),
+            ..Default::default()
+        };
+        let r = raw_call(nodes[&leader].addr, None, Op::ReadPoint(ask)).await;
+        matches!(r.result, Some(Result::ReadPoint(_)))
+    };
+    assert!(point("k").await);
+    assert!(!point("other").await);
     // One may have been behind for a moment, and passed a scan on.
     for id in nodes.keys() {
         let n = served(*id).await;
@@ -6097,7 +6527,7 @@ async fn nodes_that_differ_in_the_value_limit_agree_on_the_data() {
     }
     // Clients go by what each node says it leads.
     for id in [leader, low] {
-        let op = pb::request::Op::Topology(pb::TopologyRequest { keyspaces: vec![] });
+        let op = pb::request::Op::Topology(pb::TopologyRequest::default());
         let r = raw_call(peers[&id].parse().unwrap(), None, op).await;
         let Some(pb::response::Result::Topology(t)) = r.result else {
             panic!("{:?}", r.result);

@@ -39,6 +39,10 @@ pub use generated::zeta::v1 as pb;
 /// it assumes: the largest frame between nodes, which trust each other, and
 /// the largest response a client takes.
 pub const MAX_MESSAGE_BYTES: usize = i32::MAX as usize;
+/// A client that knows its region says so in one of so many requests, picked by
+/// chance (R-OBS-7).
+pub const REGION_ONE_IN: u32 = 16;
+
 /// The largest request a node takes from a client, unless it allows values
 /// that need more: see [`max_request_bytes`].
 pub const DEFAULT_REQUEST_BYTES: usize = 10 << 20;
@@ -712,17 +716,18 @@ pub fn node_change_to_pb(c: &zeta_core::NodeChange) -> ipb::NodeChange {
         C::Remove(s) => ipb::NodeChange {
             kind: Kind::Remove as i32,
             slots: s.clone(),
-            zone: String::new(),
+            ..Default::default()
         },
         C::Admit(s) => ipb::NodeChange {
             kind: Kind::Admit as i32,
             slots: s.clone(),
-            zone: String::new(),
+            ..Default::default()
         },
-        C::Zone(slot, zone) => ipb::NodeChange {
-            kind: Kind::Zone as i32,
+        C::Located { slot, zone, region } => ipb::NodeChange {
+            kind: Kind::Located as i32,
             slots: vec![*slot],
             zone: zone.clone(),
+            region: region.clone(),
         },
     }
 }
@@ -733,9 +738,13 @@ pub fn node_change_from_pb(c: ipb::NodeChange) -> Result<zeta_core::NodeChange, 
     Ok(match Kind::try_from(c.kind) {
         Ok(Kind::Remove) => C::Remove(c.slots),
         Ok(Kind::Admit) => C::Admit(c.slots),
-        Ok(Kind::Zone) => match c.slots.as_slice() {
-            [slot] => C::Zone(*slot, c.zone),
-            _ => return Err(bad("a zone change names one node")),
+        Ok(Kind::Located) => match c.slots.as_slice() {
+            [slot] => C::Located {
+                slot: *slot,
+                zone: c.zone,
+                region: c.region,
+            },
+            _ => return Err(bad("where a node runs is told for one node")),
         },
         _ => return Err(bad("unknown node change")),
     })
@@ -759,6 +768,10 @@ pub fn placement_change_to_pb(c: &zeta_core::PlacementChange) -> ipb::PlacementC
         factor: c.factor.unwrap_or(0),
         groups: c.groups.iter().map(group).collect(),
         in_use: c.in_use.unwrap_or(0),
+        home: c.home.as_ref().map(|(group, regions)| pb::Home {
+            group: *group,
+            regions: regions.clone(),
+        }),
     }
 }
 
@@ -782,6 +795,7 @@ pub fn placement_change_from_pb(
         factor: (c.factor > 0).then_some(c.factor),
         in_use: (c.in_use > 0).then_some(c.in_use),
         groups: c.groups.into_iter().map(group).collect(),
+        home: c.home.map(|h| (h.group, h.regions)),
     })
 }
 
